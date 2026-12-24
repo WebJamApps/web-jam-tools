@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
 import { installCodex } from "../src/install-codex/install.ts";
@@ -12,7 +12,7 @@ import {
 } from "./support/director_fixture.ts";
 import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 
-Deno.test("scoped installed command starts a local PR run with no provider", () =>
+const exercisePrRun = (launchMode: "single" | "pair") =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
     await fx.invocation(SESSION_A, "prs web-jam-tools");
@@ -183,26 +183,52 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     const fake = join(bin, "codex");
     await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
     const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
+    const client = join(home, ".codex/packages/standalone/current/bin/codex");
+    const server = join(home, ".codex/packages/app-server-daemon/current/bin/codex");
+    for (const executable of [client, server]) {
+      await Deno.mkdir(join(executable, ".."), { recursive: true });
+      await Deno.copyFile(Deno.execPath(), executable);
+      await Deno.chmod(executable, 0o755);
+    }
+    const launcher = `const [server, ...args] = Deno.args;
+      const child = await new Deno.Command(server, { args: ["run", "-A", ...args], stdin: "null", stdout: "null", stderr: "null" }).output();
+      Deno.exit(child.code);`;
     const env = {
       ...fx.env(SESSION_A),
       CODEX_HOME: join(home, ".codex"),
       PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
       DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+      DIRECTOR_TEST_DENO: Deno.execPath(),
+      DIRECTOR_TEST_DETACHED: "1",
     };
     const resultPath = join(fx.root, "result.json");
     const started = await new Deno.Command("setsid", {
-      args: [
-        "-f",
-        fake,
-        "run",
-        "-A",
-        parent,
-        root,
-        resultPath,
-        "start-prs",
-        "WebJamApps/web-jam-tools",
-        "PR queue",
-      ],
+      args: launchMode === "pair"
+        ? [
+          "-f",
+          client,
+          "eval",
+          launcher,
+          server,
+          parent,
+          root,
+          resultPath,
+          "start-prs",
+          "WebJamApps/web-jam-tools",
+          "PR queue",
+        ]
+        : [
+          "-f",
+          fake,
+          "run",
+          "-A",
+          parent,
+          root,
+          resultPath,
+          "start-prs",
+          "WebJamApps/web-jam-tools",
+          "PR queue",
+        ],
       cwd: root,
       clearEnv: true,
       env,
@@ -223,14 +249,103 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     assertEquals(result.code, 0, result.stderr);
     const run = JSON.parse(result.stdout);
     assertEquals(run.scope.kind, "prs");
-    const store = { stateDir: join(fx.env(SESSION_A).HOME, ".local/state/web-jam-tools/director") };
+    const store = {
+      stateDir: join(fx.env(SESSION_A).HOME, ".local/state/web-jam-tools/director"),
+    };
+    if (launchMode === "pair") {
+      const saved = await Deno.readTextFile(runPaths(run.runId, store).state);
+      const other = join(home, "other/codex");
+      await Deno.mkdir(join(home, "other"), { recursive: true });
+      await Deno.copyFile(server, other);
+      await Deno.chmod(other, 0o755);
+      const refusalBin = join(fx.root, "refusal-bin");
+      await Deno.mkdir(refusalBin);
+      for (const tool of ["gh", "git", "agy", "claude", "codex"]) {
+        await Deno.writeTextFile(
+          join(refusalBin, tool),
+          `#!/bin/sh\nprintf '%s\\n' ${tool} >> "$HOME/refusal-tool-call"\nexit 1\n`,
+          { mode: 0o755 },
+        );
+      }
+      let refusalIndex = 0;
+      const refusePair = async (far: string, near: string) => {
+        const refusedPath = join(fx.root, `refused-result-${refusalIndex++}.json`);
+        const launched = await new Deno.Command("setsid", {
+          args: [
+            "-f",
+            far,
+            "eval",
+            launcher,
+            near,
+            parent,
+            root,
+            refusedPath,
+            "resume",
+            run.runId,
+          ],
+          cwd: root,
+          clearEnv: true,
+          env: { ...env, PATH: `${refusalBin}:${env.PATH}` },
+          stdin: "null",
+          stdout: "null",
+          stderr: "null",
+        }).output();
+        assertEquals(launched.code, 0);
+        let refusal: { code: number; stderr: string } | undefined;
+        for (let i = 0; i < 150 && !refusal; i++) {
+          try {
+            refusal = JSON.parse(await Deno.readTextFile(refusedPath));
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) {
+              throw error;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        }
+        assert(refusal);
+        assertEquals(refusal.code, 1);
+        assert(refusal.stderr.includes("not a direct Codex invocation"));
+        assertEquals(await Deno.readTextFile(runPaths(run.runId, store).state), saved);
+        await assertRejects(() => Deno.stat(join(home, "refusal-tool-call")), Deno.errors.NotFound);
+      };
+      for (
+        const [far, near] of [
+          [client, client],
+          [server, server],
+          [server, client],
+          [client, other],
+        ]
+      ) {
+        await refusePair(far, near);
+      }
+      const backup = join(home, "backup/codex");
+      await Deno.mkdir(join(home, "backup"), { recursive: true });
+      await Deno.rename(server, backup);
+      try {
+        await refusePair(client, other);
+        await Deno.link(client, server);
+        try {
+          await refusePair(client, server);
+        } finally {
+          await Deno.remove(server);
+        }
+      } finally {
+        await Deno.rename(backup, server);
+      }
+    }
     let counter = 0;
-    const execute = async (args: string[], input?: unknown) => {
+    const execute = async (
+      args: string[],
+      input?: unknown,
+      mode: "pair" | "single" = launchMode,
+    ) => {
       const path = join(fx.root, `pr-result-${counter++}.json`);
       const inputPath = `${path}.input`;
       if (input) await Deno.writeTextFile(inputPath, JSON.stringify(input));
       const started = await new Deno.Command("setsid", {
-        args: ["-f", fake, "run", "-A", parent, root, path, ...args],
+        args: mode === "pair"
+          ? ["-f", client, "eval", launcher, server, parent, root, path, ...args]
+          : ["-f", fake, "run", "-A", parent, root, path, ...args],
         cwd: root,
         clearEnv: true,
         env: { ...env, ...(input ? { DIRECTOR_TEST_INPUT: inputPath } : {}) },
@@ -253,7 +368,7 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
     };
     try {
       await execute(["refresh-prs", run.runId]);
-      const queue = await execute(["queue", run.runId]);
+      const queue = await execute(["queue", run.runId], undefined, "single");
       assertEquals(queue.items[0].action, "review");
       const authors = await execute(["challenge-pr-authors", run.runId, repo, "7"]);
       await execute(["attest-pr-authors", run.runId, repo, "7"], {
@@ -333,7 +448,12 @@ Deno.test("scoped installed command starts a local PR run with no provider", () 
       }, store);
       await new Promise((resolve) => setTimeout(resolve, 16_000));
     }
-  }));
+  });
+
+for (const mode of ["single", "pair"] as const) {
+  Deno.test(`scoped installed command starts a local PR run with no provider (${mode})`, () =>
+    exercisePrRun(mode));
+}
 
 for (const scope of ["urgent", "epic"] as const) {
   Deno.test(`installed entry point plans and hands off an ${scope} issue using offline sources`, () =>

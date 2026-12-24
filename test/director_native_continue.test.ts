@@ -1,3 +1,4 @@
+import { assertCallerLoss } from "./support/director_caller_loss.ts";
 import {
   assert,
   assertEquals,
@@ -1609,6 +1610,20 @@ for (
       assertEquals(await snapshot(fx.stateDir), beforeState);
     }));
 }
+
+Deno.test({
+  name: "a verified worker losing its CLI before the run lock cannot record a continuation read",
+  ignore: Deno.build.os !== "linux",
+  fn: () =>
+    withDirectorFixture(async (fx) => {
+      const env = await setupRepairWorkerRead(fx);
+      await assertCallerLoss(fx, env.runId, {
+        kind: "worker",
+        key: env.key,
+        continuationId: env.prepared.continuationId,
+      });
+    }),
+});
 
 Deno.test("worker read handles interrupted save with positive retry and records before interrupted return", () =>
   withDirectorFixture(async (fx) => {

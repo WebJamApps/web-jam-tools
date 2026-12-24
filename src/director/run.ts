@@ -18,6 +18,8 @@ import {
   type CoordinatorCheckOptions,
   type CoordinatorIdentity,
   DirectorRefusal,
+  sameCoordinatorIdentity,
+  sameWorkerTurn,
   verifyCodexWorker,
   verifyCoordinator,
 } from "./identity.ts";
@@ -198,10 +200,7 @@ async function recheckIdentity(
   options: DirectorOptions,
 ): Promise<void> {
   const actual = await verifyCoordinator(options);
-  if (
-    actual.tool !== expected.tool || actual.sessionId !== expected.sessionId ||
-    actual.author !== expected.author
-  ) {
+  if (!sameCoordinatorIdentity(expected, actual)) {
     throw new DirectorRefusal(
       "conflict",
       "The coordinator identity changed while waiting for a lock",
@@ -2892,14 +2891,7 @@ export function recordNativeContinuationRead(
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
         const currentWorker = await verifyCodexWorker(options);
-        if (
-          currentWorker.sessionId !== worker.sessionId ||
-          currentWorker.parentSessionId !== worker.parentSessionId ||
-          currentWorker.agentPath !== worker.agentPath ||
-          currentWorker.model !== worker.model ||
-          currentWorker.effort !== worker.effort ||
-          currentWorker.turnId !== worker.turnId
-        ) {
+        if (!sameWorkerTurn(worker, currentWorker)) {
           throw new DirectorRefusal(
             "conflict",
             "The worker identity or active turn changed while waiting for the lock",

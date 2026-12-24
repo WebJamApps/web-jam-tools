@@ -1,3 +1,4 @@
+import { assertCallerLoss } from "./support/director_caller_loss.ts";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import {
@@ -1076,6 +1077,9 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
           director: options,
           resolveDeps,
         });
+        if (surface === "claude-code" && Deno.build.os === "linux") {
+          await assertCallerLoss(fixture, run.runId, { kind: "repair", target: current.target });
+        }
         await assertRejects(
           () =>
             claimContinuation(run.runId, prepared.key, options, {
