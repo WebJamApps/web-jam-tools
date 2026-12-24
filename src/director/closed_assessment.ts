@@ -203,16 +203,21 @@ export async function attestClosed(
     comments,
     digest,
   };
-  await updateRun(runId, (record) => {
-    const assessments = Array.isArray(record.closedAssessments) ? record.closedAssessments : [];
-    return {
-      ...record,
-      closedAssessments: [
-        ...assessments.filter((item: Assessment) => item.key !== assessment.key),
-        assessment,
-      ],
-    };
-  }, options);
+  await updateRun(
+    runId,
+    (record) => {
+      const assessments = Array.isArray(record.closedAssessments) ? record.closedAssessments : [];
+      return {
+        ...record,
+        closedAssessments: [
+          ...assessments.filter((item: Assessment) => item.key !== assessment.key),
+          assessment,
+        ],
+      };
+    },
+    options,
+    current.provenance,
+  );
 }
 
 export async function closedVerified(

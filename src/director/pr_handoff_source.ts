@@ -798,6 +798,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         if (separateReview && reviewCheck.status !== "unknown") {
           resolvedAllowances.push(separateReview);
         }
+        const read = { readUnder: record.coordinator, ...options };
         if (resolvedAllowances.length) {
           await retireCapacityQuestions(
             runId,
@@ -808,7 +809,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
                 ? `Resolved by verified ${name} exhaustion/denial reading.`
                 : `Resolved by verified ${name} capacity reading.`;
             },
-            options,
+            read,
           );
         }
         if (eligible && supported) {
@@ -820,7 +821,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
               runId,
               workerAllowance,
               capacityQuestionText(workerAllowance),
-              options,
+              read,
             );
           } else if (
             separateReview && reviewCheck.status === "unknown" &&
@@ -830,7 +831,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
               runId,
               separateReview,
               capacityQuestionText(separateReview),
-              options,
+              read,
             );
           }
         }
