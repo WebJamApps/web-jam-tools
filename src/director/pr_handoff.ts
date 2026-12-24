@@ -26,7 +26,7 @@ import {
   type WorkerRef,
 } from "./record.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { DirectorRefusal, sameCoordinatorIdentity, verifyCoordinator } from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
@@ -832,10 +832,7 @@ export async function verifyPrRepairTarget(
   };
   await withFileLock(runPaths(runId, director).lock, async () => {
     const currentIdentity = await verifyCoordinator(director);
-    if (
-      currentIdentity.sessionId !== identity.sessionId ||
-      currentIdentity.author !== identity.author
-    ) {
+    if (!sameCoordinatorIdentity(identity, currentIdentity)) {
       throw new DirectorRefusal("conflict", "The coordinator identity changed during verification");
     }
     const currentCall = await (director.readInvocation ?? readDirectorInvocation)(

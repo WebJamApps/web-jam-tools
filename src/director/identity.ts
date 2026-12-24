@@ -80,6 +80,31 @@ export interface CodexWorkerIdentity {
   sessionText: string;
 }
 
+// Caller observations are local to one operation and never become part of a saved run.
+type CallerIdentity = CoordinatorIdentity | CodexWorkerIdentity;
+const callerPairs = new WeakMap<CallerIdentity, string>();
+
+function rememberCaller<T extends CallerIdentity>(identity: T, pair?: string): T {
+  if (pair) callerPairs.set(identity, pair);
+  return identity;
+}
+
+/** The live caller must still match the observation made before waiting for a lock. */
+export function sameCallerPair(first: CallerIdentity, second: CallerIdentity): boolean {
+  return callerPairs.get(first) === callerPairs.get(second);
+}
+
+export function sameCoordinatorIdentity(a: CoordinatorIdentity, b: CoordinatorIdentity): boolean {
+  return a.tool === b.tool && a.sessionId === b.sessionId && a.author === b.author &&
+    sameCallerPair(a, b);
+}
+
+export function sameWorkerTurn(a: CodexWorkerIdentity, b: CodexWorkerIdentity): boolean {
+  return a.sessionId === b.sessionId && a.parentSessionId === b.parentSessionId &&
+    a.agentPath === b.agentPath && a.model === b.model && a.effort === b.effort &&
+    a.turnId === b.turnId && sameCallerPair(a, b);
+}
+
 export interface CoordinatorCheckOptions extends RunningModelOptions {
   permitted?: readonly string[];
   /** Supplies process names nearest first; used by isolated process fixtures. */
@@ -95,34 +120,64 @@ export function parseCallerStatus(status: string): { name: string; parent: numbe
   return { name, parent: Number(parent) };
 }
 
-/** Read process names only, without command arguments or environment values. */
-async function callerAncestry(): Promise<string[]> {
+/** Read process names and verify a possible pair without arguments or environment values. */
+async function callerAncestry(): Promise<{ names: string[]; verifiedPair?: string }> {
   // Deno prohibits reading procfs without --allow-all, even with --allow-read=/proc. This
-  // fixed script reads only Name/PPid using Bash builtins; it never reads args or environments.
-  const script = `pid=$PPID; skip=1; count=0
-while (( pid > 1 )); do
-  (( count += 1 )); (( count <= 65 )) || exit 1
+  // fixed script reads Name/PPid and compares file identities using Bash builtins; it never
+  // reads process arguments or environments.
+  const script = `read_status() {
+  local snapshot
   name=; parent=
+  snapshot=$(<"/proc/$1/status") || return 1
   while IFS= read -r line; do
     case "$line" in Name:*) name=\${line#Name:};; PPid:*) parent=\${line#PPid:};; esac
-  done < "/proc/$pid/status" || exit 1
-  [[ -n "$name" && "$parent" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || exit 1
-  if (( skip )); then skip=0; else printf 'Name:%s\\nPPid:%s\\n\\n' "$name" "$parent"; fi
+  done <<< "$snapshot"
+  [[ -n "$name" && "$parent" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || return 1
+  name=\${name#"\${name%%[![:space:]]*}"}
+}
+pid=$PPID; skip=1; count=0; codex_count=0
+while (( pid > 1 )); do
+  (( count += 1 )); (( count <= 65 )) || exit 1
+  read_status "$pid" || exit 1
+  if (( skip )); then skip=0; else
+    printf 'Name:%s\\nPPid:%s\\n\\n' "$name" "$parent"
+    if [[ "$name" == codex ]]; then
+      (( codex_count += 1 )); codex_pids[$codex_count]=$pid; codex_parents[$codex_count]=$((parent))
+    fi
+  fi
   pid=$((parent))
-done`;
-  // A process in the chain can exit while procfs is being traversed. Retry only a failed
-  // complete read; each successful attempt must still pass the full ancestry validation.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const result = await new Deno.Command("/bin/bash", {
-      args: ["-c", script],
-      stdout: "piped",
-      stderr: "null",
-    }).output();
-    if (result.success) {
-      return new TextDecoder().decode(result.stdout).trim().split(/\n\s*\n/)
-        .filter(Boolean).map((status) => parseCallerStatus(status).name);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+done
+if (( codex_count == 2 )); then
+  near=\${codex_pids[1]}; far=\${codex_pids[2]}
+  server="$HOME/.codex/packages/app-server-daemon/current/bin/codex"
+  client="$HOME/.codex/packages/standalone/current/bin/codex"
+  check_pair() {
+    local name= parent= line
+    [[ \${codex_parents[1]} == "$far" ]] || return 1
+    read_status "$near" && [[ "$name" == codex && $((parent)) == "$far" ]] || return 1
+    read_status "$far" && [[ "$name" == codex && $((parent)) == \${codex_parents[2]} ]] || return 1
+    [[ -e "$server" && -e "$client" && ! "$server" -ef "$client" &&
+       "/proc/$near/exe" -ef "$server" && "/proc/$far/exe" -ef "$client" ]]
+  }
+  if check_pair && check_pair; then printf 'VERIFIED_PAIR:%s:%s\\n' "$near" "$far"; fi
+fi`;
+  // A vanished process is a refusal, never a retry that could accept a different chain.
+  const result = await new Deno.Command("/bin/bash", {
+    args: ["-c", script],
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (result.success) {
+    const output = new TextDecoder().decode(result.stdout).trim();
+    const marker = /VERIFIED_PAIR:(\d+):(\d+)$/.exec(output);
+    const verifiedPair = marker?.[0];
+    const statuses = marker ? output.slice(0, marker.index) : output;
+    return {
+      names: statuses.trim().split(/\n\s*\n/).filter(Boolean).map((status) =>
+        parseCallerStatus(status).name
+      ),
+      verifiedPair,
+    };
   }
   throw new Error("The calling ancestry cannot be read");
 }
@@ -132,10 +187,12 @@ done`;
 async function verifyCaller(
   tool: CoordinatorTool,
   options: CoordinatorCheckOptions,
-): Promise<void> {
+): Promise<string | undefined> {
   let names: string[];
+  let verifiedPair: string | undefined;
   try {
-    names = await (options.readCallerAncestry ?? callerAncestry)();
+    if (options.readCallerAncestry) names = await options.readCallerAncestry();
+    else ({ names, verifiedPair } = await callerAncestry());
   } catch {
     throw new DirectorRefusal("missing", "The calling process ancestry cannot be read");
   }
@@ -144,8 +201,10 @@ async function verifyCaller(
   const refusedAbove = tool === "codex" ? ["codex"] : ["claude", "codex", "agy"];
   const caller = names.indexOf(host);
   const intermediaries = names.slice(0, caller);
+  const paired = tool === "codex" && verifiedPair && names[caller + 1] === "codex";
+  const above = names.slice(caller + (paired ? 2 : 1));
   if (
-    caller < 0 || names.slice(caller + 1).some((name) => refusedAbove.includes(name)) ||
+    caller < 0 || above.some((name) => refusedAbove.includes(name)) ||
     intermediaries.length > 4 ||
     intermediaries.some((name) => !["deno", "bash", "sh"].includes(name)) ||
     intermediaries.some((name, i) => i > 0 && name === intermediaries[i - 1])
@@ -155,6 +214,7 @@ async function verifyCaller(
       `The caller is not a direct ${tool === "codex" ? "Codex" : "Claude Code"} invocation`,
     );
   }
+  return paired ? verifiedPair : undefined;
 }
 
 /** How long a command waits for its own call to reach the record. Changed only by tests. */
@@ -286,7 +346,7 @@ function classify(error: unknown, role: "coordinator" | "worker" = "coordinator"
 async function verifyCodexSurface(
   options: CoordinatorCheckOptions,
   otherToolSuffix: string,
-): Promise<(name: string) => string | undefined> {
+): Promise<{ env: (name: string) => string | undefined; callerPair?: string }> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (!env("CODEX_THREAD_ID")) {
     throw new DirectorRefusal(
@@ -306,8 +366,8 @@ async function verifyCodexSurface(
       `Codex and ${otherTools.join(" and ")} both claim this session; ${otherToolSuffix}`,
     );
   }
-  await verifyCaller("codex", options);
-  return env;
+  const callerPair = await verifyCaller("codex", options);
+  return { env, callerPair };
 }
 
 /**
@@ -334,7 +394,7 @@ export async function verifyCoordinator(
     }
     return await verifyClaudeCoordinator(claudeSession, options, read);
   }
-  const env = await verifyCodexSurface(options, "a worker cannot coordinate");
+  const { env, callerPair } = await verifyCodexSurface(options, "a worker cannot coordinate");
   let identity;
   try {
     identity = await readCodexIdentity({ ...options, env });
@@ -365,12 +425,12 @@ export async function verifyCoordinator(
       "The Codex record does not show one model for the turn in progress; send the request again, and start a new session if that is refused too",
     );
   }
-  return {
+  return rememberCaller<CoordinatorIdentity>({
     tool: "codex",
     sessionId: identity.threadId,
     author: identity.author,
     rosterName: identity.rosterName,
-  };
+  }, callerPair);
 }
 
 /**
@@ -380,7 +440,7 @@ export async function verifyCoordinator(
 export async function verifyCodexWorker(
   options: CoordinatorCheckOptions = {},
 ): Promise<CodexWorkerIdentity> {
-  const env = await verifyCodexSurface(options, "worker identity is ambiguous");
+  const { env, callerPair } = await verifyCodexSurface(options, "worker identity is ambiguous");
   let identity;
   try {
     identity = await readCodexWorkerTurnIdentity({ ...options, env });
@@ -428,7 +488,7 @@ export async function verifyCodexWorker(
       `Session ${identity.threadId} lacks valid Codex worker spawn metadata`,
     );
   }
-  return {
+  return rememberCaller({
     sessionId: identity.threadId,
     parentSessionId,
     agentPath,
@@ -440,5 +500,5 @@ export async function verifyCodexWorker(
     completedTurns: identity.completedTurns,
     sessionPath: identity.sessionPath,
     sessionText: identity.sessionText,
-  };
+  }, callerPair);
 }
