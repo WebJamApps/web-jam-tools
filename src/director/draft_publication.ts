@@ -104,28 +104,28 @@ const named = (argv: readonly string[], file: string): boolean =>
     .some((word) => word === file || word?.endsWith("/" + file));
 
 const DRAFT_HELPER = "create-draft-pr.sh";
-/** Modes of the draft helper that push nothing. */
-const NO_PUSH = new Set([
-  "--check-author",
-  "--list-roster",
-  "--author-label",
-  "--dry-run",
-  "--help",
-  // This mode needs the commit published already.
-  "--director-handoff",
-]);
+/** Options with which the draft helper still pushes. Those in the first group take a value. */
+const HELPER_VALUES =
+  /^--(?:author|base|issue|title|summary|test-plan|test-evidence|screenshots|no-close-reason|(?:summary|test-plan|test-evidence|no-close-reason)-file)$/;
+const HELPER_FLAGS = /^--(?:local-step|part-of|no-close|update)$/;
 
-/** The task that `deno task` runs, with the arguments that follow it. */
-function denoTask(argv: readonly string[]): { task: string; rest: string[]; cwd?: string } | null {
+/**
+ * The task that `deno task` runs, with the arguments that follow it. `runs` is false when an option
+ * is not known to leave the task running, such as one that only prints help.
+ */
+function denoTask(
+  argv: readonly string[],
+): { task: string; rest: string[]; cwd?: string; runs: boolean } | null {
   if (!named(argv, "deno") || argv[1] !== "task") return null;
-  let cwd: string | undefined;
+  let cwd: string | undefined, runs = true;
   for (let i = 2; i < argv.length; i++) {
     const word = argv[i];
     if (["--config", "-c", "--cwd"].includes(word)) {
       if (word === "--cwd") cwd = argv[i + 1];
       i++;
-    } else if (!word.startsWith("-")) return { task: word, rest: argv.slice(i + 1), cwd };
+    } else if (!word.startsWith("-")) return { task: word, rest: argv.slice(i + 1), cwd, runs };
     else if (word.startsWith("--cwd=")) cwd = word.slice("--cwd=".length);
+    else if (!/^(?:-q|--quiet|--no-lock|--config=.+)$/.test(word)) runs = false;
   }
   return null;
 }
@@ -145,15 +145,25 @@ interface Push {
    * draft's repository. Nothing when they leave the destination to Git's settings or name another.
    */
   aims?: boolean;
+  /**
+   * Set when an option is not known to publish. Git prints the same lines for a push that it only
+   * tries, so nothing that this command printed proves a push.
+   */
+  unsure?: boolean;
 }
+
+/** Options with which `git push` still publishes the branches that it names. */
+const PUBLISHES =
+  /^(?:-[uvqf46]+|--(?:set-upstream|force|force-with-lease(?:=.*)?|force-if-includes|quiet|verbose|progress|no-progress|no-verify|verify|atomic|follow-tags|all|branches|tags|mirror))$/;
+/** Options that only try the push, or delete a branch. */
+const NEVER_PUBLISHES = /^(?:-[uvqf46]*[nd][uvqf46nd]*|--dry-run|--delete)$/;
+/** Options before Git's own command that leave it running. */
+const GIT_OPTIONS = /^(?:-p|-P|--paginate|--no-pager|--no-optional-locks|--literal-pathspecs)$/;
 
 /** Where the words after "git push" send the branch. */
 function gitTarget(words: readonly string[], branch: string): boolean | undefined {
-  const known =
-    /^(?:-[uvqf]+|--(?:set-upstream|force|force-with-lease(?:=.*)?|quiet|verbose|progress))$/;
-  if (words.some((word) => word.startsWith("-") ? !known.test(word) : /[$`*]/.test(word))) {
-    return undefined;
-  }
+  // These choose the branches themselves, whatever else the command names.
+  if (words.some((word) => /^--(?:all|branches|tags|mirror)$|[$`*]/.test(word))) return undefined;
   const [remote, ...refs] = words.filter((word) => !word.startsWith("-"));
   const own = (ref: string) => ref === "HEAD" || ref.replace(/^refs\/heads\//, "") === branch;
   const targets = refs.map((ref) => {
@@ -176,7 +186,7 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
       ? resolveCommandPath(path.replace(/^\$(?:PWD|\{PWD\})/, () => from), from, home)
       : resolveCommandPath(path, from, home);
   if (named(argv, "git")) {
-    let from = folder, i = 1, settings = false;
+    let from = folder, i = 1, settings = false, unsure = false;
     for (; argv[i]?.startsWith("-"); i++) {
       if (argv[i] === "-C") from = at(argv[++i], from);
       else if (/^(?:-c|--config-env)/.test(argv[i])) {
@@ -185,19 +195,26 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
       } else if (/^--(?:git-dir|work-tree)/.test(argv[i])) {
         from = null;
         if (!argv[i].includes("=")) i++;
-      }
+      } else if (!GIT_OPTIONS.test(argv[i])) unsure = true;
     }
     if (argv[i] !== "push") return undefined;
     const words = argv.slice(i + 1);
-    return words.some((word) => /^(?:-n|-d|--dry-run|--delete)$/.test(word))
-      ? undefined
-      : { folder: from, aims: settings ? undefined : gitTarget(words, branch) };
+    if (words.some((word) => NEVER_PUBLISHES.test(word))) return undefined;
+    if (unsure || words.some((word) => word.startsWith("-") && !PUBLISHES.test(word))) {
+      return { folder: from, unsure: true };
+    }
+    return { folder: from, aims: settings ? undefined : gitTarget(words, branch) };
   }
   if (named(argv, DRAFT_HELPER)) {
-    return argv.some((word) => NO_PUSH.has(word)) ? undefined : { folder, aims: true };
+    for (let i = named([argv[0]], DRAFT_HELPER) ? 1 : 2; i < argv.length; i++) {
+      if (HELPER_VALUES.test(argv[i])) i++;
+      else if (!HELPER_FLAGS.test(argv[i])) return undefined;
+    }
+    return { folder, aims: true };
   }
   const task = denoTask(argv);
-  if (task?.task !== "push") return undefined;
+  // An unknown option can take a value, so any later word could be the task.
+  if (!task || (task.runs ? task.task !== "push" : !argv.includes("push"))) return undefined;
   // The guarded push publishes the checkout's own branch. Any other option has another purpose.
   const option = task.rest.indexOf("--repo-dir");
   const plain = task.rest.every((word, index) =>
@@ -206,7 +223,7 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
   );
   return {
     folder: at(option < 0 ? task.cwd : task.rest[option + 1]),
-    ...(plain ? { aims: true } : {}),
+    ...(plain && task.runs ? { aims: true } : { unsure: true }),
   };
 }
 
@@ -258,7 +275,7 @@ const REDIRECTS =
 function releases(command: SessionCommand, home: string): boolean {
   return programs(command.text, command.folder, home).some(({ argv }) => {
     const task = denoTask(argv);
-    return (task?.task === "director" && task.rest[0] === "release-draft") ||
+    return (task?.task === "director" && task.runs && task.rest[0] === "release-draft") ||
       (named(argv, DRAFT_HELPER) && argv.includes("--director-handoff"));
   });
 }
@@ -315,7 +332,8 @@ export function pushedBy(
   const names = own.length === pushes.length && own.every(({ aims }) => aims) &&
     !REDIRECTS.test(command.text);
   if (
-    own.some(({ aims }) => aims === false) || (pushes.length > 1 && !names) ||
+    pushes.some(({ unsure }) => unsure) || own.some(({ aims }) => aims === false) ||
+    (pushes.length > 1 && !names) ||
     !(printedResult(command.output, published, names) ?? (runsEverything(command.text) && names))
   ) {
     throw new DraftHold(
