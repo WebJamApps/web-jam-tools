@@ -14,9 +14,8 @@ import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
-import { heldAgyClaude } from "./launch_models.ts";
+import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 
 export interface AgyPrGuardOptions extends DirectorOptions {
   source?: PullRequestSource;
@@ -132,9 +131,7 @@ export async function recordAgyPrRefusal(
       handoff.coordinatorGeneration !== saved.record.coordinator.generation) ||
     !item.pullRequest || item.pullRequest.number !== item.number ||
     !["pr-review", "fix-pr"].includes(item.skill) ||
-    !ALLOWED_AGY_MODELS.some((candidate) =>
-      candidate.slug === model && !model.startsWith("claude-opus-")
-    ) ||
+    !supportedNewLaunch("agy", model) ||
     !prompt.startsWith(`/${item.skill} ${item.repository}#${item.number}\n\n`) ||
     await invocationDigest(prompt) !== action.promptDigest
   ) return false;
@@ -153,7 +150,7 @@ export async function verifyAndConsumeAgyPr(
   cwd: string,
   options: AgyPrGuardOptions = {},
 ): Promise<boolean> {
-  if (heldAgyClaude(model)) return false;
+  if (!supportedNewLaunch("agy", model)) return false;
   const coordinator = await verifyCoordinator(options);
   const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
   const saved = await readRun(runId, options);
@@ -171,6 +168,7 @@ export async function verifyAndConsumeAgyPr(
   const handoff = item?.handoffs.at(-1);
   if (
     !item || !action || !handoff || action.launchConsumed || item.status !== "intended" ||
+    !availableReviewer(action.reviewer) ||
     item.targetKind !== "pr" || item.worker.tool !== "agy" || item.worker.model !== model ||
     item.worker.effort !== "high" || handoff.id !== handoffId ||
     handoff.started || handoff.outcome || handoff.launchRefusal ||
@@ -178,9 +176,6 @@ export async function verifyAndConsumeAgyPr(
       handoff.coordinatorGeneration !== saved.record.coordinator.generation) ||
     !item.pullRequest || item.pullRequest.number !== item.number ||
     !["pr-review", "fix-pr"].includes(item.skill) ||
-    !ALLOWED_AGY_MODELS.some((candidate) =>
-      candidate.slug === model && !model.startsWith("claude-opus-")
-    ) ||
     !prompt.startsWith(`/${item.skill} ${item.repository}#${item.number}\n\n`) ||
     await invocationDigest(prompt) !== action.promptDigest
   ) return false;

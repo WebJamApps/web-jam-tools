@@ -13,6 +13,7 @@ import {
   allowanceFitsWithReservations,
   countTerminalLiveJobs,
   DIRECTOR_TERMINAL_LIMIT,
+  evaluateAllowanceFit,
   nativeWorkersToListing,
   readExternalLocalJobs,
   resolveTerminalOrigin,
@@ -66,32 +67,19 @@ import {
   type RepairCheckoutDependencies,
   verifyRepairCheckout,
 } from "./repair_checkout.ts";
-import { ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check_agy_model.ts";
 import { directReviewWorker } from "./direct_review.ts";
-import { CODEX_LABELS } from "./dispatch.ts";
-import {
-  CURRENT_CLAUDE_LABELS,
-  HELD_CODEX_MODELS,
-  heldAgyClaude,
-  supportedNewLaunch,
-} from "./launch_models.ts";
+import { directorModels, supportedNewLaunch } from "./launch_models.ts";
 import type { QueueSource, StartCheck } from "./queue_run.ts";
 
 type Command = (name: string, args: string[], cwd?: string) => Promise<string>;
 
-/** Reviewers Director may pick by itself; held and retired models and Carbon are never among them. */
-const REVIEWERS: readonly WorkerRef[] = [
-  { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
-  { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
-  { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
-  { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
-  { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
-];
+/** Named in the answer when no reviewer is independent, so that the refusal stays readable. */
+const NO_REVIEWER: WorkerRef = { tool: "codex", model: "gpt-6.3-astra", effort: "high" };
 
 /**
  * Each author's default reviewer, then its second choice, from the tier design's "How the order is
- * used". One that cannot run here, as Helium until agy can launch it, gives way to the next. Every
- * other independent reviewer comes after these.
+ * used". One that cannot run here, as Helium until it replaces Hydrogen, gives way to the next.
+ * Every other independent reviewer comes after these, the highest rank first.
  */
 const REVIEWER_ORDER: Readonly<Record<string, readonly string[]>> = {
   luna: ["terra", "sonnet"],
@@ -193,6 +181,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   capacity?: (worker: WorkerRef) => Promise<boolean>;
   ranks?: typeof readReviewRanks;
   effort?: typeof codexEfforts;
+  /** The active agy models; the generated model list when unset. */
+  agyModels?: readonly string[];
   stopped?: (assignment: Assignment) => Promise<boolean>;
   workerAuthor?: PrHandoffSource["workerAuthor"];
   verifyClaimCheckout?: typeof verifyRepairCheckout;
@@ -297,10 +287,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     return { contributors, implementer, action, ranks, smallWorkers };
   };
   type Facts = Awaited<ReturnType<typeof readAction>>;
-  const heldWorker = (worker: WorkerRef) =>
-    worker.tool === "codex"
-      ? HELD_CODEX_MODELS.has(worker.model)
-      : worker.tool === "agy" && heldAgyClaude(worker.model);
+  const heldWorker = (worker: WorkerRef) => !supportedNewLaunch(worker.tool, worker.model);
   /** Hydrogen's past work stays recognized, but it takes no new review or repair. */
   const retiredWorker = (worker: WorkerRef) => modelIdentity(worker.model) === "hydrogen";
   const supportsSettings = async (worker: WorkerRef): Promise<boolean> => {
@@ -354,9 +341,20 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const index = order.indexOf(modelIdentity(reviewer.model)!);
       return index < 0 ? order.length : index;
     };
-    const candidates = REVIEWERS.toSorted((a, b) => place(a) - place(b));
+    const rank = (reviewer: WorkerRef) => reviewRank(reviewer.model, ranks, "lowest")!;
+    const candidates = directorModels(dependencies.agyModels)
+      // Carbon reviews only when Josh asks for it.
+      .filter(({ model }) => modelIdentity(model) !== "carbon")
+      .map(({ tool, model }): WorkerRef => ({
+        tool,
+        model,
+        effort: "high",
+        ...(tool === "claude-code" ? { ultracode: false } : {}),
+      }))
+      .filter(independent)
+      .toSorted((a, b) => place(a) - place(b) || rank(b) - rank(a));
     const reviewers: WorkerRef[] = [];
-    for (const candidate of candidates.filter(independent)) {
+    for (const candidate of candidates) {
       try {
         if (await supportsSettings(candidate)) reviewers.push(candidate);
       } catch { /* This machine cannot show that the reviewer would run. */ }
@@ -425,6 +423,16 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const reserved = await launchReservations(record, options, runs, exclude);
       const fits = (allowance: Allowance, remaining: number[]) => {
         const required = minimums?.[allowance];
+        if (allowance === "agy-claude-gpt") {
+          return evaluateAllowanceFit({
+            allowance,
+            remaining,
+            activeReserved: reserved.minimums[allowance],
+            activeCount: reserved.counts[allowance],
+            unsized: reserved.unsized[allowance],
+            required: required ?? (reserved.counts[allowance] ? undefined : 0),
+          }).fits;
+        }
         if (
           reserved.counts[allowance] &&
           (!required || reserved.unsized[allowance] || !remaining.length)
@@ -436,8 +444,11 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           required,
         });
       };
-      if (available && workerAllowance && balances?.[workerAllowance]) {
-        available = fits(workerAllowance, balances[workerAllowance]!);
+      if (
+        available && workerAllowance && balances &&
+        (balances[workerAllowance] || workerAllowance === "agy-claude-gpt")
+      ) {
+        available = fits(workerAllowance, balances[workerAllowance] ?? []);
       }
       if (reviewerAvailable && separateReview) {
         reviewerAvailable = fits(
@@ -464,24 +475,26 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     const env = options.env ?? ((name: string) => Deno.env.get(name));
     const codexHome = env("CODEX_HOME") ?? (env("HOME") ? `${env("HOME")}/.codex` : "");
     const workers: WorkerRef[] = [];
-    for (const model of Object.keys(CODEX_LABELS)) {
-      if (HELD_CODEX_MODELS.has(model)) continue;
+    for (const { tool, model } of directorModels(dependencies.agyModels)) {
+      if (tool === "claude-code") {
+        workers.push({ tool, model, effort: "high", ultracode: false });
+        continue;
+      }
+      if (tool === "agy") {
+        // Carbon takes only the repairs of its own pull requests unless Josh asks for it.
+        if (modelIdentity(model) !== "carbon" || action === "fix-implementer") {
+          workers.push({ tool, model, effort: "high" });
+        }
+        continue;
+      }
       try {
         const efforts = await (dependencies.effort ?? codexEfforts)(model, codexHome);
         workers.push({
-          tool: "codex",
+          tool,
           model,
           effort: efforts.includes("high") ? "high" : efforts[0],
         });
       } catch { /* This Codex installation does not offer the model. */ }
-    }
-    for (const model of Object.keys(CURRENT_CLAUDE_LABELS)) {
-      workers.push({ tool: "claude-code", model, effort: "high", ultracode: false });
-    }
-    for (const model of ALLOWED_SESSION_SLUGS) {
-      // Carbon takes only the repairs of its own pull requests unless Josh asks for it.
-      if (modelIdentity(model) === "carbon" && action !== "fix-implementer") continue;
-      if (supportedNewLaunch("agy", model)) workers.push({ tool: "agy", model, effort: "high" });
     }
     const launches = workers.map((worker) => ({ worker, directReview: false }));
     if (skill === "pr-review") {
@@ -644,6 +657,21 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const exclude = ownClaim(repository, number);
       if (!directReview) await requirePlace(identity.sessionId, runs, exclude);
       const facts = await readAction(repository, number, skill, runs);
+      // An unavailable model never reserves or asks about capacity.
+      if (retiredWorker(worker) || heldWorker(worker)) {
+        return {
+          eligible: false,
+          workerSettingsVerified: false,
+          model: worker.model,
+          skill,
+          action: facts.action as PrSelection["action"],
+          reviewer: "",
+          contributors: facts.contributors,
+          reason: retiredWorker(worker)
+            ? "Hydrogen is retired from new work"
+            : "This model is unavailable for new work",
+        };
+      }
       const plans = await startPlans(facts, worker, skill, directReview);
       const eligible = plans.length > 0;
       const supported = await supportsSettings(worker);
@@ -680,7 +708,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           break;
         }
       }
-      const reviewWorker = plan?.reviewer ?? (skill === "pr-review" ? worker : REVIEWERS[0]);
+      const reviewWorker = plan?.reviewer ?? (skill === "pr-review" ? worker : NO_REVIEWER);
       const reviewer = modelIdentity(reviewWorker.model);
       let available: boolean;
       let reviewerAvailable: boolean;
@@ -755,11 +783,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         reviewerTool: reviewWorker.tool,
         contributors: facts.contributors,
         ...(facts.implementer ? { implementer: facts.implementer } : {}),
-        reason: heldWorker(worker)
-          ? "This model is on hold for new work"
-          : retiredWorker(worker)
-          ? "Hydrogen is retired from new work"
-          : !eligible
+        reason: !eligible
           ? "This worker cannot take the action independently of the contributors"
           : !available
           ? "The worker's allowance is unavailable"

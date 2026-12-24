@@ -43,7 +43,7 @@ for (const outcome of ["finished", "failed"] as const) {
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       const options = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, options);
-      const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+      const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
       const claim = await claimAssignment(run.runId, {
         repository: EPIC_SCOPE.repository,
         number: 2355,
@@ -372,7 +372,7 @@ async function setupRepairWorkerRead(
     startDigest,
     coordinatorOptions,
   );
-  const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+  const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
   const handoffId = crypto.randomUUID();
   const claim = await claimPullRequestAction(
     run.runId,
@@ -543,7 +543,7 @@ async function setupRepairWorkerRead(
       counts.checkoutChecks += 1;
       return Promise.resolve({ ...currentCheckout });
     },
-    author: () => Promise.resolve("Codex — GPT-6.2 Sol"),
+    author: () => Promise.resolve("Codex — GPT-6.1 Terra"),
   };
   const instructions = "Rebase onto the current dev tip without pushing.\n" +
     'Check the PR\'s settings.\n{"dryRun":true}\nRun the focused tests.';
@@ -1859,7 +1859,7 @@ Deno.test("controls: issue continuations across Codex, Claude Code and agy keep 
     const run = await startRun(EPIC_SCOPE, coordinatorOptions);
 
     // 1. Codex issue continuation control + worker read.
-    const codexWorker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
+    const codexWorker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
     const codexClaim = await claimAssignment(run.runId, {
       repository: EPIC_SCOPE.repository,
       number: 2462,

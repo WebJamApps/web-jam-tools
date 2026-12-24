@@ -1,6 +1,7 @@
 /** Structured Antigravity turns run only through the credential-scrubbing task wrapper. */
 import type { HandoffEvidence } from "./record.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
+import { supportedNewLaunch } from "./launch_models.ts";
 
 export interface AgyOutcome {
   evidence: HandoffEvidence;
@@ -116,6 +117,7 @@ export async function runAgyTurn(
   home: string,
   onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>,
 ): Promise<AgyOutcome> {
+  if (!supportedNewLaunch("agy", model)) return { evidence: { notStarted: true }, turn: "failed" };
   const wrapper = `${home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
   try {
@@ -143,6 +145,9 @@ export async function runAgyPrAction(input: {
   prompt: string;
   onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>;
 }): Promise<AgyOutcome> {
+  if (!supportedNewLaunch("agy", input.model)) {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
   try {
@@ -232,6 +237,9 @@ export async function runAgyContinuation(input: {
   cwd: string;
   prompt: string;
 }): Promise<AgyOutcome> {
+  if (!supportedNewLaunch("agy", input.model)) {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
   try {
@@ -268,6 +276,9 @@ export async function runAgyTransfer(input: {
   prompt: string;
   onStart?: (event: { sessionRef: string; model: string; cwd: string }) => Promise<void>;
 }): Promise<AgyOutcome> {
+  if (!supportedNewLaunch("agy", input.model)) {
+    return { evidence: { notStarted: true }, turn: "failed" };
+  }
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
   try {
@@ -299,9 +310,8 @@ export async function verifyAgySession(
   recordPath: string,
   expectedWorktree?: string,
 ): Promise<boolean> {
-  const { ALLOWED_AGY_MODELS } = await import("../../hooks/lib/check_agy_model.ts");
   const allowed = ALLOWED_AGY_MODELS.find((entry) => entry.slug === model);
-  if (!allowed || model.startsWith("claude-opus-") || !session.trim()) return false;
+  if (!allowed || !session.trim()) return false;
   const lines = (await Deno.readTextFile(recordPath)).split("\n").filter((line) => line.trim());
   if (!lines.length) return false;
   const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);

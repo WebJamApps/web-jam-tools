@@ -136,7 +136,7 @@ Deno.test("new assignment, question, queue refresh or takeover invalidates a wai
           repository: URGENT_SCOPE.repository,
           number: 8,
           skill: "work-issue",
-          worker: { tool: "agy", model: "Neon", effort: "high" },
+          worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
         }, options);
       } else if (change === "question") {
         await recordQuestion(id, {

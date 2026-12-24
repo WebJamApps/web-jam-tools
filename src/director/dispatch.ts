@@ -22,7 +22,8 @@ import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
-import { inspectOperatorCapacity, operatorCapacity } from "./operator_capacity.ts";
+import { type Allowance, inspectOperatorCapacity, operatorCapacity } from "./operator_capacity.ts";
+import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
 import {
   claimAssignment,
@@ -42,7 +43,7 @@ import {
   verifyExternalReceipt,
 } from "./external_receipt.ts";
 import { invocationDigest } from "./invocation.ts";
-import { CURRENT_CLAUDE_LABELS, heldAgyClaude, supportedNewLaunch } from "./launch_models.ts";
+import { launchLabel, supportedNewLaunch } from "./launch_models.ts";
 
 type RepairResumeDependencies = import("./stopped_repair.ts").StoppedRepairDependencies;
 type RepairResume = Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>;
@@ -248,24 +249,70 @@ export function requireMatchingLabels(discovered: string[], live: string[]): voi
   }
 }
 
-// Exact model identifiers; an unknown version never silently inherits a known model's authority.
-export const CLAUDE_LABELS: Readonly<Record<string, string>> = {
-  ...CURRENT_CLAUDE_LABELS,
-  "claude-sonnet-5-5": "Sonnet",
-  "claude-opus-5-5": "Opus",
-  "claude-fable-5-2": "Fable",
-};
-
-export interface ClaudeDispatchOptions {
-  readiness: ReadinessSource;
-  discover?: DiscoveryProducer;
-  beforeLaunch: (pending?: PendingReservationRef) => Promise<void>;
+interface IssueLaunchChecks {
+  beforeLaunch: (pending?: PendingReservationRef) => Promise<string | void>;
   withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   director?: DirectorOptions;
+  reviewerCapacity?: (allowance: Allowance) => Promise<Capacity>;
+}
+
+/** Bind the same independent reviewer to planning, reservation and the final check. */
+async function claimIssue(
+  runId: string,
+  request: HandoffRequest,
+  options: IssueLaunchChecks,
+  verifyWorker: () => Promise<void>,
+) {
+  const preflight = async (pending?: PendingReservationRef) => {
+    await verifyWorker();
+    if (!options.beforeLaunch) {
+      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
+    }
+    const reviewer = await options.beforeLaunch(pending) || request.issueReviewer;
+    if (request.worker.tool !== "codex") {
+      const allowance = reviewer ? reviewerAllowanceFor(reviewer) : "codex";
+      if (!allowance) throw new DirectorRefusal("conflict", "Unknown review allowance");
+      const report = options.reviewerCapacity
+        ? { status: await options.reviewerCapacity(allowance), invalid: false }
+        : await inspectOperatorCapacity(runId, allowance, options.director);
+      if (
+        report.invalid || report.status === "exhausted" ||
+        (options.reviewerCapacity && report.status !== "available")
+      ) {
+        throw new DirectorRefusal("conflict", "Review capacity is unavailable or unknown");
+      }
+    }
+    return reviewer;
+  };
+  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
+  const reviewer = await runPass(preflight);
+  const claim = await claimAssignment(runId, {
+    ...request,
+    ...(reviewer ? { issueReviewer: reviewer } : {}),
+  }, {
+    ...options.director,
+    requireCandidate: true,
+  });
+  try {
+    const confirmedReviewer = await runPass(() =>
+      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
+    );
+    if (confirmedReviewer !== reviewer) {
+      throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
+    }
+  } catch (error) {
+    await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
+    throw error;
+  }
+  return claim;
+}
+
+export interface ClaudeDispatchOptions extends IssueLaunchChecks {
+  readiness: ReadinessSource;
+  discover?: DiscoveryProducer;
   /** The recorded human choice is supplied by the coordinator, not by a worker. */
   fableChosen: boolean;
   capacity?: () => Promise<Capacity>;
-  reviewerCapacity?: () => Promise<Capacity>;
   launch?: (turn: ClaudeTurn) => Promise<ClaudeOutcome>;
   ultracodeEvidence?: (
     key: string,
@@ -302,11 +349,10 @@ export async function dispatchClaude(
   turn: ClaudeTurn,
   options: ClaudeDispatchOptions,
 ): Promise<{ key: string; handoffId: string; outcome: ClaudeOutcome }> {
-  const label = CLAUDE_LABELS[request.worker.model];
+  const label = launchLabel(request.worker.tool, request.worker.model);
   if (
     request.repository.split("/")[0].toLowerCase() !== "webjamapps" ||
     request.skill !== "work-issue" || request.worker.tool !== "claude-code" || !label ||
-    !supportedNewLaunch(request.worker.tool, request.worker.model) ||
     request.worker.model !== turn.model || request.worker.effort !== turn.effort ||
     request.worker.ultracode !== turn.ultracode || turn.sessionRef !== undefined
   ) {
@@ -321,7 +367,7 @@ export async function dispatchClaude(
     workerLabel: label,
     fableChosen: options.fableChosen,
   };
-  const preflight = async (pending?: PendingReservationRef) => {
+  const preflight = async () => {
     if (turn.ultracode) {
       await verifyUltracode(`${request.repository}#${request.number}`, options.ultracodeEvidence);
     }
@@ -341,35 +387,8 @@ export async function dispatchClaude(
     if (options.capacity ? capacity !== "available" : !["none", "available"].includes(capacity)) {
       throw new DirectorRefusal("conflict", "The Claude Code limit report needs reconciliation");
     }
-    if (options.reviewerCapacity) {
-      if (await options.reviewerCapacity() !== "available") {
-        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
-      }
-    } else {
-      const codexReport = await inspectOperatorCapacity(runId, "codex", options.director);
-      if (codexReport.status === "exhausted" || codexReport.invalid) {
-        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
-      }
-    }
-    if (!options.beforeLaunch) {
-      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
-    }
-    await options.beforeLaunch(pending);
   };
-  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  await runPass(() => preflight(undefined));
-  const claim = await claimAssignment(runId, request, {
-    ...options.director,
-    requireCandidate: true,
-  });
-  try {
-    await runPass(() =>
-      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
-    );
-  } catch (error) {
-    await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
-    throw error;
-  }
+  const claim = await claimIssue(runId, request, options, preflight);
   let outcome: ClaudeOutcome;
   try {
     const repoName = request.repository.split("/")[1];
@@ -399,13 +418,6 @@ export async function dispatchClaude(
   return { key: claim.key, handoffId: claim.handoffId, outcome };
 }
 
-export const CODEX_LABELS: Readonly<Record<string, string>> = {
-  "gpt-6-luna": "Luna",
-  "gpt-6.1-terra": "Terra",
-  "gpt-6.2-sol": "Sol",
-  "gpt-6.3-astra": "Astra",
-};
-
 /**
  * Codex native agents can only be started by the coordinator's agent tool, not a detached CLI.
  * Return a handoff for that tool while keeping its outcome intended until independently observed.
@@ -414,13 +426,10 @@ export async function prepareCodexHandoff(
   runId: string,
   request: HandoffRequest,
   prompt: string,
-  options: {
+  options: IssueLaunchChecks & {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
-    director?: DirectorOptions;
     capacity?: () => Promise<Capacity>;
-    beforeLaunch: (pending?: PendingReservationRef) => Promise<string | void>;
-    withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
   },
 ): Promise<
   {
@@ -432,7 +441,7 @@ export async function prepareCodexHandoff(
     prompt: string;
   }
 > {
-  const label = CODEX_LABELS[request.worker.model];
+  const label = launchLabel(request.worker.tool, request.worker.model);
   if (
     request.repository.split("/")[0].toLowerCase() !== "webjamapps" ||
     request.skill !== "work-issue" || request.worker.tool !== "codex" || !label ||
@@ -447,7 +456,7 @@ export async function prepareCodexHandoff(
     workerLabel: label,
     fableChosen: false,
   };
-  const preflight = async (pending?: PendingReservationRef) => {
+  const preflight = async () => {
     const labels = await verifyRunCandidate(
       runId,
       request.repository,
@@ -468,31 +477,8 @@ export async function prepareCodexHandoff(
         throw new DirectorRefusal("conflict", "Codex capacity is unavailable or unknown");
       }
     }
-    if (!options.beforeLaunch) {
-      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
-    }
-    return await options.beforeLaunch(pending);
   };
-  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  const reviewer = await runPass(preflight);
-  const claim = await claimAssignment(runId, {
-    ...request,
-    ...(reviewer ? { issueReviewer: reviewer } : {}),
-  }, {
-    ...options.director,
-    requireCandidate: true,
-  });
-  try {
-    const confirmedReviewer = await runPass(() =>
-      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
-    );
-    if (confirmedReviewer !== reviewer) {
-      throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
-    }
-  } catch (error) {
-    await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
-    throw error;
-  }
+  const claim = await claimIssue(runId, request, options, preflight);
   return {
     key: claim.key,
     handoffId: claim.handoffId,
@@ -978,16 +964,12 @@ export async function observeCodexHandoff(
 export async function dispatchAgy(
   runId: string,
   request: HandoffRequest,
-  options: {
+  options: IssueLaunchChecks & {
     readiness: ReadinessSource;
     discover?: DiscoveryProducer;
-    beforeLaunch: (pending?: PendingReservationRef) => Promise<void>;
-    withPass?: <T>(fn: () => Promise<T>) => Promise<T>;
     agyClaudeUsage?: () => Promise<{ status: Capacity; resetAt?: string }>;
     capacity?: (allowance: "agy-gemini" | "agy-claude-gpt") => Promise<Capacity>;
-    reviewerCapacity?: () => Promise<Capacity>;
     fingerprint?: (path: string) => Promise<string>;
-    director?: DirectorOptions;
     launch?: (
       repo: string,
       number: number,
@@ -1023,7 +1005,7 @@ export async function dispatchAgy(
     workerLabel: family.label,
     fableChosen: false,
   };
-  const preflight = async (pending?: PendingReservationRef) => {
+  const preflight = async () => {
     const labels = await verifyRunCandidate(
       runId,
       request.repository,
@@ -1066,35 +1048,8 @@ export async function dispatchAgy(
         }
       }
     }
-    if (options.reviewerCapacity) {
-      if (await options.reviewerCapacity() !== "available") {
-        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
-      }
-    } else {
-      const codexReport = await inspectOperatorCapacity(runId, "codex", options.director);
-      if (codexReport.status === "exhausted" || codexReport.invalid) {
-        throw new DirectorRefusal("conflict", "Codex review capacity is unavailable or unknown");
-      }
-    }
-    if (!options.beforeLaunch) {
-      throw new DirectorRefusal("unreadable", "Planning and queue checks are required");
-    }
-    await options.beforeLaunch(pending);
   };
-  const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  await runPass(() => preflight(undefined));
-  const claim = await claimAssignment(runId, request, {
-    ...options.director,
-    requireCandidate: true,
-  });
-  try {
-    await runPass(() =>
-      preflight({ runId, key: claim.key, handoffId: claim.handoffId, worker: request.worker })
-    );
-  } catch (error) {
-    await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options.director);
-    throw error;
-  }
+  const claim = await claimIssue(runId, request, options, preflight);
   let outcome: import("./agy.ts").AgyOutcome;
   try {
     const home = options.director?.env?.("HOME") ?? Deno.env.get("HOME");
@@ -1304,8 +1259,8 @@ export async function resumeAgy(
   const heldWorker = "record" in heldRun
     ? activeAssignment(heldRun.record, key)?.worker
     : undefined;
-  if (heldWorker?.tool === "agy" && heldAgyClaude(heldWorker.model)) {
-    throw new DirectorRefusal("conflict", "Claude on agy is on hold");
+  if (heldWorker?.tool === "agy" && !supportedNewLaunch("agy", heldWorker.model)) {
+    throw new DirectorRefusal("conflict", "The saved agy model is unavailable for continuation");
   }
   const repair = options.repairTarget
     ? undefined
@@ -1333,7 +1288,9 @@ export async function resumeAgy(
         "A verified Antigravity conversation and saved worktree are required",
       );
     }
-    const allowance = worker.model === "claude-sonnet-5-5-high" ? "agy-claude-gpt" : "agy-gemini";
+    const allowance = launchLabel("agy", worker.model) === "Sonnet"
+      ? "agy-claude-gpt"
+      : "agy-gemini";
     if (options.capacity) {
       if (await options.capacity(allowance) !== "available") {
         throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
@@ -1343,7 +1300,7 @@ export async function resumeAgy(
       if (report.status === "exhausted" || report.invalid) {
         throw new DirectorRefusal("conflict", "The agy limit report needs reconciliation");
       }
-      if (worker.model === "claude-sonnet-5-5-high") {
+      if (allowance === "agy-claude-gpt") {
         const usage = await (options.agyClaudeUsage ?? (() =>
           readAgyClaudeUsage(options.director?.now?.(), options.director?.env)))();
         if (usage.status !== "available") {

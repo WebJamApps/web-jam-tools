@@ -143,11 +143,29 @@ Deno.test("planning retains the selected Sonnet tool, allowance and effort", () 
     reviewerSlots: { Astra: 1 },
     choices: { [key(2)]: [agy, { ...claude, workerAvailable: false }] },
   };
-  assertEquals(planDiscovery(snapshot, input)[0].choice, { ...claude, workerAvailable: false });
+  assertEquals(planDiscovery(snapshot, input)[0].choice, agy);
   input.choices[key(2)] = [{ ...agy, workerAvailable: false }, claude];
   assertEquals(planDiscovery(snapshot, input)[0].choice, claude);
   input.choices[key(2)] = [{ ...agy, allowance: "claude-code" }];
   assertEquals(planDiscovery(snapshot, input)[0].status, "waiting");
+  for (
+    const held of [
+      { ...agy, worker: "claude-opus-5-5-high" },
+      { ...choice, worker: "Sol" },
+      { ...choice, worker: "gpt-6.2-sol" },
+    ]
+  ) {
+    input.choices[key(2)] = [{ ...held, minutes: 1 }, agy];
+    assertEquals(planDiscovery(snapshot, input)[0].choice, agy);
+    input.choices[key(2)] = [{ ...agy, reviewer: held.worker }];
+    assertEquals(
+      planDiscovery(snapshot, {
+        ...input,
+        reviewerSlots: { [held.worker]: 1 },
+      })[0].choice,
+      undefined,
+    );
+  }
   for (const worker of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"]) {
     input.choices[key(2)] = [{ ...claude, worker }];
     assertEquals(planDiscovery(snapshot, input)[0].status, "waiting");

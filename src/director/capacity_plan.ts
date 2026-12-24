@@ -2,8 +2,7 @@
 import { pairAvailable, type PlanChoice, type PlanEvidence, type PlannedIssue } from "./plan.ts";
 import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { currentOpusReviewer } from "./launch_models.ts";
-import { CODEX_LABELS } from "./dispatch.ts";
+import { availableReviewer, CODEX_LABELS, launchLabel } from "./launch_models.ts";
 import {
   type Allowance,
   recordCapacityQuestion,
@@ -19,9 +18,11 @@ const ALLOWANCES: readonly Allowance[] = [
 ];
 
 export function reviewerAllowanceFor(name: string): Allowance | undefined {
+  if (!availableReviewer(name)) return undefined;
   const reviewer = modelIdentity(name);
   if (Object.values(CODEX_LABELS).some((label) => label.toLowerCase() === reviewer)) return "codex";
-  if (currentOpusReviewer(name)) return "claude-code";
+  if (reviewer === "opus") return "claude-code";
+  if (launchLabel("agy", name) === "Sonnet") return "agy-claude-gpt";
   return undefined;
 }
 
@@ -119,8 +120,11 @@ export async function withAgyClaudeCapacity(
   evidence: PlanEvidence,
   read: () => Promise<{ status: Capacity; resetAt?: string }> = readAgyClaudeUsage,
 ): Promise<PlanEvidence> {
+  const worker = (choice: PlanChoice) => choice.allowance === "agy-claude-gpt";
+  const reviewer = (choice: PlanChoice) =>
+    reviewerAllowanceFor(choice.reviewer) === "agy-claude-gpt";
   const hasAgyClaude = Object.values(evidence.choices).some((choices) =>
-    choices.some((choice) => choice.tool === "agy" && choice.allowance === "agy-claude-gpt")
+    choices.some((choice) => worker(choice) || reviewer(choice))
   );
   if (!hasAgyClaude) return evidence;
   const { status } = await read();
@@ -129,11 +133,12 @@ export async function withAgyClaudeCapacity(
     choices: Object.fromEntries(
       Object.entries(evidence.choices).map(([key, choices]) => [
         key,
-        choices.map((choice) =>
-          choice.tool === "agy" && choice.allowance === "agy-claude-gpt"
-            ? { ...choice, workerAvailable: choice.workerAvailable && status === "available" }
-            : choice
-        ),
+        choices.map((choice) => ({
+          ...choice,
+          workerAvailable: choice.workerAvailable && (!worker(choice) || status === "available"),
+          reviewerAvailable: choice.reviewerAvailable &&
+            (!reviewer(choice) || status === "available"),
+        })),
       ]),
     ),
   };

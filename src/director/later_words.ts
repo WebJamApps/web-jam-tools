@@ -24,11 +24,12 @@ const OTHER_WORK = any(
   "epic #?\\d+|(?:the |my )?(?:(?!(?:no|not|only|just|except|without|other)\\b)[\\w-]+ ){1,5}epic(?: #?\\d+)?",
   "(?:the )?urgent(?: issues)?(?: (?:in|for|from))? [\\w/-]+",
 );
+/** Words around a request that narrow nothing. "Just review them" and "review them first" do. */
 const LEAD = any(
-  "yes|yep|ok|okay|sure|please|now|then|next|first|and|also|just",
+  "yes|yep|ok|okay|sure|please|now|then|next|and|also",
   "(?:can|could|would|will) you|you (?:can|may)|let's|go ahead(?: and)?",
 );
-const TAIL = any("first|next|again|now|please|too|as well|today|thanks|thank you");
+const TAIL = any("next|again|now|please|too|as well|today|thanks|thank you");
 
 /** One clause that asks for work or allows it, with nothing that holds a part of it back. */
 const ALLOWS = whole(

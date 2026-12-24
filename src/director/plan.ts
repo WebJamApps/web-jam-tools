@@ -2,8 +2,7 @@
 import { type DiscoverySnapshot, issueKey } from "./discovery.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { allowanceForWorker, type Assignment, type WorkerTool } from "./record.ts";
-import { CODEX_LABELS } from "./dispatch.ts";
-import { supportedNewLaunch } from "./launch_models.ts";
+import { availableReviewer, CODEX_LABELS, supportedNewLaunch } from "./launch_models.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
 import { DIRECTOR_TERMINAL_LIMIT } from "./terminal_capacity.ts";
 
@@ -73,15 +72,14 @@ export interface PlannedIssue {
 }
 
 function validTool(choice: PlanChoice): boolean {
-  const model = modelIdentity(choice.worker);
-  if (!model) return false;
   if (choice.tool === "codex") {
-    return Object.values(CODEX_LABELS).some((name) => name.toLowerCase() === model);
+    // Advisory plans may name a Codex family. Handoffs require the exact slug.
+    const slug = Object.entries(CODEX_LABELS).find(([, label]) =>
+      label.toLowerCase() === choice.worker.toLowerCase()
+    )?.[0];
+    return supportedNewLaunch(choice.tool, slug ?? choice.worker);
   }
-  if (choice.tool === "claude-code") {
-    return supportedNewLaunch(choice.tool, choice.worker);
-  }
-  return choice.tool === "agy" && choice.effort === "high" &&
+  return (choice.tool !== "agy" || choice.effort === "high") &&
     supportedNewLaunch(choice.tool, choice.worker);
 }
 
@@ -150,7 +148,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
         }) &&
       typeof choice.reviewer === "string" && !!choice.reviewer.trim() &&
       !!modelIdentity(choice.worker) && modelIdentity(choice.worker) !== "josh" &&
-      !!modelIdentity(choice.reviewer) &&
+      availableReviewer(choice.reviewer) &&
       modelIdentity(choice.worker) !== modelIdentity(choice.reviewer) &&
       !authors.includes(modelIdentity(choice.reviewer)) &&
       choice.eligible === true && choice.reviewerEligible === true &&
