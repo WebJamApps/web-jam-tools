@@ -82,7 +82,9 @@ export function recordedTurns(text: string): RecordedTurn[] {
           was !== undefined && was !== is
         )
       ) throw new Error("A Codex turn has no single model, effort and folder");
-      Object.assign(open, { model, effort, cwd });
+      open.model = model;
+      open.effort = effort;
+      open.cwd = cwd;
     }
     if (type !== "event_msg") continue;
     const id = payload.turn_id;
