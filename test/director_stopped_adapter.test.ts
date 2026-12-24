@@ -2,8 +2,134 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { verifyAgyWorktree, verifyStoppedWorker } from "../src/director/dispatch.ts";
 import { localIssueWorktreeSource } from "../src/director/issue_worktree.ts";
 import { localPrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
+import { worktreeFingerprint } from "../src/director/progress.ts";
 import type { Assignment } from "../src/director/record.ts";
-import { withDirectorFixture } from "./support/director_fixture.ts";
+import { SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+
+Deno.test("a released native repair requires its original terminal turn and unchanged observed checkout", () =>
+  withDirectorFixture(async (fx) => {
+    const checkout = `${fx.root}/checkout`;
+    await Deno.mkdir(checkout);
+    const git = async (args: string[]) => {
+      const result = await new Deno.Command("git", {
+        args,
+        cwd: checkout,
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      assertEquals(result.success, true);
+    };
+    await git(["init"]);
+    await git([
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "fixture",
+    ]);
+    const digest = await worktreeFingerprint(checkout), handoff = crypto.randomUUID();
+    await fx.session(SESSION_B, {
+      model: "gpt-6-luna",
+      meta: {
+        source: {
+          subagent: { thread_spawn: { parent_thread_id: "parent", agent_path: "/root/fixture" } },
+        },
+      },
+    });
+    const events = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "original" } },
+      {
+        type: "turn_context",
+        payload: { model: "gpt-6-luna", effort: "xhigh", turn_id: "original" },
+      },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "original" } },
+    ];
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      { append: true },
+    );
+    const original = await Deno.readTextFile(fx.sessionPath(SESSION_B));
+    const assignment = {
+      status: "released",
+      skill: "fix-pr",
+      worktree: checkout,
+      worktreeDigest: digest,
+      worktreeObservedTurn: `handoff:${handoff}`,
+      worker: { tool: "codex", model: "gpt-6-luna", effort: "xhigh", sessionRef: SESSION_B },
+      handoffs: [{
+        id: handoff,
+        outcome: {
+          status: "dispatched",
+          reportedModel: "gpt-6-luna",
+          sessionRef: SESSION_B,
+          turnStatus: "finished",
+        },
+      }],
+    } as unknown as Assignment;
+    const options = fx.options(SESSION_B, { readRoster: () => Promise.resolve(["GPT-6 Luna"]) });
+    assertEquals(await verifyStoppedWorker(assignment, options, true), true);
+    assertEquals(await verifyStoppedWorker(assignment, options), false);
+    assertEquals(
+      await verifyStoppedWorker(
+        { ...assignment, worktreeObservedTurn: "handoff:other" },
+        options,
+        true,
+      ),
+      false,
+    );
+    assertEquals(
+      await verifyStoppedWorker({ ...assignment, worktreeDigest: "a".repeat(64) }, options, true),
+      false,
+    );
+    const wrongOutcome = structuredClone(assignment);
+    wrongOutcome.handoffs[0].outcome!.sessionRef = "different-session";
+    assertEquals(await verifyStoppedWorker(wrongOutcome, options, true), false);
+    assertEquals(
+      await verifyStoppedWorker(
+        { ...assignment, worker: { ...assignment.worker, effort: "high" } },
+        options,
+        true,
+      ),
+      false,
+    );
+    assertEquals(
+      await verifyStoppedWorker(
+        { ...assignment, worker: { ...assignment.worker, model: "gpt-6.1-terra" } },
+        options,
+        true,
+      ),
+      false,
+    );
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      original +
+        JSON.stringify({ type: "event_msg", payload: { type: "task_started", turn_id: "later" } }) +
+        "\n",
+    );
+    assertEquals(await verifyStoppedWorker(assignment, options, true), false);
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      original + [
+        { type: "event_msg", payload: { type: "task_started", turn_id: "later" } },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: "later" } },
+      ].map((event) => JSON.stringify(event)).join("\n") + "\n",
+    );
+    assertEquals(await verifyStoppedWorker(assignment, options, true), false);
+    await Deno.writeTextFile(
+      fx.sessionPath(SESSION_B),
+      original.replace('"task_complete","turn_id":"original"', '"task_complete","turn_id":"other"'),
+    );
+    assertEquals(await verifyStoppedWorker(assignment, options, true), false);
+    await Deno.writeTextFile(fx.sessionPath(SESSION_B), original + "{bad\n");
+    assertEquals(await verifyStoppedWorker(assignment, options, true), false);
+    await Deno.writeTextFile(fx.sessionPath(SESSION_B), original);
+    await Deno.writeTextFile(`${checkout}/changed`, "changed");
+    assertEquals(await verifyStoppedWorker(assignment, options, true), false);
+  }));
 
 Deno.test("stopped agy worker requires its saved finished turn, session record and process absence", () =>
   withDirectorFixture(async ({ root }) => {

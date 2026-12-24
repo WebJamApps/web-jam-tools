@@ -15,6 +15,7 @@ import {
   sameCoordinator,
   type UsageLimit,
   type VerifiedRepairTarget,
+  verifiedWorktreeTurn,
 } from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
@@ -1224,6 +1225,33 @@ export async function verifyStoppedWorker(
         env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl",
         worktree,
       ) && await agyWorkerIdle(assignment.worker.sessionRef, worktree, options);
+    }
+    if (assignment.worker.tool === "codex" && allowReleased && assignment.status === "released") {
+      const handoff = assignment.handoffs.at(-1), outcome = handoff?.outcome;
+      if (
+        assignment.skill !== "fix-pr" || assignment.continuation || !assignment.worktree ||
+        !assignment.worktreeDigest || outcome?.status !== "dispatched" ||
+        outcome.sessionRef !== assignment.worker.sessionRef ||
+        outcome.reportedModel !== assignment.worker.model ||
+        !assignment.worktreeObservedTurn ||
+        assignment.worktreeObservedTurn !== verifiedWorktreeTurn(assignment)
+      ) return false;
+      const { localRecoverySource } = await import("./recovery_source.ts");
+      const observed = await localRecoverySource(options)(assignment);
+      if (observed.worker !== "stopped" || observed.worktree !== "unchanged") return false;
+      const { readCodexSession } = await import("../shared/codex_running_model.ts");
+      const session = await readCodexSession({
+        ...options,
+        env: (name) => name === "CODEX_THREAD_ID" ? assignment.worker.sessionRef : env(name),
+      });
+      const events = session.text.split("\n").filter((line) => line.trim()).map((line) =>
+        JSON.parse(line)
+      );
+      const starts = events.filter((entry) =>
+        entry.type === "event_msg" && entry.payload?.type === "task_started"
+      );
+      return session.threadId === assignment.worker.sessionRef && starts.length === 1 &&
+        codexTurnStatus(session.text) === outcome.turnStatus;
     }
     return false;
   } catch {
