@@ -366,7 +366,7 @@ export interface Assignment {
     /** The tool the reviewer was selected on, which decides the allowance it draws on. */
     reviewerTool?: WorkerRef["tool"];
     launchConsumed?: boolean;
-    /** True when Astra performs the review directly inside the coordinator session (0 background places). */
+    /** True when the coordinator performs the review inside its own session (0 background places). */
     directReview?: true;
   };
   endedReason?: string;
