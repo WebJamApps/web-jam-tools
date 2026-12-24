@@ -467,6 +467,13 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
         ["the web-jam-tools and Other/Web Jam Tools epic 2352", "Other/Web Jam Tools"],
         ["the epic about reviews in Other/JaM music", "Other/JaM music"],
         ["epic 2352 in WebJamApps/unknown", "WebJamApps/unknown"],
+        // An owner is compared whole, however it is written.
+        ["the Other-WebJamApps/web-jam-tools epic 2352", "Other-WebJamApps/web-jam-tools"],
+        ["the Other-WebJamApps/Web Jam Tools epic 2352", "Other-WebJamApps/Web Jam Tools"],
+        ["epic 2352 in Other.WebJamApps/web-jam-tools", "Other.WebJamApps/web-jam-tools"],
+        ["epic 2352 in WebJamApps-Other/Web Jam Tools", "WebJamApps-Other/Web Jam Tools"],
+        ["epic 2352: Other_WebJamApps/web-jam-tools", "Other_WebJamApps/web-jam-tools"],
+        ["the gitlab.com/WebJamApps/Web Jam Tools epic", "gitlab.com/WebJamApps/Web Jam Tools"],
       ]
     ) {
       assertEquals(epicRepositories(args).unsupported, named, args);
@@ -484,6 +491,8 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
         "the WebJamApps/Web Jam Tools epic 2352",
         "the Web Jam Apps/Web Jam Tools epic 2352",
         "epic 2352 in WebJamApps/Web Jam Tools",
+        "epic 2352 in Web Jam Apps/Web Jam Tools",
+        "epic 2352 in ~/WebJamApps/web-jam-tools",
         "my epic 2352 in web-jam-tools",
         "my web-jam-tools epic 2352",
       ]
@@ -492,15 +501,56 @@ Deno.test("an Epic request that offers a choice of repositories starts nothing",
       assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
     }
     assertEquals(invocationMatchesScope("my epic 2352", EPIC_SCOPE), true);
-    // Only one Epic can be the run's own.
+  }));
+
+Deno.test("an Epic request that numbers another Epic starts nothing", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const director = fx.options(SESSION_A);
     for (
       const args of [
+        "epic 2352 or #7",
+        "epic 2352 or 7",
+        "epic 2352 or #17",
+        "epics #2352, #2999 in web-jam-tools",
+        "epics 2352, 2999 and 2352 in web-jam-tools",
         "epic 2352 and epic 2999 in web-jam-tools",
         "epics 2352 and 2999 in web-jam-tools",
-        "epic 2352 or #2999",
+        "epics 2352/2999",
+        "epics 2352-2360",
+        "epic 2352 (or #7)",
+        "epic 2352 (#7)",
+        "epic 2352 or the #7",
+        "epic 2352; #7",
+        "epic number 2999",
+        "epic: 2999",
+        "the #2999 epic",
+        "the 2352 and 2999 epics",
       ]
-    ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
-    assertEquals(invocationMatchesScope("epic 2352 and 2 issues at a time", EPIC_SCOPE), true);
+    ) {
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), false, args);
+      await fx.invocation(SESSION_A, args);
+      await assertRejects(
+        () => directorCommand(["start-epic", TOOLS, "2352", "Epic"], { director }),
+        Error,
+        "contradicts this run",
+        args,
+      );
+    }
+    assertEquals(await listRuns(director), []);
+    for (const count of [1, 2, 10, 100]) {
+      for (
+        const args of [
+          `epic 2352 and ${count} issues at a time`,
+          `epic 2352, ${count} at a time`,
+          `epic 2352 in web-jam-tools, ${count} open issues at once`,
+          `epic 2352 - ${count} workers`,
+        ]
+      ) assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
+    }
+    for (const args of ["the 2352 epic", "epic number 2352", "epic: #2352", "epics 2352, 2352"]) {
+      assertEquals(invocationMatchesScope(args, EPIC_SCOPE), true, args);
+    }
   }));
 
 Deno.test("words that ask for part of a list never start the whole list", () =>
@@ -565,9 +615,10 @@ Deno.test("words that ask for part of a list never start the whole list", () =>
 
 Deno.test("an Epic run starts only when every repository the request names is its own", () => {
   const own = ["web-jam-tools", "Web Jam Tools", TOOLS, "WebJamApps/Web Jam Tools"];
-  own.push(`https://github.com/${TOOLS}`);
+  own.push(`https://github.com/${TOOLS}`, "Web Jam Apps/Web Jam Tools", `~/${TOOLS}`);
   const other = ["web-jam-back", "Web Jam Back", "WebJamApps/Web Jam Back", "Other/web-jam-tools"];
   other.push("Other/Web Jam Tools", "github.com/Other/Web Jam Tools", "web-jam-tools-extra");
+  other.push("Other-WebJamApps/Web Jam Tools", "gitlab.com/WebJamApps/web-jam-tools");
   const requests = (names: string) => [
     `epic 2352 in ${names}`,
     `epic 2352 for ${names}`,

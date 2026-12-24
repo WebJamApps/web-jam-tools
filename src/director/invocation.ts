@@ -151,7 +151,7 @@ function joinedRepositories(text: string): Repositories & { length: number } | n
 function repositoriesIn(text: string): Repositories {
   const named: string[] = [];
   let end = 0;
-  for (const { index } of text.matchAll(/(?<![\w-])\w/g)) {
+  for (const { index } of text.matchAll(WORD_START)) {
     if (index < end) continue;
     const found = joinedRepositories(text.slice(index));
     const unsupported = found
@@ -192,36 +192,50 @@ function placeAfterEpic(args: string): Repositories | null {
     : null;
 }
 
+const WORD_START = /(?<![\w-])\w/g;
+/** Everything written against a slash before a repository: its owner, with any link or path. */
+const OWNER = /(?:https?:\/\/)?[^\s()"'`<>,;:=|*[\]—–]*$/i;
+/** Director's own owner as a name, a GitHub link or a folder. */
+const OWN_OWNER = new RegExp(
+  `^(?:(?:https?:\\/\\/)?(?:www\\.)?github\\.com\\/|(?:~|(?:\\/[\\w.-]+)*)\\/)?${REPO_OWNER}$`,
+  "i",
+);
+const SPOKEN_OWNER = /(?<=^|[\s("'`<,;:[])web[\s-]*jam[\s-]*apps$/i;
+
 /**
- * Every `owner/repository` in the request, read with the whole spoken name after the slash, as in
- * "Other/Web Jam Tools". `foreign` is the first one that is not Director's own copy.
+ * Every repository in the request that has an owner, read with its whole name, as in
+ * "Other/Web Jam Tools". `foreign` is the first one that is not Director's own copy. `text` is the
+ * request with Director's own owner always written the same way, whatever link or folder it had.
  */
-function ownedRepositories(args: string): { elsewhere: string[]; foreign?: string } {
+function ownedRepositories(args: string): { elsewhere: string[]; text: string; foreign?: string } {
   const elsewhere: string[] = [];
-  const owners =
-    /(?<=^|[\s("'`<,[]|github\.com\/)(?!(?:www\.)?github\.com\/)([\w.-]+)(\s*)\/\s*(?=\w)/gi;
-  for (const match of args.matchAll(owners)) {
-    const [prefix, owner, space] = match;
-    const after = args.slice(match.index + prefix.length);
-    const own = owner.toLowerCase() === REPO_OWNER.toLowerCase() ||
-      /\bweb[\s-]*jam[\s-]*apps$/i.test(args.slice(0, match.index + owner.length));
+  let canonical = "", end = 0;
+  for (const { index } of args.matchAll(WORD_START)) {
+    const slash = /(\s*)\/\s*$/.exec(args.slice(0, index));
+    if (!slash) continue;
+    const before = args.slice(0, slash.index), after = args.slice(index);
+    const owner = OWNER.exec(before)?.[0] ?? "";
+    const own = OWN_OWNER.exec(owner)?.[0] ?? SPOKEN_OWNER.exec(before)?.[0];
     // Read as Director's own, so that a path after the name is not taken for the repository.
     const found = repositoryAt(`${REPO_OWNER}/${after}`);
-    if (own && found) elsewhere.push(found.repository);
-    else if (own) {
-      const name = /^[\w-]+(?:\.[\w-]+)*/.exec(after)?.[0];
-      return { elsewhere, foreign: `${owner}/${name}` };
-    } else if (found && !(space && endsWithRepository(args.slice(0, match.index + owner.length)))) {
-      const name = after.slice(0, after.length - found.rest.length).replace(/[/#].*$/s, "");
-      return { elsewhere, foreign: `${owner}/${name.trim()}` };
+    if (own && found) {
+      elsewhere.push(found.repository);
+      canonical += `${args.slice(end, before.length - own.length)}${REPO_OWNER}/`;
+      end = index;
     }
+    if (own ? found : !found || (slash[1] && endsWithRepository(before))) continue;
+    const name = found
+      ? after.slice(0, after.length - found.rest.length).replace(/[/#].*$/s, "").trim()
+      : /^[\w-]+(?:\.[\w-]+)*/.exec(after)?.[0];
+    const shown = owner.replace(/^(?:https?:\/\/)?(?:(?:www\.)?github\.com\/)?/i, "");
+    return { elsewhere, text: args, foreign: `${shown}/${name}` };
   }
-  return { elsewhere };
+  return { elsewhere, text: canonical + args.slice(end) };
 }
 
 /** "web-jam-tools / web-jam-back" joins two repositories. The first is not the second's owner. */
 function endsWithRepository(text: string): boolean {
-  return [...text.matchAll(/(?<![\w-])\w/g)].some(({ index }) =>
+  return [...text.matchAll(WORD_START)].some(({ index }) =>
     repositoryAt(text.slice(index))?.rest === ""
   );
 }
@@ -231,8 +245,8 @@ function endsWithRepository(text: string): boolean {
  * A supported one has its canonical name, and `unsupported` is one that Director does not have, such
  * as another owner's copy. A free-text description names none.
  */
-export function epicRepositories(args: string): Repositories {
-  const { elsewhere, foreign } = ownedRepositories(args);
+export function epicRepositories(request: string): Repositories {
+  const { elsewhere, text: args, foreign } = ownedRepositories(request);
   if (foreign) return { named: [], unsupported: foreign };
   const before = repositoriesIn(args.slice(0, Math.max(args.search(/\bepic\b/i), 0)));
   if (before.unsupported) return before;
@@ -261,6 +275,34 @@ export function epicRepositoryProblem(args: string, repository: string): string 
   }
   const other = named.find((name) => name.toLowerCase() !== repository.toLowerCase());
   return other && `The request names ${other} but the command names ${repository}`;
+}
+
+const NUMBER = /^[\s(]*(?:(?:the|epics?|issues?|number|no\.?)\s+)*(#?)(\d+)(?![\w%]|\.\d)/i;
+/** What joins the next number to a list of Epics. A "#" needs no other sign. */
+const NEXT_NUMBER =
+  /^[\s()]*(?:[,;&+/–—-]|\b(?:and\/or|as\s+well\s+as|and|or|plus|to|through)\b|(?=#))[\s,(]*(?:(?:and|or|plus|also|then|maybe)\s+)*/i;
+/** A number with its unit counts something, as in "epic 2352, 10 issues at a time". */
+const QUANTITY =
+  /^\s*(?:(?:open|more|other|new|linked|child|small|parallel)\s+)*(?:(?:sub-?)?issues?|items?|tasks?|prs?|pull\s+requests?|workers?|agents?|sessions?|reviews?|children|steps?|parts?|times|hours?|minutes?|days?|at\s+(?:a\s+time|once))\b/i;
+
+/** Every Epic that the request numbers, as in "epics #2352, #2360" or "the 2352 and 2360 epics". */
+function epicNumbers(text: string): number[] {
+  const numbers: number[] = [];
+  for (const { 0: word, index } of text.matchAll(/\bepics?\b(?:\s*[:–—-])?/gi)) {
+    const before = /(?<![\w./#-])(?:#?\d+\s*(?:[,&+/]|and|or|plus)\s*)*#?\d+\s+$/i
+      .exec(text.slice(0, index))?.[0] ?? "";
+    numbers.push(...[...before.matchAll(/\d+/g)].map(Number));
+    let rest = text.slice(index + word.length);
+    for (let next = NUMBER.exec(rest); next; next = NUMBER.exec(rest)) {
+      rest = rest.slice(next[0].length);
+      if (!next[1] && QUANTITY.test(rest)) break;
+      numbers.push(Number(next[2]));
+      const join = NEXT_NUMBER.exec(rest);
+      if (!join) break;
+      rest = rest.slice(join[0].length);
+    }
+  }
+  return numbers;
 }
 
 /** Why an Urgent request cannot start the whole queue, or nothing when it can. */
@@ -325,15 +367,8 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
       return false;
     }
   }
-  if (scope.kind === "epic") {
-    // Every Epic that the request numbers, as in "epic 2352 and epic 2360" or "epics 2352 and 2360".
-    for (
-      const [, first, second] of text.matchAll(
-        /\bepics?\s+#?([1-9]\d*)(?![\w-])(?:\s*(?:&|and|or)\s+#?([1-9]\d+)(?![\w-]))?/g,
-      )
-    ) {
-      if (Number(first) !== scope.epic || (second && Number(second) !== scope.epic)) return false;
-    }
+  if (scope.kind === "epic" && epicNumbers(text).some((number) => number !== scope.epic)) {
+    return false;
   }
   const refs = [
     ...text.matchAll(/(?<![\w./#-])([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?#([1-9][0-9]*))(?![\w-])/g),
