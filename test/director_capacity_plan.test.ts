@@ -35,15 +35,24 @@ Deno.test("fresh agy Claude usage affects only its own planning choices", async 
     contributors: {},
     reviewerSlots: {},
     choices: {
+      review: [{
+        ...common,
+        worker: "claude-haiku-5-5",
+        tool: "claude-code",
+        allowance: "claude-code",
+        reviewer: "claude-sonnet-5-5-high",
+      }],
       a: [
         { ...common, worker: "claude-sonnet-5-5-high", tool: "agy", allowance: "agy-claude-gpt" },
-        { ...common, worker: "claude-sonnet-5-5", tool: "claude-code", allowance: "claude-code" },
+        { ...common, worker: "claude-sonnet-5-6", tool: "claude-code", allowance: "claude-code" },
         { ...common, worker: "gemini-4-hydrogen-high", tool: "agy", allowance: "agy-gemini" },
       ],
     },
   };
   for (const status of ["exhausted", "unknown"] as const) {
     const planned = await withAgyClaudeCapacity(evidence, () => Promise.resolve({ status }));
+    assertEquals(planned.choices.review[0].workerAvailable, true);
+    assertEquals(planned.choices.review[0].reviewerAvailable, false);
     assertEquals(planned.choices.a.map((choice) => choice.workerAvailable), [false, true, true]);
   }
   const available = await withAgyClaudeCapacity(
@@ -51,6 +60,7 @@ Deno.test("fresh agy Claude usage affects only its own planning choices", async 
     () => Promise.resolve({ status: "available" }),
   );
   assertEquals(available.choices.a.map((choice) => choice.workerAvailable), [true, true, true]);
+  assertEquals(available.choices.review[0].reviewerAvailable, true);
   assertEquals(evidence.choices.a[0].workerAvailable, true);
   const codexOut = await withCodexCapacity(
     evidence,
@@ -58,6 +68,7 @@ Deno.test("fresh agy Claude usage affects only its own planning choices", async 
   );
   assertEquals(codexOut.choices.a.map((choice) => choice.workerAvailable), [true, true, true]);
   assertEquals(codexOut.choices.a.map((choice) => choice.reviewerAvailable), [false, false, false]);
+  assertEquals(codexOut.choices.review[0].reviewerAvailable, true);
   const reported = await withOperatorLimits(
     evidence,
     (allowance) => Promise.resolve(allowance === "claude-code" ? "exhausted" : "none"),

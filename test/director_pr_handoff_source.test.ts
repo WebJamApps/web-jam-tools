@@ -149,13 +149,17 @@ Deno.test("production handoff accepts only a review of its captured head and bas
           },
         }),
     };
+    const checkedModels: string[] = [];
     const source = githubPrHandoffSource(run.runId, director, {
       attribution,
       pullRequests: prs,
       queue,
       native: () => Promise.resolve([]),
-      capacity: () => Promise.resolve(true),
-      ranks: () => Promise.resolve({ terra: 1, astra: 2 }),
+      capacity: (worker) => {
+        checkedModels.push(worker.model);
+        return Promise.resolve(true);
+      },
+      ranks: () => Promise.resolve({ terra: 1, sonnet: 1, astra: 2 }),
       effort: () => Promise.resolve(["high"]),
       fingerprint: () => Promise.resolve("c".repeat(64)),
       stopped: () => Promise.resolve(true),
@@ -178,6 +182,22 @@ Deno.test("production handoff accepts only a review of its captured head and bas
           }),
         ),
     });
+    for (
+      const worker of [
+        { tool: "codex", model: "gpt-6.2-sol" },
+        { tool: "agy", model: "claude-opus-5-5-high" },
+        { tool: "claude-code", model: "claude-fable-5-2", ultracode: false },
+      ] as const
+    ) {
+      const selection = await source.select(repo, 7, { ...worker, effort: "high" }, "pr-review");
+      assertEquals(selection.eligible, false);
+    }
+    assertEquals(checkedModels, []);
+    const sonnet = { tool: "agy" as const, model: "claude-sonnet-5-5-high", effort: "high" };
+    const selection = await source.select(repo, 7, sonnet, "pr-review");
+    assertEquals(selection.eligible, true);
+    assertEquals(selection.workerSettingsVerified, true);
+    assertEquals(checkedModels, [sonnet.model]);
     const prepared = await preparePrHandoff(
       run.runId,
       {
@@ -651,7 +671,7 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
       repository: repo,
       number: 101,
       skill: "work-issue",
-      worker: { tool: "claude-code", model: "claude-opus-5-5", effort: "high", ultracode: false },
+      worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
     }, optsA);
     await claimAssignment(epicRun.runId, {
       repository: repo,
@@ -907,7 +927,7 @@ async function astraPr(fixture: DirectorFixture) {
     },
     native: () => Promise.resolve([]),
     effort: () => Promise.resolve(["high"]),
-    ranks: () => Promise.resolve({ astra: 2, opus: 2, neon: 2, sonnet: 2 }),
+    ranks: () => Promise.resolve({ astra: 2, opus: 2, neon: 2, sonnet: 1 }),
     fingerprint: () => Promise.resolve("c".repeat(64)),
     command: (_name: string, args: string[]) =>
       Promise.resolve(args[0] === "rev-parse" ? head : `https://github.com/${repo}.git`),

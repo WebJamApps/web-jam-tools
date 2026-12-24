@@ -29,6 +29,7 @@ import {
   sameSelection,
   workerRestriction,
 } from "./urgent_selection.ts";
+import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import {
   ACTIVE_STATUSES,
   activeAssignment,
@@ -412,6 +413,13 @@ async function reserveTerminalAndAllowance(input: {
   };
   options: DirectorOptions;
 }): Promise<{ terminalOrigin?: TerminalOrigin; allowanceReservation?: AllowanceReservation }> {
+  const { worker, issueReviewer, prAction } = input.assignment;
+  const reviewer = input.reviewerOverride ?? issueReviewer ?? prAction?.reviewer;
+  if (
+    !supportedNewLaunch(worker.tool, worker.model) ||
+    (worker.tool === "agy" && worker.effort !== "high") ||
+    (reviewer !== undefined && !availableReviewer(reviewer))
+  ) throw new DirectorRefusal("conflict", "The worker or reviewer is unavailable for launch");
   const currentTerminal = await resolveTerminalOrigin(input.options);
   let externalJobs: ExternalLocalJob[];
   try {
@@ -539,6 +547,9 @@ async function reserveTerminalAndAllowance(input: {
           "unreadable",
           CLAUDE_WINDOWS_REQUIRED,
         );
+      }
+      if (allowance === "agy-claude-gpt" && remaining?.length !== 2) {
+        throw new DirectorRefusal("unreadable", "Both agy Claude allowance windows are required");
       }
       if (!remaining || remaining.length === 0) {
         if (active.counts[allowance] > 0) {
