@@ -15,6 +15,8 @@ import {
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { activeAssignment, takeOver } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { CodexCli } from "./support/codex_exec_fixture.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 import { directorCommand } from "../scripts/director.ts";
 import {
@@ -1232,3 +1234,136 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
       );
     }));
 }
+
+Deno.test("Claude Code runs a Codex repair worker, then returns the verified target to its session", () =>
+  withDirectorFixture(async (fixture) => {
+    const repo = "WebJamApps/web-jam-tools", number = 24;
+    const { worktree, baseSha, headSha, digest } = await createRepairCheckoutFixture(
+      fixture.root,
+      repo,
+      number,
+    );
+    const cli = await CodexCli.install(fixture), claude = new ClaudeSession(fixture, SESSION_A);
+    await claude.start("prs web-jam-tools");
+    const director = claude.options({
+      env: cli.env(SESSION_A, claude.env()),
+      readRoster: () => Promise.resolve(["Claude Opus", "GPT-6.3 Astra", "GPT-6.1 Terra"]),
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.1 },
+    });
+    const pr = {
+      repository: repo,
+      number,
+      title: "Repair",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      headBranch: `feature-${number}`,
+      head: headSha,
+      base: baseSha,
+      baseBranch: "dev",
+    };
+    const refs = { head: headSha, baseTip: baseSha };
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve([pr]),
+        read: () => Promise.resolve(pr),
+        baseTip: () => Promise.resolve(baseSha),
+      },
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr,
+          currentBaseTip: baseSha,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { ...refs, state: "behind" as const },
+          version: { ...refs, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            ...refs,
+            reviewedHead: headSha,
+            reviewedBaseTip: baseSha,
+            reviewer: "Codex — GPT-6.3 Astra",
+            independent: true,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+      select: () =>
+        Promise.resolve({
+          eligible: true,
+          workerSettingsVerified: true,
+          contributors: ["Sonnet"],
+          model: worker.model,
+          skill: "fix-pr" as const,
+          action: "repair-base" as const,
+          reviewer: "Astra",
+          reason: "Behind dev",
+        }),
+      checkout: () => Promise.resolve(digest),
+      stopped: () => Promise.resolve(true),
+    };
+    const { runId } = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    const { key, handoffId, prompt } = await preparePrHandoff(
+      runId,
+      {
+        repository: repo,
+        number,
+        skill: "fix-pr",
+        worker,
+        worktree,
+        instructions: "Rebase onto dev.",
+      },
+      source,
+      director,
+    );
+    const options = {
+      director,
+      prHandoffSource: source,
+      toolCapacity: () => Promise.resolve("available" as const),
+      resolveRepairDeps: {
+        runGh: () =>
+          Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({
+              number,
+              state: "OPEN",
+              headRefName: pr.headBranch,
+              headRefOid: headSha,
+              baseRefName: "dev",
+              baseRefOid: baseSha,
+              headRepository: { nameWithOwner: repo },
+              isCrossRepository: false,
+            }),
+          }),
+      },
+    };
+    const deliver = () =>
+      directorCommand(["deliver-repair-target", runId, key, handoffId], options);
+    const launch = () => directorCommand(["launch-pr", runId, key, handoffId, prompt], options);
+    await assertRejects(deliver);
+    assertEquals(await cli.calls(), []);
+    const launched = await launch() as { turn: string; evidence: { sessionRef: string } };
+    assertEquals(launched.turn, "finished");
+    const { sessionRef } = launched.evidence;
+    await assertRejects(launch, Error, "unavailable");
+    const delivered = await deliver() as Record<string, unknown>;
+    assertEquals(
+      [delivered.mode, delivered.delivered, delivered.workerSession],
+      ["codex-exec", true, sessionRef],
+    );
+    const calls = await cli.calls();
+    assertEquals(calls.map(({ cwd }) => cwd), [worktree, worktree]);
+    assertEquals(calls[0].args.at(-1), prompt);
+    assertEquals(calls[1].args.at(-2), sessionRef);
+    assertStringIncludes(calls[1].args.at(-1)!, `"workerSession":"${sessionRef}"`);
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const assignment = activeAssignment(saved.record, key)!;
+    assertEquals(assignment.handoffs[0].started?.sessionRef, sessionRef);
+    assertEquals(assignment.handoffs[0].verifiedTarget?.workerSession, sessionRef);
+    assertEquals(assignment.continuation?.outcome?.status, "observed");
+  }));

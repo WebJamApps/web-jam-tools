@@ -2,6 +2,8 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { resumeAgy, resumeClaude } from "../src/director/dispatch.ts";
+import { runCodexExecTurn } from "../src/director/codex_exec.ts";
+import { resumeCodex } from "../src/director/codex_worker.ts";
 import {
   advanceRepairCheckout,
   claimPullRequestAction,
@@ -13,9 +15,10 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
+import { CodexCli } from "./support/codex_exec_fixture.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
-for (const tool of ["claude-code", "agy"] as const) {
+for (const tool of ["claude-code", "agy", "codex"] as const) {
   for (
     const mode of [
       "live",
@@ -29,12 +32,24 @@ for (const tool of ["claude-code", "agy"] as const) {
   ) {
     Deno.test(`${tool} delivered repair continuation recovers through a hold (${mode})`, () =>
       withDirectorFixture(async (fx) => {
+        const cli = await CodexCli.install(fx);
+        const number = tool === "codex"
+          ? 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0]
+          : 7;
+        const checkoutPath = `/tmp/fix-pr-${number}`;
+        // A Codex session is matched to a real folder. Never take over an existing one.
+        if (tool === "codex") await Deno.mkdir(checkoutPath);
+        await using _cleanup = {
+          async [Symbol.asyncDispose]() {
+            if (tool === "codex") await Deno.remove(checkoutPath, { recursive: true });
+          },
+        };
         await fx.session(SESSION_A);
         await fx.invocation(SESSION_A, "prs web-jam-tools");
         const options = fx.options(SESSION_A, {
           readAllowanceBalances: () =>
-            Promise.resolve({ "claude-code": [0.9], "agy-gemini": [0.9] }),
-          allowanceMinimums: { "claude-code": 0.1, "agy-gemini": 0.1 },
+            Promise.resolve({ codex: [0.9], "claude-code": [0.9], "agy-gemini": [0.9] }),
+          allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-gemini": 0.1 },
         });
         const repo = "WebJamApps/web-jam-tools",
           head = "a".repeat(40),
@@ -46,7 +61,7 @@ for (const tool of ["claude-code", "agy"] as const) {
         let digest = startDigest;
         const pr = {
           repository: repo,
-          number: 7,
+          number,
           title: "PR",
           state: "open" as const,
           draft: false,
@@ -67,12 +82,12 @@ for (const tool of ["claude-code", "agy"] as const) {
         const checkout = {
           id: crypto.randomUUID(),
           repository: repo,
-          number: 7,
+          number,
           head,
           headBranch: "feature",
           baseBranch: "dev",
           baseTip: oldTip,
-          path: "/tmp/fix-pr-7",
+          path: checkoutPath,
           status: "reserved" as const,
         };
         await reserveRepairCheckout(run.runId, checkout, options);
@@ -86,15 +101,17 @@ for (const tool of ["claude-code", "agy"] as const) {
         );
         const worker = tool === "claude-code"
           ? { tool, model: "claude-sonnet-5-6", effort: "high", ultracode: false }
+          : tool === "codex"
+          ? { tool, model: "gpt-6.1-terra", effort: "high" }
           : { tool, model: "gemini-4-hydrogen-high", effort: "high" };
         const handoffId = crypto.randomUUID();
         const handoff = await claimPullRequestAction(
           run.runId,
           {
             repository: repo,
-            number: 7,
+            number,
             targetKind: "pr",
-            pullRequest: { number: 7 },
+            pullRequest: { number },
             skill: "fix-pr",
             worker,
             prAction: {
@@ -120,7 +137,17 @@ for (const tool of ["claude-code", "agy"] as const) {
           handoff.record.assignments[0].prAction!,
           options,
         );
-        const session = "worker-session";
+        const codexTurn = (prompt: string, sessionRef?: string) =>
+          runCodexExecTurn(
+            { cwd: checkoutPath, prompt, model: worker.model, effort: "high", sessionRef },
+            cli.env(SESSION_A),
+          );
+        const unfinished = mode === "pre-tool" || mode === "pre-unanswered";
+        if (tool === "codex" && unfinished) await cli.next({ end: "never" });
+        const session = tool === "codex"
+          ? (await codexTurn("Wait for the target.")).evidence.sessionRef!
+          : "worker-session";
+        await cli.next({ prompt: mode === "invalid-receipt" ? "different" : undefined });
         await recordOutcome(run.runId, handoff.key, handoffId, {
           reportedModel: worker.model,
           sessionRef: session,
@@ -169,7 +196,13 @@ for (const tool of ["claude-code", "agy"] as const) {
           checkout: () =>
             Promise.resolve({ head: digest === startDigest ? head : localHead, digest }),
           author: () =>
-            Promise.resolve(tool === "agy" ? "agy — Gemini Hydrogen" : "Claude Code — Sonnet 5.5"),
+            Promise.resolve(
+              tool === "agy"
+                ? "agy — Gemini Hydrogen"
+                : tool === "codex"
+                ? "Codex — GPT-6.1 Terra"
+                : "Claude Code — Sonnet 5.5",
+            ),
         };
         const home = fx.env(SESSION_A).HOME;
         const transcript = tool === "claude-code"
@@ -191,7 +224,7 @@ for (const tool of ["claude-code", "agy"] as const) {
             content: "Done",
           };
         await Deno.writeTextFile(transcript, `${JSON.stringify(prior)}\n`);
-        if (mode === "pre-tool" || mode === "pre-unanswered") {
+        if (tool !== "codex" && unfinished) {
           const latest = tool === "claude-code"
             ? mode === "pre-tool"
               ? {
@@ -234,6 +267,7 @@ for (const tool of ["claude-code", "agy"] as const) {
           const record = await readRun(run.runId, options);
           assert("record" in record);
           assert(record.record.assignments[0].continuation?.external);
+          if (tool === "codex") await codexTurn(prompt, session);
           const user = tool === "claude-code"
             ? {
               type: "user",
@@ -291,7 +325,18 @@ for (const tool of ["claude-code", "agy"] as const) {
           assertEquals(initialRecovery.record.recoveryHolds, []);
         }
         const resumeWorker = () =>
-          tool === "claude-code"
+          tool === "codex"
+            ? resumeCodex(run.runId, handoff.key, "Continue the saved repair.", {
+              ...common,
+              launch: async (turn) => {
+                await deliverThenLoseResponse(turn.prompt);
+                return {
+                  evidence: { reportedModel: worker.model, sessionRef: session },
+                  turn: "finished",
+                };
+              },
+            })
+            : tool === "claude-code"
             ? resumeClaude(run.runId, handoff.key, "Continue the saved repair.", {
               ...common,
               worktreeExists: () => Promise.resolve(true),
@@ -324,8 +369,12 @@ for (const tool of ["claude-code", "agy"] as const) {
                 };
               },
             });
-        if (mode === "pre-tool" || mode === "pre-unanswered") {
-          await assertRejects(resumeWorker, Error, "not terminal");
+        if (unfinished) {
+          await assertRejects(
+            resumeWorker,
+            Error,
+            tool === "codex" ? "has not ended" : "not terminal",
+          );
           assertEquals(launches, 0);
           return;
         }

@@ -175,3 +175,76 @@ Deno.test("production external snapshot associates a print worker with its real 
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("production external snapshot finds Codex CLI workers by session and handoff", async () => {
+  const dir = await Deno.makeTempDir(), codex = join(dir, "codex");
+  await Deno.writeTextFile(codex, "#!/bin/bash\nread -r line\n", { mode: 0o755 });
+  const id = crypto.randomUUID(), session = crypto.randomUUID();
+  const spawn = (...args: string[]) =>
+    new Deno.Command(codex, { args, cwd: dir, stdin: "piped", stdout: "null", stderr: "null" })
+      .spawn();
+  const children = [
+    spawn("exec", "--json", "--model", "resume", "--", `Director handoff: ${id}\n$work-issue a#1`),
+    spawn("exec", "resume", "--json", "--", session, "Continue the exec work"),
+    spawn("exec", "--", "resume"),
+    spawn("resume", session),
+    spawn("A question about exec"),
+  ];
+  try {
+    const own = async () => {
+      const jobs = await readExternalLocalJobs(undefined);
+      return children.map(({ pid }) => jobs.find((job) => job.id === `pid:${pid}`));
+    };
+    let found = await own();
+    for (let tries = 0; tries < 20 && !found.slice(0, 3).every(Boolean); tries++) {
+      await new Promise((done) => setTimeout(done, 20));
+      found = await own();
+    }
+    assertEquals(
+      found.map((job) => job && [job.tool, job.sessionRef, job.handoffId, job.worktree]),
+      [
+        ["codex", undefined, id, dir],
+        ["codex", session, undefined, dir],
+        ["codex", undefined, undefined, dir],
+        undefined,
+        undefined,
+      ],
+    );
+  } finally {
+    for (const child of children) await child.stdin.close();
+    await Promise.all(children.map((child) => child.status));
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+for (
+  const worker of [
+    { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    { tool: "claude-code", model: "claude-sonnet-5-6", effort: "high", ultracode: false },
+  ] as const
+) {
+  Deno.test(`a ${worker.tool} worker whose process names its handoff takes one place while it starts`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const options = fx.options(SESSION_A);
+      const { runId } = await startRun(EPIC_SCOPE, options);
+      const { handoffId } = await claimAssignment(runId, {
+        repository: "WebJamApps/web-jam-tools",
+        number: 2355,
+        skill: "work-issue",
+        worker,
+      }, options);
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      const count = async (externalJobs: ExternalLocalJob[]) =>
+        (await countTerminalLiveJobs({
+          coordinatorSessionId: SESSION_A,
+          runs: [saved.record],
+          nativeListing: {},
+          externalJobs,
+        })).remaining;
+      const job = { id: "pid:1", tool: worker.tool, worktree: "/tmp" }, free = await count([]);
+      assertEquals(await count([{ ...job, handoffId }]), free);
+      assertEquals(await count([{ ...job, handoffId: crypto.randomUUID() }]), free - 1);
+    }));
+}
