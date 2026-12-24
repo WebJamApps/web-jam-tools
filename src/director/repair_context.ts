@@ -21,6 +21,7 @@ import {
   type ListRequest,
   verifyListRequest,
 } from "./invocation.ts";
+import { verifyLinkedAction } from "./issue_pr_links.ts";
 
 export interface RepairContextOptions extends StoreOptions, CoordinatorCheckOptions {
   /** Injection is for isolated tests; production uses the recorded human session. */
@@ -200,6 +201,7 @@ export async function verifyDirectorRepair(
       }
     }
   }
+  await verifyLinkedAction(read.record, assignment);
   const workerAuthor = await verifiedWorkerAuthor(
     { ...assignment.worker, sessionRef: workerSession },
     options,

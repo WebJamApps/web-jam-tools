@@ -2,6 +2,7 @@
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { invocationDigest } from "./invocation.ts";
+import { matchesLink, savedLink, tracksPullRequest } from "./issue_pr_links.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { spelledReview } from "./pr_reading.ts";
 import { decideReview, type ReviewEvidence } from "./review_decision.ts";
@@ -20,10 +21,17 @@ async function digestReview(
   provenance: ReturnType<typeof assessmentProvenance>,
   ref: IssueRef,
   review: ReviewEvidence,
+  linkedIssues?: IssueRef[],
 ): Promise<string> {
   const { onlySmallSuggestions: _semantic, ...facts } = review;
   return await invocationDigest(
-    JSON.stringify({ runId, provenance, key: issueKey(ref), review: spelledReview(facts) }),
+    JSON.stringify({
+      runId,
+      provenance,
+      key: issueKey(ref),
+      review: spelledReview(facts),
+      linkedIssues,
+    }),
   );
 }
 
@@ -34,20 +42,16 @@ export async function challengeSmallFix(
   options: DirectorOptions = {},
 ) {
   const { record } = await requireOwnedRun(runId, options);
-  const covered = record.scope.kind === "prs"
-    ? record.scope.repository.toLowerCase() === ref.repo.toLowerCase() &&
-      record.pullRequests?.some((item) =>
-        item.pullRequest.number === ref.number && item.pullRequest.state === "open"
-      )
-    : record.assignments.some((item) =>
-      item.repository.toLowerCase() === ref.repo.toLowerCase() &&
-      item.pullRequest?.number === ref.number
-    );
-  if (!covered) throw new Error("The pull request is outside this run");
+  if (!tracksPullRequest(record, ref)) throw new Error("The pull request is outside this run");
+  const link = savedLink(record, ref.repo, ref.number);
   const item = await source.inspect(ref.repo, ref.number);
   if (
     item.pullRequest.repository.toLowerCase() !== ref.repo.toLowerCase() ||
     item.pullRequest.number !== ref.number ||
+    (link && !matchesLink(record, ref.repo, ref.number, {
+      ...item.pullRequest,
+      baseTip: item.currentBaseTip ?? "",
+    })) ||
     item.pullRequest.state !== "open" || item.activeAuthor !== false ||
     item.repairInProgress !== false ||
     !item.review || item.review.head !== item.pullRequest.head ||
@@ -65,7 +69,7 @@ export async function challengeSmallFix(
     ref,
     provenance,
     review: item.review,
-    digest: await digestReview(runId, provenance, ref, item.review),
+    digest: await digestReview(runId, provenance, ref, item.review, link?.issues),
   };
 }
 
@@ -127,7 +131,13 @@ export async function smallFixWorkers(
     entries[0].workers.some((worker) => typeof worker !== "string" || !modelIdentity(worker))
   ) return [];
   const provenance = assessmentProvenance(record);
-  return await digestReview(runId, provenance, ref, review) === entries[0].digest
+  return await digestReview(
+      runId,
+      provenance,
+      ref,
+      review,
+      savedLink(record, ref.repo, ref.number)?.issues,
+    ) === entries[0].digest
     ? entries[0].workers
     : [];
 }
