@@ -21,7 +21,12 @@ import {
   verifyCodexWorker,
   verifyCoordinator,
 } from "./identity.ts";
-import { restrictionAllows, sameSelection, workerRestriction } from "./urgent_selection.ts";
+import {
+  restrictionAllows,
+  sameRestriction,
+  sameSelection,
+  workerRestriction,
+} from "./urgent_selection.ts";
 import {
   ACTIVE_STATUSES,
   activeAssignment,
@@ -233,6 +238,70 @@ function sameScope(a: RunScope, b: RunScope): boolean {
   if (a.kind !== b.kind || a.repository.toLowerCase() !== b.repository.toLowerCase()) return false;
   if (a.kind === "urgent" && b.kind === "urgent") return sameSelection(a.selection, b.selection);
   return a.kind !== "epic" || (b.kind === "epic" && a.epic === b.epic);
+}
+
+/** Refuse a `scope` that the human's own request does not ask for, saying why when it is known. */
+function requireScope(call: DirectorInvocation, scope: RunScope): void {
+  const problem = scope.kind === "epic"
+    ? epicRepositoryProblem(call.arguments, scope.repository)
+    : scope.kind === "urgent"
+    ? urgentScopeProblem(call.arguments)
+    : undefined;
+  if (problem) throw new DirectorRefusal("conflict", `${problem}. Nothing was started.`);
+  if (!invocationMatchesScope(call.arguments, scope)) {
+    throw new DirectorRefusal("conflict", "The requested Director scope contradicts this run");
+  }
+}
+
+/**
+ * The one unfinished run that a repeated work request for `scope` continues, or nothing when there
+ * is none. Anything that leaves the match in doubt is refused, so no second run can start.
+ */
+function matchingRunId(
+  runs: Awaited<ReturnType<typeof listRuns>>,
+  scope: RunScope,
+): string | undefined {
+  const matches: RunRecord[] = [];
+  for (const run of runs) {
+    if ("unreadable" in run) {
+      throw new DirectorRefusal(
+        "unreadable",
+        `Run ${run.runId} cannot be read, so whether it already covers ${
+          describeScope(scope)
+        } is unknown: ${run.unreadable}`,
+      );
+    }
+    if (
+      "record" in run && run.record.status !== "complete" && sameScope(run.record.scope, scope)
+    ) matches.push(run.record);
+  }
+  if (matches.length > 1) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Which work do you mean? ${matches.length} unfinished runs cover ${describeScope(scope)}: ${
+        matches.map((run) => `"${run.scope.goal}"`).join(", ")
+      }`,
+    );
+  }
+  const saved = matches[0]?.scope;
+  if (saved?.kind === "prs" && scope.kind === "prs" && saved.order !== scope.order) {
+    throw new DirectorRefusal(
+      "conflict",
+      `${describeScope(saved)} is already under way in a different order. Which order do you want?`,
+    );
+  }
+  if (
+    saved?.kind === "urgent" && scope.kind === "urgent" &&
+    !sameRestriction(saved.workerRestriction, scope.workerRestriction)
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      `${
+        describeScope(saved)
+      } is already under way with different workers. Which workers do you want?`,
+    );
+  }
+  return matches[0]?.runId;
 }
 
 /** Read the run for a change by `identity`, refusing anything it may not change. */
@@ -537,15 +606,7 @@ export function startRun(scope: RunScope, options: DirectorOptions = {}): Promis
     if (/^resume(?:\s|$)/i.test(call.arguments.trim())) {
       throw new DirectorRefusal("conflict", "A resume invocation cannot start a new run");
     }
-    const problem = scope.kind === "epic"
-      ? epicRepositoryProblem(call.arguments, scope.repository)
-      : scope.kind === "urgent"
-      ? urgentScopeProblem(call.arguments)
-      : undefined;
-    if (problem) throw new DirectorRefusal("conflict", `${problem}. Nothing was started.`);
-    if (!invocationMatchesScope(call.arguments, scope)) {
-      throw new DirectorRefusal("conflict", "The requested Director scope contradicts this run");
-    }
+    requireScope(call, scope);
     return await withFileLock(ownershipLockPath(options), async () => {
       await recheckIdentity(identity, options);
       if (!sameInvocation(call, await invocation(identity, options))) {
@@ -618,9 +679,12 @@ export type ResumeResult =
  * Resume a run in this session. With no run named, one unfinished run resumes; several, or any
  * that cannot be read, are returned for Josh to choose between by repository and goal. A
  * different session's run is taken over: the earlier coordinator can no longer change it.
+ *
+ * A scope in place of a run ID is a repeated work request. It continues the one unfinished run with
+ * that scope, and finds none when a normal start applies.
  */
 export function resumeRun(
-  runId: string | undefined,
+  runId: string | RunScope | undefined,
   options: DirectorOptions = {},
 ): Promise<ResumeResult> {
   return refusing(async () => {
@@ -634,8 +698,11 @@ export function resumeRun(
           "The Director invocation changed while waiting for the lock",
         );
       }
+      const requested = typeof runId === "object" ? runId : undefined;
+      if (requested) requireScope(call, requested);
       const runs = await listRuns(options);
-      let target = runId;
+      let target = typeof runId === "object" ? matchingRunId(runs, runId) : runId;
+      if (requested && target === undefined) return { kind: "none" };
       if (target === undefined) {
         const candidates = runs.flatMap((run): ResumeCandidate[] => {
           if ("unreadable" in run) return [{ runId: run.runId, unreadable: run.unreadable }];
@@ -717,7 +784,10 @@ export function resumeRun(
             "This request is not newer than the one that controls the run; ask to resume it again",
           );
         }
-        if (!namesResume(call, resumeId, unique)) {
+        // The scope was matched before the run lock, so it is matched again under it.
+        if (
+          requested ? !sameScope(record.scope, requested) : !namesResume(call, resumeId, unique)
+        ) {
           throw new DirectorRefusal(
             "conflict",
             "A different invocation must explicitly resume this run",

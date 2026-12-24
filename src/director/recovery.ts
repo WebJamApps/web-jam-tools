@@ -284,7 +284,7 @@ export async function reconcileHeldAssignment(
 }
 
 export async function resumeAndReconcile(
-  runId: string | undefined,
+  runId: Parameters<typeof resumeRun>[0],
   sources: RecoverySources | ((runId: string) => RecoverySources),
   options: DirectorOptions = {},
 ) {

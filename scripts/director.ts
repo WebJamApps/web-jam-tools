@@ -11,6 +11,7 @@ import {
 } from "../src/director/dispatch.ts";
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
+import type { RunScope } from "../src/director/record.ts";
 import { createPrHistoryReader, type PrHistoryReader } from "../src/director/pr_history.ts";
 import {
   type DiscoveryProducer,
@@ -1097,9 +1098,10 @@ export async function directorCommand(
       await check(pending);
     };
   }
-  if (command === "resume" && rest.length <= 1) {
-    return await withPlanningPass(() =>
-      resumeAndReconcile(rest[0], (id) => {
+  /** Take the run over and reconcile it. A scope finds the run that a repeated request means. */
+  const continueRun = (target: Parameters<typeof resumeAndReconcile>[0]) =>
+    withPlanningPass(() =>
+      resumeAndReconcile(target, (id) => {
         const runDiscover: DiscoveryProducer = discovery && id === runId ? discovery : (scope) => {
           const raw: DiscoveryProducer = options.discover ?? ((current) =>
             discover(
@@ -1128,7 +1130,12 @@ export async function directorCommand(
         };
       }, options.director)
     );
-  }
+  /** A repeated request continues its unfinished run. Only a request with no match starts one. */
+  const startOrContinue = async (scope: RunScope) => {
+    const continued = await continueRun(scope);
+    return continued.kind === "none" ? await startRun(scope, options.director) : continued;
+  };
+  if (command === "resume" && rest.length <= 1) return await continueRun(rest[0]);
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], {
       ...options,
@@ -1308,12 +1315,12 @@ export async function directorCommand(
       });
   }
   if (command === "start-epic" && rest.length === 3) {
-    return await startRun({
+    return await startOrContinue({
       kind: "epic",
       repository: rest[0],
       epic: issueNumber(rest[1]),
       goal: rest[2],
-    }, options.director);
+    });
   }
   if (command === "start-urgent" && rest.length === 2) {
     // A filtered link is read from the human's own invocation, never from this command's arguments.
@@ -1322,7 +1329,7 @@ export async function directorCommand(
       identity,
       options.director ?? {},
     );
-    return await startRun(urgentScopeFor(rest[0], rest[1], call.arguments), options.director);
+    return await startOrContinue(urgentScopeFor(rest[0], rest[1], call.arguments));
   }
   if (command === "start-prs" && rest.length === 2) {
     const identity = await verifyCoordinator(options.director);
@@ -1330,10 +1337,7 @@ export async function directorCommand(
       identity,
       options.director ?? {},
     );
-    return await startRun(
-      pullRequestScopeFor(rest[0], rest[1], call.arguments),
-      options.director,
-    );
+    return await startOrContinue(pullRequestScopeFor(rest[0], rest[1], call.arguments));
   }
   if (command === "refresh-prs" && rest.length === 1) {
     return await refreshPullRequestRun(
@@ -1920,7 +1924,8 @@ if (import.meta.main) {
       await startLimitWatcher(result.runId);
     }
     if (
-      Deno.args[0] === "resume" && result && typeof result === "object" &&
+      ["resume", "start-epic", "start-urgent", "start-prs"].includes(Deno.args[0]) &&
+      result && typeof result === "object" &&
       "kind" in result && result.kind === "reconciled" && "record" in result &&
       result.record && typeof result.record === "object" && "runId" in result.record &&
       typeof result.record.runId === "string"

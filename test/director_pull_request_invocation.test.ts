@@ -698,14 +698,14 @@ for (const message of REPORTED) {
       const director = fx.options(SESSION_A);
       const run = await directorCommand(["start-prs", TOOLS, "PRs"], { director }) as RunRecord;
       assertEquals(run.scope, ORDERED);
-      // Another spelling, order or session does not start a second run for the repository.
+      // Another order does not start a second run for the repository.
       await fx.session(SESSION_B);
-      for (const again of [`prs Web Jam Tools`, LIST, "prs web-jam-tools oldest first"]) {
+      for (const again of [`prs Web Jam Tools`, LIST]) {
         await fx.invocation(SESSION_B, again);
         await assertRejects(
           () => directorCommand(["start-prs", TOOLS, "PRs"], { director: fx.options(SESSION_B) }),
           Error,
-          "already coordinates Pull requests in WebJamApps/web-jam-tools",
+          "already under way in a different order",
         );
       }
       await fx.invocation(SESSION_B, `resume ${run.runId}`);
