@@ -363,7 +363,12 @@ retain the original worker's history. The local head may contain the stopped wor
 commits; the recorded PR head remains the remote baseline. Never launch the handoff twice. If
 preparation is interrupted, resume, re-establish contributor judgments, run `reconcile-held` when
 needed and then `reconcile-repair-reassignment <run-id> <transfer-id>` before launch. A later
-operator message must be reconciled; it cannot be silently ignored.
+operator message must be reconciled; it cannot be silently ignored. A later direct request naming
+the same PR can renew the direction, while a later correction or an ambiguous request still holds
+the handoff. Reconciliation may carry a proven forward base advance while retaining the original
+base and checkout evidence; if the target moved again before launch, reconcile it again. A released
+Codex repair without a saved continuation must still have exactly its original terminal turn and
+the unchanged observed checkout. Hold unexplained additional turns.
 
 For a current direct human report that an allowance is exhausted, use
 `challenge-limit <run-id> <allowance> [<message-id>]` (pass `<message-id>` only when an unrelated

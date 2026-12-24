@@ -455,6 +455,8 @@ export interface TransferIntent {
   branchHead: string;
   localBranch: string;
   baseCommit: string;
+  /** Forward-verified base tips, starting with the original immutable baseCommit. */
+  baseHistory?: string[];
   worktreeDigest: string;
   findingsDigest: string;
   checksDigest: string;
@@ -1909,6 +1911,20 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if ((item.previousLabel === "Luna") !== (item.repairReassignment !== undefined)) {
         fail(where, "Luna transfers require explicit repair reassignment provenance");
       }
+      if (item.baseHistory !== undefined) {
+        if (
+          !item.repairReassignment || !Array.isArray(item.baseHistory) ||
+          item.baseHistory.length < 2 ||
+          item.baseHistory[0] !== item.baseCommit ||
+          new Set(item.baseHistory).size !== item.baseHistory.length ||
+          item.baseHistory.some((sha) => typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha))
+        ) {
+          fail(
+            `${where}.baseHistory`,
+            "requires distinct verified base commits beginning with the original",
+          );
+        }
+      }
       oneOf(item.workerLabel, ["Neon", "Terra"], `${where}.workerLabel`);
       text(item.capacityObservedAt, `${where}.capacityObservedAt`);
       text(item.capacityValidUntil, `${where}.capacityValidUntil`);
@@ -1938,6 +1954,11 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     });
   }
   return value as RunRecord;
+}
+
+/** The original base remains immutable when a reserved reassignment tracks a later verified tip. */
+export function transferBase(intent: TransferIntent): string {
+  return intent.baseHistory?.at(-1) ?? intent.baseCommit;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3157,6 +3178,52 @@ export function advanceTransfer(
     throw new RecordRuleError("Transfer transition is not current");
   }
   intent.status = to;
+  return next;
+}
+
+/** Caller must prove forward ancestry and recheck all transfer evidence under the ownership lock. */
+export function advanceReassignmentBase(record: RunRecord, id: string, tip: string): RunRecord {
+  const next = copy(record);
+  const intent = next.transferIntents?.find((item) => item.id === id);
+  const assignment = intent && activeAssignment(next, intent.assignment);
+  const action = assignment?.prAction;
+  if (
+    !intent?.repairReassignment || !["intended", "verified"].includes(intent.status) ||
+    !assignment || assignment.status !== "intended" ||
+    assignment.handoffs.at(-1)?.id !== intent.nextHandoffId ||
+    !assignment.pullRequest || !action || action.baseTip !== transferBase(intent) ||
+    !/^[0-9a-f]{40}$/.test(tip) || tip === action.baseTip ||
+    (intent.baseHistory ?? [intent.baseCommit]).includes(tip)
+  ) throw new RecordRuleError("The reassignment base cannot be advanced");
+  const claims = consumedCheckouts(next, assignment, "any");
+  if (
+    claims.length !== 1 || next.repairCheckouts?.some((claim) =>
+      claim.status === "consumed" &&
+      claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+      claim.number === assignment.pullRequest!.number && claim.path === action.worktree &&
+      claim.head === action.head && claim.baseBranch === action.baseBranch && claim.baseTip === tip
+    )
+  ) throw new RecordRuleError("The reassignment checkout claim is ambiguous");
+  next.repairCheckouts!.push({ ...claims[0], id: crypto.randomUUID(), baseTip: tip });
+  action.baseTip = tip;
+  assignment.pullRequest.baseTip = tip;
+  const tracked = next.pullRequests?.find((item) =>
+    item.pullRequest.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+    item.pullRequest.number === assignment.pullRequest!.number
+  );
+  if (tracked) {
+    if (
+      tracked.pullRequest.state !== "open" || tracked.pullRequest.head !== action.head ||
+      tracked.pullRequest.baseBranch !== action.baseBranch ||
+      ![transferBase(intent), tip].includes(tracked.baseTip ?? "")
+    ) {
+      throw new RecordRuleError("The tracked pull request changed during base recovery");
+    }
+    tracked.baseTip = tip;
+    delete tracked.obstacle;
+    delete tracked.approval;
+  }
+  intent.baseHistory = [...(intent.baseHistory ?? [intent.baseCommit]), tip];
   return next;
 }
 

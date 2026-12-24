@@ -1,8 +1,16 @@
 /** Bind each run to the human Director invocation that created or explicitly resumed it. */
-import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import {
+  callsOff,
+  type HumanMessage,
+  latestHumanSkillCall,
+  readHumanMessages,
+  skillCallIn,
+} from "./human_messages.ts";
+import { SessionGoneError } from "../../hooks/lib/codex_session_reader.ts";
 import type { CoordinatorCheckOptions, CoordinatorIdentity } from "./identity.ts";
-import type { RunScope } from "./record.ts";
+import type { CoordinatorRecord, RunRecord, RunScope } from "./record.ts";
 import { ACTIVE_REPOS, REPO_OWNER } from "../shared/repos.ts";
+import { mayLimitPushing } from "./later_words.ts";
 import { epicRequestProblem } from "./work_request.ts";
 import {
   concernsPullRequests,
@@ -351,4 +359,113 @@ export function namesResume(
 ): boolean {
   const match = /^resume(?:\s+([^\s]+))?\s*$/i.exec(invocation.arguments.trim());
   return !!match && (match[1] ? match[1] === runId : unique);
+}
+
+/** Josh's own request to work a repository's pull request list, checked in the session he sent it in. */
+export interface ListRequest {
+  sessionId: string;
+  messageId: string;
+  timestamp: string;
+  digest: string;
+  /** The coordinator generation that this request started or took over. */
+  generation: number;
+  /** Each later message of Josh's that may limit pushing. All stand until he asks for the list again. */
+  restriction?: string;
+}
+
+/** What Josh said to Director in one session, leaving out what he said to its other skills. */
+function saidToDirector(messages: HumanMessage[]): HumanMessage[] {
+  let director = false;
+  return messages.filter((message) => {
+    const call = skillCallIn(message);
+    if (call) director = call.name.split(":").at(-1) === "director";
+    return director;
+  });
+}
+
+/**
+ * Find the request that authorizes a pull request run, from Josh's own messages. A saved record
+ * only says where to look. A resume passes on the request before it and grants nothing itself, so
+ * every owner back to that request has to be verified. Anything missing or contradictory throws.
+ */
+export async function verifyListRequest(
+  run: RunRecord,
+  read: (owner: CoordinatorRecord) => Promise<HumanMessage[]>,
+): Promise<ListRequest> {
+  if (run.scope.kind !== "prs") {
+    throw new Error("This run was not started from a pull request list");
+  }
+  if (run.status === "complete") throw new Error("This pull request run is complete");
+  const owners = [...run.previousCoordinators, run.coordinator];
+  const sessions = new Map<string, HumanMessage[]>();
+  for (let index = owners.length - 1; index >= 0; index--) {
+    const owner = owners[index], saved = owner.invocation, next = owners[index + 1];
+    if (
+      !saved || owner.generation !== index + 1 ||
+      (next && (owner.endedAt !== next.since ||
+        !(Date.parse(saved.timestamp) < Date.parse(next.invocation!.timestamp))))
+    ) throw new Error("The history of who coordinated this run cannot be verified");
+    const session = `${owner.tool ?? "codex"}:${owner.sessionId}`;
+    let messages = sessions.get(session);
+    if (!messages) sessions.set(session, messages = await read(owner));
+    const sent = messages.filter((message) => message.messageId === saved.messageId);
+    const call = sent.length === 1 ? skillCallIn(sent[0]) : null;
+    if (
+      !call || call.name.split(":").at(-1) !== "director" ||
+      sent[0].timestamp !== saved.timestamp || await invocationDigest(call.text) !== saved.digest
+    ) throw new Error("A request that controlled this run is missing from its session");
+    const invocation = { ...saved, sessionId: owner.sessionId, arguments: call.arguments };
+    // Whether a bare resume had one run to choose from was checked under the lock when it took over.
+    if (index > 0 && namesResume(invocation, run.runId, true)) continue;
+    if (!invocationMatchesScope(call.arguments, run.scope)) {
+      throw new Error(
+        "The request that controlled this run does not ask for this pull request list",
+      );
+    }
+    // Josh can also stop the work in a session that ran it before this request. The request stands
+    // without that session, so one that is gone changes nothing.
+    for (const earlier of owners.slice(0, index)) {
+      const id = `${earlier.tool ?? "codex"}:${earlier.sessionId}`;
+      if (sessions.has(id)) continue;
+      try {
+        sessions.set(id, await read(earlier));
+      } catch (error) {
+        if (error instanceof SessionGoneError) continue;
+        throw new Error(
+          "An earlier session of this run cannot be read, so a later stop is unknown",
+        );
+      }
+    }
+    const { arguments: _, ...request } = invocation;
+    const restriction = laterLimit(
+      sessions,
+      saved,
+      run.coordinator.invocation!.timestamp,
+    );
+    return { ...request, generation: owner.generation, ...(restriction ? { restriction } : {}) };
+  }
+  throw new Error("The original pull request list request cannot be found");
+}
+
+/** Refuse work that Josh called off after his latest request, and return every limit on pushing. */
+function laterLimit(
+  sessions: Map<string, HumanMessage[]>,
+  request: { messageId: string; timestamp: string },
+  controlledAt: string,
+): string | undefined {
+  const limits: { at: number; text: string }[] = [];
+  for (const messages of sessions.values()) {
+    for (const message of saidToDirector(messages)) {
+      const at = Date.parse(message.timestamp);
+      // The request itself was read in full when it was matched with the run.
+      if (message.messageId === request.messageId || at < Date.parse(request.timestamp)) continue;
+      const text = skillCallIn(message)?.arguments ?? message.text;
+      if (at >= Date.parse(controlledAt) && callsOff(text)) {
+        throw new Error("Josh called off this pull request run after his latest request");
+      }
+      if (mayLimitPushing(text)) limits.push({ at, text: message.text });
+    }
+  }
+  // A narrower limit never replaces an earlier one, whichever session it was sent in.
+  return limits.sort((a, b) => a.at - b.at).map(({ text }) => text).join("\n") || undefined;
 }

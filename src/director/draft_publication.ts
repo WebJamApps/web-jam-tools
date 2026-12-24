@@ -241,7 +241,8 @@ function printedResult(
 ): boolean | undefined {
   let to: string | undefined, printed: boolean | undefined;
   for (const line of output.split(/[\r\n]+/)) {
-    const [, way, remote] = /^(To|From) (\S+)$/.exec(line.trim()) ?? [];
+    // Git prints a local path as it is, spaces included, so any such line ends the one before.
+    const [, way, remote] = /^(To|From) (.+)$/.exec(line.trim()) ?? [];
     if (way) {
       // What a fetch brought in is listed like a push, and names no place that was pushed to.
       to = way === "From"

@@ -557,11 +557,15 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
         [`git push ${option} origin HEAD && git push origin HEAD`, RESULT],
       ]),
       // A fetch lists what it brought in like a push.
-      [
-        "git push --tags origin && git fetch origin HEAD:feature",
+      ...[
+        ["origin", "From https://github.com/WebJamApps/web-jam-tools"],
+        ["'/tmp/source repo'", "From /tmp/source repo"],
+        ["origin && git push '/tmp/source repo' HEAD", "To /tmp/source repo"],
+      ].map(([from, header]) => [
+        `git push --tags origin && git fetch ${from} HEAD:feature`,
         "To https://github.com/WebJamApps/web-jam-tools.git\n * [new tag]  v1 -> v1\n" +
-        "From https://github.com/WebJamApps/web-jam-tools\n * [new branch]  HEAD -> feature",
-      ],
+        `${header}\n * [new branch]  HEAD -> feature`,
+      ]),
     ]
   ) {
     assertStringIncludes(
