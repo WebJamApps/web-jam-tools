@@ -19,9 +19,10 @@ answer Josh's prompts, or manufacture approval evidence.
 
 Use `deno task --config ~/WebJamApps/web-jam-tools/deno.json director` followed by the command
 below. The repository argument is the full `WebJamApps/<repository>` name. The command checks the
-current human invocation and keeps a private run record; preserve its returned run ID. Josh can give
-the short repository name in any mode, spelled with any capitalization, spaces or hyphens. If the
-name matches no supported repository, ask only which repository he means.
+current human invocation and keeps a private run record; preserve its returned run ID. Start it
+directly: with another program such as `timeout` in front, the caller check refuses it. Josh can
+give the short repository name in any mode, spelled with any capitalization, spaces or hyphens. If
+the name matches no supported repository, ask only which repository he means.
 
 - `$director urgent issues <repository>`: use `start-urgent <repo> <goal>`, then
   `discover <run-id>`.
