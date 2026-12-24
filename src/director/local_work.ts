@@ -46,7 +46,7 @@ async function checkouts(root: string): Promise<Checkout[]> {
 }
 
 /** Git detaches a checkout while it rebases, so its branch is then only in the rebase's records. */
-async function rebases(checkout: Checkout, branch: string): Promise<boolean> {
+async function rebases(checkout: Checkout, branches: string[]): Promise<boolean> {
   if (!checkout.exists || !checkout.fields.includes("detached")) return false;
   const directory = await receiptDirectory(checkout.path);
   const names = await Promise.all(
@@ -54,7 +54,7 @@ async function rebases(checkout: Checkout, branch: string): Promise<boolean> {
       Deno.readTextFile(join(directory, kind, "head-name")).catch(absent)
     ),
   );
-  return names.some((name) => name?.trim() === branch);
+  return names.some((name) => name !== undefined && branches.includes(name.trim()));
 }
 
 /** Commits in a checkout that GitHub never had. `published` names the commits known to be there. */
@@ -221,26 +221,34 @@ async function agySessions(options: DirectorOptions): Promise<LiveSession[]> {
  * Refuse a draft whose unpublished work, or a session still working on it, is on this computer.
  * Otherwise give every registered checkout of its branch, and whether one still exists.
  * `coordinator` is Director's own session, whose folder says nothing about the author.
- * `alsoOn` names other branches where this pull request is worked on.
+ * A repair started outside Director works in its own checkout, on its own branch. With `repairs`
+ * that checkout counts like the draft's own. Without it, the caller judges a listed one, and only an
+ * unfinished rebase, which no list shows, is found here. `working` names the checkouts where
+ * Director's own repair is under way.
  */
 export async function checkLocalWork(
   pr: PullRequest,
   published: string[],
   coordinator: string,
   options: DirectorOptions,
-  alsoOn: string[] = [],
+  { repairs = false, working = [] }: { repairs?: boolean; working?: string[] } = {},
 ): Promise<{ checkouts: string[]; remains: boolean }> {
   const env = readEnv(options), home = env("HOME") ?? "", branch = `refs/heads/${pr.headBranch}`;
+  const repair = `refs/heads/fix-pr/${pr.number}`;
   const root = join(home, "WebJamApps", pr.repository.split("/")[1]);
   await checkOrigin(root, pr);
   const all = await reading("Git's list of checkouts", () => checkouts(root));
   const own: Checkout[] = [];
   for (const checkout of all) {
     if (
-      [branch, ...alsoOn].some((name) => checkout.fields.includes(`branch ${name}`))
+      [branch, ...(repairs ? [repair] : [])]
+        .some((name) => checkout.fields.includes(`branch ${name}`))
     ) own.push(checkout);
     else if (
-      await reading(`the checkout ${checkout.path}`, () => rebases(checkout, branch))
+      await reading(
+        `the checkout ${checkout.path}`,
+        () => rebases(checkout, working.includes(checkout.path) ? [branch] : [branch, repair]),
+      )
     ) throw new DraftHold(`an unfinished rebase of its branch is in ${checkout.path}`);
   }
   for (const { path, fields, exists } of own) {

@@ -71,8 +71,9 @@ export function githubHandoverSource(
 }
 
 const UNSIGNED = "an author who did not sign it";
-const isFor = (repository: string, number: number) => (item: DraftHandover) =>
-  item.number === number && item.repository.toLowerCase() === repository.toLowerCase();
+const isFor =
+  (repository: string, number: number) => (item: Pick<DraftHandover, "repository" | "number">) =>
+    item.number === number && item.repository.toLowerCase() === repository.toLowerCase();
 
 /** The handover that covers this draft's commit, if Josh gave one in this run. */
 export const handoverFor = (record: RunRecord, pr: PullRequest): DraftHandover | undefined =>
@@ -172,10 +173,9 @@ export async function attestDraftHandover(
       )
     ) throw new DraftHold("Director is already working on it");
   }
-  // A repair started outside Director works in its own checkout, on its own branch.
-  const { remains } = await checkLocalWork(pr, [pr.head], current.sessionId, options, [
-    `refs/heads/fix-pr/${pr.number}`,
-  ]);
+  const { remains } = await checkLocalWork(pr, [pr.head], current.sessionId, options, {
+    repairs: true,
+  });
   const handover: DraftHandover = {
     repository: pr.repository,
     number: pr.number,
@@ -201,17 +201,32 @@ export async function attestDraftHandover(
   };
 }
 
+/** The checkouts where Director's own repair of this pull request is still under way. */
+export function repairsUnderWay(record: RunRecord, pr: PullRequest): string[] {
+  const same = isFor(pr.repository, pr.number);
+  const active = record.assignments.filter((item) =>
+    isActive(item) && item.targetKind === "pr" && same(item)
+  ).map((item) => item.prAction?.worktree);
+  return (record.repairCheckouts ?? []).filter((item) =>
+    same(item) && item.status !== "cancelled" &&
+    (item.status !== "consumed" || active.includes(item.path))
+  ).map(({ path }) => path);
+}
+
 /** Repeat the local checks on a saved handover, whether or not Director has repaired it since. */
 export async function verifyDraftHandover(
   pr: PullRequest,
   handover: DraftHandover,
   coordinator: string,
   options: DirectorOptions,
+  working: string[] = [],
 ): Promise<{ proof: DraftAuthorProof; checkouts: string[] }> {
   if (handover.headBranch !== pr.headBranch || !isOwnDraft(pr)) {
     throw new DraftHold("its branch changed after Josh handed it over");
   }
-  const { checkouts } = await checkLocalWork(pr, [pr.head, handover.head], coordinator, options);
+  const { checkouts } = await checkLocalWork(pr, [pr.head, handover.head], coordinator, options, {
+    working,
+  });
   const digest = await invocationDigest(JSON.stringify(handover));
   return {
     proof: { author: handover.author, head: handover.head, digest, handover },

@@ -372,8 +372,15 @@ Deno.test("unpublished work in a checkout stops the handover and names what was 
     await at.git(["commit", "--allow-empty", "-m", "fix"], repair);
     await at.stops(
       "holds 1 unpublished commit",
-      () => at.git(["worktree", "remove", repair], at.root),
+      () => at.git(["reset", "--hard", at.pr.head], repair),
     );
+    // Halfway through a conflicting rebase, neither branch is listed.
+    await at.git(["rebase", "other"], repair).catch(() => {});
+    await at.stops(
+      `an unfinished rebase of its branch is in ${await Deno.realPath(repair)}`,
+      () => at.git(["rebase", "--abort"], repair),
+    );
+    await at.git(["worktree", "remove", repair], at.root);
     // A checkout behind the published commit has nothing that GitHub lacks.
     await at.git(["reset", "--hard", "HEAD~1"]);
     await at.handOver();
@@ -386,6 +393,16 @@ Deno.test("unpublished work in a checkout stops the handover and names what was 
     );
     // Josh has already handed it over, so nothing asks him to.
     assertEquals((await at.queue()).notices, undefined);
+    await Deno.remove(extra);
+    assertEquals((await at.inspect()).activeAuthor, false);
+    // A repair that began after the handover is found at pickup too.
+    await at.git(["worktree", "add", repair, "fix-pr/7"], at.root);
+    await at.git(["rebase", "other"], repair).catch(() => {});
+    assertEquals(
+      (await at.inspect()).obstacle,
+      `The draft stays with its author: an unfinished rebase of its branch is in ${await Deno
+        .realPath(repair)}`,
+    );
   }));
 
 Deno.test("a live session in the draft's checkout stops the handover on every tool", () =>

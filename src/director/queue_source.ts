@@ -23,6 +23,7 @@ import {
   type DraftHandover,
   handoverFor,
   NOT_JUDGED,
+  repairsUnderWay,
   verifyDraftHandover,
   WORKER_DRAFT,
 } from "./draft_handover.ts";
@@ -399,6 +400,7 @@ export function githubQueueSource(
             handover,
             saved.record.coordinator.sessionId,
             options,
+            repairsUnderWay(saved.record, pullRequest),
           );
           stoppedCheckout = checkouts;
           return proof;
