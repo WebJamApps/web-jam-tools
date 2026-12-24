@@ -1,5 +1,6 @@
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import { type LiveStarts, refreshForStart } from "./queue_run.ts";
 import { decideReview } from "./review_decision.ts";
 import {
   claimPullRequestAction,
@@ -34,6 +35,9 @@ import { AGY_MODEL_FAMILIES, ALLOWED_SESSION_SLUGS } from "../../hooks/lib/check
 import { CODEX_LABELS, resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
+import { isBranchName } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
+import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
@@ -51,6 +55,8 @@ export interface PrSelection {
   skill: "fix-pr" | "pr-review";
   action: "review" | "fix-small" | "fix-implementer" | "repair-base";
   reviewer: string;
+  /** The tool that reviewer runs on, which decides the allowance it draws on. */
+  reviewerTool?: WorkerRef["tool"];
   contributors: string[];
   /** Named implementing model, required for Must Fix and substantial repairs. */
   implementer?: string;
@@ -62,6 +68,7 @@ export interface PrHandoffSource {
   /** Verify that the earlier target tip is an ancestor of the current target tip. */
   baseAdvanced?: (repository: string, oldTip: string, newTip: string) => Promise<void>;
   inspect(repository: string, number: number): Promise<QueueItemEvidence>;
+  startCheck?: import("./queue_run.ts").QueueSource["startCheck"];
   select(
     repository: string,
     number: number,
@@ -142,12 +149,16 @@ export async function finishPrHandoff(
   } catch {
     throw new DirectorRefusal("unreadable", "The worker or PR result cannot be verified");
   }
+  // Every read has to confirm the source branch that this handoff was prepared or verified on.
+  const confirmed = new ConfirmedSource(
+    action.headBranch,
+    assignment.handoffs.at(-1)?.verifiedTarget?.branch,
+  );
   if (
     !stopped || item.activeAuthor !== false || item.repairInProgress !== false ||
     item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
     item.pullRequest.number !== prNumber || item.pullRequest.state !== "open" ||
-    (assignment.handoffs.at(-1)?.verifiedTarget &&
-      item.pullRequest.headBranch !== assignment.handoffs.at(-1)?.verifiedTarget?.branch) ||
+    !confirmed.confirms(item.pullRequest.headBranch) ||
     item.pullRequest.baseBranch !== action.baseBranch || item.currentBaseTip !== action.baseTip ||
     !item.review || item.review.head !== item.pullRequest.head ||
     item.review.baseTip !== item.currentBaseTip ||
@@ -186,7 +197,7 @@ export async function finishPrHandoff(
       let latest: Awaited<ReturnType<PullRequestSource["read"]>>;
       let base: string;
       try {
-        latest = await source.pullRequests.read(assignment.repository, prNumber);
+        latest = await confirmed.read(source.pullRequests, assignment.repository, prNumber);
         base = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
       } catch {
         throw new DirectorRefusal("unreadable", "The reviewed references cannot be reread");
@@ -195,6 +206,7 @@ export async function finishPrHandoff(
         latest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
         latest.number !== prNumber || latest.state !== "open" ||
         latest.head !== action.head || latest.baseBranch !== action.baseBranch ||
+        !confirmed.confirms(latest.headBranch) ||
         base !== action.baseTip
       ) {
         throw new DirectorRefusal(
@@ -217,7 +229,9 @@ export async function finishPrHandoff(
     if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }
-    const latest = await source.pullRequests.read(assignment.repository, prNumber);
+    const prs = source.pullRequests;
+    const reread = () => confirmed.read(prs, assignment.repository, prNumber);
+    const latest = await reread();
     const latestBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     const checkout = await source.checkout(
       assignment.repository,
@@ -225,7 +239,7 @@ export async function finishPrHandoff(
       item.pullRequest.head,
       "fix-pr",
     );
-    const after = await source.pullRequests.read(assignment.repository, prNumber);
+    const after = await reread();
     const afterBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
     const afterCheckout = await source.checkout(
       assignment.repository,
@@ -235,10 +249,10 @@ export async function finishPrHandoff(
     );
     if (
       latest.state !== "open" || latest.head !== item.pullRequest.head ||
-      (assignment.handoffs.at(-1)?.verifiedTarget &&
-        latest.headBranch !== assignment.handoffs.at(-1)?.verifiedTarget?.branch) ||
+      !confirmed.confirms(latest.headBranch) ||
       latest.baseBranch !== action.baseBranch || latestBase !== action.baseTip ||
-      JSON.stringify(after) !== JSON.stringify(latest) || afterBase !== latestBase ||
+      compareReadings(readPullRequest(latest), readPullRequest(after)) !== "same" ||
+      afterBase !== latestBase ||
       checkout !== assignment.worktreeDigest || afterCheckout !== checkout ||
       !await source.stopped(assignment)
     ) {
@@ -315,12 +329,6 @@ export async function preparePrHandoff(
 ): Promise<{ key: string; handoffId: string; taskName: string; prompt: string }> {
   const run = await readRun(runId, options);
   if (!("record" in run)) throw new DirectorRefusal("unreadable", "The run cannot be read");
-  if (run.record.scope.kind === "prs") {
-    if (!source.pullRequests) {
-      throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
-    }
-    await refreshPullRequestRun(runId, source.pullRequests, options);
-  }
   if (!target.worktree.startsWith("/") || !target.instructions.trim() || target.worker.sessionRef) {
     throw new DirectorRefusal(
       "conflict",
@@ -341,6 +349,15 @@ export async function preparePrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "The worker model or effort is unsupported");
   }
+  let live: LiveStarts | undefined;
+  if (run.record.scope.kind === "prs") {
+    if (!source.pullRequests) {
+      throw new DirectorRefusal("unreadable", "A fresh repository PR list is required");
+    }
+    if (run.record.scope.order === "oldest-first") {
+      live = await refreshForStart(runId, source, options);
+    } else await refreshPullRequestRun(runId, source.pullRequests, options);
+  }
   const prefix = target.worker.tool === "codex" ? "$" : "/";
   const handoffId = crypto.randomUUID();
   const key = `pr:${target.repository}#${target.number}`;
@@ -360,6 +377,14 @@ export async function preparePrHandoff(
       target.skill,
       target.directReview,
     );
+    if (selection?.eligible === false) {
+      throw new DirectorRefusal(
+        "conflict",
+        `The ${worker.model} worker or independent reviewer is ineligible: ${
+          selection.reason?.trim() || "no reason was given"
+        }`,
+      );
+    }
     if (
       !selection || selection.eligible !== true || selection.workerSettingsVerified !== true ||
       selection.model !== target.worker.model ||
@@ -384,6 +409,12 @@ export async function preparePrHandoff(
     if (!/^[0-9a-f]{64}$/i.test(digest) || !item.currentBaseTip) {
       throw new DirectorRefusal("unreadable", "Checkout or base evidence is unreadable");
     }
+    if (!isBranchName(item.pullRequest.headBranch)) {
+      throw new DirectorRefusal(
+        "unreadable",
+        "The source branch of the pull request is unreadable",
+      );
+    }
     return { item, selection, digest };
   };
   let initial: Awaited<ReturnType<typeof inspect>>;
@@ -400,15 +431,25 @@ export async function preparePrHandoff(
     `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
   const action = {
     head: initial.item.pullRequest.head,
+    headBranch: initial.item.pullRequest.headBranch,
     baseBranch: initial.item.pullRequest.baseBranch,
     baseTip: initial.item.currentBaseTip!,
     worktree: target.worktree,
     worktreeDigest: initial.digest,
     action: initial.selection.action,
     reviewer: initial.selection.reviewer,
+    ...(initial.selection.reviewerTool ? { reviewerTool: initial.selection.reviewerTool } : {}),
     promptDigest: await invocationDigest(prompt),
     ...(target.directReview ? { directReview: true as const } : {}),
   };
+  // Selecting took time: what holds an older pull request back must still be true now.
+  const latest = await live?.reread(target.repository, target.number);
+  if (latest && !sameInspection(initial.item, latest)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pull request changed during this start; refresh the queue again",
+    );
+  }
   const claim = await claimPullRequestAction(
     runId,
     {
@@ -423,10 +464,14 @@ export async function preparePrHandoff(
     },
     handoffId,
     options,
+    live,
   );
   try {
     const current = await inspect();
-    if (JSON.stringify(current) !== JSON.stringify(initial)) throw new Error("PR evidence changed");
+    if (
+      !sameInspection(initial.item, current.item) || current.digest !== initial.digest ||
+      JSON.stringify(current.selection) !== JSON.stringify(initial.selection)
+    ) throw new Error("PR evidence changed");
   } catch {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options);
     throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
@@ -495,12 +540,14 @@ export async function launchPrHandoff(
     item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
     item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
     item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
+    !new ConfirmedSource(action.headBranch).confirms(item.pullRequest.headBranch) ||
     item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
     decision.action !== action.action || !selection || selection.eligible !== true ||
     selection.workerSettingsVerified !== true ||
     !independentSelection(assignment.worker, selection) ||
     selection.model !== assignment.worker.model || selection.skill !== skill ||
-    selection.action !== action.action || selection.reviewer !== action.reviewer
+    selection.action !== action.action || selection.reviewer !== action.reviewer ||
+    action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
   ) {
     throw new DirectorRefusal("conflict", "The PR, findings, checkout or worker selection changed");
   }

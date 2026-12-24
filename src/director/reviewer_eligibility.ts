@@ -84,6 +84,24 @@ export async function readReviewRanks(
   return parseReviewRanks(await Deno.readTextFile(path), loadModelLabels());
 }
 
+/**
+ * A model's review rung. Sonnet 5.6 shares Helium's and Sonnet 5.5 keeps the one written for the
+ * Sonnet label. Where the version is unknown, take the rung that cannot admit a wrong review: the
+ * `highest` for a contributor and the `lowest` for a reviewer.
+ */
+export function reviewRank(
+  model: string,
+  ranks: ReviewRanks,
+  unknown: "highest" | "lowest",
+): number | undefined {
+  const identity = modelIdentity(model);
+  if (!identity) return undefined;
+  if (identity !== "sonnet" || model.startsWith("claude-sonnet-5-5")) return ranks[identity];
+  const current = ranks.helium ?? ranks.hydrogen ?? ranks.sonnet;
+  if (model === "claude-sonnet-5-6") return current;
+  return Math[unknown === "highest" ? "max" : "min"](current, ranks.sonnet);
+}
+
 export function reviewerEligible(
   worker: string,
   reviewer: string,
@@ -92,16 +110,17 @@ export function reviewerEligible(
 ): boolean {
   const author = modelIdentity(worker), selected = modelIdentity(reviewer);
   if (!author || !selected || selected === author || !Array.isArray(contributors)) return false;
-  const names = [author, ...contributors.map(modelIdentity)];
-  if (names.some((name) => !name || name === selected)) return false;
+  const names = [worker, ...contributors];
+  if (names.some((name) => !modelIdentity(name) || modelIdentity(name) === selected)) return false;
   if (selected === "josh") return true;
   // Historical Opus is a contributor identity, never a 5.6 reviewer.
   if (selected === "opus" && !currentOpusReviewer(reviewer)) return false;
-  const reviewerRank = ranks[selected];
+  const reviewerRank = reviewRank(reviewer, ranks, "lowest");
   return Number.isSafeInteger(reviewerRank) &&
-    names.every((name) =>
-      name !== undefined && Number.isSafeInteger(ranks[name]) && ranks[name] <= reviewerRank
-    );
+    names.every((name) => {
+      const rank = reviewRank(name, ranks, "highest");
+      return Number.isSafeInteger(rank) && rank! <= reviewerRank!;
+    });
 }
 
 export function withReviewerEligibility(evidence: PlanEvidence, ranks: ReviewRanks): PlanEvidence {

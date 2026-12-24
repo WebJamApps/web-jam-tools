@@ -152,9 +152,16 @@ and observed worker identity to track progress. Use `prepare-pr`, `launch-pr`, a
 review and repair work. For PR-only work and continuations, pass a final `--minimums` JSON argument
 with the estimated remaining fraction for each measured worker and reviewer allowance, for example
 `--minimums '{"agy-gemini":0.1,"codex":0.1}'`. When concurrent reservations lack usable estimates,
-Director holds the competing launch until the missing evidence is available. Invoke the command with
-`--help` for exact argument forms. A missing, stale or ambiguous evidence result is a hold, never
-permission to substitute an assumed value. For a native Codex handoff, call
+Director holds the competing launch until the missing evidence is available. A repair's estimate
+covers the worker and the model that reviews it afterwards; when Director names a different reviewer
+than you estimated, estimate that pair instead. `prepare-direct-review` and
+`prepare-repair-checkout` accept an estimate too; give a repair the same one for its checkout and its
+handoff. In an oldest-first run Director does not keep an estimate. An older pull request that it
+cannot size, or that needs another step, holds the newer ones: start it with its own `--minimums`,
+or wait until running work frees its allowance. Director picks Carbon by itself only to repair
+Carbon's own pull request; for anything else, use it only when Josh asks for it. Invoke the command
+with `--help` for exact argument forms. A missing, stale or ambiguous evidence result is a hold,
+never permission to substitute an assumed value. For a native Codex handoff, call
 `observe-codex <run-id> <assignment> <handoff-id> <session-id>` after spawning it and again after
 its turn ends. The second observation records a verified terminal turn; it does not by itself mark
 the issue complete. When the queue reports `resume-author`, continue the same saved worker using
@@ -212,7 +219,7 @@ verified conversation evidence. Do not infer all contributors from the original 
 `{"digest":"<challenge digest>","contributors":[{"commit":"<full commit SHA>","source":"body","model":"Terra"}]}`
 on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment id>` as the source
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
-PR.
+PR by sending `{"digest":"<challenge digest>","unknownCommits":["<full commit SHA>"]}` instead.
 
 For a standalone Codex draft in a repository PR run, check whether the author used
 `--director-handoff` in the draft-pr skill. Complete the contributor assessment above and refresh

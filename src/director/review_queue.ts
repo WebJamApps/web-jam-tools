@@ -38,6 +38,8 @@ export interface QueueItemDecision {
   url: string;
   action: ReviewDecision["kind"] | "repair-base" | "active" | "resume-author" | "closed";
   reason: string;
+  /** In an ordered run: no worker could start this now, so the next item may. */
+  cannotStart?: true;
 }
 
 export function reviewQueue(items: readonly QueueItemEvidence[], limit: number | null = 4): {
@@ -101,7 +103,7 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       continue;
     }
     if (
-      !/^[0-9a-f]{40}$/i.test(pr.head) || !/^[0-9a-f]{40}$/i.test(pr.base) || !pr.baseBranch?.trim()
+      !/^[0-9a-f]{40}$/i.test(pr.head) || !/^[0-9a-f]{40}$/i.test(pr.base) || !pr.baseBranch
     ) {
       unknown++;
       decisions.push({

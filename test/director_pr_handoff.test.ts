@@ -5,7 +5,12 @@ import {
   preparePrHandoff,
   verifyPrRepairTarget,
 } from "../src/director/pr_handoff.ts";
-import { claimContinuation, recordPrLaunchRefusal, startRun } from "../src/director/run.ts";
+import {
+  claimContinuation,
+  recordPrLaunchRefusal,
+  recordQuestion,
+  startRun,
+} from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { activeAssignment, takeOver } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
@@ -16,6 +21,62 @@ import {
   resolveTargetCli,
 } from "../scripts/resolve-fix-pr-target.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { ORDERED_REPO, orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
+
+Deno.test("ordered queue skips a pending decision and hands off the oldest eligible PR", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools oldest first");
+    let options = fixture.options(SESSION_A);
+    const repo = ORDERED_REPO;
+    const { source } = orderedQueueSource();
+    const run = await startRun({
+      kind: "prs",
+      repository: repo,
+      goal: "PRs",
+      order: "oldest-first",
+    }, options);
+    await refreshReviewQueue(run.runId, source, undefined, options);
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, `resume ${run.runId}`);
+    options = fixture.options(SESSION_B);
+    await directorCommand(["resume", run.runId], {
+      director: options,
+      queueSource: source,
+      recoveryInspect: () => Promise.resolve({ worker: "unknown", worktree: "unknown" }),
+    });
+    const resumed = await readRun(run.runId, options);
+    assert("record" in resumed);
+    assertEquals(resumed.record.scope.kind === "prs" && resumed.record.scope.order, "oldest-first");
+    resumed.record.recoveryHolds = [`pr:${repo}#1`];
+    await saveRecord(resumed.record, options);
+    const held = await refreshReviewQueue(run.runId, source, undefined, options);
+    assertEquals(held.items[0].action, "blocked");
+    assertStringIncludes(held.items[0].reason, "reconciliation");
+    const afterHold = await readRun(run.runId, options);
+    assert("record" in afterHold);
+    afterHold.record.recoveryHolds = [];
+    await saveRecord(afterHold.record, options);
+    await recordQuestion(run.runId, {
+      id: "hold-first",
+      text: "Hold this PR?",
+      from: `codex ${SESSION_A}`,
+      assignment: `pr:${repo}#1`,
+      askedAt: new Date().toISOString(),
+    }, options);
+    const queue = await refreshReviewQueue(run.runId, source, undefined, options);
+    assertEquals(queue.items.map((item) => item.number), [1, 2, 3]);
+    assertEquals(queue.items[0].action, "blocked");
+    const target = reviewTarget(3);
+    await assertRejects(
+      () => preparePrHandoff(run.runId, target, source, options),
+      Error,
+      "oldest eligible",
+    );
+    const handoff = await preparePrHandoff(run.runId, { ...target, number: 2 }, source, options);
+    assertEquals(handoff.key, `pr:${repo}#2`);
+  }));
 
 Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", () =>
   withDirectorFixture(async (fixture) => {
@@ -31,6 +92,7 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -133,11 +195,12 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
     };
-    let currentHead = head, calls = 0;
+    let currentHead = head, currentBranch: string | undefined = "feature", calls = 0;
     const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
     const source = {
       pullRequests: {
@@ -147,7 +210,7 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
       },
       inspect: () =>
         Promise.resolve({
-          pullRequest: { ...pr, head: currentHead },
+          pullRequest: { ...pr, head: currentHead, headBranch: currentBranch },
           currentBaseTip: base,
           activeAuthor: false,
           repairInProgress: false,
@@ -215,6 +278,27 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
     );
     assertEquals(calls, 0);
     currentHead = head;
+    for (currentBranch of ["renamed", "feature..bad", undefined]) {
+      await assertRejects(
+        () =>
+          launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
+            director: options,
+            launchClaude: launch,
+          }),
+        Error,
+        "changed",
+      );
+      assertEquals(calls, 0);
+      // Nor can such an answer prepare a handoff.
+      if (currentBranch !== "renamed") {
+        await assertRejects(
+          () => preparePrHandoff(run.runId, target, source, options),
+          Error,
+          "source branch",
+        );
+      }
+    }
+    currentBranch = "feature";
     remaining = 0;
     await assertRejects(
       () =>
@@ -257,6 +341,7 @@ Deno.test("Claude PR launch records pre-start busy refusal without consuming and
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -402,6 +487,7 @@ Deno.test("Antigravity PR launch preserves durable wrapper refusal and holds pos
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",

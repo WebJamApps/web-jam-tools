@@ -1,13 +1,16 @@
 /** Read-only evidence for a repository pull request run. */
 import { object, runGh } from "../backlog-groom/github.ts";
 import type { CommandRunner } from "../shared/repos.ts";
-import { isCommitSha } from "./branch_target.ts";
+import { BranchCheckError, isCommitSha, isRecordedBranch } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
+import { compareReadings, readPullRequest, readRest } from "./pr_reading.ts";
 
 export interface PullRequest {
   repository: string;
   number: number;
   title: string;
+  /** GitHub's original creation time, including after a pull request is reopened. */
+  createdAt?: string;
   state: "open" | "closed" | "merged";
   draft: boolean;
   owner: string;
@@ -15,6 +18,7 @@ export interface PullRequest {
   headRepository: string | null;
   headBranch?: string;
   head: string;
+  /** Empty when the answer named no target branch that can be read. */
   baseBranch: string;
   base: string;
 }
@@ -48,17 +52,19 @@ function parse(value: unknown, repository: string): PullRequest {
     repository,
     number: row.number as number,
     title: nonempty(row.title),
+    ...(typeof row.created_at === "string" ? { createdAt: row.created_at } : {}),
     state: row.merged_at !== null ? "merged" : row.state,
     draft: row.draft,
     owner: nonempty(object(row.user).login),
     headRepository: head.repo === null ? null : nonempty(object(head.repo).full_name),
-    ...(head.ref !== undefined ? { headBranch: nonempty(head.ref) } : {}),
+    ...(isRecordedBranch(head.ref) ? { headBranch: head.ref } : {}),
     head: nonempty(head.sha),
-    baseBranch: nonempty(base.ref),
+    // One unreadable name must not reject the whole list, so it blocks only its pull request.
+    baseBranch: isRecordedBranch(base.ref) ? base.ref : "",
     base: nonempty(base.sha),
   };
   issueKey({ repo: repository, number: result.number });
-  if (!/^[0-9a-f]{40}$/i.test(result.head) || !/^[0-9a-f]{40}$/i.test(result.base)) {
+  if (!isCommitSha(result.head) || !isCommitSha(result.base)) {
     throw new Error("Invalid pull request commit evidence");
   }
   return result;
@@ -91,7 +97,8 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
       }
       return result;
     },
-    async read(repository: string, number: number): Promise<PullRequest> {
+    /** Given an earlier read, report a change since then even when the rest is malformed. */
+    async read(repository: string, number: number, before?: PullRequest): Promise<PullRequest> {
       issueKey({ repo: repository, number });
       const response = await runner([
         "api",
@@ -100,14 +107,24 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
         "GET",
       ]);
       if (response.code !== 0) throw new Error("Cannot read pull request");
-      const result = parse(JSON.parse(response.stdout), repository);
+      const row: unknown = JSON.parse(response.stdout);
+      let result: PullRequest;
+      try {
+        result = parse(row, repository);
+      } catch (error) {
+        const found = before && compareReadings(readPullRequest(before), readRest(row));
+        if (found === "changed" || found === "base-changed") {
+          throw new BranchCheckError("prRefsChanged");
+        }
+        throw error;
+      }
       if (result.number !== number) throw new Error("Wrong pull request");
       return result;
     },
     /** PR base metadata can lag the target branch, so always read the current tip separately. */
     async baseTip(repository: string, branch: string): Promise<string> {
       issueKey({ repo: repository, number: 1 });
-      if (!branch.trim()) throw new Error("Missing base branch");
+      if (!branch) throw new Error("Missing base branch");
       const response = await runner([
         "api",
         `repos/${repository}/commits/${encodeURIComponent(branch)}`,
@@ -116,7 +133,7 @@ export function githubPullRequests(runner: CommandRunner = runGh) {
       ]);
       if (response.code !== 0) throw new Error("Cannot read base branch tip");
       const sha = nonempty(object(JSON.parse(response.stdout)).sha);
-      if (!/^[0-9a-f]{40}$/i.test(sha)) throw new Error("Invalid base branch tip");
+      if (!isCommitSha(sha)) throw new Error("Invalid base branch tip");
       return sha;
     },
     async compare(repository: string, base: string, head: string): Promise<unknown> {

@@ -73,6 +73,21 @@ Deno.test("only the shared name on rung four can bridge the two label lists", ()
   ) assertThrows(() => parseReviewRanks(bad, labels));
 });
 
+Deno.test("Sonnet 5.6 ranks with Helium, Sonnet 5.5 with Terra, and an unclear version admits less", () => {
+  const labels = loadModelLabels();
+  for (const name of ["Hydrogen", "Helium"]) {
+    const ranks = parseReviewRanks(installed.replace("Hydrogen", name), labels);
+    const may = (author: string, reviewer: string) => reviewerEligible(author, reviewer, [], ranks);
+    assertEquals(may("claude-sonnet-5-5", "gpt-6.1-terra"), true);
+    assertEquals(may("claude-sonnet-5-6", "gpt-6.1-terra"), false);
+    assertEquals(may("Sonnet", "gpt-6.1-terra"), false);
+    assertEquals(may("Helium", "claude-sonnet-5-6"), true);
+    assertEquals(may("Helium", "claude-sonnet-5-5"), false);
+    assertEquals(may("Helium", "Sonnet"), false);
+    assertEquals(may("gpt-6.1-terra", "Sonnet"), true);
+  }
+});
+
 Deno.test("review eligibility follows the tier design and all contributors", () => {
   const labels = new Set([
     "Luna",

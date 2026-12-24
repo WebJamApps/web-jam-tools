@@ -3,6 +3,7 @@ import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
+import { spelledReview } from "./pr_reading.ts";
 import { decideReview, type ReviewEvidence } from "./review_decision.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
@@ -22,7 +23,7 @@ async function digestReview(
 ): Promise<string> {
   const { onlySmallSuggestions: _semantic, ...facts } = review;
   return await invocationDigest(
-    JSON.stringify({ runId, provenance, key: issueKey(ref), review: facts }),
+    JSON.stringify({ runId, provenance, key: issueKey(ref), review: spelledReview(facts) }),
   );
 }
 

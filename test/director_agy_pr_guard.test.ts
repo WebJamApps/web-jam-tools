@@ -25,6 +25,7 @@ Deno.test("Antigravity PR launch binds the exact handoff, target, prompt and ref
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",
@@ -130,6 +131,21 @@ Deno.test("Antigravity PR launch binds the exact handoff, target, prompt and ref
       ),
       false,
     );
+    for (const headBranch of ["renamed", "feature..bad", undefined]) {
+      const read = () => Promise.resolve({ ...pr, headBranch });
+      assertEquals(
+        await verifyAndConsumeAgyPr(
+          run.runId,
+          handoff.key,
+          handoff.handoffId,
+          model,
+          handoff.prompt,
+          target.worktree,
+          { ...guard, source: { ...pullRequests, read } },
+        ),
+        false,
+      );
+    }
     assert(
       await verifyAndConsumeAgyPr(
         run.runId,
@@ -170,6 +186,7 @@ for (const refusal of ["busy", "capacity"] as const) {
         draft: false,
         owner: "author",
         headRepository: repo,
+        headBranch: "feature",
         head,
         base,
         baseBranch: "dev",
@@ -391,6 +408,7 @@ Deno.test("handle-agy-tasks.sh records a durable refusal for a worker in the sam
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",

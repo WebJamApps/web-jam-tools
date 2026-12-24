@@ -528,7 +528,54 @@ Deno.test("director:resolve-repair enforces observation, live refs, TOCTOU, cros
     });
     assertEquals(failedGh.ok, false);
 
-    // 8. Moved remote branch (new commit pushed to origin/feature) -> MUST refuse.
+    // 8. Branches that Git allows are found by their whole names, and near names are not.
+    for (
+      const [source, target] of [["\u2003", "\u00a0"], ["\ufefffix\u2003", "a\u00a0b"]] as const
+    ) {
+      await git(origin, ["branch", source, "feature"]);
+      await git(origin, ["branch", target, "dev"]);
+      const spaced = structuredClone(dispatched);
+      spaced.assignments[0].prAction!.baseBranch = target;
+      await saveRecord(spaced, { stateDir });
+      currentPr = { ...pr, headRefName: source, baseRefName: target };
+      for (const branch of ["fix-pr/12", source]) {
+        await git(checkout, ["checkout", "-B", branch]);
+        const found = await resolveTargetCli(args, { directorOptions, runGh });
+        assert(found.ok, found.ok ? "" : found.reason);
+        assert("director" in found.target);
+        assertEquals([found.target.branch, found.target.director.checkoutBranch], [source, branch]);
+        assertEquals(found.target.director.baseBranch, target);
+      }
+      await git(checkout, ["checkout", "-B", "fix-pr/12\u2003"]);
+      const near = await resolveTargetCli(args, { directorOptions, runGh });
+      assert(!near.ok);
+      assertStringIncludes(near.reason, "does not match the pull request");
+      await git(checkout, ["checkout", "-B", "fix-pr/12"]);
+      // The last step pushes from a new clone, which a pre-push hook of this computer may check.
+      await git(origin, ["branch", "-D", source, target]);
+    }
+    await saveRecord(dispatched, { stateDir });
+    currentPr = { ...pr };
+
+    // Git's answer for a remote ref must be one line that a tab separates.
+    const path = Deno.env.get("PATH")!, bin = join(root, "bin");
+    await Deno.mkdir(bin);
+    try {
+      for (const [change, ok] of [["cat", true], ["tr '\\t' '\\n'", false], ["sed G", false]]) {
+        await Deno.writeTextFile(
+          join(bin, "git"),
+          `#!/bin/sh\nPATH='${path}'\nif [ "$1" = ls-remote ]; then git "$@" | ${change}; else exec git "$@"; fi\n`,
+          { mode: 0o755 },
+        );
+        Deno.env.set("PATH", `${bin}:${path}`);
+        const found = await resolveTargetCli(args, { directorOptions, runGh });
+        assertEquals(found.ok, ok, `${change}`);
+      }
+    } finally {
+      Deno.env.set("PATH", path);
+    }
+
+    // 9. Moved remote branch (new commit pushed to origin/feature) -> MUST refuse.
     const pusher = join(root, "pusher");
     await git(root, ["clone", origin, pusher]);
     await git(pusher, ["checkout", "feature"]);

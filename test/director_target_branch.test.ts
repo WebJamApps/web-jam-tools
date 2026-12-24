@@ -188,7 +188,7 @@ interface SimulatedPr {
   baseBranch: string;
   body: string;
   reviews: Array<{ body: string; submittedAt: string; commit?: { oid: string } }>;
-  comments: Array<{ id: string; body: string }>;
+  comments: Array<{ id: string; body: string; createdAt?: string }>;
   pushAllowed?: boolean;
   mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
   failCompare?: boolean;
@@ -515,6 +515,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
                 comments: item.comments,
                 statusCheckRollup: [{
                   __typename: "CheckRun",
+                  name: "build",
                   status: "COMPLETED",
                   conclusion: "SUCCESS",
                 }],
@@ -571,8 +572,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
               comments: item.comments,
             };
           },
-          label: (author: string) =>
-            Promise.resolve(author.includes("Terra") ? "Terra" : "Hydrogen"),
+          label: (author: string) => Promise.resolve(author.includes("Terra") ? "Terra" : "Luna"),
         };
 
         const run = await startRun(
@@ -706,16 +706,14 @@ for (const queueMode of ["prs", "urgent"] as const) {
             queue: makeQueueSource(true),
             native: () => Promise.resolve([]),
             capacity: () => Promise.resolve(true),
-            ranks: () => Promise.resolve({ hydrogen: 1, terra: 2, astra: 3 }),
+            ranks: () => Promise.resolve({ luna: 1, terra: 2, astra: 3 }),
             effort: () => Promise.resolve(["high"]),
             fingerprint: () => Promise.resolve("c".repeat(64)),
             verifyClaimCheckout: () => Promise.resolve("c".repeat(64)),
             stopped: () => Promise.resolve(true),
             workerAuthor: (worker) =>
               Promise.resolve(
-                worker.model === "gpt-6.3-astra"
-                  ? "Codex — GPT-6.3 Astra"
-                  : "agy — Gemini Hydrogen",
+                worker.model === "gpt-6.3-astra" ? "Codex — GPT-6.3 Astra" : "Codex — GPT-6 Luna",
               ),
             command: async (name, args) => {
               if (name === "git") {
@@ -886,7 +884,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
             repository: REPO,
             number: 11,
             skill: "fix-pr",
-            worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+            worker: { tool: "codex", model: "gpt-6-luna", effort: "high" },
             worktree: checkout11.path,
             instructions: "Rebase PR 11 onto live dev.",
           },
@@ -894,9 +892,9 @@ for (const queueMode of ["prs", "urgent"] as const) {
           director,
         );
         await recordOutcome(run.runId, repair11.key, repair11.handoffId, {
-          reportedModel: "gemini-4-hydrogen-high",
+          reportedModel: "gpt-6-luna",
           observedEffort: "high",
-          sessionRef: "agy-repair-11",
+          sessionRef: "019a0000-0000-7000-8000-000000000011",
           turnStatus: "finished",
         }, director);
         await recordAssignmentProgress(run.runId, repair11.key, repair11.handoffId, {
@@ -907,7 +905,8 @@ for (const queueMode of ["prs", "urgent"] as const) {
         prs.get(11)!.head = gitRepo.headRepaired;
         prs.get(11)!.comments.push({
           id: "IC_fix_11",
-          body: "Rebased onto dev\n\n🤖 Fixed by agy — Gemini Hydrogen",
+          createdAt: new Date().toISOString(),
+          body: "Rebased onto dev\n\n🤖 Fixed by Codex — GPT-6 Luna",
         });
         assertEquals(
           (await finishPrHandoff(
@@ -943,7 +942,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
             contributors: [{
               commit: gitRepo.headRepaired,
               source: "comment:IC_fix_11",
-              model: "Hydrogen",
+              model: "Luna",
             }],
           },
           director,
@@ -1292,6 +1291,7 @@ Deno.test("indeterminate evidence fails closed on affected PR while unrelated PR
             comments: item.comments,
             statusCheckRollup: [{
               __typename: "CheckRun",
+              name: "build",
               status: "COMPLETED",
               conclusion: "SUCCESS",
             }],
@@ -1748,6 +1748,7 @@ Deno.test("contradictory ancestry and non-string status are refused before repai
             comments: [],
             statusCheckRollup: [{
               __typename: "CheckRun",
+              name: "build",
               status: "COMPLETED",
               conclusion: "SUCCESS",
             }],
@@ -2257,6 +2258,7 @@ Deno.test("refreshReviewQueue uses controlled branch failure reasons and never l
             comments: [],
             statusCheckRollup: [{
               __typename: "CheckRun",
+              name: "build",
               status: "COMPLETED",
               conclusion: "SUCCESS",
             }],

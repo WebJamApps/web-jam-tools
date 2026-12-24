@@ -10,6 +10,8 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
+import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import { launchReservations, verifyCodexOverride } from "./codex_reservation_override.ts";
 import {
   type CodexWorkerIdentity,
@@ -112,6 +114,7 @@ import { latestHumanSkillCall, readConversation, readHumanMessages } from "./hum
 import { replyToQuestion } from "./question_reply.ts";
 import {
   type DirectorInvocation,
+  invocationDigest,
   invocationMatchesScope,
   namesResume,
   readDirectorInvocation,
@@ -216,7 +219,9 @@ async function refusing<T>(fn: () => Promise<T>): Promise<T> {
 
 function describeScope(scope: RunScope): string {
   if (scope.kind === "epic") return `Epic ${scope.repository}#${scope.epic}`;
-  if (scope.kind === "prs") return `Pull requests in ${scope.repository}`;
+  if (scope.kind === "prs") {
+    return `Pull requests in ${scope.repository}${scope.order ? " (oldest first)" : ""}`;
+  }
   return `Urgent issues in ${scope.repository}${
     scope.selection ? ` selected by ${scope.selection.query}` : ""
   }`;
@@ -314,6 +319,7 @@ async function reserveTerminalAndAllowance(input: {
   directReview?: boolean;
   usePlanBudget?: boolean;
   reviewerOverride?: string;
+  reviewerTool?: import("./record.ts").WorkerRef["tool"];
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
   verifyFallbackBalances?: boolean;
   exclude?: {
@@ -370,6 +376,7 @@ async function reserveTerminalAndAllowance(input: {
     nowIso(input.options),
     minimums,
     input.reviewerOverride,
+    input.reviewerTool,
   );
   if (allowanceReservation) {
     let balances: Partial<Record<DirectorAllowance, number[]>>;
@@ -442,6 +449,7 @@ async function reserveTerminalAndAllowance(input: {
       input.exclude,
       observedLive,
     );
+    const unsized: DirectorAllowance[] = [];
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
       const required = allowanceReservation.minimums?.[allowance];
@@ -483,6 +491,17 @@ async function reserveTerminalAndAllowance(input: {
         required: required ?? (active.counts[allowance] > 0 ? undefined : 0),
       });
       if (!fit.fits) {
+        if (fit.reason === "missing-evidence" && required === undefined) {
+          // Without an estimate, only a balance that is already committed settles the question.
+          if (remaining.every((amount) => amount - active.minimums[allowance] > 1e-9)) {
+            unsized.push(allowance);
+            continue;
+          }
+          throw new DirectorRefusal(
+            "conflict",
+            `Active reservations already commit the remaining ${allowance} allowance`,
+          );
+        }
         if (fit.reason === "unsized-reservation" || fit.reason === "missing-evidence") {
           throw new DirectorRefusal(
             "unreadable",
@@ -497,6 +516,7 @@ async function reserveTerminalAndAllowance(input: {
         );
       }
     }
+    if (unsized.length) throw new UnsizedLaunch(unsized);
   }
   return {
     ...(currentTerminal ? { terminalOrigin: currentTerminal } : {}),
@@ -617,6 +637,7 @@ export function resumeRun(
             runId: run.runId,
             repository: scope.repository,
             goal: scope.goal,
+            ...(scope.kind === "prs" && scope.order ? { order: scope.order } : {}),
             ...(scope.kind === "urgent" && scope.selection
               ? {
                 selection: scope.selection.query,
@@ -1145,6 +1166,7 @@ export function recordQueueSnapshot(
     uncertain: number;
     mayAssignNewIssues: boolean;
     invalidReceipts?: string[];
+    orderedPullRequests?: string;
     limit: number | null;
     refreshedAt: string;
   },
@@ -1157,6 +1179,12 @@ export function recordQueueSnapshot(
         pullRequests: record.pullRequests,
         reviewReceipts: record.reviewReceipts,
         repairCheckouts: record.repairCheckouts,
+        ...(record.scope.kind === "prs" && record.scope.order === "oldest-first"
+          ? {
+            pendingQuestions: holdingQuestions(record),
+            recoveryHolds: record.recoveryHolds,
+          }
+          : {}),
         assignments: record.assignments.map((item) => ({
           key: item.key,
           status: item.status,
@@ -1206,7 +1234,12 @@ export async function refreshPullRequestRun(
   const current = await readOwned(runId, identity, options, call);
   if (current.scope.kind !== "prs") throw new DirectorRefusal("conflict", "Not a PR run");
   const previous = current.pullRequests ?? [];
-  const tracked = await refreshPullRequests(source, current.scope.repository, previous);
+  const tracked = await refreshPullRequests(
+    source,
+    current.scope.repository,
+    previous,
+    current.scope.order,
+  );
   return await changeRun(
     runId,
     (record) => {
@@ -1224,6 +1257,7 @@ export async function refreshPullRequestRun(
       );
       return {
         ...record,
+        ...keepSourceBranches(record),
         pullRequests: tracked,
         ...(retained ? { reviewReceipts: retained } : {}),
       };
@@ -1621,6 +1655,179 @@ export function refreshCreatedRepairCheckout(
   });
 }
 
+/** The decisions that can hold a pull request; allowance questions never do. */
+export function holdingQuestions(record: RunRecord): RunRecord["pendingQuestions"] {
+  return record.pendingQuestions.filter((question) => !question.allowance);
+}
+
+export function orderedQueueDigest(record: RunRecord): Promise<string> {
+  return invocationDigest(JSON.stringify({
+    pullRequests: record.pullRequests,
+    pendingQuestions: holdingQuestions(record),
+    recoveryHolds: record.recoveryHolds,
+    prAttributions: record.prAttributions,
+    smallFixAssessments: record.smallFixAssessments,
+  }));
+}
+
+type QueueItem = import("./review_queue.ts").QueueItemDecision;
+type LiveStarts = import("./queue_run.ts").LiveStarts;
+
+/** The launch overlaps other reservations and could fit; only its own estimates are missing. */
+export class UnsizedLaunch extends DirectorRefusal {
+  constructor(readonly allowances: readonly DirectorAllowance[]) {
+    super(
+      "unreadable",
+      `Cannot size overlapping ${allowances.join(" and ")} reservations against a current balance`,
+    );
+  }
+}
+
+/** Whether the queue asks for a review or repair of this item. */
+export const needsWork = (item: Pick<QueueItem, "action">): boolean =>
+  ["review", "repair-base", "fix-small", "fix-implementer"].includes(item.action);
+
+/** The open queue items that nobody owns and no hold or question blocks, in queue order. */
+export function unheldQueueItems(record: RunRecord, items: readonly QueueItem[]): QueueItem[] {
+  return items.filter((item) => {
+    if (item.action === "closed") return false;
+    const key = assignmentKey(item.repository, item.number, "pr");
+    if (
+      hasBlockingQuestion(record, key, []) ||
+      record.recoveryHolds?.some((hold) => hold.toLowerCase() === key.toLowerCase())
+    ) return false;
+    return !record.assignments.some((assignment) =>
+      isActiveForPr(assignment, item.repository, item.number)
+    ) &&
+      !record.repairCheckouts?.some((checkout) =>
+        !["cancelled", "consumed"].includes(checkout.status) &&
+        checkout.repository.toLowerCase() === item.repository.toLowerCase() &&
+        checkout.number === item.number
+      );
+  });
+}
+
+/** The unheld queue items that need work, in queue order. */
+export const availableQueueItems = (record: RunRecord, items: readonly QueueItem[]): QueueItem[] =>
+  unheldQueueItems(record, items).filter(needsWork);
+
+/**
+ * An ordered run may start only the oldest available item in its refreshed queue. A newer one may
+ * pass an older one only when `live`, read again just before this claim, still finds under the
+ * lock that the older one cannot start. `mustStart` applies the same check to the target.
+ */
+async function requireOldestQueued(
+  record: RunRecord,
+  repository: string,
+  number: number,
+  live: LiveStarts | undefined,
+  mustStart = false,
+): Promise<void> {
+  if (record.scope.kind !== "prs" || record.scope.order !== "oldest-first") return;
+  const queue = record.reviewQueue as
+    | { items?: QueueItem[]; orderedPullRequests?: string }
+    | undefined;
+  const open = (record.pullRequests ?? []).filter((item) => item.pullRequest.state === "open");
+  if (
+    !queue || !Array.isArray(queue.items) || !open.length ||
+    queue.orderedPullRequests !== await orderedQueueDigest(record) ||
+    open.some((item, index) =>
+      queue.items![index]?.number !== item.pullRequest.number ||
+      queue.items![index]?.repository.toLowerCase() !== item.pullRequest.repository.toLowerCase()
+    )
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The ordered PR queue must be refreshed before starting work",
+    );
+  }
+  for (const item of unheldQueueItems(record, queue.items)) {
+    const target = item.repository.toLowerCase() === repository.toLowerCase() &&
+      item.number === number;
+    if (target && !needsWork(item)) break;
+    if (target && !mustStart) return;
+    const maybePassed = item.cannotStart || !needsWork(item);
+    const check = target || maybePassed
+      ? await live?.check(item.repository, item.number)
+      : undefined;
+    if (target) {
+      if (check?.status === "startable") return;
+      throw new DirectorRefusal(
+        "conflict",
+        `The pull request cannot be prepared now: ${
+          check?.reason ?? "no live check shows that a worker could start it"
+        }`,
+      );
+    }
+    if (check ? check.status !== "cannot-start" : needsWork(item)) {
+      const reason = check?.status === "startable" ? "it can start now" : check?.reason;
+      throw new DirectorRefusal(
+        "conflict",
+        `The target is not the oldest eligible pull request; ${item.repository}#${item.number} comes first: ${
+          reason ?? item.reason
+        }`,
+      );
+    }
+  }
+  throw new DirectorRefusal(
+    "conflict",
+    "The target is not the oldest eligible pull request; it needs no new work",
+  );
+}
+
+/** Refuse, reserving nothing, when a claim of this PR action would find no place or allowance. */
+export async function checkPrLaunch(
+  record: RunRecord,
+  runs: RunRecord[],
+  request: {
+    skill: "fix-pr" | "pr-review";
+    worker: import("./record.ts").WorkerRef;
+    reviewer: string;
+    reviewerTool: import("./record.ts").WorkerRef["tool"];
+    directReview: boolean;
+    exclude?: { runId: string; key: string; onlyIntended?: boolean };
+  },
+  options: DirectorOptions = {},
+): Promise<void> {
+  await reserveTerminalAndAllowance({
+    identity: await verifyCoordinator(options),
+    record,
+    runs,
+    assignment: { skill: request.skill, worker: request.worker },
+    ...(request.skill === "fix-pr"
+      ? { reviewerOverride: request.reviewer, reviewerTool: request.reviewerTool }
+      : {}),
+    directReview: request.directReview,
+    exclude: request.exclude,
+    options,
+  });
+}
+
+/** Whether a run already works on this pull request or holds its repair checkout path. */
+export function holdsRepair(
+  record: RunRecord,
+  claim: Pick<RepairCheckout, "repository" | "number" | "path">,
+): boolean {
+  return record.assignments.some((item) =>
+    isActiveForPr(item, claim.repository, claim.number) ||
+    ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" && item.worktree === claim.path
+  ) ||
+    !!record.repairCheckouts?.some((item) =>
+      !["consumed", "cancelled"].includes(item.status) &&
+      (item.path === claim.path ||
+        item.repository.toLowerCase() === claim.repository.toLowerCase() &&
+          item.number === claim.number)
+    );
+}
+
+/** The source branch of a checkout claim, from the name it saved and the one its run tracks. */
+export function savedClaimSource(record: RunRecord, claim: RepairCheckout): ConfirmedSource {
+  return new ConfirmedSource(
+    claim.headBranch,
+    listedSourceFor(record, claim.repository, claim.number, claim),
+  );
+}
+
 /**
  * Retire one unused checkout reservation when the PR's source head changed, while excluding
  * competing owners, possible launches, unpublished local work and outstanding writes.
@@ -1645,6 +1852,7 @@ export function releaseUnusedRepairCheckout(
         );
       }
       const original = expected.repairCheckouts?.find((item) => item.id === claimId);
+      const sourceBranch = original && savedClaimSource(expected, original);
       if (
         !original || !["reserved", "fetching", "creating", "created"].includes(original.status) ||
         (original.status === "created" && !original.digest) ||
@@ -1654,7 +1862,7 @@ export function releaseUnusedRepairCheckout(
         live.baseBranch !== original.baseBranch ||
         live.draft !== (original.draft === true) ||
         live.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
-        (original.headBranch !== undefined && live.headBranch !== original.headBranch) ||
+        !sourceBranch?.branch || !sourceBranch.confirms(live.headBranch) ||
         !/^[0-9a-f]{40}$/i.test(live.head) || live.head === original.head ||
         !/^[0-9a-f]{40}$/i.test(tip)
       ) {
@@ -1768,6 +1976,7 @@ export function reserveRepairCheckout(
   runId: string,
   claim: RepairCheckout,
   options: DirectorOptions = {},
+  live?: LiveStarts,
 ): Promise<RunRecord> {
   return refusing(async () => {
     if (claim.status !== "reserved" || claim.digest !== undefined) {
@@ -1779,19 +1988,7 @@ export function reserveRepairCheckout(
         if (!("record" in entry)) {
           throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
         }
-        if (
-          entry.record.assignments.some((item) =>
-            isActiveForPr(item, claim.repository, claim.number) ||
-            ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
-              item.worktree === claim.path
-          ) ||
-          entry.record.repairCheckouts?.some((item) =>
-            !["consumed", "cancelled"].includes(item.status) &&
-            (item.path === claim.path ||
-              item.repository.toLowerCase() === claim.repository.toLowerCase() &&
-                item.number === claim.number)
-          )
-        ) {
+        if (holdsRepair(entry.record, claim)) {
           throw new DirectorRefusal("conflict", "The pull request already has active work");
         }
       }
@@ -1800,6 +1997,7 @@ export function reserveRepairCheckout(
         const record = await readOwned(runId, identity, options, call);
         const key = assignmentKey(claim.repository, claim.number, "pr");
         requireRecovered(record, key);
+        await requireOldestQueued(record, claim.repository, claim.number, live, true);
         if (hasBlockingQuestion(record, key, [])) {
           throw new DirectorRefusal("conflict", "A pending decision blocks the repair");
         }
@@ -1812,8 +2010,7 @@ export function reserveRepairCheckout(
             !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
             tracked.pullRequest.draft !== (claim.draft === true) ||
             tracked.pullRequest.head !== claim.head ||
-            (claim.headBranch !== undefined &&
-              tracked.pullRequest.headBranch !== claim.headBranch) ||
+            !savedClaimSource(record, claim).confirms(claim.headBranch) ||
             tracked.pullRequest.baseBranch !== claim.baseBranch || tracked.baseTip !== claim.baseTip
           ) {
             throw new DirectorRefusal("conflict", "The pull request changed or is outside the run");
@@ -1871,6 +2068,7 @@ export function claimPullRequestAction(
   request: HandoffRequest,
   handoffId: string,
   options: DirectorOptions = {},
+  live?: LiveStarts,
 ): Promise<{ record: RunRecord; key: string; handoffId: string }> {
   return refusing(async () => {
     if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(handoffId)) {
@@ -1911,10 +2109,11 @@ export function claimPullRequestAction(
           (run.runId !== runId || request.skill !== "fix-pr" ||
             checkout.repository.toLowerCase() !== request.repository.toLowerCase() ||
             checkout.number !== request.number || checkout.status !== "created" ||
-            checkout.path !== request.prAction!.worktree ||
+            checkout.path !== request.prAction!.worktree || checkout.sourceUnknown ||
             checkout.digest !== request.prAction!.worktreeDigest ||
             checkout.head !== request.prAction!.head ||
             checkout.baseTip !== request.prAction!.baseTip ||
+            new ConfirmedSource(checkout.headBranch, request.prAction!.headBranch).conflicts ||
             checkout.baseBranch !== request.prAction!.baseBranch)
         ) {
           throw new DirectorRefusal("conflict", `${key} has a different active checkout claim`);
@@ -1930,6 +2129,9 @@ export function claimPullRequestAction(
         }
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
+        if (request.skill === "pr-review") {
+          await requireOldestQueued(record, request.repository, request.number, live);
+        }
         if (record.scope.kind === "prs") {
           const tracked = record.pullRequests?.find((item) =>
             item.pullRequest.repository.toLowerCase() === request.repository.toLowerCase() &&
@@ -1939,11 +2141,14 @@ export function claimPullRequestAction(
             item.repository.toLowerCase() === request.repository.toLowerCase() &&
             item.number === request.number && item.status === "created"
           );
+          if (request.skill === "fix-pr" && !checkout) {
+            await requireOldestQueued(record, request.repository, request.number, live);
+          }
           if (
             !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
             tracked.pullRequest.head !== request.prAction!.head ||
-            (checkout?.headBranch !== undefined &&
-              checkout.headBranch !== tracked.pullRequest.headBranch) ||
+            !new ConfirmedSource(request.prAction!.headBranch, checkout?.headBranch)
+              .confirms(tracked.pullRequest.headBranch) ||
             tracked.pullRequest.baseBranch !== request.prAction!.baseBranch ||
             tracked.baseTip !== request.prAction!.baseTip
           ) {
@@ -2480,14 +2685,8 @@ export function claimContinuation(
           }
           const action = assignment.prAction, handoff = assignment.handoffs.at(-1)!;
           const { pr, tip, checkout } = verified.target;
-          const original = record.repairCheckouts?.filter((item) =>
-            item.status === "consumed" &&
-            item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-            item.number === assignment.pullRequest!.number && item.path === assignment.worktree &&
-            item.head === action.head && item.baseBranch === action.baseBranch &&
-            item.baseTip === action.baseTip && item.digest === action.worktreeDigest
-          );
-          if (original?.length !== 1 || !pr.headBranch) {
+          const original = consumedCheckouts(record, assignment);
+          if (original.length !== 1 || !pr.headBranch) {
             throw new DirectorRefusal("conflict", "The stopped repair checkout changed");
           }
           if (tip !== action.baseTip) {
@@ -3286,7 +3485,7 @@ export function associateVerifiedIssuePr(
       !Number.isSafeInteger(number) || number < 1 || expected.skill !== "work-issue" ||
       expected.targetKind === "pr" || !/^[0-9a-f]{40}$/i.test(head) ||
       (base !== undefined &&
-        (!base.baseBranch?.trim() || !/^[0-9a-f]{40}$/i.test(base.reportedBase) ||
+        (!base.baseBranch || !/^[0-9a-f]{40}$/i.test(base.reportedBase) ||
           !/^[0-9a-f]{40}$/i.test(base.baseTip)))
     ) throw new DirectorRefusal("conflict", "Invalid worker PR evidence");
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);

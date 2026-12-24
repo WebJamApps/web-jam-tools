@@ -1,8 +1,12 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
+import { gitLine, gitText } from "./git_output.ts";
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
-import { BranchCheckError, ReportedBaseRefreshError } from "./branch_target.ts";
+import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
+import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import type { DirectorOptions } from "./run.ts";
 import { listRuns, readRun } from "./store.ts";
@@ -74,21 +78,8 @@ export function githubQueueSource(
           ["intended", "dispatched"].includes(owners[0].assignment.status);
         const action = ownClaim ? owners[0].assignment.prAction : undefined;
         const consumedCheckout = action &&
-          saved.record.repairCheckouts?.find((claim) =>
-            claim.status === "consumed" &&
-            claim.repository.toLowerCase() === repository.toLowerCase() &&
-            claim.number === number && claim.path === action.worktree &&
-            pullRequest.draft === (claim.draft === true) &&
-            (claim.digest === action.worktreeDigest ||
-              saved.record.transferIntents?.some((transfer) =>
-                transfer.nextHandoffId === owners[0].assignment.handoffs.at(-1)?.id &&
-                transfer.assignment.toLowerCase() === owners[0].assignment.key.toLowerCase() &&
-                transfer.worktree === claim.path &&
-                transfer.worktreeDigest === action.worktreeDigest &&
-                ["verified", "launching", "completed"].includes(transfer.status)
-              )) &&
-            claim.head === action.head && claim.baseBranch === action.baseBranch &&
-            claim.baseTip === action.baseTip
+          consumedCheckouts(saved.record, owners[0].assignment, "transferred").find((claim) =>
+            pullRequest.draft === (claim.draft === true)
           );
         let stoppedClaimHead: string | undefined;
         if (stoppedProof) {
@@ -120,7 +111,7 @@ export function githubQueueSource(
               stderr: "null",
             }).output();
             if (!result.success) throw new Error("The stopped repair checkout cannot be read");
-            return new TextDecoder().decode(result.stdout).trim();
+            return gitLine(gitText(result.stdout));
           };
           const [head, branch, digest] = await Promise.all([
             readGit(["rev-parse", "--verify", "HEAD^{commit}"]),
@@ -146,16 +137,18 @@ export function githubQueueSource(
             : []
         );
         const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
+        // The first read may leave out the source branch. The last check below then has to confirm it.
+        const mayBeSource = (claim: { headBranch?: string; sourceUnknown?: true }) =>
+          !claim.sourceUnknown && (!isBranchName(pullRequest.headBranch) ||
+            new ConfirmedSource(claim.headBranch).confirms(pullRequest.headBranch));
         const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
-          (checkout.claim.headBranch === undefined ||
-            checkout.claim.headBranch === pullRequest.headBranch) &&
+          mayBeSource(checkout.claim) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.baseBranch === pullRequest.baseBranch;
         const ownReservation = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           ["reserved", "fetching"].includes(checkout.claim.status) &&
-          (checkout.claim.headBranch === undefined ||
-            checkout.claim.headBranch === pullRequest.headBranch) &&
+          mayBeSource(checkout.claim) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.head === pullRequest.head &&
           checkout.claim.baseBranch === pullRequest.baseBranch;
@@ -163,6 +156,7 @@ export function githubQueueSource(
         if (
           allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "creating" && checkout.claim.head === pullRequest.head &&
+          mayBeSource(checkout.claim) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.baseBranch === pullRequest.baseBranch
         ) {
@@ -183,8 +177,7 @@ export function githubQueueSource(
         if (
           allowOwnPrClaim && !owners.length && !!staleCheckoutId && checkout?.runId === runId &&
           checkout.claim.id === staleCheckoutId && checkout.claim.head !== pullRequest.head &&
-          (checkout.claim.headBranch === undefined ||
-            checkout.claim.headBranch === pullRequest.headBranch) &&
+          mayBeSource(checkout.claim) &&
           pullRequest.draft === (checkout.claim.draft === true) &&
           checkout.claim.baseBranch === pullRequest.baseBranch
         ) {
@@ -370,13 +363,11 @@ export function githubQueueSource(
         const historical = allRuns.flatMap((item) =>
           "record" in item
             ? (item.record.repairCheckouts ?? []).filter((claim) =>
-              claim.status === "consumed" && claim.draftAuthor && claim.number === number &&
-              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              claim.draftAuthor &&
               item.record.assignments.some((a) =>
                 completedRepairs.includes(a) &&
                 a.pullRequest?.verifiedHead === pullRequest.head &&
-                a.prAction?.head === claim.head &&
-                a.prAction.worktree === claim.path && a.prAction.worktreeDigest === claim.digest
+                consumedCheckouts(item.record, a).includes(claim)
               )
             )
             : []
@@ -471,18 +462,31 @@ export function githubQueueSource(
           }
         }
         if (baseTip) {
-          const latest = await pullRequests.read(repository, number);
-          const latestBase = await pullRequests.baseTip(repository, pullRequest.baseBranch);
-          if (
-            latest.state !== pullRequest.state || latest.draft !== pullRequest.draft ||
-            latest.head !== pullRequest.head ||
-            latest.headBranch !== pullRequest.headBranch ||
-            latest.headRepository !== pullRequest.headRepository ||
-            latest.baseBranch !== pullRequest.baseBranch || latestBase !== baseTip
-          ) {
+          // The detail reads name the source branch even when the first read left it out.
+          const known = facts.pullRequest ?? pullRequest;
+          const latest = await pullRequests.read(repository, number, known);
+          const found = compareReadings(readPullRequest(known), readPullRequest(latest));
+          if (found === "changed") {
             throw new BranchCheckError("prRefsChanged");
           }
-          if (latest.base !== pullRequest.base) {
+          if (found === "unreadable") {
+            throw new BranchCheckError("prMetadataIncomplete");
+          }
+          // A claim holds its pull request only while an answer names the source branch it saved.
+          const claimed = ownCheckout || ownReservation || ownCreating || ownStaleCheckout
+            ? checkout!.claim
+            : consumedCheckout;
+          const named = known.headBranch ?? latest.headBranch;
+          if (!new ConfirmedSource(claimed?.headBranch).confirms(named)) {
+            throw new BranchCheckError(
+              isBranchName(named) ? "prRefsChanged" : "prMetadataIncomplete",
+            );
+          }
+          facts.pullRequest = withSourceBranch(known, readPullRequest(latest));
+          if (await pullRequests.baseTip(repository, pullRequest.baseBranch) !== baseTip) {
+            throw new BranchCheckError("prRefsChanged");
+          }
+          if (found === "base-changed") {
             if (attempt === 0) {
               continue;
             }

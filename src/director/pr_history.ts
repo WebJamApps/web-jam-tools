@@ -59,7 +59,7 @@ function asObject(value: unknown, repo: string): Record<string, unknown> {
 
 function nonEmptyBranch(value: unknown, repo: string): string {
   if (
-    typeof value !== "string" || !value.trim() ||
+    typeof value !== "string" || !value ||
     [...value].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)
   ) {
     throw new Error(`PR history is malformed for ${repo}`);

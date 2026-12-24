@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
@@ -21,6 +27,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
+import { parseRunRecord } from "../src/director/record.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -113,7 +120,9 @@ for (
         baseBranch: "dev",
       };
       const initialSource = {
-        open: () => Promise.resolve([oldPr]),
+        // One list leaves the source branch out, so only the claim knows it.
+        open: () =>
+          Promise.resolve([mode === "initial" ? { ...oldPr, headBranch: undefined } : oldPr]),
         read: () => Promise.resolve(oldPr),
         baseTip: () => Promise.resolve(oldTip),
       };
@@ -141,29 +150,43 @@ for (
       );
       const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
       const handoffId = crypto.randomUUID();
-      const claim = await claimPullRequestAction(
-        run.runId,
-        {
-          repository: repo,
-          number,
-          targetKind: "pr",
-          pullRequest: { number },
-          skill: "fix-pr",
-          worker,
-          prAction: {
-            head,
-            baseBranch: "dev",
-            baseTip: oldTip,
-            worktree: checkoutClaim.path,
-            worktreeDigest: startDigest,
-            promptDigest: "9".repeat(64),
-            action: "repair-base",
-            reviewer: "Astra",
+      const start = () =>
+        claimPullRequestAction(
+          run.runId,
+          {
+            repository: repo,
+            number,
+            targetKind: "pr",
+            pullRequest: { number },
+            skill: "fix-pr",
+            worker,
+            prAction: {
+              head,
+              baseBranch: "dev",
+              baseTip: oldTip,
+              worktree: checkoutClaim.path,
+              worktreeDigest: startDigest,
+              promptDigest: "9".repeat(64),
+              action: "repair-base",
+              reviewer: "Astra",
+            },
           },
-        },
-        handoffId,
-        options,
-      );
+          handoffId,
+          options,
+        );
+      if (real) {
+        // A checkout whose source branch was never known starts no repair.
+        const reserved = await readRun(run.runId, options);
+        assert("record" in reserved);
+        const unknown = structuredClone(reserved.record), [checkout] = unknown.repairCheckouts!;
+        checkout.sourceUnknown = true;
+        assertThrows(() => parseRunRecord(unknown, run.runId), Error, "sourceUnknown");
+        delete checkout.headBranch;
+        await saveRecord(unknown, options);
+        await assertRejects(start, Error, "different active checkout claim");
+        await saveRecord(reserved.record, options);
+      }
+      const claim = await start();
       const task = await nativeTaskName(
         handoffId,
         repo,
@@ -361,6 +384,68 @@ for (
         assertEquals(authority.worktree, checkoutPath);
         assertEquals(authority.workerSession, SESSION_B);
         await assertRejects(() => verifyDirectorRepair(run.runId, target, fx.root, options));
+        // The saved pull request has to name the branch that the claim and the target verified.
+        const named = structuredClone(authority.run);
+        named.assignments[0].handoffs.at(-1)!.verifiedTarget = {
+          runId: run.runId,
+          coordinatorSessionId: SESSION_A,
+          coordinatorGeneration: named.coordinator.generation,
+          assignment: key,
+          handoffId,
+          workerTool: "codex",
+          workerModel: worker.model,
+          workerSession: SESSION_B,
+          workerAuthor: "Codex — GPT-6.2 Sol",
+          repository: repo,
+          number,
+          branch: "feature",
+          head,
+          baseBranch: "dev",
+          reportedBase: oldTip,
+          baseTip: oldTip,
+          worktree: checkoutPath,
+          checkoutBranch: `fix-pr/${number}`,
+          localHead: head,
+          verifiedAt: new Date().toISOString(),
+        };
+        await saveRecord(named, options);
+        await verifyDirectorRepair(run.runId, target, checkoutPath, options);
+        for (const headBranch of ["renamed", "feature..bad", undefined]) {
+          const changed = structuredClone(named);
+          Object.assign(changed.pullRequests![0].pullRequest, { headBranch });
+          await saveRecord(changed, options);
+          await assertRejects(
+            () => verifyStoppedRepair(run.runId, key, options, repair),
+            Error,
+            "The saved pull request references cannot be verified",
+          );
+          await assertRejects(
+            () => verifyDirectorRepair(run.runId, target, checkoutPath, options),
+            Error,
+            "The tracked pull request moved or is outside the run",
+          );
+        }
+        // An older repair saved no branch. A new list neither renames it nor names it later.
+        const verify = [
+          () => verifyStoppedRepair(run.runId, key, options, repair),
+          () => verifyDirectorRepair(run.runId, target, checkoutPath, options),
+        ];
+        for (const listed of ["feature", undefined]) {
+          const older = structuredClone(authority.run);
+          older.repairCheckouts!.forEach((item) => delete item.headBranch);
+          delete older.assignments[0].prAction!.headBranch;
+          Object.assign(older.pullRequests![0].pullRequest, { headBranch: listed });
+          await saveRecord(older, options);
+          for (const headBranch of ["renamed", "renamed", "feature"]) {
+            const open = () => Promise.resolve([{ ...oldPr, headBranch }]);
+            await refreshPullRequestRun(run.runId, { ...initialSource, open }, options);
+            for (const check of verify) {
+              if (listed && headBranch === listed) await check();
+              else await assertRejects(check, Error, undefined, `${listed} ${headBranch}`);
+            }
+          }
+        }
+        await saveRecord(authority.run, options);
         await assertRejects(() =>
           verifyDirectorRepair(run.runId, target, checkoutPath, {
             ...options,
@@ -835,12 +920,27 @@ for (
       assertEquals(saved.record.assignments[0].worktreeDigest, digest);
       assertEquals(saved.record.assignments[0].continuation?.outcome?.status, "observed");
       if (mode === "initial") assertEquals(saved.record.recoveryHolds, []);
-      await observePrWorktree(run.runId, key, options, {
-        pullRequests,
-        stopped: () => Promise.resolve(true),
-        head: () => Promise.resolve(localHead),
-        verify: () => Promise.resolve(digest),
-      });
+      let names: (string | undefined)[] = [];
+      const observe = () =>
+        observePrWorktree(run.runId, key, options, {
+          pullRequests: {
+            ...pullRequests,
+            read: () =>
+              Promise.resolve(
+                names.length ? { ...currentPr, headBranch: names.shift() } : currentPr,
+              ),
+          },
+          stopped: () => Promise.resolve(true),
+          head: () => Promise.resolve(localHead),
+          verify: () => Promise.resolve(digest),
+        });
+      for (const answers of [["renamed"], ["feature..bad", undefined], [undefined, "renamed"]]) {
+        names = [...answers];
+        await assertRejects(observe, Error, undefined, `${answers}`);
+      }
+      // One answer without the name is read again.
+      names = [undefined];
+      await observe();
       if (mode === "initial") {
         const next = await prepareNativeContinuation(
           run.runId,
