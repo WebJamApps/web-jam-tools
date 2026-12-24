@@ -23,6 +23,7 @@ import {
   startDesignRun,
 } from "./design_run.ts";
 import { runFilePlanCli } from "./file_plan.ts";
+import { physicalRoot } from "./skill_design.ts";
 import {
   DesignDocResolutionRefusal,
   expandHome,
@@ -562,7 +563,7 @@ Exit codes:
       resumed = await loadDesignRun(flags.run, stateDir);
       const envRoot = Deno.env.get("DESIGN_DOCS_ROOT") || Deno.env.get("DROPBOX_BASE_DIR");
       const override = requestedRoot || envRoot ? resolveDesignDocsRoot(requestedRoot) : null;
-      if (override !== null && override !== resumed.root) {
+      if (override !== null && physicalRoot(override) !== physicalRoot(resumed.root)) {
         throw new Error(
           `design run ${resumed.runId} started under ${resumed.root}, not ${override}; resume it without a different design-documents root.`,
         );
@@ -583,11 +584,10 @@ Exit codes:
       runner: options?.runner,
       theme: flags.theme || options?.theme,
       dropboxDir: resumed?.root ?? requestedRoot,
+      stateDir,
     });
     if (resolution.outcome === "existing-document" && resolution.match) {
-      baselineSync = await syncApprovedCopyOnMatch(resolution.match.path, undefined, {
-        stateDir: flags["state-dir"] || options?.stateDir,
-      });
+      baselineSync = await syncApprovedCopyOnMatch(resolution.match.path, undefined, { stateDir });
     }
   } catch (err) {
     if (err instanceof DesignDocResolutionRefusal) {

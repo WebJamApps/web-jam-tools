@@ -8,7 +8,13 @@ import * as path from "@std/path";
 import { blankCapturedRuleBlocks, checkCopiedTextAcrossDesignDocs } from "./check_copies.ts";
 import { expandHome, resolveDesignDocsRoot } from "./gate1.ts";
 import { loadGate1Record, type PremiseRow } from "./gate1_record.ts";
-import { checkedSkillDraft, livePath, readRegular, skillMoves } from "./skill_design.ts";
+import {
+  checkedSkillDraft,
+  livePath,
+  readRegular,
+  skillMoves,
+  toolsClone,
+} from "./skill_design.ts";
 import { checkImplementedInOverlaps } from "./implemented_in.ts";
 
 export interface LintViolation {
@@ -2317,10 +2323,11 @@ export async function lintDesignDocFile(
   }
 
   if (/\/skills\/[a-z0-9-]+\/design\.md$/.test(absPath)) {
-    const root = resolveDesignDocsRoot(options.dropboxDir ?? options.designDocsRoot);
+    const requested = options.dropboxDir ?? options.designDocsRoot;
+    const root = requested ? resolveDesignDocsRoot(requested) : undefined;
     const repo = path.resolve(path.dirname(absPath), "../..");
     const move = checkedSkillDraft(
-      skillMoves(root, options.stateDir),
+      skillMoves(root, options.stateDir, path.join(toolsClone(), path.relative(repo, absPath))),
       repo,
       absPath,
       content,
@@ -2333,13 +2340,17 @@ export async function lintDesignDocFile(
         throw new Error("Skill design changed during lint: " + absPath);
       }
       if (!move.mergeCommit) {
-        const original = await lintDesignDocFile(move.source, options);
+        const original = await lintDesignDocFile(move.source, {
+          ...options,
+          dropboxDir: move.root,
+        });
         if (!original.valid) return original;
       }
       const stored = await loadGate1Record(move.destination, { stateDir: options.stateDir }) ??
         await loadGate1Record(move.source, { stateDir: options.stateDir });
       const verified: FileLintOptions = {
         ...options,
+        dropboxDir: move.root,
         [publicMaster]: livePath(move),
         premiseRows: stored?.premiseRows ?? [],
       };

@@ -7,6 +7,7 @@ import {
   recordDesignRevision,
   startDesignRun,
 } from "../src/design-issue/design_run.ts";
+import { runMatchDesignCli } from "../src/design-issue/cli.ts";
 import { resolveCanonicalDesignDoc } from "../src/design-issue/gate1.ts";
 import {
   computeFingerprint,
@@ -406,6 +407,29 @@ Deno.test("a linked root and an explicit state directory resolve the owner after
     }
     assertEquals((await getGate1Status(f.input, options)).status, "approved");
     assertEquals((await checkDesignRun(f.runId, options)).problems, []);
+    assertEquals(
+      (await lintDesignDocFile(f.destination, { stateDir: options.stateDir })).violations,
+      [],
+    );
+    const match = async (args: string[], expected = 0) => {
+      const lines: string[] = [];
+      const log = (line: string) => lines.push(line);
+      const code = await runMatchDesignCli(["fruit", "--state-dir", options.stateDir, ...args], {
+        log,
+        errorLog: log,
+      });
+      const output = lines.join("\n");
+      assertEquals(code, expected, output);
+      assertStringIncludes(output, expected ? "started under" : f.destination);
+      if (!expected && args.includes("--run")) assertStringIncludes(output, f.runId + " resumed");
+    };
+    const scoped = ["--dropbox-dir", f.alias];
+    const resume = ["--run", f.runId];
+    await match(scoped);
+    await match([...resume, ...scoped]);
+    await match([...resume, "--dropbox-dir", f.home], 2);
+    Deno.env.set("DESIGN_DOCS_ROOT", f.alias);
+    await match(resume);
     const topic = await resolveCanonicalDesignDoc({ ...options, topic: "fruit basket" });
     assertEquals(topic.candidates?.map((d) => d.path), [f.destination]);
     const issue = await resolveCanonicalDesignDoc({
