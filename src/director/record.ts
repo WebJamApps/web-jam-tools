@@ -145,6 +145,8 @@ export interface Handoff {
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
+  /** The one CLI launch of this handoff, saved before it runs: its exact instruction and folder. */
+  cliLaunch?: { promptDigest: string; cwd: string };
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   previousVerifiedTargets?: VerifiedRepairTarget[];
@@ -999,6 +1001,15 @@ function checkHandoff(
         fail(`${where}.started.worktree`, "must be absolute");
       }
     }
+  }
+  if (value.cliLaunch !== undefined) {
+    if (
+      !isObj(value.cliLaunch) || (context && context.worker.tool !== "codex") ||
+      !/^[0-9a-f]{64}$/.test(
+        text(value.cliLaunch.promptDigest, `${where}.cliLaunch.promptDigest`),
+      ) ||
+      !text(value.cliLaunch.cwd, `${where}.cliLaunch.cwd`).startsWith("/")
+    ) fail(`${where}.cliLaunch`, "must be a Codex worker's instruction digest and absolute folder");
   }
   if (value.launchRefusal !== undefined) {
     if (!isObj(value.launchRefusal)) fail(`${where}.launchRefusal`, "must be an object");

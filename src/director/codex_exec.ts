@@ -19,7 +19,7 @@ export interface CodexExecTurn {
   effort: string;
   /** Continue this saved session. Without it the command starts a new one. */
   sessionRef?: string;
-  /** Called once the session shows the new turn with the requested model, effort and folder. */
+  /** Called once the session shows the new turn with exactly this instruction, model and folder. */
   onStart?: (event: { sessionRef: string; model: string }) => Promise<void>;
 }
 
@@ -323,11 +323,16 @@ export async function runCodexExecTurn(
       for (let tries = 0; !seen && tries < START_READS; tries++) {
         // Nothing is added to the session once the command has ended.
         const last = over;
-        seen = await read();
+        const found = await read();
+        // The instruction follows the settings, so wait for it unless the settings are wrong.
+        if (found && (!asked(found) || found.prompt !== undefined)) seen = found;
         if (last) break;
         if (!seen) await new Promise((done) => setTimeout(done, START_READ_MS));
       }
       if (seen && !asked(seen)) throw new Error("Codex started another model or effort");
+      if (seen && seen.prompt !== turn.prompt) {
+        throw new Error("Codex started another instruction");
+      }
       if (seen) await turn.onStart?.({ sessionRef: id, model: turn.model });
     });
   } catch {
@@ -341,10 +346,12 @@ export async function runCodexExecTurn(
   const { code: exitCode } = await status;
   const ended = session && !stopped ? await read() : undefined;
   const known = ended ?? seen;
+  // A session on other work is kept for reconciliation, and never as this worker's own.
+  const given = seen?.prompt === turn.prompt || known?.prompt === turn.prompt;
   const evidence: HandoffEvidence = {
     exitCode,
     ...(session ? { sessionRef: session } : {}),
-    ...(known ? { reportedModel: known.model } : {}),
+    ...(known && (given || !asked(known)) ? { reportedModel: known.model } : {}),
     observedEffort: known?.effort ?? "unknown",
     observedUltracode: "unknown",
   };

@@ -89,13 +89,16 @@ Deno.test("only a turn that its session proves gets credit", () =>
         [{ end: "aborted" }, "failed", TURN.model],
         [{ exitCode: 1 }, "failed", TURN.model],
         [{ end: "never" }, "unknown", TURN.model],
-        [{ prompt: "Something else" }, "unknown", TURN.model],
+        [{ prompt: "Something else" }, "unknown", undefined],
         [{ alsoNames: SESSION_B }, "unknown", TURN.model],
         [{ model: "gpt-6.3-astra" }, "unknown", "gpt-6.3-astra"],
         [{ effort: "low" }, "unknown", TURN.model],
-      ] as [FakeCodex, string, string, string?][]
+      ] as [FakeCodex, string, string | undefined, string?][]
     ) {
-      const outcome = await run(change);
+      let started = false;
+      const outcome = await run(change, { onStart: () => Promise.resolve(void (started = true)) });
+      // A session on another instruction or other settings is never announced as this worker.
+      assertEquals(started, !("prompt" in change || "model" in change || "effort" in change));
       assertEquals(
         [outcome.turn, outcome.evidence.reportedModel, outcome.error],
         [turn, reported, error],

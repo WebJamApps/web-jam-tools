@@ -2457,13 +2457,17 @@ export function consumeAgyPrLaunch(
   return consumePrLaunch(runId, key, handoffId, "agy", model, expected, options);
 }
 
-export function consumePrLaunch(
+type LaunchedAssignment = RunRecord["assignments"][number];
+type LaunchedHandoff = LaunchedAssignment["handoffs"][number];
+
+/** Use up a prepared launch once, under the locks that also decide who owns the run. */
+function consumeLaunch(
   runId: string,
   key: string,
   handoffId: string,
-  tool: "agy" | "claude-code" | "codex",
-  model: string,
-  expected: NonNullable<RunRecord["assignments"][number]["prAction"]>,
+  name: string,
+  isCurrent: (item: LaunchedAssignment, handoff: LaunchedHandoff, record: RunRecord) => boolean,
+  consume: (item: LaunchedAssignment, handoff: LaunchedHandoff) => void,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
@@ -2486,16 +2490,13 @@ export function consumePrLaunch(
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
         const item = activeAssignment(record, key);
+        const handoff = item?.handoffs.at(-1);
         if (
-          !item || item.status !== "intended" || item.worker.tool !== tool ||
-          item.worker.model !== model || item.handoffs.at(-1)?.id !== handoffId ||
-          item.handoffs.at(-1)?.launchRefusal ||
-          !item.prAction || item.prAction.launchConsumed ||
-          JSON.stringify(item.prAction) !== JSON.stringify(expected)
+          !item || item.status !== "intended" || !handoff || handoff.id !== handoffId ||
+          handoff.launchRefusal || handoff.cliLaunch || !isCurrent(item, handoff, record)
         ) {
-          throw new DirectorRefusal("conflict", "The prepared PR launch is stale or consumed");
+          throw new DirectorRefusal("conflict", `The prepared ${name} is stale or consumed`);
         }
-        const handoff = item.handoffs.at(-1)!;
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -2507,11 +2508,61 @@ export function consumePrLaunch(
         });
         handoff.terminalOrigin = reserved.terminalOrigin;
         handoff.allowanceReservation = reserved.allowanceReservation;
-        item.prAction.launchConsumed = true;
+        consume(item, handoff);
         return await save(record, options);
       }, options);
     }, options);
   });
+}
+
+export function consumePrLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  tool: "agy" | "claude-code" | "codex",
+  model: string,
+  expected: NonNullable<LaunchedAssignment["prAction"]>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return consumeLaunch(
+    runId,
+    key,
+    handoffId,
+    "PR launch",
+    (item) =>
+      item.worker.tool === tool && item.worker.model === model && !!item.prAction &&
+      !item.prAction.launchConsumed && JSON.stringify(item.prAction) === JSON.stringify(expected),
+    (item) => item.prAction!.launchConsumed = true,
+    options,
+  );
+}
+
+/**
+ * Use up the one CLI launch of a prepared Codex handoff, and save what recovery later compares: the
+ * digest of its whole instruction and the folder that it runs in.
+ */
+export function consumeCodexLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  worker: { model: string; effort?: string },
+  launch: NonNullable<LaunchedHandoff["cliLaunch"]>,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return consumeLaunch(
+    runId,
+    key,
+    handoffId,
+    "Codex launch",
+    (item, handoff, record) =>
+      item.worker.tool === "codex" && item.worker.model === worker.model &&
+      item.worker.effort === worker.effort && !handoff.started && !handoff.outcome &&
+      handoff.coordinatorGeneration === record.coordinator.generation &&
+      (!item.prAction ||
+        (!item.prAction.launchConsumed && item.prAction.promptDigest === launch.promptDigest)),
+    (_item, handoff) => handoff.cliLaunch = launch,
+    options,
+  );
 }
 
 /** Durably record a pre-start launcher refusal and hold the PR without consuming the launch. */

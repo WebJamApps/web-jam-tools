@@ -7,9 +7,11 @@ import {
   startReturnedHandoff,
 } from "../src/director/codex_worker.ts";
 import { codexTurnStatus } from "../src/director/codex_turn.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import { activeAssignment, type RunRecord } from "../src/director/record.ts";
 import {
   claimAssignment,
+  consumeCodexLaunch,
   type DirectorOptions,
   recordAssignmentProgress,
   recordOutcome,
@@ -218,28 +220,101 @@ Deno.test(
   world(async ({ fx, runId, options, prepare, assignment }) => {
     const prepared = await prepare(), { key, handoffId } = prepared;
     const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
-    const run = async (prompt: string, model = WORKER.model) =>
-      (await runCodexExecTurn({ ...prepared, cwd: fx.root, prompt, model }, options.env)).evidence
+    const run = async (prompt: string, model = WORKER.model, cwd = fx.root) =>
+      (await runCodexExecTurn({ ...prepared, cwd, prompt, model }, options.env)).evidence
         .sessionRef!;
+    const session = await run(prepared.prompt);
+    const observe = (id: string) => observeCodexHandoff(runId, key, handoffId, id, options);
+    // A record from before launches were saved cannot prove which instruction was sent.
+    await assertRejects(() => observe(session), Error, "does not show");
+    await consumeCodexLaunch(runId, key, handoffId, prepared, {
+      promptDigest: await invocationDigest(prepared.prompt),
+      cwd: await Deno.realPath(fx.root),
+    }, options);
+    const elsewhere = await Deno.makeTempDir({ dir: fx.root });
     // Nothing was saved about the start, so only the instruction shows whose session it is.
     for (
       const [id, reason] of [
         [await run("Quoting: " + prepared.prompt), "does not show"],
+        [await run(prepared.prompt.replace("#2355", "#9999")), "does not show"],
+        [await run(prepared.prompt, WORKER.model, elsewhere), "does not show"],
         [await run(prepared.prompt, "gpt-6-luna"), "model or effort changed"],
         [SESSION_C, ""],
       ]
     ) {
-      await assertRejects(
-        () => observeCodexHandoff(runId, key, handoffId, id, options),
-        Error,
-        reason,
-      );
+      await assertRejects(() => observe(id), Error, reason);
       assertEquals((await assignment()).status, "intended");
     }
-    const session = await run(prepared.prompt);
-    await observeCodexHandoff(runId, key, handoffId, session, options);
+    await observe(session);
     const saved = await assignment();
     assertEquals([saved.worker.sessionRef, ...outcome(saved)], [session, "dispatched", "finished"]);
+  }),
+);
+
+Deno.test(
+  "a prepared Codex launch runs once, and only for the coordinator that still owns it",
+  world(async ({ fx, cli, runId, options, prepare, assignment }) => {
+    const prepared = await prepare();
+    const start = (extra: Partial<typeof prepared> = {}, cwd = fx.root) =>
+      startCodexHandoff(runId, { ...prepared, ...extra }, cwd, { director: options });
+    for (
+      const extra of [{ model: "gpt-6-luna" }, { effort: "low" }, { handoffId: SESSION_C }]
+    ) await assertRejects(() => start(extra), Error, "stale or consumed");
+    await assertRejects(() => start({}, `${fx.root}/missing`), Error, "folder cannot be read");
+    assertEquals(await cli.calls(), []);
+    await start();
+    await assertRejects(() => start(), Error, "stale or consumed");
+    assertEquals((await cli.calls()).length, 1);
+    assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
+  }),
+);
+
+Deno.test(
+  "a prepared Codex launch is refused after another coordinator took the run over",
+  world(async ({ fx, cli, runId, options, prepare }) => {
+    const prepared = await prepare();
+    await fx.session(SESSION_B);
+    await new Promise((done) => setTimeout(done, 3));
+    await fx.invocation(SESSION_B, "epic 2352");
+    await startOrResumeRun(
+      EPIC_SCOPE,
+      fx.options(SESSION_B, {
+        ...LIMITS,
+        env: cli.env(SESSION_B),
+        readNativeListing: () => Promise.resolve({ "/root": "running" }),
+      }),
+    );
+    await assertRejects(
+      () => startCodexHandoff(runId, prepared, fx.root, { director: options }),
+      Error,
+      "is coordinated by session",
+    );
+    assertEquals(await cli.calls(), []);
+  }),
+);
+
+Deno.test(
+  "a worker on another instruction gets no start, and a busy one gets no finish",
+  world(async ({ fx, cli, runId, options, prepare, assignment }) => {
+    const prepared = await prepare();
+    await cli.next({ prompt: "Wrong assignment" });
+    await startCodexHandoff(runId, prepared, fx.root, { director: options });
+    const saved = await assignment();
+    assertEquals([saved.status, saved.worker.sessionRef], ["uncertain", undefined]);
+    assertEquals(saved.handoffs[0].started, undefined);
+    // Its session is still named, for whoever has to find out what ran.
+    assertEquals(typeof saved.handoffs[0].outcome?.sessionRef, "string");
+  }),
+);
+
+Deno.test(
+  "a start whose session another process still names is not credited as finished",
+  world(async ({ fx, runId, options, prepare, assignment }) => {
+    await startCodexHandoff(runId, await prepare(), fx.root, {
+      director: options,
+      isIdle: () => Promise.resolve(false),
+    });
+    assertEquals(outcome(await assignment()), ["dispatched", undefined]);
   }),
 );
 
@@ -318,7 +393,40 @@ Deno.test(
       assertEquals((await assignment()).continuation?.outcome?.attempted ?? false, false);
     }
     await assertRejects(() => resume({}, " "), Error, "needs instructions");
-    assertEquals((await cli.calls()).length, calls);
+    // Each of these happens while the worktree is being read, after the first checks passed.
+    let quiet = true;
+    const digest = (await assignment()).worktreeDigest!;
+    await assertRejects(
+      () =>
+        resume({
+          isIdle: () => Promise.resolve(quiet),
+          fingerprint: () => {
+            quiet = false;
+            return Promise.resolve(digest);
+          },
+        }),
+      Error,
+      "still running",
+    );
+    const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    await assertRejects(
+      () =>
+        resume({
+          fingerprint: async () => {
+            await runCodexExecTurn({
+              cwd: at.fx.root,
+              prompt: "Someone else's turn",
+              model: WORKER.model,
+              effort: WORKER.effort,
+              sessionRef: worker.sessionRef,
+            }, at.options.env);
+            return digest;
+          },
+        }),
+      Error,
+      "changed before continuation",
+    );
+    assertEquals((await cli.calls()).length, calls + 1);
     // Another process still names the session or its handoff.
     const named = `/bin/sleep 20 # /codex exec -- ${worker.sessionRef} ${handoffs[0].id}`;
     const busy = new Deno.Command("/bin/bash", {
@@ -332,8 +440,12 @@ Deno.test(
       busy.kill();
       await busy.status;
     }
-    assertEquals((await cli.calls()).length, calls);
-    assertEquals((await resume()).turn, "finished");
+    assertEquals((await cli.calls()).length, calls + 1);
+    // A process that names the session after the turn leaves the result unproven.
+    let reads = 0;
+    const late = await resume({ isIdle: () => Promise.resolve(++reads < 3) });
+    assertEquals([late.turn, reads], ["unknown", 3]);
+    assertEquals((await assignment()).continuation?.outcome?.status, "uncertain");
   }),
 );
 
@@ -358,6 +470,36 @@ Deno.test(
     assertEquals((await assignment(second)).continuation?.outcome?.status, "observed");
     await assertRejects(() => startOrResumeRun(EPIC_SCOPE, options), Error, "not newer");
     assertEquals(runId.length > 0, true);
+  }),
+);
+
+Deno.test(
+  "a continuation is not started once another coordinator has taken the run over",
+  world(async (at) => {
+    const { fx, cli, assignment } = at;
+    const { resume } = await finished(at);
+    const digest = (await assignment()).worktreeDigest!, calls = (await cli.calls()).length;
+    await fx.session(SESSION_B);
+    await assertRejects(
+      () =>
+        resume({
+          fingerprint: async () => {
+            await fx.invocation(SESSION_B, "epic 2352");
+            await startOrResumeRun(
+              EPIC_SCOPE,
+              fx.options(SESSION_B, {
+                ...LIMITS,
+                env: cli.env(SESSION_B),
+                readNativeListing: () => Promise.resolve({ "/root": "running" }),
+              }),
+            );
+            return digest;
+          },
+        }),
+      Error,
+      "is coordinated by session",
+    );
+    assertEquals((await cli.calls()).length, calls);
   }),
 );
 

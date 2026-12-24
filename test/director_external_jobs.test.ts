@@ -187,6 +187,14 @@ Deno.test("production external snapshot finds Codex CLI workers by session and h
     spawn("exec", "--json", "--model", "resume", "--", `Director handoff: ${id}\n$work-issue a#1`),
     spawn("exec", "resume", "--json", "--", session, "Continue the exec work"),
     spawn("exec", "--", "resume"),
+    spawn(
+      "exec",
+      "--",
+      `$fix-pr WebJamApps/a#1\n\nDirector run r-1, assignment pr:a#1, handoff ${id}, PR WebJamApps/a#1.`,
+    ),
+    // Only an instruction that begins with a handoff is that handoff's worker.
+    spawn("exec", "--", `Find out why Director handoff: ${id} stopped.`),
+    spawn("exec", "--model", `Director handoff: ${id}`, "--", "Another task"),
     spawn("resume", session),
     spawn("A question about exec"),
   ];
@@ -196,7 +204,7 @@ Deno.test("production external snapshot finds Codex CLI workers by session and h
       return children.map(({ pid }) => jobs.find((job) => job.id === `pid:${pid}`));
     };
     let found = await own();
-    for (let tries = 0; tries < 20 && !found.slice(0, 3).every(Boolean); tries++) {
+    for (let tries = 0; tries < 20 && !found.slice(0, 6).every(Boolean); tries++) {
       await new Promise((done) => setTimeout(done, 20));
       found = await own();
     }
@@ -205,6 +213,9 @@ Deno.test("production external snapshot finds Codex CLI workers by session and h
       [
         ["codex", undefined, id, dir],
         ["codex", session, undefined, dir],
+        ["codex", undefined, undefined, dir],
+        ["codex", undefined, id, dir],
+        ["codex", undefined, undefined, dir],
         ["codex", undefined, undefined, dir],
         undefined,
         undefined,
@@ -246,5 +257,11 @@ for (
       const job = { id: "pid:1", tool: worker.tool, worktree: "/tmp" }, free = await count([]);
       assertEquals(await count([{ ...job, handoffId }]), free);
       assertEquals(await count([{ ...job, handoffId: crypto.randomUUID() }]), free - 1);
+      // Another tool cannot be this worker, and two processes with one handoff are two jobs.
+      assertEquals(await count([{ ...job, tool: "agy", handoffId }]), free - 1);
+      assertEquals(
+        await count([{ ...job, handoffId }, { ...job, id: "pid:2", handoffId }]),
+        free - 2,
+      );
     }));
 }

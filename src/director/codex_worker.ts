@@ -10,6 +10,7 @@ import {
   codexExecIdle,
   type CodexExecOutcome,
   type CodexExecTurn,
+  type RecordedTurn,
   runCodexExecTurn,
   sameFolder,
   startedByCodexExec,
@@ -30,6 +31,7 @@ import {
   type ExternalReceipt,
   prepareExternalReceipt,
 } from "./external_receipt.ts";
+import { requireOwnedRun } from "./authority.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
@@ -46,6 +48,7 @@ import {
 } from "./record.ts";
 import {
   claimContinuation,
+  consumeCodexLaunch,
   type DirectorOptions,
   recordCodexTerminal,
   recordCodexWorkerStart,
@@ -101,13 +104,14 @@ async function saveResult(
 
 /**
  * Hand a prepared handoff back to a Codex coordinator, whose own agent tool starts it. For a Claude
- * Code coordinator run it through the Codex CLI and record its start and its result.
+ * Code coordinator use up its one launch, run it through the Codex CLI, and record its start and its
+ * result.
  */
 export async function startCodexHandoff<T extends PreparedCodexHandoff>(
   runId: string,
   prepared: T,
   cwd: string,
-  options: { director?: DirectorOptions; launch?: LaunchCodex } = {},
+  options: { director?: DirectorOptions; launch?: LaunchCodex; isIdle?: typeof codexExecIdle } = {},
 ): Promise<
   T | { kind: "codex-turn"; key: string; handoffId: string; outcome: CodexExecOutcome }
 > {
@@ -117,10 +121,21 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
   if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
   const transfer = saved.record.transferIntents?.find((item) => item.nextHandoffId === handoffId);
   const launch = options.launch ?? ((turn) => runCodexExecTurn(turn, environment(director)));
+  const folder = await Deno.realPath(transfer?.worktree ?? cwd).catch(() => {
+    throw new DirectorRefusal("unreadable", "The Codex worker's folder cannot be read");
+  });
+  const record = await consumeCodexLaunch(
+    runId,
+    key,
+    handoffId,
+    { model, effort },
+    { promptDigest: await invocationDigest(prompt), cwd: folder },
+    director,
+  );
   let outcome: CodexExecOutcome;
   try {
     outcome = await launch({
-      cwd: transfer?.worktree ?? cwd,
+      cwd: folder,
       prompt,
       model,
       effort: effort ?? "",
@@ -132,7 +147,12 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
     // It may have started before the failure: retain ownership until checked.
     outcome = { evidence: {}, turn: "unknown" };
   }
-  await saveResult(runId, saved.record, prepared, codexTurnResult(outcome), director);
+  if (
+    outcome.turn !== "unknown" && !outcome.evidence.notStarted &&
+    !await (options.isIdle ?? codexExecIdle)(outcome.evidence.sessionRef, handoffId)
+      .catch(() => false)
+  ) outcome = { evidence: outcome.evidence, turn: "unknown" };
+  await saveResult(runId, record, prepared, codexTurnResult(outcome), director);
   return { kind: "codex-turn", key, handoffId, outcome };
 }
 
@@ -148,16 +168,20 @@ export async function startReturnedHandoff(
     : result;
 }
 
-/** Whether the first instruction of a session is the one that this handoff was given. */
+/**
+ * Whether a session's first turn ran the whole instruction of this handoff in its own folder. Both
+ * were saved before the launch. An older record without them proves nothing.
+ */
 async function givenInstruction(
-  assignment: Assignment,
-  handoffId: string,
-  prompt: string | null | undefined,
+  { handoffs, prAction }: Assignment,
+  { prompt, cwd }: Pick<RecordedTurn, "prompt" | "cwd">,
 ): Promise<boolean> {
-  if (typeof prompt !== "string") return false;
-  return assignment.prAction
-    ? await invocationDigest(prompt) === assignment.prAction.promptDigest
-    : prompt.startsWith(`Director handoff: ${handoffId}\n`);
+  const launch = handoffs.at(-1)?.cliLaunch ??
+    (prAction?.launchConsumed
+      ? { promptDigest: prAction.promptDigest, cwd: prAction.worktree }
+      : undefined);
+  return !!launch && typeof prompt === "string" &&
+    await invocationDigest(prompt) === launch.promptDigest && await sameFolder(cwd, launch.cwd);
 }
 
 /**
@@ -194,12 +218,9 @@ export async function observeCodexExecHandoff(
     throw new DirectorRefusal("unreadable", (error as Error).message);
   });
   const [turn, ...later] = session.turns;
-  const folder = assignment.prAction?.worktree ??
-    record.transferIntents?.find((item) => item.nextHandoffId === handoffId)?.worktree;
   if (
     later.length || turn.status === "running" ||
-    !await givenInstruction(assignment, handoffId, turn.prompt) ||
-    (folder !== undefined && !await sameFolder(turn.cwd, folder)) ||
+    !await givenInstruction(assignment, turn) ||
     !await idle(sessionId, handoffId)
   ) {
     throw new DirectorRefusal(
@@ -242,6 +263,14 @@ export async function resumeCodex(
   const { director } = options, env = environment(director);
   const fingerprint = options.fingerprint ?? worktreeFingerprint;
   const idle = options.isIdle ?? codexExecIdle;
+  /** The session's turns, once none of them is running and no process names the worker. */
+  const settledTurns = async (handoffId: string | undefined): Promise<string> => {
+    const { turns } = await verifyCodexExecSession(sessionRef, model, effort, env);
+    if (!await idle(sessionRef, handoffId)) {
+      throw new DirectorRefusal("conflict", "The saved Codex session is still running");
+    }
+    return turns.map(({ id }) => id).join();
+  };
   const held = await readRun(runId, director);
   const worker = "record" in held ? activeAssignment(held.record, key)?.worker : undefined;
   if (worker?.tool !== "codex" || !worker.sessionRef || !worker.effort) {
@@ -291,10 +320,8 @@ export async function resumeCodex(
     if (!await verified) {
       throw new DirectorRefusal("unreadable", "The saved Codex worktree cannot be verified");
     }
-    await verifyCodexExecSession(sessionRef, model, effort, env);
-    if (!await idle(sessionRef, assignment.handoffs.at(-1)?.id)) {
-      throw new DirectorRefusal("conflict", "The saved Codex session is still running");
-    }
+    const handoffId = assignment.handoffs.at(-1)?.id;
+    const turns = await settledTurns(handoffId);
     before = await fingerprint(worktree);
     const expected = (options.repairTarget ? prAction?.worktreeDigest : undefined) ??
       assignment.worktreeDigest ??
@@ -341,6 +368,14 @@ export async function resumeCodex(
         director,
       );
     }
+    // Preparing took time: another process or coordinator may have taken over meanwhile.
+    if (await settledTurns(handoffId) !== turns) {
+      throw new DirectorRefusal("conflict", "The saved Codex session changed before continuation");
+    }
+    const owned = activeAssignment((await requireOwnedRun(runId, director)).record, key);
+    if (owned?.continuation?.id !== continuationId || owned.continuation.outcome) {
+      throw new DirectorRefusal("conflict", "The continuation is no longer current");
+    }
   } catch (error) {
     const end = undefined;
     await recordContinuation(
@@ -367,21 +402,24 @@ export async function resumeCodex(
     after = await fingerprint(turn.cwd);
   } catch { /* Progress remains unknown. */ }
   // A command that never started has nothing to prove, and leaves its receipt unused.
-  if (receipt && !outcome.evidence.notStarted) {
+  if (!outcome.evidence.notStarted) {
     try {
-      const ended = await codexContinuationTurn(receipt, turn.prompt);
-      if (!after || ended.status !== outcome.turn || !await idle(sessionRef)) {
-        throw new Error("The continued Codex session is unverified");
+      if (!await idle(sessionRef)) throw new Error("The continued Codex session is still running");
+      if (receipt) {
+        const ended = await codexContinuationTurn(receipt, turn.prompt);
+        if (!after || ended.status !== outcome.turn) {
+          throw new Error("The continued Codex session is unverified");
+        }
+        await recheckContinuedRepair(
+          runId,
+          key,
+          continuationId,
+          after,
+          repair!,
+          director,
+          options.repair,
+        );
       }
-      await recheckContinuedRepair(
-        runId,
-        key,
-        continuationId,
-        after,
-        repair!,
-        director,
-        options.repair,
-      );
     } catch {
       outcome = { evidence: {}, turn: "unknown" };
       after = undefined;

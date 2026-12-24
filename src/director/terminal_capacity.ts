@@ -54,31 +54,48 @@ export interface ExternalLocalJob {
   terminalOrigin?: TerminalOrigin;
 }
 
-/** Read only headless local agent processes; never return their prompts, only a handoff they name. */
+/** How an instruction that Director gave a worker begins, up to the end of its handoff. */
+const HANDOFF_MARKER =
+  `^([/$][a-z-]+ [A-Za-z0-9_./-]+#[0-9]+\n\n)?Director (handoff: |run [^ ,]+, assignment [^ ,]+, handoff )([0-9a-f]{8}-[0-9a-f-]{27})([^0-9a-f-]|$)`;
+
+/**
+ * Read only headless local agent processes. Never return their prompts, only the handoff that a
+ * Director instruction begins with. A handoff that a prompt merely quotes is not its own.
+ */
 export async function readExternalLocalJobs(
   origin: TerminalOrigin | undefined,
   options: DirectorOptions = {},
 ): Promise<ExternalLocalJob[]> {
   if (options.readExternalJobs) return await options.readExternalJobs(origin);
-  const script = `for dir in /proc/[0-9]*; do
+  const script = `marker=$1; for dir in /proc/[0-9]*; do
   pid=\${dir##*/}; [ -r "$dir/cmdline" ] || continue
-  tool=; print=0; next=; session=; handoff=; index=0
+  tool=; print=0; next=; session=; handoff=; last=; index=0
   while IFS= read -r -d '' arg; do
     index=$((index+1))
     if [ "$index" -le 2 ]; then
       case "\${arg##*/}" in agy) tool=agy;; claude) tool=claude-code;; codex) tool=codex;; esac
     fi
-    [ -z "$handoff" ] && [[ "$arg" =~ [Hh]andoff:?\\ ([0-9a-f]{8}-[0-9a-f-]{27}) ]] && handoff=\${BASH_REMATCH[1]}
-    if [ "$tool" = codex ]; then
-      case "$next$arg" in exec|e) print=1; next=exec;; execresume) next=resume;; resume--) next=session;; esac
-      [ "$next$arg" = session-- ] && continue
-    fi
     if [ "$next" = session ]; then
       [[ "$arg" =~ ^[A-Za-z0-9_-]{1,128}$ ]] && session="$arg"
-      next=; continue
+      next=; [ "$tool" = codex ] && next=prompt
+      continue
     fi
-    if [ "$next" = prompt ]; then next=; continue; fi
-    [ "$tool" = codex ] || case "$arg" in -p|--print) print=1; next=prompt;; --conversation|--resume) next=session;; esac
+    if [ "$next" = prompt ]; then
+      [[ "$arg" =~ $marker ]] && handoff=\${BASH_REMATCH[3]}
+      next=; [ "$tool" = codex ] && next=done
+      continue
+    fi
+    if [ "$tool" = codex ]; then
+      case "$next:$last:$arg" in
+        :*:exec|:*:e) print=1; next=exec;;
+        exec:exec:resume|exec:e:resume) next=resume;;
+        exec:*:--) next=prompt;;
+        resume:*:--) next=session;;
+      esac
+      last="$arg"
+    else
+      case "$arg" in -p|--print) print=1; next=prompt;; --conversation|--resume) next=session;; esac
+    fi
   done < "$dir/cmdline"
   [ -n "$tool" ] && [ "$print" = 1 ] || continue
   cwd=$(readlink -f "$dir/cwd" 2>/dev/null) || cwd=
@@ -94,7 +111,7 @@ export async function readExternalLocalJobs(
   printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$pid" "$tool" "$session" "$handoff" "$tty" "$cwd"
 done`;
   const result = await new Deno.Command("/bin/bash", {
-    args: ["-c", script],
+    args: ["-c", script, "external-jobs", HANDOFF_MARKER],
     stdin: "null",
     stdout: "piped",
     stderr: "null",
@@ -757,7 +774,12 @@ export async function countTerminalLiveJobs(
       let externalMatchesRunning = false;
       for (let i = 0; i < externalJobs.length; i++) {
         const ext = externalJobs[i];
-        const matches = (!!ext.handoffId && ext.handoffId === handoff.id) ||
+        // Two processes that begin with one handoff are two jobs, whichever of them is the worker.
+        const matches = (!!ext.handoffId && ext.handoffId === handoff.id &&
+          ext.tool === assignment.worker.tool &&
+          externalJobs.filter((other) =>
+              other.tool === ext.tool && other.handoffId === ext.handoffId
+            ).length === 1) ||
           (!!ext.continuationId && ext.continuationId === assignment.continuation?.id) ||
           (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
           (!!ext.sessionRef && ext.tool === assignment.worker.tool &&

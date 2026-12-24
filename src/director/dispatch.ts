@@ -444,8 +444,9 @@ export async function dispatchClaude(
 }
 
 /**
- * Codex native agents can only be started by the coordinator's agent tool, not a detached CLI.
- * Return a handoff for that tool while keeping its outcome intended until independently observed.
+ * Reserve a Codex worker and return its handoff, whose outcome stays intended until it is observed.
+ * A Codex coordinator starts it with its own agent tool. For a Claude Code coordinator
+ * `startCodexHandoff` runs the same handoff through the Codex CLI.
  */
 export async function prepareCodexHandoff(
   runId: string,
