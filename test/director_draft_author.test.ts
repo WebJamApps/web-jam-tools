@@ -92,6 +92,9 @@ Deno.test("Director picks a released standalone draft up while its author keeps 
     await git("remote", "set-url", "origin", "https://example.invalid/other.git");
     await held("its checkout belongs to another repository");
     await git("remote", "set-url", "origin", origin);
+    await git("remote", "set-url", "--push", "origin", "https://example.invalid/other.git");
+    await held("its checkout belongs to another repository");
+    await git("remote", "set-url", "--push", "origin", origin);
     const saved = await readRun(runId, director);
     if (!("record" in saved)) throw new Error("Run missing");
     assertEquals(saved.record.assignments, []);
@@ -470,31 +473,53 @@ Deno.test("a push is recognized in the ways that authors run it", () => {
     const [text, folder, output] of [
       [PUSH],
       ["git push -u origin feature"],
-      ["cd /tmp/author && git push", "/tmp"],
+      ["cd /tmp/author && git push", "/tmp", RESULT],
+      ["git push fork", checkout, RESULT],
+      ["git -c http.postBuffer=1 push", checkout, RESULT],
       ["cd /tmp/author/src; if git push; then echo ok; fi", "/tmp", RESULT],
       ["git -C /tmp/author push 2>&1 | tail -4", "/tmp", RESULT],
       // A shortened output can lack the repository.
-      ["git push | tail -1", checkout, " * [new branch]      HEAD -> feature"],
+      ["git push origin HEAD | tail -1", checkout, " * [new branch]      HEAD -> feature"],
       [
-        "git push --force-with-lease; date",
+        "git push --force-with-lease origin feature; date",
         checkout,
         " + 1234567...89abcde feature -> feature (forced update)",
       ],
       ["git push origin HEAD:feature 2>&1 && date"],
       ["git push origin feature:refs/heads/feature"],
-      ["A=b timeout 60 git push"],
+      ["A=b timeout 60 git push origin HEAD"],
+      ["deno task push && ~/x/scripts/create-draft-pr.sh --author x"],
       ["deno task push --repo-dir /tmp/author", "/tmp"],
       ["deno task --cwd /tmp/author push", "/tmp"],
       ["bash scripts/create-draft-pr.sh --summary-file s.md"],
       ["~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --author x"],
       ["bash -c 'git push'", checkout, RESULT],
-      ["deno task test && git push"],
+      ["deno task test && git push origin HEAD"],
     ]
   ) assertEquals(attempt(text, folder, {}, output), "pushed", text);
   for (
     const [text, output] of [
       ["git push origin HEAD:other"],
       ["git push fork"],
+      ["git push"],
+      ["git push origin"],
+      ["git push | tail -1", "   1234567..89abcde  feature -> feature"],
+      ["git -c remote.pushDefault=backup push"],
+      ["git -c remote.origin.pushurl=/tmp/backup push origin HEAD"],
+      ["git -cremote.origin.pushurl=/tmp/backup push origin HEAD"],
+      ["GIT_CONFIG_COUNT=1 git push origin HEAD"],
+      ["git config remote.origin.pushurl /tmp/backup && git push origin HEAD"],
+      ["git remote set-url origin /tmp/backup && git push origin HEAD"],
+      ["git push https://github.com/WebJamApps/web-jam-back.git HEAD:feature"],
+      [
+        "git push https://github.com/WebJamApps/web-jam-back.git HEAD:feature | tail -1",
+        " * [new branch]      HEAD -> feature",
+      ],
+      // The good result came from the other checkout.
+      ["git push origin HEAD:other && git -C /tmp/elsewhere push origin HEAD", RESULT],
+      ["git push origin HEAD; git -C /tmp/elsewhere push origin HEAD", RESULT],
+      ["git push fork; git push origin HEAD", RESULT],
+      ["git push origin HEAD:other", RESULT],
       ["git push fork | tail -1", "   1234567..89abcde  feature -> feature"],
       ["git push --all"],
       ["git push origin 1234567:feature"],
