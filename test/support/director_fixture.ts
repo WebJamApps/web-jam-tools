@@ -106,7 +106,7 @@ export async function withDirectorFixture(
         JSON.stringify({ type: "turn_context", payload: { model: input.model ?? ASTRA_MODEL } }),
       ];
       await Deno.writeTextFile(sessionPath(id), lines.join("\n") + "\n");
-      await fixture.invocation(id, "work", input.at);
+      await fixture.invocation(id, "work on the Director epic", input.at);
       return sessionPath(id);
     },
     async invocation(id, args, timestamp) {

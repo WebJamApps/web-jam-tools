@@ -561,7 +561,7 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
       tty: "/dev/pts/2",
     };
     await fixture.session(SESSION_A);
-    await fixture.invocation(SESSION_A, "work");
+    await fixture.invocation(SESSION_A, "work on the Director epic");
     await fixture.session(SESSION_B);
     await fixture.invocation(SESSION_B, "prs web-jam-tools");
     // Ensure turn_context has effort for direct review in SESSION_B.

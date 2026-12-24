@@ -268,7 +268,7 @@ Deno.test("an Epic can still be described by the pull requests it concerns", () 
     const args of [
       "work on the epic about pull request reviews in web-jam-tools",
       `epic for https://github.com/${TOOLS}/pull/2442`,
-      "Director pull request repairs",
+      "the Director pull request repairs epic",
       "the pull request review epic in web-jam-tools",
       "work on the pull request epic",
       "the epic for pull requests in web-jam-tools",
@@ -532,7 +532,7 @@ Deno.test("an Epic request that numbers another Epic starts nothing", () =>
         "epic 2352 in web-jam-tools and 2999",
         "epic 2352 in the Web Jam Tools repo, #2999",
         "epic 2352 with high effort, or #7",
-        "epic 2352, or was it 2999",
+        "epic 2352, or maybe 2999",
         "epic 2352 at full speed or maybe 2999",
         "epic number 2999",
         "epic: 2999",

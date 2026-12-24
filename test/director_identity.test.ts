@@ -1,3 +1,4 @@
+import { installCallerPair } from "./support/director_caller_loss.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
@@ -258,6 +259,9 @@ Deno.test("a direct Codex caller is required even when its thread ID is inherite
         ["bash", "claude", "bash", "codex"],
         ["bash", "worker", "codex"],
         ["bash", "codex", "codex"],
+        ["bash", "codex", "bash", "codex"],
+        ["bash", "codex", "codex", "codex"],
+        ["bash", "bash", "codex"],
         ["bash", "init"],
       ]
     ) {
@@ -279,6 +283,68 @@ Deno.test("a direct Codex caller is required even when its thread ID is inherite
       "ancestry cannot be read",
     );
   }));
+
+Deno.test({
+  name: "Linux reader verifies live adjacent executables and refuses mismatched packages",
+  ignore: Deno.build.os !== "linux",
+  fn: () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const home = fx.env(SESSION_A).HOME;
+      const { client, server } = await installCallerPair(home);
+      const module = new URL("../src/director/identity.ts", import.meta.url).href;
+      const check = `import { verifyCoordinator } from ${JSON.stringify(module)};
+      try { await verifyCoordinator({readRoster: () => Promise.resolve(${
+        JSON.stringify(FIXTURE_ROSTER)
+      })}); console.log("accepted"); }
+      catch (error) { console.log(error.kind); }`;
+      const serverLauncher = `const [deno, code] = Deno.args;
+      const child = await new Deno.Command(deno, {args: ["eval", code], stdout: "inherit", stderr: "inherit"}).output();
+      Deno.exit(child.code);`;
+      const launcher = `const [near, script, deno, code, result] = Deno.args;
+      const child = await new Deno.Command(near, {args: ["eval", script, deno, code], stdout: "piped", stderr: "piped"}).output();
+      await Deno.writeTextFile(result, JSON.stringify({code: child.code, stdout: new TextDecoder().decode(child.stdout), stderr: new TextDecoder().decode(child.stderr)}));`;
+      let index = 0;
+      const run = async (far: string, near: string) => {
+        const result = join(fx.root, `linux-caller-${index++}.json`);
+        const started = await new Deno.Command("setsid", {
+          args: ["-f", far, "eval", launcher, near, serverLauncher, Deno.execPath(), check, result],
+          clearEnv: true,
+          env: {
+            ...fx.env(SESSION_A),
+            DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+          },
+          stdin: "null",
+          stdout: "null",
+          stderr: "null",
+        }).output();
+        assertEquals(started.code, 0);
+        for (let i = 0; i < 200; i++) {
+          try {
+            const output = JSON.parse(await Deno.readTextFile(result));
+            assertEquals(output.code, 0, output.stderr);
+            return output.stdout.trim();
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) {
+              throw error;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+        }
+        throw new Error("Linux caller fixture timed out");
+      };
+      assertEquals(await run(client, server), "accepted");
+      assertEquals(await run(client, client), "ineligible");
+      assertEquals(await run(server, client), "ineligible");
+      assertEquals(await run(server, server), "ineligible");
+      const missing = join(home, "other/codex");
+      await Deno.mkdir(join(home, "other"));
+      await Deno.rename(server, missing);
+      assertEquals(await run(client, missing), "ineligible");
+      await Deno.link(client, server);
+      assertEquals(await run(client, server), "ineligible");
+    }),
+});
 
 Deno.test("an unmarked worker process cannot use a human session's inherited ID", () =>
   withDirectorFixture(async (fx) => {

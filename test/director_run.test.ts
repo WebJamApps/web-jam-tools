@@ -1,3 +1,4 @@
+import { assertCallerLoss } from "./support/director_caller_loss.ts";
 import {
   assert,
   assertEquals,
@@ -213,6 +214,39 @@ Deno.test("identity is checked again after waiting for the run lock", () =>
     assertEquals((await recordOf(fx, epic.runId)).assignments.length, 0);
   }));
 
+Deno.test({
+  name: "a verified caller losing its CLI before the run lock cannot resume",
+  ignore: Deno.build.os !== "linux",
+  fn: () =>
+    withDirectorFixture(async (fx) => {
+      const run = await started(fx);
+      await fx.invocation(SESSION_A, "resume " + run.runId);
+      await assertCallerLoss(fx, run.runId, { kind: "resume" });
+    }),
+});
+
+Deno.test("changed caller evidence is refused under the run lock without changing saved work", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    const before = await recordOf(fx, epic.runId);
+    let checks = 0;
+    await refused(
+      () =>
+        claimAssignment(
+          epic.runId,
+          OPUS,
+          fx.options(SESSION_A, {
+            readCallerAncestry: () =>
+              Promise.resolve(++checks === 1 ? ["bash", "codex"] : ["bash", "codex", "codex"]),
+          }),
+        ),
+      "ineligible",
+      "direct Codex",
+    );
+    assertEquals(checks, 2);
+    assertEquals(await recordOf(fx, epic.runId), before);
+  }));
+
 Deno.test("one coordinator per run: another session changes nothing until it resumes", () =>
   withDirectorFixture(async (fx) => {
     const record = await started(fx);
@@ -341,7 +375,7 @@ Deno.test("starting a second run for the same work is refused", () =>
       "conflict",
       epic.runId,
     );
-    await fx.invocation(SESSION_A, "work on another epic");
+    await fx.invocation(SESSION_A, "work on epic 2153");
     await startRun({ ...EPIC_SCOPE, epic: 2153 }, fx.options(SESSION_A));
     await fx.invocation(SESSION_A, "work on urgent issues");
     await startRun(URGENT_SCOPE, fx.options(SESSION_A));
@@ -355,7 +389,7 @@ Deno.test("starting a second run for the same work is refused", () =>
       () => Promise.resolve(true),
       fx.options(SESSION_A),
     );
-    await fx.invocation(SESSION_A, "work on this epic again");
+    await fx.invocation(SESSION_A, "work on epic 2352 again");
     await startRun(EPIC_SCOPE, fx.options(SESSION_A));
   }));
 
