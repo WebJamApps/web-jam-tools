@@ -11,7 +11,7 @@
 import { decideContinuation } from "./continuation.ts";
 import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
-import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
+import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 
 export const RECORD_SCHEMA = 1;
@@ -1980,10 +1980,10 @@ function checkWorkerRequest(worker: WorkerRef): void {
 export function allowanceForWorker(worker: WorkerRef): Assignment["allowance"] {
   if (worker.tool === "codex") return "codex";
   if (worker.tool === "claude-code") return "claude-code";
-  const label = agyModelLabel(worker.model);
+  const label = agyModelLabel(worker.model, AGY_MODEL_FAMILIES);
   if (label === "Sonnet" || label === "Opus") return "agy-claude-gpt";
-  if (label === "Hydrogen" || label === "Neon" || label === "Carbon") return "agy-gemini";
-  return undefined;
+  // Every other agy family is a Gemini model on the one shared Gemini allowance.
+  return label === undefined ? undefined : "agy-gemini";
 }
 
 /**
@@ -2744,7 +2744,7 @@ function reviewerAllowances(
   if (["astra", "terra", "sol", "luna"].includes(id)) return ["codex"];
   if (["opus", "haiku"].includes(id)) return ["claude-code"];
   if (id === "sonnet") return ["claude-code", "agy-claude-gpt"];
-  if (["neon", "hydrogen", "carbon"].includes(id)) return ["agy-gemini"];
+  if (["helium", "neon", "hydrogen", "carbon"].includes(id)) return ["agy-gemini"];
   return [];
 }
 
