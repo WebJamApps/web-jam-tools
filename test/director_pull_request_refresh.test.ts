@@ -163,7 +163,7 @@ Deno.test("every readable creation date must agree, or a new direct read must co
     const { pullRequest } = result.find((item) => item.pullRequest.number === 1)!;
     assertEquals(
       [pullRequest.baseBranch, pullRequest.headBranch, pullRequest.createdAt],
-      ["dev", "feature-1", listed.createdAt === bad ? old : listed.createdAt],
+      ["dev", "feature-1", listed.createdAt && listed.createdAt !== bad ? listed.createdAt : old],
     );
     return result.map((item) => item.pullRequest.number);
   };
@@ -204,8 +204,26 @@ Deno.test("every readable creation date must agree, or a new direct read must co
     [],
   );
   assertEquals([kept.pullRequest.baseBranch, kept.pullRequest.createdAt], ["dev", old]);
-  // The saved date stands in for a list without one.
-  assertEquals(await order({ createdAt: bad }, [], old), [1, 2]);
+  // A list without a date needs a direct read, which has to agree with the saved date.
+  for (const createdAt of [undefined, bad]) {
+    assertEquals(await order({ createdAt }, [{ createdAt: old }], old), [1, 2]);
+    for (const answer of [late, bad, undefined]) {
+      await assertRejects(
+        () => order({ createdAt }, [{ createdAt: answer }], old),
+        Error,
+        `${repo}#1`,
+      );
+    }
+    // The read that gave the missing branch counts, and cannot confirm its own different date.
+    const both = { ...noSource, createdAt };
+    assertEquals(await order(both, [{ createdAt: old }], old), [1, 2]);
+    assertEquals(await order(both, [{ createdAt: late }, { createdAt: old }], old), [1, 2]);
+    await assertRejects(
+      () => order(both, [{ createdAt: late }, { createdAt: late }], old),
+      Error,
+      `${repo}#1`,
+    );
+  }
 });
 
 Deno.test("a reopened PR keeps its original place when new PRs arrive", async () => {

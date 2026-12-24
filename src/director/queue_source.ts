@@ -1,12 +1,9 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { gitLine, gitText } from "./git_output.ts";
 import { assignmentAllowances, hasBlockingQuestion, isActive } from "./record.ts";
-import {
-  BranchCheckError,
-  confirmsSourceBranch,
-  isBranchName,
-  ReportedBaseRefreshError,
-} from "./branch_target.ts";
+import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
@@ -81,21 +78,8 @@ export function githubQueueSource(
           ["intended", "dispatched"].includes(owners[0].assignment.status);
         const action = ownClaim ? owners[0].assignment.prAction : undefined;
         const consumedCheckout = action &&
-          saved.record.repairCheckouts?.find((claim) =>
-            claim.status === "consumed" &&
-            claim.repository.toLowerCase() === repository.toLowerCase() &&
-            claim.number === number && claim.path === action.worktree &&
-            pullRequest.draft === (claim.draft === true) &&
-            (claim.digest === action.worktreeDigest ||
-              saved.record.transferIntents?.some((transfer) =>
-                transfer.nextHandoffId === owners[0].assignment.handoffs.at(-1)?.id &&
-                transfer.assignment.toLowerCase() === owners[0].assignment.key.toLowerCase() &&
-                transfer.worktree === claim.path &&
-                transfer.worktreeDigest === action.worktreeDigest &&
-                ["verified", "launching", "completed"].includes(transfer.status)
-              )) &&
-            claim.head === action.head && claim.baseBranch === action.baseBranch &&
-            claim.baseTip === action.baseTip
+          consumedCheckouts(saved.record, owners[0].assignment, "transferred").find((claim) =>
+            pullRequest.draft === (claim.draft === true)
           );
         let stoppedClaimHead: string | undefined;
         if (stoppedProof) {
@@ -154,9 +138,9 @@ export function githubQueueSource(
         );
         const checkout = checkoutClaims.length === 1 ? checkoutClaims[0] : undefined;
         // The first read may leave out the source branch. The last check below then has to confirm it.
-        const mayBeSource = (claim: { headBranch?: string }) =>
-          !isBranchName(pullRequest.headBranch) ||
-          confirmsSourceBranch(claim.headBranch, pullRequest.headBranch);
+        const mayBeSource = (claim: { headBranch?: string; sourceUnknown?: true }) =>
+          !claim.sourceUnknown && (!isBranchName(pullRequest.headBranch) ||
+            new ConfirmedSource(claim.headBranch).confirms(pullRequest.headBranch));
         const ownCheckout = allowOwnPrClaim && !owners.length && checkout?.runId === runId &&
           checkout.claim.status === "created" && checkout.claim.head === pullRequest.head &&
           mayBeSource(checkout.claim) &&
@@ -379,13 +363,11 @@ export function githubQueueSource(
         const historical = allRuns.flatMap((item) =>
           "record" in item
             ? (item.record.repairCheckouts ?? []).filter((claim) =>
-              claim.status === "consumed" && claim.draftAuthor && claim.number === number &&
-              claim.repository.toLowerCase() === repository.toLowerCase() &&
+              claim.draftAuthor &&
               item.record.assignments.some((a) =>
                 completedRepairs.includes(a) &&
                 a.pullRequest?.verifiedHead === pullRequest.head &&
-                a.prAction?.head === claim.head &&
-                a.prAction.worktree === claim.path && a.prAction.worktreeDigest === claim.digest
+                consumedCheckouts(item.record, a).includes(claim)
               )
             )
             : []
@@ -495,7 +477,7 @@ export function githubQueueSource(
             ? checkout!.claim
             : consumedCheckout;
           const named = known.headBranch ?? latest.headBranch;
-          if (!confirmsSourceBranch(claimed?.headBranch, named)) {
+          if (!new ConfirmedSource(claimed?.headBranch).confirms(named)) {
             throw new BranchCheckError(
               isBranchName(named) ? "prRefsChanged" : "prMetadataIncomplete",
             );

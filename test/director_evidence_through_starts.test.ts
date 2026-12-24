@@ -9,6 +9,7 @@ import { ORDERED_BASE, ORDERED_REPO, repairPlace } from "./support/ordered_queue
 import {
   broken,
   details,
+  HEAD,
   OTHER,
   type Path,
   rest,
@@ -91,7 +92,7 @@ Deno.test("a source branch that some answers leave out holds neither start", asy
     for (const first of [nameless, rest]) {
       for (const last of [nameless, rest]) {
         await bothStarts(async ({ answers, inspect, row, saved }, start, kind) => {
-          Object.assign(row(1), listed ? { headBranch: listed } : {});
+          Object.assign(row(1), { headBranch: listed });
           answers.rest1 = first();
           // What finishes or resumes the work later gets the name, whichever answer gave it.
           assertEquals((await inspect()).pullRequest.headBranch, "feature");
@@ -203,7 +204,7 @@ Deno.test("a rename is found in whichever answer first names the branch", async 
   // Every first read leaves the branch out, so only the claim remembers the old name.
   for (const listed of [undefined, "feature"]) {
     await withAnswers(async ({ answers, row, repair, saved }) => {
-      Object.assign(row(1), listed ? { headBranch: listed } : {});
+      Object.assign(row(1), { headBranch: listed });
       answers.compare = behind;
       answers.rest1 = nameless();
       answers.rest2 = (inspection: number) => inspection >= 3 ? renamed() : rest();
@@ -231,6 +232,69 @@ Deno.test("a rename is found in whichever answer first names the branch", async 
     answers.details1 = answers.details2 = settled();
     await assertRejects(repair, Error, "changed or is outside the run");
     assertEquals((await saved()).repairCheckouts ?? [], []);
+  });
+  await withAnswers(async ({ answers, row, review, saved }) => {
+    Object.assign(row(1), { headBranch: "old-name" });
+    answers.details1 = answers.details2 = settled();
+    await assertRejects(review, Error, "moved or is outside the run");
+    assertEquals((await saved()).assignments, []);
+  });
+});
+
+Deno.test("an interrupted checkout without a readable branch relies on its run, or stays held", async () => {
+  await withAnswers(async ({ answers, repair, reconcile, resave, saved }) => {
+    answers.compare = behind;
+    answers.details1 = answers.details2 = settled();
+    const place = repairPlace(new Set()), git = place.git;
+    place.git = (cwd, args) =>
+      args[0] === "worktree" ? Promise.reject(new Error("interrupted")) : git(cwd, args);
+    await assertRejects(() => repair(place), Error, "interrupted");
+    const answerWith = (name: string, head = HEAD) => {
+      answers.rest1 = answers.rest2 = broken(
+        () => broken(rest, ["head", "ref"], name),
+        ["head", "sha"],
+        head,
+      );
+      answers.details1 = answers.details2 = settled({ headRefName: name, headRefOid: head });
+    };
+    const UNKNOWN = "original source branch of the repair checkout cannot be established";
+    for (const claimed of [undefined, "feature..bad"]) {
+      for (
+        const [tracked, live, reason] of [
+          ["feature", "renamed", undefined],
+          [undefined, "renamed", UNKNOWN],
+          ["feature..bad", "feature", UNKNOWN],
+        ]
+      ) {
+        await resave((record) => {
+          record.repairCheckouts![0].headBranch = claimed;
+          record.pullRequests!.find((item) => item.pullRequest.number === 1)!
+            .pullRequest.headBranch = tracked;
+        });
+        const before = await saved();
+        assertEquals(before.repairCheckouts![0].status, "creating");
+        // Neither the same head nor a new one shows which branch the claim was made for.
+        for (const head of [HEAD, "9".repeat(40)]) {
+          answerWith(live!, head);
+          await assertRejects(reconcile, Error, reason, `${claimed} ${tracked} ${live} ${head}`);
+          assertEquals(await saved(), before);
+        }
+      }
+    }
+    // A claim and a list that name different branches do not establish one either.
+    await resave((record) => {
+      record.repairCheckouts![0].headBranch = "feature";
+      record.pullRequests!.find((item) => item.pullRequest.number === 1)!
+        .pullRequest.headBranch = "renamed";
+    });
+    answerWith("feature");
+    await assertRejects(reconcile, Error, UNKNOWN);
+    await resave((record) => {
+      delete record.repairCheckouts![0].headBranch;
+      record.pullRequests!.find((item) => item.pullRequest.number === 1)!
+        .pullRequest.headBranch = "feature";
+    });
+    assertEquals((await reconcile()).status, "created");
   });
 });
 
@@ -362,3 +426,71 @@ Deno.test("two inspections compare every fact, and no order or spelling of the s
       assert(!sameInspection(item, other as unknown as typeof item), path.join("."));
     }
   }));
+
+Deno.test("a new list never renames an older interrupted checkout", async () => {
+  for (const claimed of [undefined, "feature..bad"]) {
+    await withAnswers(async ({ answers, reason, repair, reconcile, resave, row, saved }) => {
+      answers.compare = behind;
+      answers.details1 = answers.details2 = settled();
+      const place = repairPlace(new Set()), git = place.git;
+      place.git = (cwd, args) =>
+        args[0] === "worktree" ? Promise.reject(new Error("interrupted")) : git(cwd, args);
+      await assertRejects(() => repair(place), Error, "interrupted");
+      await resave((record) => void (record.repairCheckouts![0].headBranch = claimed));
+      /** Rename the pull request everywhere, and let the run see it in a new list. */
+      const listAs = async (name: string) => {
+        const { rest, details } = answered(name);
+        Object.assign(answers, { rest1: rest, rest2: rest, details1: details, details2: details });
+        Object.assign(row(1), { headBranch: name });
+        await reason();
+      };
+      // A second refresh sees only the new name, and still does not make it the old one.
+      for (let refresh = 0; refresh < 2; refresh++) {
+        await listAs("renamed");
+        await assertRejects(reconcile, Error, "cannot be established", `${claimed} ${refresh}`);
+        const { status, headBranch } = (await saved()).repairCheckouts![0];
+        assertEquals([status, headBranch], ["creating", "feature"]);
+      }
+      await listAs("feature");
+      assertEquals((await reconcile()).status, "created");
+    });
+  }
+});
+
+Deno.test("a checkout whose branch was never known stays held through every new list", async () => {
+  for (const listed of [undefined, "feature..bad"]) {
+    for (const interrupted of [true, false]) {
+      await withAnswers(async ({ answers, inspect, reason, repair, reconcile, resave, saved }) => {
+        answers.compare = behind;
+        answers.details1 = answers.details2 = settled();
+        const place = repairPlace(new Set()), git = place.git;
+        if (interrupted) {
+          place.git = (cwd, args) =>
+            args[0] === "worktree" ? Promise.reject(new Error("interrupted")) : git(cwd, args);
+          await assertRejects(() => repair(place), Error, "interrupted");
+        } else {
+          await repair(place);
+          // The run may use its own finished checkout while the claim names the branch.
+          assertEquals((await inspect()).repairInProgress, false);
+        }
+        await resave((record) => {
+          delete record.repairCheckouts![0].headBranch;
+          record.pullRequests!.find((item) => item.pullRequest.number === 1)!
+            .pullRequest.headBranch = listed;
+        });
+        // The new list names a branch, but nothing shows that the claim was made for it.
+        for (let refresh = 0; refresh < 2; refresh++) {
+          await reason();
+          const { pullRequests, repairCheckouts: [claim] = [] } = await saved();
+          const row = pullRequests!.find((item) => item.pullRequest.number === 1)!;
+          assertEquals(
+            [row.pullRequest.headBranch, claim.headBranch, claim.sourceUnknown],
+            ["feature", undefined, true],
+          );
+          await assertRejects(reconcile, Error, "cannot be established");
+          assertEquals((await inspect()).repairInProgress, true);
+        }
+      });
+    }
+  }
+});

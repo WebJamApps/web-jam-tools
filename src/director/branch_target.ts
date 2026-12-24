@@ -60,14 +60,6 @@ export const isBranchName = (value: unknown): value is string =>
 export const isRecordedBranch = (value: unknown): value is string =>
   isBranchName(value) || typeof value === "string" && value.trim() !== "";
 
-/**
- * Whether an answer confirms the source branch that is known for a pull request. An answer that left
- * the name out, or gave one that Git refuses, confirms nothing, so the pull request waits for a
- * readable one. Only while no answer has named the branch yet is there nothing to confirm.
- */
-export const confirmsSourceBranch = (known?: string, named?: string): boolean =>
-  !isBranchName(known) || known === named;
-
 /** Whether an error reports a change during the reads, which a new read resolves. */
 export const evidenceChanged = (error: unknown): boolean =>
   error instanceof ChangedEvidenceError || error instanceof ReportedBaseRefreshError ||

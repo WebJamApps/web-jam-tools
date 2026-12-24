@@ -10,7 +10,7 @@ import {
   reconcileRepairCheckout,
 } from "../../src/director/repair_checkout.ts";
 import type { QueueItemEvidence } from "../../src/director/review_queue.ts";
-import { readRun } from "../../src/director/store.ts";
+import { readRun, saveRecord } from "../../src/director/store.ts";
 import {
   ORDERED_BASE,
   ORDERED_REPO,
@@ -92,6 +92,8 @@ export const withAnswers = (
     reconcile: () => Promise<{ status: string }>;
     /** What the run saved. */
     saved: () => Promise<RunRecord>;
+    /** Change what the run saved, as an older version could have left it. */
+    resave: (change: (record: RunRecord) => void) => Promise<void>;
     row: ReturnType<typeof orderedQueueSource>["row"];
   }) => Promise<void>,
 ) =>
@@ -175,6 +177,11 @@ export const withAnswers = (
         return await reconcileRepairCheckout(id, claim.id, mixed, options, repairPlace(new Set()));
       },
       saved,
+      resave: async (change) => {
+        const record = await saved();
+        change(record);
+        await saveRecord(record, options);
+      },
       row,
     });
   });

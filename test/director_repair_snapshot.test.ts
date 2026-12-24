@@ -350,6 +350,18 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       if ((e as Error).message === "Unexpected acceptance") throw e;
       if (!(e as Error).message.includes("source branch changed")) throw e;
     }
+    const prepared = structuredClone(rec);
+    prepared.assignments.at(-1)!.prAction!.headBranch = "older-name";
+    for (const verified of [true, false]) {
+      if (!verified) delete prepared.assignments.at(-1)!.handoffs.at(-1)!.verifiedTarget;
+      await saveRecord(prepared, { stateDir });
+      await assertRejects(
+        () => repairSnapshot(prRequest, deps),
+        Error,
+        "source branch changed",
+      );
+    }
+    await saveRecord(rec, { stateDir });
     try {
       await repairSnapshot(prRequest, {
         ...deps,

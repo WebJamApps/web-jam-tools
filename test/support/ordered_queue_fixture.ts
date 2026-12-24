@@ -18,6 +18,7 @@ export function orderedQueueSource() {
     draft: false,
     owner: "author",
     headRepository: ORDERED_REPO,
+    headBranch: "feature",
     head: "a".repeat(40),
     base,
     baseBranch: "dev",

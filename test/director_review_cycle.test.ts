@@ -378,6 +378,7 @@ Deno.test("small Suggestions use a qualified cheap repair and preserve independe
       draft: false,
       owner: "author",
       headRepository: repo,
+      headBranch: "feature",
       head,
       base,
       baseBranch: "dev",

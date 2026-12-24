@@ -15,7 +15,7 @@ import {
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
 function codexOutput(...results: string[]) {
@@ -376,6 +376,17 @@ esac
     const next = await repaired.inspect(repository, 7);
     assertEquals(next.draftAuthor, proof);
     assertEquals(reviewQueue([next]).items[0].action, "review");
+    // An earlier checkout for another base at the same commit does not make the author ambiguous.
+    const finished = await readRun(runId, director);
+    if (!("record" in finished)) throw new Error("Missing finished repair");
+    const [own] = finished.record.repairCheckouts!;
+    finished.record.repairCheckouts!.unshift({
+      ...own,
+      id: crypto.randomUUID(),
+      baseBranch: "release",
+    });
+    await saveRecord(finished.record, director);
+    assertEquals((await repaired.inspect(repository, 7)).draftAuthor, proof);
     await Deno.writeTextFile(extra, "new local work");
     await assertRejects(() => repaired.inspect(repository, 7));
     await Deno.remove(extra);

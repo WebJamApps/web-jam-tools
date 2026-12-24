@@ -1,4 +1,5 @@
 /** Independently snapshot live GitHub, Git and Director evidence for a prepared repair. */
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { gitLine, gitText, remoteCommit } from "./git_output.ts";
 import { githubRepository } from "../../hooks/lib/fix_run.ts";
 import { type RepairContextOptions, verifyDirectorRepair } from "./repair_context.ts";
@@ -102,7 +103,7 @@ export async function repairSnapshot(
   ) throw new Error("The live pull request is missing, malformed, forked or protected");
   const action = verified.assignment.prAction;
   const verifiedTarget = verified.assignment.handoffs.at(-1)?.verifiedTarget;
-  if (verifiedTarget && pr.headRefName !== verifiedTarget.branch) {
+  if (!new ConfirmedSource(action?.headBranch, verifiedTarget?.branch).confirms(pr.headRefName)) {
     throw new Error("The pull request source branch changed since verification");
   }
   if (action && (pr.headRefOid !== action.head || pr.baseRefName !== action.baseBranch)) {

@@ -1,5 +1,5 @@
 /** Reconcile fresh repository PR evidence without inferring closure from list disappearance. */
-import { confirmsSourceBranch, isBranchName, isRecordedBranch } from "./branch_target.ts";
+import { isBranchName, isRecordedBranch } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import type { PullRequest } from "./pull_requests.ts";
 
@@ -18,19 +18,6 @@ export interface PullRequestSource {
   read(repository: string, number: number, before?: PullRequest): Promise<PullRequest>;
   baseTip(repository: string, branch: string): Promise<string>;
   compare?(repository: string, base: string, head: string): Promise<unknown>;
-}
-
-/** Read a pull request, and once more when the answer leaves out the source branch that is known. */
-export async function readConfirming(
-  source: PullRequestSource,
-  repository: string,
-  number: number,
-  branch?: string,
-): Promise<PullRequest> {
-  const pr = await source.read(repository, number);
-  return isBranchName(pr.headBranch) || confirmsSourceBranch(branch, pr.headBranch)
-    ? pr
-    : await source.read(repository, number);
 }
 
 /** Only accept canonical GitHub UTC timestamps, including calendar validity. */
@@ -134,19 +121,22 @@ function completed(listed: PullRequest, direct: PullRequest): PullRequest {
 }
 
 /**
- * The time a pull request was created. It never changes, so all readable answers must agree. When
- * they do not, or none is readable, a new direct read must agree with the list, or with the saved
- * time when the list has none. Until then nothing shows which pull request is older.
+ * The time a pull request was created. It never changes, so every readable time must agree. When
+ * the list has none, it is read directly, and a saved time alone never stands in for that read. When
+ * they disagree, a new direct read must agree with the list, or with the saved time when the list
+ * has none. Until then nothing shows which pull request is older.
  */
 async function creationTime(
   source: PullRequestSource,
   listed: PullRequest,
-  others: (string | undefined)[],
+  direct?: string,
+  saved?: string,
 ): Promise<string> {
-  const known = [listed.createdAt, ...others].filter(validCreationTime);
-  if (known.length && known.every((time) => time === known[0])) return known[0];
+  const answers = [listed.createdAt, direct].filter(validCreationTime);
+  const known = [...answers, saved].filter(validCreationTime);
+  if (answers.length && known.every((time) => time === known[0])) return known[0];
   const time = (await readDirectly(source, listed))?.createdAt;
-  const expected = validCreationTime(listed.createdAt) ? listed.createdAt : known[0];
+  const expected = [listed.createdAt, saved].find(validCreationTime);
   if (!validCreationTime(time) || expected !== undefined && time !== expected) {
     throw new Error(`Cannot establish creation time for ${listed.repository}#${listed.number}`);
   }
@@ -228,10 +218,12 @@ export async function refreshPullRequests(
     for (const item of result) {
       const { number, state } = item.pullRequest;
       if (state !== "open") continue;
-      item.pullRequest.createdAt = await creationTime(source, current.get(number)!, [
+      item.pullRequest.createdAt = await creationTime(
+        source,
+        current.get(number)!,
         directTimes.get(number),
         old.get(number)?.pullRequest.createdAt,
-      ]);
+      );
     }
     result.sort((a, b) => {
       if (a.pullRequest.state !== "open") return b.pullRequest.state === "open" ? 1 : 0;

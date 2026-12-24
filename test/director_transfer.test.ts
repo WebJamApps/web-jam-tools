@@ -120,7 +120,7 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       assignees: [],
     };
     let neon = "available" as "available" | "exhausted", launches = 0, balance = 0.8;
-    let snapshotDigest = hash;
+    let snapshotDigest = hash, form: TransferIntent["evidenceForm"];
     const capacities = () =>
       Promise.resolve({
         codex: { status: "available" as const, remaining: [0.9, 0.9] },
@@ -129,8 +129,9 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
         "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
       });
     const snapshot: TransferSource = {
-      snapshot: (assignment) =>
-        Promise.resolve({
+      snapshot: (assignment, evidenceForm) => {
+        form = evidenceForm;
+        return Promise.resolve({
           repository: repo,
           number: 2355,
           workerSession: assignment.worker.sessionRef!,
@@ -144,7 +145,8 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
           metadataDigest: "f".repeat(64),
           contributors: ["opus"],
           reviewer: "Astra",
-        }),
+        });
+      },
     };
     const sources = {
       snapshot,
@@ -231,6 +233,16 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       options,
     ) as { transferId: string };
     assertEquals(issue.labels, ["Neon"]);
+    // A saved transfer is compared in the form that it saved, which an older one did not name.
+    const pending = await readRun(run.runId, director);
+    assert("record" in pending);
+    const older = structuredClone(pending.record);
+    delete older.transferIntents![0].evidenceForm;
+    for (const [record, saved] of [[older, undefined], [pending.record, "any-order"]] as const) {
+      await saveRecord(record, director);
+      await directorCommand(["challenge-transfer", run.runId, prior.key], options);
+      assertEquals(form, saved);
+    }
     await directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options);
     assertEquals(launches, 1);
   }));
@@ -354,6 +366,77 @@ Deno.test("transfer requires freshly attributed PR contributors as well as the s
       contributors: string[];
     };
     assertEquals(result.contributors, ["opus", "terra"]);
+    // The real reader gives one digest for the same entries, however GitHub orders them.
+    const entry = (id: number, turned: boolean) =>
+      turned ? { by: { type: "User", login: "a" }, id } : { id, by: { login: "a", type: "User" } };
+    let turned = false, extra = false;
+    const entries = () => {
+      const ids = turned ? [2, 1] : [1, 2];
+      return [...ids, ...(extra ? [2] : [])].map((id) => entry(id, turned));
+    };
+    const live = githubTransferSource(pickup, director, {
+      fingerprint: () => Promise.resolve(hash),
+      read: (_command, args) =>
+        Promise.resolve(
+          args[0] === "remote"
+            ? `https://github.com/${repo}.git`
+            : args[0] === "branch"
+            ? "agy/2355-test"
+            : args[0] === "rev-parse"
+            ? head
+            : args[0] === "ls-remote"
+            ? `${"c".repeat(40)}\trefs/heads/dev`
+            : args[0] === "api"
+            ? JSON.stringify([entries()])
+            : JSON.stringify({
+              number: 50,
+              state: "OPEN",
+              headRefName: "agy/2355-test",
+              headRefOid: head,
+              baseRefName: "dev",
+              isCrossRepository: false,
+              headRepository: { nameWithOwner: repo },
+              reviews: entries(),
+              comments: entries(),
+              statusCheckRollup: entries(),
+            }),
+        ),
+    }, () => Promise.resolve({ contributors: ["opus", "terra"], reviewer: "Astra" }));
+    const ordered = { ...options, transferSource: live };
+    const asked = await directorCommand(
+      ["challenge-transfer", run.runId, prior.key],
+      ordered,
+    ) as { digest: string };
+    const attest = () =>
+      directorCommand(["attest-transfer", run.runId, prior.key], {
+        ...ordered,
+        assessmentInput: {
+          digest: asked.digest,
+          neon: true,
+          terra: true,
+          fitsNeon: true,
+          fitsTerra: true,
+          fitsReview: true,
+          minimums: { codex: 0.1, "agy-gemini": 0.1 },
+        },
+      });
+    const recheck = () =>
+      assessedTransferCapacity(run.runId, prior.key, pickup, director, {
+        snapshot: live,
+        stopped: options.transferStopped,
+        capacities: options.planSource.capacities,
+        ranks: options.reviewRanks,
+        attribution,
+      });
+    turned = true;
+    await attest();
+    for (turned of [false, true]) {
+      assertEquals((await recheck()).evidence.contributors, ["opus", "terra"]);
+    }
+    // A repeated entry is new evidence.
+    extra = true;
+    await assertRejects(attest, Error, "evidence changed");
+    await assertRejects(recheck, Error, "evidence changed");
     body = "Changed\n\n🤖 Work by Codex — GPT-6.1 Terra";
     await assertRejects(
       () => directorCommand(["challenge-transfer", run.runId, prior.key], options),
@@ -676,6 +759,7 @@ for (const interrupt of [false, true]) {
                   draft: false,
                   owner: "author",
                   headRepository: repo,
+                  headBranch: "feature",
                   head: snapshot.branchHead,
                   base: snapshot.baseCommit,
                   baseBranch: "dev",
@@ -901,6 +985,7 @@ for (const form of ["any-order", undefined] as const) {
         draft: false,
         owner: "author",
         headRepository: repo,
+        headBranch: "feature",
         head,
         base,
         baseBranch: "dev",

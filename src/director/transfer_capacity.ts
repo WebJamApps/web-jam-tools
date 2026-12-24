@@ -91,7 +91,8 @@ export async function challengeTransfer(
       () => Promise.resolve({ contributors: names, reviewer: "Astra" }),
     );
   const [snapshot, capacities, ranks] = await Promise.all([
-    source.snapshot(previous),
+    // A new assessment uses the form that its transfer will save; a saved transfer keeps its own.
+    source.snapshot(previous, intent ? intent.evidenceForm : "any-order"),
     (sources.capacities ?? (() => planningCapacities(runId, options)))(),
     (sources.ranks ?? (() => readReviewRanks(options.env)))(),
   ]);

@@ -1,5 +1,6 @@
 /** Worker-only read command for a prepared Codex continuation instruction. */
-import { confirmsSourceBranch } from "./branch_target.ts";
+import { ConfirmedSource, listedSourceFor } from "./confirmed_source.ts";
+import { consumedCheckouts } from "./consumed_checkout.ts";
 import { gitLine, gitText } from "./git_output.ts";
 import { join } from "@std/path";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
@@ -236,16 +237,7 @@ function verifyReservation(
   if (!action || !prNumber || !native.repairRefsDigest || assignment.worktree !== action.worktree) {
     throw new DirectorRefusal("conflict", "The repair reservation references are incomplete");
   }
-  const claims = (record.repairCheckouts ?? []).filter((item) =>
-    item.status === "consumed" &&
-    item.repository.toLowerCase() === repoLower &&
-    item.number === prNumber &&
-    item.path === assignment.worktree &&
-    item.head === action.head &&
-    item.baseBranch === action.baseBranch &&
-    item.baseTip === action.baseTip &&
-    item.digest === action.worktreeDigest
-  );
+  const claims = consumedCheckouts(record, assignment);
   if (claims.length !== 1) {
     throw new DirectorRefusal("conflict", "The consumed repair checkout reservation is unverified");
   }
@@ -253,12 +245,17 @@ function verifyReservation(
     item.pullRequest.repository.toLowerCase() === repoLower &&
     item.pullRequest.number === prNumber
   );
-  const originalBranch = claims[0].headBranch ?? handoff.verifiedTarget?.branch ??
-    tracked?.pullRequest.headBranch;
+  const confirmed = new ConfirmedSource(
+    claims[0].headBranch,
+    handoff.verifiedTarget?.branch,
+    action.headBranch,
+    listedSourceFor(record, assignment.repository, prNumber, claims[0], action),
+  );
+  const originalBranch = confirmed.branch;
   if (
     !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
     (tracked && (tracked.obstacle ||
-      !confirmsSourceBranch(originalBranch, tracked.pullRequest.headBranch) ||
+      !confirmed.confirms(tracked.pullRequest.headBranch) ||
       tracked.pullRequest.head !== action.head ||
       tracked.pullRequest.baseBranch !== action.baseBranch))
   ) {

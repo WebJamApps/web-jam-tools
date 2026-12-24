@@ -9,6 +9,7 @@
  * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
  */
 import { decideContinuation } from "./continuation.ts";
+import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
@@ -293,6 +294,10 @@ export interface Assignment {
   };
   prAction?: {
     head: string;
+    /** The source branch that was inspected for this handoff. Older actions do not have it. */
+    headBranch?: string;
+    /** No source branch was known when the list was replaced, so no later list can name it. */
+    sourceUnknown?: true;
     baseBranch: string;
     baseTip: string;
     promptDigest: string;
@@ -450,6 +455,8 @@ export interface RunRecord {
     number: number;
     head: string;
     headBranch?: string;
+    /** No source branch was known when the list was replaced, so no later list can name it. */
+    sourceUnknown?: true;
     baseBranch: string;
     draft?: true;
     draftAuthor?: import("./draft_author.ts").DraftAuthorProof;
@@ -607,6 +614,14 @@ function text(value: unknown, where: string): string {
 
 function optionalText(value: unknown, where: string): void {
   if (value !== undefined) text(value, where);
+}
+
+/** A mark for an unknown source branch never stands beside a readable one. */
+function checkSourceUnknown(work: Obj, where: string): void {
+  if (work.sourceUnknown === undefined) return;
+  if (work.sourceUnknown !== true || isBranchName(work.headBranch)) {
+    fail(`${where}.sourceUnknown`, "applies only to work without a source branch");
+  }
 }
 
 function optionalSessionRef(value: unknown, where: string): void {
@@ -1324,6 +1339,10 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       fail(`${where}.prAction.worktreeDigest`, "must be a SHA-256 digest");
     }
     text(value.prAction.baseBranch, `${where}.prAction.baseBranch`);
+    if (value.prAction.headBranch !== undefined && !isBranchName(value.prAction.headBranch)) {
+      fail(`${where}.prAction.headBranch`, "must be a branch name");
+    }
+    checkSourceUnknown(value.prAction, `${where}.prAction`);
     const action = oneOf(value.prAction.action, [
       "review",
       "fix-small",
@@ -1528,6 +1547,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       ) {
         fail("repairCheckouts", "invalid or duplicate claim");
       }
+      checkSourceUnknown(claim, "repairCheckouts");
       if (claim.release !== undefined) {
         if (status !== "cancelled" || !isObj(claim.release)) {
           fail("repairCheckouts.release", "applies only to a cancelled unused reservation");
@@ -2827,7 +2847,7 @@ export function addTransferIntent(
     if (
       !before || !after || request.pullRequest?.number !== previous.pullRequest?.number ||
       after.head !== before.head || after.baseTip !== before.baseTip ||
-      after.baseBranch !== before.baseBranch ||
+      after.headBranch !== before.headBranch || after.baseBranch !== before.baseBranch ||
       after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
       after.action !== before.action || after.reviewer !== before.reviewer ||
       after.launchConsumed !== undefined

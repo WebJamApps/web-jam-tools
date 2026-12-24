@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
@@ -21,6 +27,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
+import { parseRunRecord } from "../src/director/record.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -143,29 +150,43 @@ for (
       );
       const worker = { tool: "codex" as const, model: "gpt-6.2-sol", effort: "high" };
       const handoffId = crypto.randomUUID();
-      const claim = await claimPullRequestAction(
-        run.runId,
-        {
-          repository: repo,
-          number,
-          targetKind: "pr",
-          pullRequest: { number },
-          skill: "fix-pr",
-          worker,
-          prAction: {
-            head,
-            baseBranch: "dev",
-            baseTip: oldTip,
-            worktree: checkoutClaim.path,
-            worktreeDigest: startDigest,
-            promptDigest: "9".repeat(64),
-            action: "repair-base",
-            reviewer: "Astra",
+      const start = () =>
+        claimPullRequestAction(
+          run.runId,
+          {
+            repository: repo,
+            number,
+            targetKind: "pr",
+            pullRequest: { number },
+            skill: "fix-pr",
+            worker,
+            prAction: {
+              head,
+              baseBranch: "dev",
+              baseTip: oldTip,
+              worktree: checkoutClaim.path,
+              worktreeDigest: startDigest,
+              promptDigest: "9".repeat(64),
+              action: "repair-base",
+              reviewer: "Astra",
+            },
           },
-        },
-        handoffId,
-        options,
-      );
+          handoffId,
+          options,
+        );
+      if (real) {
+        // A checkout whose source branch was never known starts no repair.
+        const reserved = await readRun(run.runId, options);
+        assert("record" in reserved);
+        const unknown = structuredClone(reserved.record), [checkout] = unknown.repairCheckouts!;
+        checkout.sourceUnknown = true;
+        assertThrows(() => parseRunRecord(unknown, run.runId), Error, "sourceUnknown");
+        delete checkout.headBranch;
+        await saveRecord(unknown, options);
+        await assertRejects(start, Error, "different active checkout claim");
+        await saveRecord(reserved.record, options);
+      }
+      const claim = await start();
       const task = await nativeTaskName(
         handoffId,
         repo,
@@ -403,6 +424,26 @@ for (
             Error,
             "The tracked pull request moved or is outside the run",
           );
+        }
+        // An older repair saved no branch. A new list neither renames it nor names it later.
+        const verify = [
+          () => verifyStoppedRepair(run.runId, key, options, repair),
+          () => verifyDirectorRepair(run.runId, target, checkoutPath, options),
+        ];
+        for (const listed of ["feature", undefined]) {
+          const older = structuredClone(authority.run);
+          older.repairCheckouts!.forEach((item) => delete item.headBranch);
+          delete older.assignments[0].prAction!.headBranch;
+          Object.assign(older.pullRequests![0].pullRequest, { headBranch: listed });
+          await saveRecord(older, options);
+          for (const headBranch of ["renamed", "renamed", "feature"]) {
+            const open = () => Promise.resolve([{ ...oldPr, headBranch }]);
+            await refreshPullRequestRun(run.runId, { ...initialSource, open }, options);
+            for (const check of verify) {
+              if (listed && headBranch === listed) await check();
+              else await assertRejects(check, Error, undefined, `${listed} ${headBranch}`);
+            }
+          }
         }
         await saveRecord(authority.run, options);
         await assertRejects(() =>

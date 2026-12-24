@@ -10,7 +10,7 @@ import {
 import { listRuns, readRun, type StoreOptions } from "./store.ts";
 import { type CoordinatorCheckOptions, verifyCoordinator } from "./identity.ts";
 import type { readCodexSession } from "../shared/codex_running_model.ts";
-import { confirmsSourceBranch } from "./branch_target.ts";
+import { ConfirmedSource } from "./confirmed_source.ts";
 import { type RepairTarget, verifyRepairAssignment } from "./repair_authority.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
@@ -138,11 +138,12 @@ export async function verifyDirectorRepair(
       if (
         !tracked || tracked.pullRequest.state !== "open" || tracked.obstacle ||
         (assignment.prAction &&
-          (tracked.pullRequest.head !== assignment.prAction.head ||
-            !confirmsSourceBranch(
+          (assignment.prAction.sourceUnknown ||
+            tracked.pullRequest.head !== assignment.prAction.head ||
+            !new ConfirmedSource(
+              assignment.prAction.headBranch,
               assignment.handoffs.at(-1)?.verifiedTarget?.branch,
-              tracked.pullRequest.headBranch,
-            ) ||
+            ).confirms(tracked.pullRequest.headBranch) ||
             tracked.pullRequest.baseBranch !== assignment.prAction.baseBranch ||
             tracked.baseTip !== assignment.prAction.baseTip))
       ) {

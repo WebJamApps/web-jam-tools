@@ -551,6 +551,8 @@ Deno.test("director:resolve-repair enforces observation, live refs, TOCTOU, cros
       assert(!near.ok);
       assertStringIncludes(near.reason, "does not match the pull request");
       await git(checkout, ["checkout", "-B", "fix-pr/12"]);
+      // The last step pushes from a new clone, which a pre-push hook of this computer may check.
+      await git(origin, ["branch", "-D", source, target]);
     }
     await saveRecord(dispatched, { stateDir });
     currentPr = { ...pr };
