@@ -1391,15 +1391,63 @@ exec "${realTmuxPath}" "$@"
       await Deno.remove(ambigSnap).catch(() => {});
     }
 
-    // Unreadable fresh competing snapshot also blocks thread1 and keeps all six jobs counted,
-    // while a valid fresh snapshot for a clearly unrelated pane (thread2 -> p2) still lets thread1 pass!
+    // Malformed competing TMUX_PANE values (empty "" and truncated "%1) on the same tmux server
+    // do not establish a different pane and must fail closed as ambiguous while keeping all 6 jobs counted.
+    for (
+      const malformedPaneLine of [
+        `declare -x TMUX_PANE=""`,
+        `declare -x TMUX_PANE="%1`,
+      ]
+    ) {
+      const malformedCompSnap = join(snapshotsDir, `${threadAmbiguous}.${nowNs()}.sh`);
+      await Deno.writeTextFile(
+        malformedCompSnap,
+        `declare -x TMUX="${p1.socketPath},${p1.serverPid},0"\n${malformedPaneLine}\n`,
+      );
+      try {
+        const blockedByMalformedPane = await probeFromServer({
+          CODEX_THREAD_ID: thread1,
+          TMUX: `${p1.socketPath},${p1.serverPid},0`,
+          TMUX_PANE: p1.paneId,
+        });
+        assertStringIncludes(blockedByMalformedPane.failureReason ?? "", "binding is ambiguous");
+        assertNoPrivateLeak(blockedByMalformedPane.failureReason);
+        await assertCountsAllSix(blockedByMalformedPane);
+      } finally {
+        await Deno.remove(malformedCompSnap).catch(() => {});
+      }
+    }
+
+    // Unreadable fresh competing snapshot: start with an otherwise valid UNRELATED pane (p2),
+    // verify thread1 passes while readable, then deny read access (verifying read actually fails)
+    // and confirm thread1 now flips to failing closed and keeps all six jobs counted!
     const unreadableCompSnap = join(snapshotsDir, `${threadAmbiguous}.${nowNs()}.sh`);
     await Deno.writeTextFile(
       unreadableCompSnap,
-      `declare -x TMUX="${p1.socketPath},${p1.serverPid},0"\ndeclare -x TMUX_PANE="${p1.paneId}"\n`,
+      `declare -x TMUX="${p2.socketPath},${p2.serverPid},0"\ndeclare -x TMUX_PANE="${p2.paneId}"\n`,
     );
-    await Deno.chmod(unreadableCompSnap, 0o000);
     try {
+      const readableUnrelated = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertEquals(
+        readableUnrelated.origin?.id,
+        `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+        readableUnrelated.failureReason ??
+          "expected readable unrelated-pane competing snapshot to allow thread1",
+      );
+
+      await Deno.chmod(unreadableCompSnap, 0o000);
+      let readDenied = false;
+      try {
+        await Deno.readTextFile(unreadableCompSnap);
+      } catch {
+        readDenied = true;
+      }
+      assert(readDenied, "expected chmod 000 fixture to actually deny read access on test runner");
+
       const blockedByUnreadable = await probeFromServer({
         CODEX_THREAD_ID: thread1,
         TMUX: `${p1.socketPath},${p1.serverPid},0`,
@@ -1662,9 +1710,10 @@ wait "$child"
     assertStringIncludes(stoppedRes?.failureReason ?? "", "no live interactive Codex client");
     assertNoPrivateLeak(stoppedRes?.failureReason);
 
-    // 7b. Pane reuse: a NEW client starts in the SAME pane 2 shell while only thread2's OLD snapshot remains!
-    //     Must fail closed ("predates the live interactive client") and keep all 6 jobs counted!
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    // 7b. Pane reuse: a NEW client starts immediately in the SAME pane 2 shell while only thread2's
+    //     OLD snapshot (or snapshots stamped just before replacement startup, e.g. 30 ms or 1 ms before)
+    //     remains! Must fail closed ("predates the live interactive client") and keep all 6 jobs counted!
+    const preRestartMs = Date.now();
     await Deno.writeTextFile(join(root, "start-2b"), "1");
     await waitForFile(join(root, "ready-2b"));
     const reusedPaneRes = await probeFromServer({
@@ -1675,6 +1724,58 @@ wait "$child"
     assertStringIncludes(reusedPaneRes.failureReason ?? "", "predates the live interactive client");
     assertNoPrivateLeak(reusedPaneRes.failureReason);
     await assertCountsAllSix(reusedPaneRes);
+
+    // Controlled pre-startup timestamps just before replacement startup (30 ms and 1 ms before):
+    // neither filename time nor mtime within the old 50 ms window may be accepted as fresh.
+    for (
+      const spec of [
+        { nameOffsetMs: -30, mtimeOffsetMs: -30 },
+        { nameOffsetMs: -1, mtimeOffsetMs: -1 },
+        { nameOffsetMs: -5, mtimeOffsetMs: 500 },
+        { nameOffsetMs: 500, mtimeOffsetMs: -5 },
+      ]
+    ) {
+      const nameMs = preRestartMs + spec.nameOffsetMs;
+      const mtimeDate = new Date(preRestartMs + spec.mtimeOffsetMs);
+      const controlledSnap = await writeSnapshot(
+        thread2,
+        p2,
+        String(BigInt(nameMs) * 1_000_000n),
+      );
+      await Deno.utime(controlledSnap, mtimeDate, mtimeDate);
+      try {
+        const res = await probeFromServer({
+          CODEX_THREAD_ID: thread2,
+          TMUX: `${p2.socketPath},${p2.serverPid},0`,
+          TMUX_PANE: p2.paneId,
+        });
+        assertStringIncludes(res.failureReason ?? "", "predates the live interactive client");
+        assertNoPrivateLeak(res.failureReason);
+        await assertCountsAllSix(res);
+      } finally {
+        await Deno.remove(controlledSnap).catch(() => {});
+      }
+    }
+
+    // Positive control after pane reuse: a genuinely fresh snapshot created after replacement startup
+    // cleanly binds thread2 to the new live client in pane 2.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const freshAfterRestartSnap = await writeSnapshot(thread2, p2);
+    try {
+      const freshAfterRestartRes = await probeFromServer({
+        CODEX_THREAD_ID: thread2,
+        TMUX: `${p2.socketPath},${p2.serverPid},0`,
+        TMUX_PANE: p2.paneId,
+      });
+      assertEquals(
+        freshAfterRestartRes.origin?.id,
+        `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`,
+        freshAfterRestartRes.failureReason ??
+          "expected fresh post-restart snapshot to verify on replacement client",
+      );
+    } finally {
+      await Deno.remove(freshAfterRestartSnap).catch(() => {});
+    }
 
     const stillP1 = await probeFromServer({
       CODEX_THREAD_ID: thread1,
