@@ -148,7 +148,9 @@ launch after consumption or missing evidence remains held while independent work
 
 The challenge shows validated remaining fractions for the separate provider windows. Assess the
 whole plan through independent review; set `fitsCapacity` only when it fits, and put the estimated
-minimum remaining fraction for each measured allowance in `minimums`. The command holds a choice if
+minimum remaining fraction for each measured allowance in `minimums`. A review counts against its
+own model's allowance, beside any planned work that uses the same one. Name a Sonnet reviewer by its
+exact model, because the version decides the tool and the allowance. The command holds a choice if
 any current window falls below its minimum. A positive balance alone does not prove the work fits.
 
 Director applies one Codex capacity check across planning, fallback, review, dispatch, recovery and

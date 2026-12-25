@@ -94,6 +94,25 @@ export function availableReviewer(name: string): boolean {
 }
 
 /**
+ * The exact model behind a reviewer's name, which also settles its tool and version. A name that
+ * several launchable models carry, such as "Sonnet", settles nothing and stays undefined.
+ */
+export function exactReviewer(name: string): string | undefined {
+  const models = directorModels();
+  if (models.some(({ model }) => model === name)) return name;
+  const found = models.filter(({ tool, model }) =>
+    launchLabel(tool, model)?.toLowerCase() === name.toLowerCase()
+  );
+  return found.length === 1 ? found[0].model : undefined;
+}
+
+/** Whether two names mean the same reviewer: the same exact model, or one name that settles none. */
+export function sameReviewer(one: string, other: string): boolean {
+  const settled = (name: string) => exactReviewer(name) ?? name.trim().toLowerCase();
+  return settled(one) === settled(other);
+}
+
+/**
  * The general shell launcher also accepts the exact display spelling and any effort Josh chose
  * (tier-order design, "Choosing reasoning effort"). A hold covers every effort of its model.
  */

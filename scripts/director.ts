@@ -1883,6 +1883,7 @@ export async function directorCommand(
         discover: discovery,
         director: options.director,
         capacity: () => liveCapacity("codex"),
+        reviewerCapacity: liveCapacity,
         beforeLaunch: checkPolicy(runId, repository, number, { tool: "codex", model, effort }),
         withPass: withPlanningPass,
       },

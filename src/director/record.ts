@@ -2804,8 +2804,11 @@ export function endAssignment(
   return next;
 }
 
-/** A saved reviewer is a short name or an exact model ID; both resolve to the same allowance. */
-function reviewerAllowances(
+/**
+ * What a reviewer draws on, for planning and for reservations alike. The name can be short or an
+ * exact model ID. Two allowances mean that the name leaves its tool open; none, that it needs none.
+ */
+export function reviewerAllowances(
   reviewer: string | undefined,
   tool?: WorkerRef["tool"],
 ): NonNullable<Assignment["allowance"]>[] {

@@ -8,6 +8,7 @@ import {
   availableReviewer,
   CLAUDE_LABELS,
   CODEX_LABELS,
+  sameReviewer,
   supportedNewLaunch,
 } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
@@ -60,13 +61,6 @@ export function liveRecoveryPlan(
         (intent.status === "intended" || intent.status === "verified")
       )
       : undefined;
-    const staleIntent = !routingIntent && assignment?.status === "intended" && latestHandoffId
-      ? record.staleIntents?.find((intent) =>
-        intent.assignment.toLowerCase() === key.toLowerCase() &&
-        intent.handoffId === latestHandoffId &&
-        (intent.status === "intended" || intent.status === "verified")
-      )
-      : undefined;
     const pending: PendingReservationRef | undefined = routingIntent && assignment
       ? {
         runId,
@@ -76,13 +70,8 @@ export function liveRecoveryPlan(
         worker: assignment.worker,
         reviewer: routingIntent.reviewer,
       }
-      : staleIntent && assignment
-      ? {
-        runId,
-        key: assignment.key,
-        handoffId: staleIntent.handoffId,
-        worker: assignment.worker,
-      }
+      : assignment?.status === "intended" && latestHandoffId
+      ? { runId, key: assignment.key, handoffId: latestHandoffId, worker: assignment.worker }
       : undefined;
     const scope = discoveryScopeFor(record.scope, record.approvals);
     const [snapshot, evidence, runs] = await Promise.all([
@@ -144,21 +133,19 @@ export function liveRecoveryPlan(
     const fallback = !eligible && assignment.status === "intended" && !!routingIntent &&
       routingIntent.status === "intended" && !!label && restrictionAllows(record.scope, label) &&
       issue.labels.filter((item) => modelLabels.has(item)).length === 1 &&
-      issue.labels.includes("Opus") &&
-      (evidence.choices[key.toLowerCase()] ?? []).some((choice) =>
-        choice.worker === assignment.worker.model && choice.tool === assignment.worker.tool &&
-        choice.effort === assignment.worker.effort && choice.reviewer === routingIntent.reviewer &&
-        choice.eligible && choice.reviewerEligible &&
-        pairAvailable(choice)
-      );
-    const triaged = !eligible && !fallback && assignment.status === "intended" && !!stale &&
+      issue.labels.includes("Opus");
+    // A launch that never started needs its whole pair again: the same worker and reviewer, still
+    // eligible, with room in every window. A worker underway keeps its place.
+    const assessed = assignment.status !== "intended" ||
       (evidence.choices[key.toLowerCase()] ?? []).some((choice) =>
         choice.worker === assignment.worker.model && choice.tool === assignment.worker.tool &&
         choice.effort === assignment.worker.effort && choice.eligible && choice.reviewerEligible &&
-        pairAvailable(choice)
-      ) && await stale(assignment);
-    return !!label && !!allowance && (eligible || fallback || triaged) &&
-      await capacity(allowance) === "available";
+        pairAvailable(choice) && (reviewer === undefined || sameReviewer(reviewer, choice.reviewer))
+      );
+    if (!label || !allowance || !assessed) return false;
+    const triaged = !eligible && !fallback && assignment.status === "intended" && !!stale &&
+      await stale(assignment);
+    return (eligible || fallback || triaged) && await capacity(allowance) === "available";
   };
 }
 
