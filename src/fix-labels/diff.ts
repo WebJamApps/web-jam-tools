@@ -40,6 +40,12 @@ export interface CanonicalLabel {
    */
   modelTier?: boolean;
   /**
+   * Machine-readable marker: this label assigns human ownership separately
+   * from AI model labels (`modelTier: true`). Selected into
+   * skills/fix-labels/personnel-labels.json by `computePersonnelLabels`.
+   */
+  personnel?: boolean;
+  /**
    * Transition marker: this label is being retired via `fix-labels:migrate`
    * after open issues move to its replacement. While `retiring: true`, generic
    * `fix-labels:diff` neither recreates it when absent nor proposes deleting,
@@ -248,6 +254,17 @@ export function computeModelLabels(schema: Schema): string[] {
     .sort();
 }
 
+/**
+ * Personnel-label names: schema entries carrying `personnel: true`, sorted
+ * for a deterministic order and kept strictly separate from `modelTier: true`.
+ */
+export function computePersonnelLabels(schema: Schema): string[] {
+  return schema.labels
+    .filter((entry) => entry.personnel === true)
+    .map((entry) => entry.name)
+    .sort();
+}
+
 // --- Schema loading ---
 
 export async function loadSchema(path: string): Promise<Schema> {
@@ -282,6 +299,11 @@ export async function loadSchema(path: string): Promise<Schema> {
     if (label.modelTier && label.retiring) {
       throw new Error(
         `${path}: label "${label.name}" cannot set both modelTier: true and retiring: true`,
+      );
+    }
+    if (label.modelTier && label.personnel) {
+      throw new Error(
+        `${path}: label "${label.name}" cannot set both modelTier: true and personnel: true`,
       );
     }
     for (const alias of label.aliases ?? []) {

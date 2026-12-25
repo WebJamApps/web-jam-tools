@@ -28,6 +28,8 @@ import {
   classifyRepoDrift,
   type CommandResult,
   type CommandRunner,
+  computeModelLabels,
+  computePersonnelLabels,
   type DriftItem,
   fetchActualLabels,
   fetchBlastRadius,
@@ -296,10 +298,19 @@ Deno.test("loadSchema: parses the real labels.yaml with the expected shape", asy
   ]);
   assertEquals(byName.get("parked"), undefined);
   assertEquals(byName.get("Josh")?.hex, "795548");
+  assertEquals(byName.get("Josh")?.personnel, true);
   assertEquals(
     byName.get("Josh")?.description,
     "Manual step requiring Josh (credential creation, vendor dashboard action, or physical step)",
   );
+  const personnelNames = schema.labels.filter((l) => l.personnel).map((l) => l.name).sort();
+  assertEquals(personnelNames, ["Andrew", "Josh", "Kat", "Maria", "Tim"]);
+  for (const name of personnelNames) {
+    const entry = byName.get(name);
+    assertEquals(entry?.repos, "all");
+    assertEquals(entry?.modelTier, undefined);
+    assertEquals(entry?.hex, "795548");
+  }
 
   // web-jam-tools#725 "Stop using the Blocked label where it is redundant and
   // causes upkeep for no reason": `Blocked` description updated to reflect
@@ -1011,4 +1022,68 @@ Deno.test("fetchBlastRadius: passes --limit 1000 so repos over 30 open issues ar
   const limitIdx = capturedArgs.indexOf("--limit");
   assert(limitIdx >= 0, "expected --limit flag");
   assertEquals(capturedArgs[limitIdx + 1], "1000");
+});
+
+Deno.test("loadSchema: refuses a label setting both modelTier: true and personnel: true", async () => {
+  const modelAndPersonnel = `
+repoClasses:
+  frontend: [RepoA]
+  other: [RepoB]
+labels:
+  - name: Ambiguous
+    hex: "795548"
+    repos: all
+    modelTier: true
+    personnel: true
+keep: {}
+`;
+  await withTempSchema(modelAndPersonnel, async (schemaPath) => {
+    await assertRejects(
+      () => loadSchema(schemaPath),
+      Error,
+      "modelTier: true and personnel: true",
+    );
+  });
+});
+
+Deno.test("personnel labels: all 8 active repos, one absent label, clean second pass, and order independence", async () => {
+  const schema = await loadSchema(LABELS_YAML_PATH);
+  const repos = allRepos(schema);
+  assertEquals(repos.length, 8);
+
+  const personnel = computePersonnelLabels(schema);
+  assertEquals(personnel, ["Andrew", "Josh", "Kat", "Maria", "Tim"]);
+
+  const fullActual = (repo: string): ActualLabel[] =>
+    schema.labels
+      .filter((label) => resolveRepos(schema, label.repos).includes(repo))
+      .map((label) => ({
+        name: label.name,
+        color: label.hex,
+        description: label.description ?? "",
+      }));
+
+  // Case 1: all 8 repos have all canonical labels (including all 5 personnel labels).
+  for (const repo of repos) {
+    assertEquals(classifyRepoDrift(schema, repo, fullActual(repo)), []);
+  }
+
+  // Case 2: one absent personnel label in JaMmusic is reported as missing/create.
+  const withoutMaria = fullActual("JaMmusic").filter((l) => l.name !== "Maria");
+  const missingDrift = classifyRepoDrift(schema, "JaMmusic", withoutMaria);
+  assertEquals(missingDrift.map((d) => ({ kind: d.kind, action: d.action, name: d.name })), [
+    { kind: "missing", action: "create", name: "Maria" },
+  ]);
+
+  // Case 3: clean second pass after Maria is added.
+  assertEquals(classifyRepoDrift(schema, "JaMmusic", fullActual("JaMmusic")), []);
+
+  // Order independence across reversed schema.labels.
+  const reversed: Schema = { ...schema, labels: [...schema.labels].reverse() };
+  assertEquals(computeModelLabels(reversed), computeModelLabels(schema));
+  assertEquals(computePersonnelLabels(reversed), computePersonnelLabels(schema));
+  assertEquals(
+    classifyRepoDrift(reversed, "JaMmusic", withoutMaria),
+    missingDrift,
+  );
 });
