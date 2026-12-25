@@ -462,7 +462,7 @@ Deno.test("live planning accepts only scoped judgments and invalidates changed e
     );
   }));
 
-Deno.test("issue plans hold non-Codex reviewers without consuming a competing Neon worker", () =>
+Deno.test("a review draws on its own tool's allowance and competes with the work planned beside it", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     const director = fixture.options(SESSION_A);
@@ -479,16 +479,16 @@ Deno.test("issue plans hold non-Codex reviewers without consuming a competing Ne
         dependencyClear: [...snapshot.dependencyClear, neon],
       };
     };
-    let codexRemaining = 0.9;
+    let codexRemaining = 0.9, geminiRemaining = 0.15, claude = [0.9, 0.9], agyClaude = [0.9, 0.9];
     const source = {
       inspect: () => Promise.resolve("clean" as const),
       nativeWorkers: () => Promise.resolve([]),
       capacities: () =>
         Promise.resolve({
           codex: { status: "available" as const, remaining: [codexRemaining] },
-          "claude-code": { status: "available" as const, remaining: [0.9] },
-          "agy-gemini": { status: "available" as const, remaining: [0.15] },
-          "agy-claude-gpt": { status: "available" as const, remaining: [0.9] },
+          "claude-code": { status: "available" as const, remaining: claude },
+          "agy-gemini": { status: "available" as const, remaining: [0.9, geminiRemaining] },
+          "agy-claude-gpt": { status: "available" as const, remaining: agyClaude },
         }),
     };
     const options = {
@@ -518,41 +518,78 @@ Deno.test("issue plans hold non-Codex reviewers without consuming a competing Ne
     const challenge = await directorCommand(["challenge-plan", run.runId], options) as {
       digest: string;
     };
-    const attest = (choices: unknown[]) =>
+    const attest = (choices: unknown[], more: Record<string, number> = {}) =>
       directorCommand(["attest-plan", run.runId], {
         ...options,
         assessmentInput: {
           digest: challenge.digest,
           places: 2,
-          minimums: { codex: 0.1, "agy-gemini": 0.1 },
+          minimums: { codex: 0.1, "agy-gemini": 0.1, ...more },
           choices,
         },
       });
     await attest([terra, neon]);
-    const plan = await directorCommand(["plan", run.runId], options) as Array<
-      { key: string; status: string }
-    >;
-    assertEquals(plan.find((item) => item.key === terraKey)?.status, "waiting");
-    assertEquals(
-      plan.find((item) => item.key === neonKey)?.status,
-      "candidate",
-      JSON.stringify(plan),
-    );
+    const statuses = async () => {
+      const plan = await directorCommand(["plan", run.runId], options) as Array<
+        { key: string; status: string; reason: string }
+      >;
+      return [terraKey, neonKey].map((key) => {
+        const item = plan.find((entry) => entry.key === key)!;
+        return item.status === "candidate" ? item.status : item.reason;
+      });
+    };
+    // Neon's review of Terra and Neon's own work share Gemini. Its tighter window covers one.
+    const shared = "Waiting for allowance that other planned work needs";
+    assertEquals(await statuses(), ["candidate", shared]);
     const evidence = await readAssessedPlan(run.runId, discover, director, source);
-    assertEquals(evidence.choices[terraKey][0].reviewerAvailable, false);
+    assertEquals(evidence.choices[terraKey][0].reviewerAvailable, true);
     assertEquals(evidence.choices[neonKey][0].reviewerAvailable, true);
+    assertEquals(evidence.allowanceSlots, { codex: 9, "agy-gemini": 1 });
+    geminiRemaining = 0.25;
+    assertEquals(await statuses(), ["candidate", "candidate"]);
+    geminiRemaining = 0.05;
+    const short = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(short.choices[terraKey][0].reviewerAvailable, false);
+    assertEquals(short.choices[terraKey][0].workerAvailable, true);
+    geminiRemaining = 0.15;
 
     await attest(
-      ["Neon", "Hydrogen", "Carbon", "Opus", "Haiku"].map((reviewer) => ({ ...terra, reviewer })),
+      ["Neon", "Carbon", "Opus", "claude-sonnet-5-6", "claude-sonnet-5-5-high", "Sonnet"].map((
+        reviewer,
+      ) => ({ ...terra, reviewer })),
     );
-    const unsupported = await readAssessedPlan(run.runId, discover, director, source);
-    assertEquals(unsupported.choices[terraKey].map((choice) => choice.reviewerAvailable), [
-      false,
-      false,
-      false,
-      false,
-      false,
-    ]);
+    // The Claude pools have no estimate here, and a bare "Sonnet" names no tool to charge.
+    const unsized = await readAssessedPlan(run.runId, discover, director, source);
+    assertEquals(
+      unsized.choices[terraKey].map((choice) => [choice.reviewer, choice.reviewerAvailable]),
+      [
+        ["Neon", true],
+        ["Carbon", true],
+        ["Opus", false],
+        ["claude-sonnet-5-6", false],
+        ["claude-sonnet-5-5-high", false],
+        ["Sonnet", false],
+      ],
+    );
+
+    // With estimates, each reviewer follows both windows of its own pool and no other.
+    const reviewers = ["Neon", "Opus", "claude-sonnet-5-6", "claude-sonnet-5-5-high"];
+    await attest(reviewers.map((reviewer) => ({ ...terra, reviewer })), {
+      "claude-code": 0.1,
+      "agy-claude-gpt": 0.1,
+    });
+    const available = async () =>
+      (await readAssessedPlan(run.runId, discover, director, source)).choices[terraKey]
+        .map((choice) => choice.reviewerAvailable);
+    assertEquals(await available(), [true, true, true, true]);
+    for (const short of [[0.05, 0.9], [0.9, 0.05]]) {
+      claude = short;
+      assertEquals(await available(), [true, false, false, true]);
+      claude = [0.9, 0.9];
+      agyClaude = short;
+      assertEquals(await available(), [true, true, true, false]);
+      agyClaude = [0.9, 0.9];
+    }
 
     for (const reviewer of ["Sol", "gpt-6.2-sol", "Fable", "claude-opus-5-5-high"]) {
       await assertRejects(() => attest([{ ...neon, reviewer }]), Error, "outside");

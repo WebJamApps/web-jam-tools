@@ -202,6 +202,36 @@ Deno.test("a post-merge Josh step does not prevent its coding work from being pl
   assertEquals(planDiscovery(snapshot, { ...evidence, manual: [key(2)] })[0].status, "manual");
 });
 
+Deno.test("planned work shares one allowance whichever role draws on it", () => {
+  const tasks = [issue(2), issue(3)];
+  const plan = (gemini: number, second: PlanChoice[]) =>
+    planDiscovery({
+      selected: tasks,
+      issues: tasks,
+      children: [],
+      dependencies: [],
+      dependencyClear: tasks,
+      cycles: [],
+      unverified: [],
+      selectedComplete: false,
+    }, {
+      places: 2,
+      active: [],
+      manual: [],
+      contributors: { [key(2)]: [], [key(3)]: [] },
+      reviewerSlots: { Neon: 3, Astra: 3, "gemini-4-carbon-high": 3 },
+      allowanceSlots: { "agy-gemini": gemini },
+      choices: { [key(2)]: [{ ...choice, reviewer: "Neon", minutes: 30 }], [key(3)]: second },
+    }).map((item) => item.status === "candidate" ? item.choice?.reviewer : item.reason);
+  const carbon = { ...choice, reviewer: "gemini-4-carbon-high" };
+  const waits = "Waiting for allowance that other planned work needs";
+  // Two reviewers on Gemini are two draws on it, even though each has places of its own.
+  assertEquals(plan(1, [carbon]), ["Neon", waits]);
+  assertEquals(plan(2, [carbon]), ["Neon", "gemini-4-carbon-high"]);
+  // A second choice on another allowance lets both go on.
+  assertEquals(plan(1, [carbon, { ...choice, minutes: 11 }]), ["Neon", "Astra"]);
+});
+
 Deno.test("model slugs and display labels do not create independent reviewers", () => {
   const task = issue(2);
   const snapshot = {

@@ -1,7 +1,12 @@
 /** Advisory whole-run plan. Every launch still goes through its live dispatch checks. */
 import { type DiscoverySnapshot, issueKey } from "./discovery.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { allowanceForWorker, type Assignment, type WorkerTool } from "./record.ts";
+import {
+  allowanceForWorker,
+  type Assignment,
+  reviewerAllowances,
+  type WorkerTool,
+} from "./record.ts";
 import { availableReviewer, CODEX_LABELS, supportedNewLaunch } from "./launch_models.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
 import { DIRECTOR_TERMINAL_LIMIT } from "./terminal_capacity.ts";
@@ -25,6 +30,11 @@ export interface PlanChoice {
   uncertain: boolean;
 }
 
+type PlanAllowance = PlanChoice["allowance"];
+
+/** Each assignment fits alone, but not beside the ones planned before it. */
+export const SHARED_ALLOWANCE_WAIT = "Waiting for allowance that other planned work needs";
+
 export function pairAvailable(choice: PlanChoice): boolean {
   return choice.fitsCapacity !== false && choice.workerAvailable === true &&
     choice.reviewerAvailable === true;
@@ -39,6 +49,8 @@ export interface PlanEvidence {
   choices: Record<string, PlanChoice[]>;
   /** Available independent-review places by model, after accounting for active work. */
   reviewerSlots: Record<string, number>;
+  /** How many more assignments each measured allowance covers, whichever role draws on it. */
+  allowanceSlots?: Partial<Record<PlanAllowance, number>>;
   /** Safe reason why a dependency-clear issue remains pending (e.g. failed PR history read). */
   pendingReasons?: Record<string, string>;
   /** Actual cause when no terminal place is currently available (local job, uncertain launch, etc.). */
@@ -226,31 +238,35 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
   // Local live jobs are already deducted once; use the remaining places directly.
   let places = evidence.places;
   let selected = new Map<string, PlanChoice>();
+  const draws = (choice: PlanChoice) =>
+    new Set<PlanAllowance>([choice.allowance, ...reviewerAllowances(choice.reviewer)]);
+  // Pairs that use the same reviewer and allowances compete alike, so the first one stands for all.
+  const alike = (one: PlanChoice, other: PlanChoice) =>
+    one.reviewer === other.reviewer && one.allowance === other.allowance;
+  const distinct = (key: string) =>
+    (feasible.get(key) ?? []).filter((choice, index, all) =>
+      all.findIndex((other) => alike(choice, other)) === index
+    );
+  /** Give every key a pair that fits beside the others; earlier keys keep the pair they prefer. */
   function assign(
-    key: string,
-    current: Map<string, PlanChoice>,
-    seen: Set<string>,
+    keys: string[],
+    slots: PlanEvidence["allowanceSlots"],
+    current: Array<[string, PlanChoice]> = [],
   ): Map<string, PlanChoice> | undefined {
-    for (const choice of feasible.get(key) ?? []) {
-      const reviewer = choice.reviewer;
-      if (seen.has(reviewer)) continue;
-      const capacity = evidence.reviewerSlots[reviewer] ?? 0;
-      if (capacity === 0) continue;
-      const occupants = [...current].filter(([, assigned]) => assigned.reviewer === reviewer);
-      if (occupants.length < capacity) {
-        const next = new Map(current);
-        next.set(key, choice);
-        return next;
-      }
-      for (const [occupant] of occupants) {
-        const remaining = new Map(current);
-        remaining.delete(occupant);
-        const relocated = assign(occupant, remaining, new Set([...seen, reviewer]));
-        if (relocated) {
-          relocated.set(key, choice);
-          return relocated;
-        }
-      }
+    if (current.length === keys.length) return new Map(current);
+    const key = keys[current.length];
+    for (const choice of distinct(key)) {
+      const next: typeof current = [...current, [key, choice]];
+      const reviewing = next.filter(([, pair]) => pair.reviewer === choice.reviewer).length;
+      if (reviewing > (evidence.reviewerSlots[choice.reviewer] ?? 0)) continue;
+      if (
+        [...draws(choice)].some((allowance) =>
+          next.filter(([, pair]) => draws(pair).has(allowance)).length >
+            (slots?.[allowance] ?? Infinity)
+        )
+      ) continue;
+      const found = assign(keys, slots, next);
+      if (found) return found;
     }
     return undefined;
   }
@@ -262,10 +278,13 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       if (evidence.waitPlaceDetail) item.waitDetail = evidence.waitPlaceDetail;
       continue;
     }
-    const next = assign(item.key, selected, new Set());
+    const keys = [...selected.keys(), item.key];
+    const next = assign(keys, evidence.allowanceSlots);
     if (!next) {
       item.status = "waiting";
-      item.reason = "Waiting for an independent reviewer";
+      item.reason = assign(keys, undefined)
+        ? SHARED_ALLOWANCE_WAIT
+        : "Waiting for an independent reviewer";
       continue;
     }
     selected = next;

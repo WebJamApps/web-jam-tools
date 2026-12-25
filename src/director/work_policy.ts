@@ -1,9 +1,11 @@
 /** Recheck the whole plan and merge queue immediately before a new issue handoff. */
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
+import { reviewerAllowanceFor } from "./capacity_plan.ts";
+import { exactReviewer, sameReviewer } from "./launch_models.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { planDiscovery, type PlanEvidence } from "./plan.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
-import { allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
+import { activeAssignment, allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
 import { type DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -53,10 +55,11 @@ export async function verifyNewWorkPolicy(
     const workerDiag = workerAllowance
       ? evidence.allowanceDiagnostics?.[workerAllowance]
       : undefined;
-    const codexDiag = evidence.allowanceDiagnostics?.codex;
+    const reviewAllowance = candidate?.choice && reviewerAllowanceFor(candidate.choice.reviewer);
+    const reviewDiag = evidence.allowanceDiagnostics?.[reviewAllowance ?? "codex"];
     const detail = candidate?.waitDetail ??
       (workerDiag && !workerDiag.fits ? workerDiag.detail : undefined) ??
-      (codexDiag && !codexDiag.fits ? codexDiag.detail : undefined) ??
+      (reviewDiag && !reviewDiag.fits ? reviewDiag.detail : undefined) ??
       (candidate?.status === "waiting" ? candidate.reason : undefined);
     throw new DirectorRefusal(
       "conflict",
@@ -84,6 +87,16 @@ export async function verifyNewWorkPolicy(
   if (!queue.mayAssignNewIssues) {
     throw new DirectorRefusal("conflict", "The review queue is at its limit or unreadable");
   }
+  // The exact model keeps the tool and version that this capacity was reserved for.
   const reviewer = candidate.choice.reviewer;
-  return modelIdentity(reviewer) === "sonnet" ? reviewer : modelIdentity(reviewer)!;
+  if (pending) {
+    // The launch uses up a reservation that was sized for one reviewer, so no other can stand in.
+    const saved = await readRun(pending.runId, options);
+    const held = "record" in saved ? activeAssignment(saved.record, pending.key) : undefined;
+    const reserved = pending.reviewer ?? held?.issueReviewer;
+    if (!held || (reserved !== undefined && !sameReviewer(reserved, reviewer))) {
+      throw new DirectorRefusal("conflict", "The independent reviewer changed before launch");
+    }
+  }
+  return exactReviewer(reviewer) ?? modelIdentity(reviewer)!;
 }

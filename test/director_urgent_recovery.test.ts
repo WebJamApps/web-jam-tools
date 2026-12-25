@@ -116,6 +116,49 @@ Deno.test("relabelled started work remains in the review queue and recovery chec
       () => Promise.resolve({ issue, clear: true }),
     );
     assertEquals(await check(saved.record, key), true);
+    // A launch that never started needs its reserved pair again; a running worker goes on.
+    issue.labels = ["Terra"];
+    const pair = {
+      worker: "gpt-6.1-terra",
+      tool: "codex" as const,
+      effort: "high",
+      allowance: "codex" as const,
+      reviewer: "Neon",
+      eligible: true,
+      reviewerEligible: true,
+      workerAvailable: true,
+      reviewerAvailable: true,
+      minutes: 10,
+      uncertain: false,
+    };
+    const reviewed = structuredClone(saved.record);
+    reviewed.assignments[0].issueReviewer = "gemini-4-neon-high";
+    const allowed = (change: Partial<typeof pair>) =>
+      liveRecoveryPlan(
+        run.runId,
+        producer,
+        () =>
+          Promise.resolve({
+            ...evidence,
+            choices: { [key.toLowerCase()]: [{ ...pair, ...change }] },
+          }),
+        queue,
+        () => Promise.resolve("available"),
+        options,
+      )(reviewed, key);
+    assertEquals(await allowed({ reviewerAvailable: false }), true);
+    reviewed.assignments[0].status = "intended";
+    assertEquals(await allowed({}), true);
+    assertEquals(await check(reviewed, key), false);
+    for (
+      const change of [
+        { reviewerAvailable: false },
+        { workerAvailable: false },
+        { reviewerEligible: false },
+        { reviewer: "Astra" },
+        { effort: "low" },
+      ]
+    ) assertEquals(await allowed(change), false, JSON.stringify(change));
     issue.labels = ["Neon"];
     assertEquals(await check(saved.record, key), false);
     issue.labels = [];
