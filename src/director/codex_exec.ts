@@ -7,6 +7,7 @@
  * new, where it ran, on which model and effort, with which instruction, and how it ended.
  */
 import type { Assignment, HandoffEvidence } from "./record.ts";
+import { DirectorRefusal } from "./identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { readCodexSessionWithMeta } from "../shared/codex_running_model.ts";
 
@@ -123,9 +124,18 @@ export async function readCodexExecSession(
   id: string,
   env: Env = (name) => Deno.env.get(name),
 ): Promise<CodexExecSession> {
-  const { path, text, sessionMeta: meta } = await readCodexSessionWithMeta({
-    env: (name) => name === "CODEX_THREAD_ID" ? id : env(name),
-  });
+  return execSession(
+    id,
+    await readCodexSessionWithMeta({
+      env: (name) => name === "CODEX_THREAD_ID" ? id : env(name),
+    }),
+  );
+}
+
+function execSession(
+  id: string,
+  { path, text, sessionMeta: meta }: Awaited<ReturnType<typeof readCodexSessionWithMeta>>,
+): CodexExecSession {
   if (
     meta.source !== "exec" || meta.originator !== "codex_exec" ||
     (meta.thread_source ?? "user") !== "user" || (meta.session_id ?? id) !== id ||
@@ -154,11 +164,53 @@ export async function verifyCodexExecSession(
   effort: string | undefined,
   env: Env = (name) => Deno.env.get(name),
 ): Promise<CodexExecSession> {
-  const session = await readCodexExecSession(id, env), last = lastEndedTurn(session);
+  return requireWorkerSettings(await readCodexExecSession(id, env), model, effort);
+}
+
+/** Require that the last turn of a session ended on the expected model and effort. */
+export function requireWorkerSettings(
+  session: CodexExecSession,
+  model: string,
+  effort: string | undefined,
+): CodexExecSession {
+  const last = lastEndedTurn(session);
   if (last.model !== model || !effort || last.effort !== effort) {
     throw new Error("The Codex worker's model or effort changed");
   }
   return session;
+}
+
+/**
+ * Require that the last turn of a saved session is one that Director verified. A turn that somebody
+ * else ran there stays in the way until the worker is reconciled, however often it is tried again.
+ */
+export function requireVerifiedTurn(
+  session: CodexExecSession,
+  { handoffs, continuation }: Pick<Assignment, "handoffs" | "continuation">,
+): void {
+  const verified = handoffs.at(-1)?.verifiedTurn, { turns } = session;
+  // An older record names no turn. Before any continuation there can only be the launched one.
+  if (
+    verified
+      ? turns.at(-1)?.id !== verified
+      : turns.length !== 1 || continuation?.outcome?.attempted
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The Codex session holds a turn that Director did not verify; reconcile the worker first",
+    );
+  }
+}
+
+/** Read a saved session once: with its turns when `codex exec` started it, or as undefined. */
+export async function codexExecSnapshot(
+  id: string,
+  env: Env = (name) => Deno.env.get(name),
+): Promise<CodexExecSession | undefined> {
+  const found = await readCodexSessionWithMeta({
+    env: (name) => name === "CODEX_THREAD_ID" ? id : env(name),
+  });
+  return found.sessionMeta.source === "exec" ? execSession(id, found) : undefined;
 }
 
 /** Whether `codex exec` started this saved session. A session that cannot be read throws. */
@@ -377,7 +429,7 @@ export async function runCodexExecTurn(
     return { evidence, turn: "unknown" };
   }
   return {
-    evidence,
+    evidence: { ...evidence, turnId: ended.id },
     turn: exitCode === 0 ? ended.status : "failed",
     ...(ended.error ? { error: ended.error } : {}),
   };

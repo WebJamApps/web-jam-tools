@@ -383,8 +383,8 @@ export async function checkPreparedRepairReassignment(
   const request = intent?.repairReassignment;
   if (
     record.scope.kind !== "prs" ||
-    !intent || !["intended", "verified"].includes(intent.status) || !request || !previous ||
-    !current || current.status !== "intended" ||
+    !intent || !["intended", "verified", "launching"].includes(intent.status) || !request ||
+    !previous || !current || current.status !== "intended" ||
     intent.previousLabel !== "Luna" || intent.originalModel !== "gpt-6-luna" ||
     intent.workerLabel !== "Terra" || intent.reviewer.toLowerCase() !== "astra" ||
     current.handoffs.at(-1)?.id !== intent.nextHandoffId ||

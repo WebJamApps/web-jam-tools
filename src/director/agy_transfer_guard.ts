@@ -10,7 +10,7 @@ import {
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { consumeAgyTransfer, type DirectorOptions, refuseAgyTransfer } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
-import { requireTransferCheckout, transferPrompt } from "./transfer.ts";
+import { transferChecks, transferPrompt } from "./transfer.ts";
 import { DirectorRefusal, type RefusalReason } from "./identity.ts";
 import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
 import { resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
@@ -92,66 +92,70 @@ async function verifyLaunch(launch: AgyTransferLaunch, options: DirectorOptions)
     return success ? gitText(stdout) : undefined;
   };
   const folder = await Deno.realPath(cwd);
-  const confirm = () => requireTransferCheckout(intent, previous, folder, { director: options });
-  await confirm();
-  if (intent.pullRequest) {
-    const result = await new Deno.Command("gh", {
-      args: [
-        "pr",
-        "view",
-        String(intent.pullRequest),
-        "--repo",
-        current.repository,
-        "--json",
-        "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository",
-      ],
-      cwd,
-      stdout: "piped",
-      stderr: "null",
-    }).output();
-    if (!result.success || result.stdout.length > 1024 * 1024) {
-      throw changed("pull request", "pull-request-changed");
+  const checks = transferChecks(intent, previous, folder, { director: options });
+  await checks.idle();
+  await checks.checkout();
+  const requireTarget = async () => {
+    if (intent.pullRequest) {
+      const result = await new Deno.Command("gh", {
+        args: [
+          "pr",
+          "view",
+          String(intent.pullRequest),
+          "--repo",
+          current.repository,
+          "--json",
+          "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository",
+        ],
+        cwd,
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (!result.success || result.stdout.length > 1024 * 1024) {
+        throw changed("pull request", "pull-request-changed");
+      }
+      const pr = JSON.parse(new TextDecoder().decode(result.stdout));
+      if (
+        pr.number !== intent.pullRequest || pr.state !== "OPEN" || pr.baseRefName !== "dev" ||
+        pr.isCrossRepository !== false ||
+        pr.headRepository?.nameWithOwner?.toLowerCase() !== current.repository.toLowerCase()
+      ) throw changed("pull request", "pull-request-changed");
+      const metadata = {
+        number: pr.number,
+        state: pr.state,
+        head: pr.headRefName,
+        oid: pr.headRefOid,
+        base: pr.baseRefName,
+      };
+      if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) {
+        throw changed("pull request", "pull-request-changed");
+      }
     }
-    const pr = JSON.parse(new TextDecoder().decode(result.stdout));
-    if (
-      pr.number !== intent.pullRequest || pr.state !== "OPEN" || pr.baseRefName !== "dev" ||
-      pr.isCrossRepository !== false ||
-      pr.headRepository?.nameWithOwner?.toLowerCase() !== current.repository.toLowerCase()
-    ) throw changed("pull request", "pull-request-changed");
-    const metadata = {
-      number: pr.number,
-      state: pr.state,
-      head: pr.headRefName,
-      oid: pr.headRefOid,
-      base: pr.baseRefName,
-    };
-    if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) {
-      throw changed("pull request", "pull-request-changed");
+    const base = await git("ls-remote", "--exit-code", "origin", "refs/heads/dev");
+    if (base === undefined || remoteCommit(base, "refs/heads/dev") !== intent.baseCommit) {
+      throw changed("base commit", "base-changed");
     }
-  }
-  const base = await git("ls-remote", "--exit-code", "origin", "refs/heads/dev");
-  if (base === undefined || remoteCommit(base, "refs/heads/dev") !== intent.baseCommit) {
-    throw changed("base commit", "base-changed");
-  }
-  if (current.skill === "work-issue") {
-    const env = options.env ?? ((name: string) => Deno.env.get(name));
-    const home = env("HOME");
-    if (!home) throw new Error("HOME is unset");
-    const pickup = githubPickup(
-      home,
-      () => Promise.reject(new Error("capacity is checked by the coordinator")),
-    );
-    const issue = await pickup.readIssue(current.repository, current.number);
-    validateIssue(issue, current.repository, current.number);
-    if (
-      issue.labels.filter((label) => label === "Neon").length !== 1 ||
-      await digest(normalized(issue, [
-          ...issue.labels.filter((label) => label !== "Neon"),
-          intent.previousLabel,
-        ])) !== intent.metadataDigest
-    ) throw changed("issue", "issue-changed");
-  }
-  // Everything above took a while, so all of it that can change here is judged again under the locks.
+    if (current.skill === "work-issue") {
+      const env = options.env ?? ((name: string) => Deno.env.get(name));
+      const home = env("HOME");
+      if (!home) throw new Error("HOME is unset");
+      const pickup = githubPickup(
+        home,
+        () => Promise.reject(new Error("capacity is checked by the coordinator")),
+      );
+      const issue = await pickup.readIssue(current.repository, current.number);
+      validateIssue(issue, current.repository, current.number);
+      if (
+        issue.labels.filter((label) => label === "Neon").length !== 1 ||
+        await digest(normalized(issue, [
+            ...issue.labels.filter((label) => label !== "Neon"),
+            intent.previousLabel,
+          ])) !== intent.metadataDigest
+      ) throw changed("issue", "issue-changed");
+    }
+  };
+  await requireTarget();
+  // All of that took a while, so everything is judged again under the locks.
   await consumeAgyTransfer(
     runId,
     key,
@@ -160,7 +164,8 @@ async function verifyLaunch(launch: AgyTransferLaunch, options: DirectorOptions)
     {
       isCurrent: (record) =>
         JSON.stringify(pendingTransfer(record, launch, options)) === JSON.stringify(pending),
-      confirm,
+      target: requireTarget,
+      ...checks,
     },
     options,
   );

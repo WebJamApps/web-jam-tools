@@ -6,6 +6,7 @@ import {
   startCodexHandoff,
   startReturnedHandoff,
 } from "../src/director/codex_worker.ts";
+import { readCodexExecSession } from "../src/director/codex_exec.ts";
 import { codexTurnStatus } from "../src/director/codex_turn.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import {
@@ -24,6 +25,7 @@ import {
   recordAssignmentProgress,
   recordOutcome,
   recordQuestion,
+  resumeRun,
   startOrResumeRun,
   startRun,
   updateRun,
@@ -305,18 +307,133 @@ Deno.test(
 Deno.test(
   "a prepared Codex launch runs once, and only for the coordinator that still owns it",
   world(async ({ fx, cli, runId, options, prepare, assignment }) => {
-    const prepared = await prepare();
+    let prepared = await prepare();
     const start = (extra: Partial<typeof prepared> = {}, cwd = fx.root) =>
       startCodexHandoff(runId, { ...prepared, ...extra }, cwd, { director: options });
     for (
       const extra of [{ model: "gpt-6-luna" }, { effort: "low" }, { handoffId: SESSION_C }]
     ) await assertRejects(() => start(extra), Error, "stale or consumed");
+    assertEquals((await assignment()).status, "intended");
+    // A folder that cannot be read ends this preparation, and its work can be prepared again.
     await assertRejects(() => start({}, `${fx.root}/missing`), Error, "folder cannot be read");
     assertEquals(await cli.calls(), []);
+    assertEquals(await held(runId, options), [0, 0]);
+    prepared = await prepare();
     await start();
     await assertRejects(() => start(), Error, "stale or consumed");
     assertEquals((await cli.calls()).length, 1);
     assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
+  }),
+);
+
+Deno.test(
+  "a Codex launch whose own reservation is gone starts nothing and is prepared again",
+  world(async ({ fx, cli, runId, options, prepare, assignment }) => {
+    type Reserved = { allowanceReservation?: { releasedAt?: string; allowances: string[] } };
+    const breaks: ((handoff: Reserved) => void)[] = [
+      (handoff) => delete handoff.allowanceReservation,
+      (handoff) => handoff.allowanceReservation!.releasedAt = new Date().toISOString(),
+      (handoff) => handoff.allowanceReservation!.allowances = ["claude-code"],
+    ];
+    for (const change of breaks) {
+      const prepared = await prepare();
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      change(activeAssignment(saved.record, KEY)!.handoffs[0] as Reserved);
+      await saveRecord(saved.record, options);
+      await assertRejects(
+        () => startCodexHandoff(runId, prepared, fx.root, { director: options }),
+        Error,
+        "no longer holds its allowance",
+      );
+    }
+    assertEquals(await cli.calls(), []);
+    await startCodexHandoff(runId, await prepare(), fx.root, { director: options });
+    assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
+  }),
+);
+
+/** Plan a single place for a run, which one other local worker can take. */
+const onePlace = async (runId: string, options: DirectorOptions) => {
+  const saved = await readRun(runId, options);
+  assert("record" in saved);
+  saved.record.planJudgments = { places: 1 };
+  await saveRecord(saved.record, options);
+};
+
+Deno.test(
+  "a local worker that takes the only place during the last checks stops a start and a continuation",
+  world(async (at) => {
+    const { fx, cli, runId, prepare } = at, jobs: { id: string; tool: "codex" }[] = [];
+    let reading = () => {};
+    const director: DirectorOptions = {
+      ...at.options,
+      readExternalJobs: () => Promise.resolve([...jobs]),
+      readAllowanceBalances: () => {
+        reading();
+        return at.options.readAllowanceBalances!();
+      },
+    };
+    const appear = () => jobs.push({ id: "pid:1", tool: "codex" });
+    await onePlace(runId, director);
+    const prepared = await prepare({}, director);
+    reading = appear;
+    await assertRejects(
+      () => startCodexHandoff(runId, prepared, fx.root, { director }),
+      Error,
+      "No workstream place is available",
+    );
+    assertEquals(await cli.calls(), []);
+    reading = () => {};
+    jobs.length = 0;
+    const { resume } = await finished(at, { options: director });
+    let probes = 0;
+    const isIdle = () => {
+      if (++probes === 2) appear();
+      return Promise.resolve(true);
+    };
+    await assertRejects(() => resume({ isIdle }), Error, "No workstream place is available");
+    assertEquals([probes, (await cli.calls()).length], [2, 1]);
+    jobs.length = 0;
+    assertEquals((await resume()).turn, "finished");
+  }),
+);
+
+Deno.test(
+  "a new request while a continuation is prepared ends that continuation, and the next can be claimed",
+  world(async (at) => {
+    const { cli, claude, runId } = at;
+    let reads = 0, prints = 0, onRead = 0, onPrint = 0;
+    const director: DirectorOptions = {
+      ...at.options,
+      readAllowanceBalances: async () => {
+        if (++reads === onRead) await claude.start(`resume ${runId}`);
+        return await at.options.readAllowanceBalances!();
+      },
+    };
+    const { resume } = await finished(at, { options: director });
+    const digest = (await at.assignment()).worktreeDigest!;
+    const fingerprint = async () => {
+      if (++prints === onPrint) await claude.start(`resume ${runId}`);
+      return digest;
+    };
+    // During the first check of the balances after the claim, and before that check takes its locks.
+    for (const [read, print] of [[2, 0], [0, 1]]) {
+      [reads, prints, onRead, onPrint] = [0, 0, read, print];
+      await assertRejects(() => resume({ fingerprint }), Error);
+      const { outcome: end, allowanceReservation } = (await at.assignment()).continuation!;
+      assertEquals([end?.status, end?.attempted], ["observed", false]);
+      assertEquals(typeof allowanceReservation?.releasedAt, "string");
+      await resumeRun(runId, director);
+      const saved = await readRun(runId, director);
+      assert("record" in saved);
+      delete saved.record.recoveryPending;
+      delete saved.record.recoveryHolds;
+      await saveRecord(saved.record, director);
+    }
+    [onRead, onPrint] = [0, 0];
+    assertEquals((await resume()).turn, "finished");
+    assertEquals((await cli.calls()).length, 2);
   }),
 );
 
@@ -338,7 +455,7 @@ Deno.test(
     await assertRejects(
       () => startCodexHandoff(runId, prepared, fx.root, { director: options }),
       Error,
-      "is coordinated by session",
+      "does not own the active run",
     );
     assertEquals(await cli.calls(), []);
   }),
@@ -978,8 +1095,13 @@ Deno.test(
       if (++probes === 1) await extra();
       return true;
     };
+    const { path, text: before } = await readCodexExecSession(sessionRef!, at.options.env);
     await assertRejects(() => resume({ isIdle }), Error, "session changed before continuation");
     assertEquals([probes, (await cli.calls()).length], [1, calls + 1]);
+    // Trying again does not make that turn the worker's own.
+    await assertRejects(() => resume(), Error, "a turn that Director did not verify");
+    assertEquals((await cli.calls()).length, calls + 1);
+    await Deno.writeTextFile(path, before);
     // Everything is prepared, and the session is read once more before the turn starts.
     await assertRejects(
       () =>
@@ -1365,6 +1487,7 @@ Deno.test(
       "still running",
     );
     const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    const { path, text: before } = await readCodexExecSession(worker.sessionRef!, at.options.env);
     await assertRejects(
       () =>
         resume({
@@ -1385,6 +1508,7 @@ Deno.test(
     // Only the foreign turn ran.
     calls++;
     assertEquals((await cli.calls()).length, calls);
+    await Deno.writeTextFile(path, before);
     // Another turn that ends during the last reading alone is noticed too.
     let last = 0;
     await assertRejects(
@@ -1407,6 +1531,7 @@ Deno.test(
       "changed before continuation",
     );
     assertEquals([last, (await cli.calls()).length], [3, ++calls]);
+    await Deno.writeTextFile(path, before);
     // Another process still names the session or its handoff.
     const named = `/bin/sleep 20 # /codex exec -- ${worker.sessionRef} ${handoffs[0].id}`;
     const busy = new Deno.Command("/bin/bash", {

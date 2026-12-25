@@ -53,9 +53,13 @@ Deno.test("a new and a resumed Codex worker run unattended in their own session"
       observedEffort: "high",
       observedUltracode: "unknown",
     };
-    assertEquals(first as unknown, { evidence, turn: "finished" });
+    const ids = async () =>
+      (await readCodexExecSession(sessionRef, cli.env(SESSION_A))).turns.map(({ id }) => id);
+    const [turnId] = await ids();
+    assertEquals(first as unknown, { evidence: { ...evidence, turnId }, turn: "finished" });
     const second = await run({}, { sessionRef, prompt: "Continue", onStart });
-    assertEquals(second as unknown, { evidence, turn: "finished" });
+    const [, next] = await ids();
+    assertEquals(second as unknown, { evidence: { ...evidence, turnId: next }, turn: "finished" });
     const event = { sessionRef, model: TURN.model };
     assertEquals(started, [event, event]);
     assertEquals(

@@ -32,6 +32,7 @@ import {
   recheckContinuation,
   recordContinuation,
   recordNativeContinuation,
+  settleUnsentContinuation,
 } from "./run.ts";
 import { type StoppedRepairDependencies, verifyStoppedRepair } from "./stopped_repair.ts";
 
@@ -597,17 +598,7 @@ export async function prepareNativeContinuation(
     );
     return { key, continuationId: claimed.continuationId, target: evidence.path, prompt, notice };
   } catch (error) {
-    await recordContinuation(
-      runId,
-      key,
-      claimed.continuationId,
-      { notStarted: true },
-      true,
-      undefined,
-      undefined,
-      undefined,
-      options,
-    );
+    await settleUnsentContinuation(runId, key, claimed.continuationId, options);
     throw error;
   }
 }

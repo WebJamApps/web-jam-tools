@@ -53,12 +53,12 @@ export async function observeExternalContinuation(
       if (!await (dependencies.codexStopped ?? codexExecStopped)(assignment, env)) {
         throw new Error("The Codex worker is still running");
       }
-      const { model, effort, cwd } = await codexContinuationTurn(receipt);
+      const { id: turnId, model, effort, cwd } = await codexContinuationTurn(receipt);
       if (
         model !== assignment.worker.model || effort !== assignment.worker.effort ||
         !await sameFolder(cwd, assignment.worktree!)
       ) throw new Error("The Codex worker's settings or folder changed");
-      return { effort, ultracode: "unknown" as const };
+      return { effort, ultracode: "unknown" as const, turnId };
     }
     if (tool === "claude-code") {
       const settings = await (dependencies.claudeSettings ?? observeClaudeSettings)(
@@ -127,6 +127,7 @@ export async function observeExternalContinuation(
       observedEffort: second.effort,
       observedUltracode: second.ultracode,
       turnStatus: "finished",
+      ...("turnId" in second ? { turnId: second.turnId } : {}),
     },
     true,
     after !== assignment.worktreeDigest,

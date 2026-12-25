@@ -13,6 +13,7 @@ import {
   type CodexExecTurn,
   readCodexExecSession,
   type RecordedTurn,
+  requireVerifiedTurn,
   runCodexExecTurn,
   runConsumedTurn,
   sameFolder,
@@ -36,6 +37,7 @@ import {
   type ExternalReceipt,
   prepareExternalReceipt,
 } from "./external_receipt.ts";
+import { requireOwnedRun } from "./authority.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
@@ -62,13 +64,11 @@ import {
   recordExternalContinuation,
   recordOutcome,
   recordTransferOutcome,
+  settleUnsentContinuation,
+  settleUnusedLaunch,
 } from "./run.ts";
 import { readRun } from "./store.ts";
-import {
-  requireTransferCheckout,
-  type TransferCheckoutReaders,
-  transferredFrom,
-} from "./transfer.ts";
+import { type TransferCheckoutReaders, transferChecks, transferredFrom } from "./transfer.ts";
 
 export type LaunchCodex = (turn: CodexExecTurn) => Promise<CodexExecOutcome>;
 
@@ -118,69 +118,78 @@ async function saveResult(
 /**
  * Hand a prepared handoff back to a Codex coordinator, whose own agent tool starts it. For a Claude
  * Code coordinator run it through the Codex CLI, and record its start and its result. Its one launch
- * is used up, and its command started, in the same step under the locks.
+ * is used up, and its command started, in the same step under the locks. A handoff that is refused
+ * before that is saved as unused, so that its work can be prepared again.
  */
 export async function startCodexHandoff<T extends PreparedCodexHandoff>(
   runId: string,
   prepared: T,
   cwd: string,
   options:
-    & { launch?: LaunchCodex; isIdle?: typeof codexExecIdle }
+    & {
+      launch?: LaunchCodex;
+      isIdle?: typeof codexExecIdle;
+      /** Read the live target and the selection again. A transfer cannot start without this. */
+      target?: (record: RunRecord, key: string) => Promise<unknown>;
+    }
     & TransferCheckoutReaders = {},
 ): Promise<
   T | { kind: "codex-turn"; key: string; handoffId: string; outcome: CodexExecOutcome }
 > {
   const { director } = options, { key, handoffId, launchId, model, effort, prompt } = prepared;
   if ((await verifyCoordinator(director)).tool !== "claude-code") return prepared;
-  const saved = await readRun(runId, director);
-  if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
-  const transfer = saved.record.transferIntents?.find((item) => item.nextHandoffId === handoffId);
-  const launch = options.launch ?? ((turn) => runCodexExecTurn(turn, environment(director)));
-  const folder = await Deno.realPath(transfer?.worktree ?? cwd).catch(() => {
-    throw new DirectorRefusal("unreadable", "The Codex worker's folder cannot be read");
-  });
-  const previous = transfer && transferredFrom(saved.record, transfer);
-  if (transfer && !previous) {
-    throw new DirectorRefusal("conflict", "The transfer's earlier worker is no longer saved");
-  }
-  const promptDigest = await invocationDigest(prompt);
-  let record = saved.record;
-  let outcome = await runConsumedTurn(
-    {
-      cwd: folder,
-      prompt,
-      model,
-      effort: effort ?? "",
-      onStart: async ({ sessionRef }) => {
-        await recordCodexWorkerStart(runId, key, handoffId, sessionRef, model, false, director);
-      },
-    },
-    launch,
-    (start) =>
-      consumeCodexLaunch(
-        runId,
-        key,
-        handoffId,
-        { model, effort, launchId },
-        { promptDigest, cwd: folder },
-        director,
-        {
-          ...(previous
-            ? { confirm: () => requireTransferCheckout(transfer!, previous, folder, options) }
-            : {}),
-          start: (used) => {
-            record = used;
-            start();
-          },
+  let { record } = await requireOwnedRun(runId, director);
+  const start = async (): Promise<CodexExecOutcome> => {
+    const transfer = record.transferIntents?.find((item) => item.nextHandoffId === handoffId);
+    const folder = await Deno.realPath(transfer?.worktree ?? cwd).catch(() => {
+      throw new DirectorRefusal("unreadable", "The Codex worker's folder cannot be read");
+    });
+    const previous = transfer && transferredFrom(record, transfer);
+    if (transfer && !(previous && options.target)) {
+      throw new DirectorRefusal("conflict", "The transfer's evidence cannot be read again");
+    }
+    const promptDigest = await invocationDigest(prompt), prepared = record;
+    return await runConsumedTurn(
+      {
+        cwd: folder,
+        prompt,
+        model,
+        effort: effort ?? "",
+        onStart: async ({ sessionRef }) => {
+          await recordCodexWorkerStart(runId, key, handoffId, sessionRef, model, false, director);
         },
-      ),
-  );
+      },
+      options.launch ?? ((turn) => runCodexExecTurn(turn, environment(director))),
+      (begin) =>
+        consumeCodexLaunch(
+          runId,
+          key,
+          handoffId,
+          { model, effort, launchId },
+          { promptDigest, cwd: folder },
+          director,
+          {
+            target: () => options.target?.(prepared, key) ?? Promise.resolve(),
+            ...(transfer ? transferChecks(transfer, previous!, folder, options) : {}),
+            start: (used) => {
+              record = used;
+              begin();
+            },
+          },
+        ),
+    );
+  };
+  let outcome = await start().catch(async (error) => {
+    await settleUnusedLaunch(runId, key, handoffId, { model, effort, launchId }, director);
+    throw error;
+  });
   if (outcome.turn !== "unknown" && !outcome.evidence.notStarted) {
     const { sessionRef } = outcome.evidence;
     /** Nothing uses the session any more, and it holds the launched turn alone. */
     const settled = async () => {
       if (!await (options.isIdle ?? codexExecIdle)(sessionRef, handoffId)) return false;
       const { turns } = await readCodexExecSession(sessionRef!, environment(director));
+      outcome.evidence.turnId = turns[0]?.id;
       return turns.length === 1 && turns[0].status === outcome.turn;
     };
     if (!await settled().catch(() => false)) {
@@ -264,7 +273,7 @@ export async function observeCodexExecHandoff(
     );
   }
   if (assignment.status === "dispatched") {
-    await recordCodexTerminal(runId, key, handoffId, sessionId, turn.status, options);
+    await recordCodexTerminal(runId, key, handoffId, sessionId, turn.status, options, turn.id);
     return;
   }
   await saveResult(runId, record, { key, handoffId }, {
@@ -273,6 +282,7 @@ export async function observeCodexExecHandoff(
     observedEffort: turn.effort,
     observedUltracode: "unknown",
     turnStatus: turn.status,
+    turnId: turn.id,
   }, options);
 }
 
@@ -322,7 +332,8 @@ export async function resumeCodex(
     await requireSameSession();
   };
   const held = await readRun(runId, director);
-  const worker = "record" in held ? activeAssignment(held.record, key)?.worker : undefined;
+  const owned = "record" in held ? activeAssignment(held.record, key) : undefined;
+  const worker = owned?.worker;
   if (worker?.tool !== "codex" || !worker.sessionRef || !worker.effort) {
     throw new DirectorRefusal("unreadable", "A verified Codex session is required");
   }
@@ -341,6 +352,7 @@ export async function resumeCodex(
       );
     },
   );
+  requireVerifiedTurn(prior, owned!);
   const repair = options.repairTarget
     ? undefined
     : await repairResumeEvidence(runId, key, director, options.repair);
@@ -355,21 +367,8 @@ export async function resumeCodex(
   const assignment = activeAssignment(record, key);
   let turn: CodexExecTurn, before: string, receipt: ExternalReceipt;
   let refusal: { error: unknown } | undefined;
-  /** Record that the claimed continuation was never sent, which allows another one. */
-  const recordUnsent = () => {
-    const end = undefined;
-    return recordContinuation(
-      runId,
-      key,
-      continuationId,
-      { notStarted: true },
-      true,
-      end,
-      end,
-      end,
-      director,
-    );
-  };
+  /** Record that the claimed continuation was never sent, unless its refusal saved that already. */
+  const recordUnsent = () => settleUnsentContinuation(runId, key, continuationId, director);
   try {
     if (!assignment?.worktree || assignment.worker.sessionRef !== sessionRef) {
       throw new DirectorRefusal("unreadable", "The worker's saved worktree is required");
@@ -496,10 +495,7 @@ export async function resumeCodex(
     outcome = { evidence: {}, turn: "unknown" };
   }
   if (refusal && outcome.evidence.notStarted) {
-    // The refusal saved this itself, unless it came before the locks.
-    const left = await readRun(runId, director);
-    const pending = "record" in left ? activeAssignment(left.record, key)?.continuation : undefined;
-    if (pending?.id === continuationId && !pending.outcome) await recordUnsent();
+    await recordUnsent();
     throw refusal.error;
   }
   let after: string | undefined;
@@ -515,6 +511,7 @@ export async function resumeCodex(
       if (ended.status !== outcome.turn) {
         throw new Error("The continued Codex session is unverified");
       }
+      outcome.evidence.turnId = ended.id;
       if (repair) {
         if (!after) throw new Error("The continued worktree cannot be read");
         await recheckContinuedRepair(

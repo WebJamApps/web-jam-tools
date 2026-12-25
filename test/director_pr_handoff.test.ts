@@ -23,7 +23,11 @@ import {
   SESSION_B,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
-import { type CodexExecTurn, runCodexExecTurn } from "../src/director/codex_exec.ts";
+import {
+  type CodexExecTurn,
+  readCodexExecSession,
+  runCodexExecTurn,
+} from "../src/director/codex_exec.ts";
 import { directorCommand } from "../scripts/director.ts";
 import {
   type DirectorBoundRepairTarget,
@@ -1254,9 +1258,14 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     const director = claude.options({
       env: cli.env(SESSION_A, claude.env()),
       readRoster: () => Promise.resolve(["Claude Opus", "GPT-6.3 Astra", "GPT-6.1 Terra"]),
-      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      readAllowanceBalances: () => {
+        atRead();
+        return Promise.resolve({ codex: [0.9] });
+      },
+      beforeRename: () => Promise.resolve(atSave()),
       allowanceMinimums: { codex: 0.1 },
     });
+    let atRead = () => {}, atSave = () => {};
     const pr = {
       repository: repo,
       number,
@@ -1271,7 +1280,7 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       baseBranch: "dev",
     };
     const refs = { head: headSha, baseTip: baseSha };
-    let found = digest;
+    let found = digest, shown = pr;
     const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
     const source = {
       pullRequests: {
@@ -1281,7 +1290,7 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       },
       inspect: () =>
         Promise.resolve({
-          pullRequest: pr,
+          pullRequest: shown,
           currentBaseTip: baseSha,
           activeAuthor: false,
           repairInProgress: false,
@@ -1373,15 +1382,22 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       directorCommand(["deliver-repair-target", runId, key, handoffId], options);
     const launch = () => directorCommand(["launch-pr", runId, key, handoffId, prompt], options);
     await assertRejects(deliver);
-    // The checkout changes after the pull request was compared, so this preparation ends unused.
-    atLaunch = () => {
-      found = "9".repeat(64);
-      return Promise.resolve();
-    };
-    await assertRejects(launch, Error, "PR checkout changed");
-    assertEquals(await cli.calls(), []);
-    [found, atLaunch] = [digest, () => Promise.resolve()];
-    ({ key, handoffId, prompt } = await prepare());
+    // Each of these ends the preparation unused, and the repair can be prepared again.
+    const changes: [() => void, string][] = [
+      [() => found = "9".repeat(64), "checkout or worker selection changed"],
+      [() => atLaunch = () => Promise.resolve(void (found = "9".repeat(64))), "checkout or worker"],
+      // The branch moves while the balances are read, and the checkout changes during the save.
+      [() => atRead = () => shown = { ...pr, head: "9".repeat(40) }, "The PR, findings"],
+      [() => atSave = () => found = "9".repeat(64), "PR checkout changed"],
+    ];
+    for (const [change, reason] of changes) {
+      change();
+      await assertRejects(launch, Error, reason);
+      assertEquals(await cli.calls(), []);
+      [atRead, atSave, atLaunch] = [() => {}, () => {}, () => Promise.resolve()];
+      [found, shown] = [digest, pr];
+      ({ key, handoffId, prompt } = await prepare());
+    }
     const launched = await launch() as { turn: string; evidence: { sessionRef: string } };
     assertEquals([launched.turn, held], ["finished", [true, true]]);
     const { sessionRef } = launched.evidence;
@@ -1399,9 +1415,14 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
         director.env,
       );
     };
+    const { path, text: before } = await readCodexExecSession(sessionRef, director.env);
     await assertRejects(deliver, Error, "session changed before continuation");
     assertEquals((await cli.calls()).length, 2);
     atView = () => Promise.resolve();
+    // Trying again does not make that turn the worker's own.
+    await assertRejects(deliver, Error, "a turn that Director did not verify");
+    assertEquals((await cli.calls()).length, 2);
+    await Deno.writeTextFile(path, before);
     const delivered = await deliver() as Record<string, unknown>;
     assertEquals(
       [delivered.mode, delivered.delivered, delivered.workerSession],

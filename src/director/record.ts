@@ -154,6 +154,8 @@ export interface Handoff {
   cliLaunch?: { promptDigest: string; cwd: string };
   /** The current launch of a transfer. Launching it again replaces this, which ends the old one. */
   launchId?: string;
+  /** The last turn that Director verified in the session of a Codex worker that the CLI started. */
+  verifiedTurn?: string;
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   previousVerifiedTargets?: VerifiedRepairTarget[];
@@ -1063,6 +1065,7 @@ function checkHandoff(
     }
   }
   optionalText(value.launchId, `${where}.launchId`);
+  optionalText(value.verifiedTurn, `${where}.verifiedTurn`);
   if (value.cliLaunch !== undefined) {
     if (
       !isObj(value.cliLaunch) ||
@@ -2360,6 +2363,8 @@ export interface HandoffEvidence {
   /** Verified that the worker never started (for example the CLI could not be launched). */
   notStarted?: boolean;
   turnStatus?: "finished" | "blocked" | "failed";
+  /** The verified turn in the session of a Codex worker that the CLI started. */
+  turnId?: string;
 }
 
 /** Keep a quota-only stop with its allowance. A simultaneous tool refusal has its own notice. */
@@ -2516,6 +2521,7 @@ export function recordHandoffOutcome(
   handoff.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (observedSession) handoff.outcome.sessionRef = observedSession;
   if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
+  if (evidence.turnStatus && evidence.turnId) handoff.verifiedTurn = evidence.turnId;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   saveWorkerNotice(next, assignment, handoff, `handoff:${handoffId}`, evidence, now);
@@ -2957,6 +2963,7 @@ export function observeContinuation(
     continuation.outcome.observableChange = observableChange;
   }
   if (verified) {
+    if (evidence.turnId) handoff.verifiedTurn = evidence.turnId;
     continuation.outcome.turnStatus = evidence.notStarted
       ? continuation.priorTurnStatus
       : evidence.turnStatus;

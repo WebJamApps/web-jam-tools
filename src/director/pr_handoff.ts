@@ -1,9 +1,10 @@
 import {
   type CodexExecOutcome,
+  codexExecSnapshot,
+  requireVerifiedTurn,
+  requireWorkerSettings,
   runCodexExecTurn,
   runConsumedTurn,
-  startedByCodexExec,
-  verifyCodexExecSession,
 } from "./codex_exec.ts";
 import { type LaunchCodex, resumeCodex, type ResumeCodexOptions } from "./codex_worker.ts";
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
@@ -24,7 +25,9 @@ import {
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
   refreshPullRequestRun,
+  settleUnusedLaunch,
 } from "./run.ts";
+import { requireOwnedRun } from "./authority.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
@@ -746,42 +749,62 @@ export async function launchPrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "The prepared PR handoff is unavailable");
   }
-  const skill = assignment.skill as PrSelection["skill"];
-  let item: QueueItemEvidence;
-  let selection: PrSelection;
-  let fingerprint: string;
-  try {
-    item = await source.inspect(assignment.repository, assignment.number);
-    selection = await source.select(
-      assignment.repository,
-      assignment.number,
-      assignment.worker,
-      skill,
-    );
-    fingerprint = await source.checkout(assignment.repository, action.worktree, action.head, skill);
-  } catch {
-    throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
-  }
-  const decision = reviewQueue([item]).items[0];
-  if (
-    item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-    item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
-    item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
-    !new ConfirmedSource(action.headBranch).confirms(item.pullRequest.headBranch) ||
-    item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
-    decision.action !== action.action || !selection || selection.eligible !== true ||
-    selection.workerSettingsVerified !== true ||
-    !independentSelection(assignment.worker, selection) ||
-    (action.linkedIssues &&
-      action.inspectionDigest !==
-        await inspectionDigest(item, selection, assignment.worker, saved.record)) ||
-    selection.model !== assignment.worker.model || selection.skill !== skill ||
-    selection.action !== action.action || selection.reviewer !== action.reviewer ||
-    action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
-  ) {
-    throw new DirectorRefusal("conflict", "The PR, findings, checkout or worker selection changed");
-  }
-  const worker = assignment.worker;
+  const skill = assignment.skill as PrSelection["skill"], { worker } = assignment;
+  /** A refused Codex launch is saved as unused, so that the repair or review can be prepared again. */
+  const unused = async (error: unknown): Promise<never> => {
+    if (worker.tool === "codex") {
+      await settleUnusedLaunch(runId, key, handoffId, worker, options.director);
+    }
+    throw error;
+  };
+  /** Require the live pull request, its findings, the checkout and the selection as prepared. */
+  const requireTarget = async () => {
+    let item: QueueItemEvidence;
+    let selection: PrSelection;
+    let fingerprint: string;
+    try {
+      item = await source.inspect(assignment.repository, assignment.number);
+      selection = await source.select(
+        assignment.repository,
+        assignment.number,
+        assignment.worker,
+        skill,
+      );
+      fingerprint = await source.checkout(
+        assignment.repository,
+        action.worktree,
+        action.head,
+        skill,
+      );
+    } catch {
+      throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
+    }
+    const decision = reviewQueue([item]).items[0];
+    if (
+      item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+      item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
+      item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
+      !new ConfirmedSource(action.headBranch).confirms(item.pullRequest.headBranch) ||
+      item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
+      decision.action !== action.action || !selection || selection.eligible !== true ||
+      selection.workerSettingsVerified !== true ||
+      !independentSelection(assignment.worker, selection) ||
+      (action.linkedIssues &&
+        action.inspectionDigest !==
+          await inspectionDigest(item, selection, assignment.worker, saved.record)) ||
+      selection.model !== assignment.worker.model || selection.skill !== skill ||
+      selection.action !== action.action || selection.reviewer !== action.reviewer ||
+      action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The PR, findings, checkout or worker selection changed",
+        "pull-request-changed",
+      );
+    }
+  };
+  if (worker.tool === "codex") await requireOwnedRun(runId, options.director);
+  await requireTarget().catch(unused);
   if (
     !supportedNewLaunch(worker.tool, worker.model) ||
     (worker.tool === "agy" && worker.effort !== "high")
@@ -825,7 +848,8 @@ export async function launchPrHandoff(
           options.director,
           saved.record,
           {
-            confirm: async () => {
+            target: requireTarget,
+            checkout: async () => {
               const digest = await source.checkout(
                 assignment.repository,
                 action.worktree,
@@ -843,7 +867,7 @@ export async function launchPrHandoff(
             start,
           },
         ),
-    );
+    ).catch(unused);
   } else if (worker.tool === "claude-code") {
     if (options.claudeBusy) {
       let busy = true;
@@ -1257,16 +1281,21 @@ export async function deliverPrRepairTarget(
   const assignment = run && activeAssignment(run, key);
   const session = observedRepairWorkerSession(assignment, run?.coordinator);
   const { tool, model, effort = "" } = assignment?.worker ?? { tool: undefined, model: "" };
-  const cli = tool === "codex" && session !== undefined &&
-    await startedByCodexExec(session, director?.env).catch(() => false);
-  // The target is resolved for the session as it is here, and only that session may receive it.
-  const prior = cli
-    ? await verifyCodexExecSession(session, model, effort, director?.env).catch((error) => {
-      throw new DirectorRefusal("conflict", (error as Error).message);
-    })
+  // One reading tells who started the session and which turn it ended with. The target is resolved for
+  // the session as it is here, and only that session may receive it.
+  const prior = tool === "codex" && session !== undefined
+    ? await codexExecSnapshot(session, director?.env).catch(() => undefined)
     : undefined;
+  if (prior && assignment) {
+    try {
+      requireWorkerSettings(prior, model, effort);
+    } catch (error) {
+      throw new DirectorRefusal("conflict", (error as Error).message);
+    }
+    requireVerifiedTurn(prior, assignment);
+  }
   if (
-    assignment?.worker.tool === "codex" && !cli &&
+    assignment?.worker.tool === "codex" && !prior &&
     (await verifyCoordinator(director)).tool === "claude-code"
   ) {
     throw new DirectorRefusal(
@@ -1275,7 +1304,7 @@ export async function deliverPrRepairTarget(
     );
   }
   const verified = await verifyPrRepairTarget(runId, key, handoffId, options);
-  if (cli) {
+  if (prior) {
     const outcome = await resumeCodex(runId, key, verified.deliveryPrompt, {
       ...options.codex,
       director,

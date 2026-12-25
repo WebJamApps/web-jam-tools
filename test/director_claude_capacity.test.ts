@@ -214,8 +214,15 @@ esac`,
       observedEffort: "high",
       turnStatus: "finished",
     }, director);
-    const { continuationId } = await claimContinuation(runId, key, director);
+    let { continuationId } = await claimContinuation(runId, key, director);
     let looks = 0;
+    /** A refused continuation has ended, so the next attempt claims another one. */
+    const refused = async (attempt: Promise<unknown>, reason: string) => {
+      await assertRejects(() => attempt, Error, reason);
+      late = 0;
+      await show(current());
+      ({ continuationId } = await claimContinuation(runId, key, director));
+    };
     /** Deliver the work, and run `during` when the checkout is looked at for the time `look`. */
     const deliver = async (during: () => Promise<unknown>, look = 1) => {
       looks = 0;
@@ -233,22 +240,18 @@ esac`,
     // A known reset ends the reading that was made before it.
     await show(current(resets(3, false)));
     assertEquals([await deliver(() => Promise.resolve()), looks], [0, 2]);
-    await assertRejects(
-      () => deliver(() => Promise.resolve(void (late = 4 * 60_000))),
-      Error,
+    await refused(
+      deliver(() => Promise.resolve(void (late = 4 * 60_000))),
       "capacity evidence expired",
     );
-    late = 0;
     // An unknown one makes the last step read the display again, which now shows too little.
     await show(current(unreadable));
     assertEquals([await deliver(() => Promise.resolve()), looks], [1, 2]);
-    await assertRejects(
-      () =>
-        deliver(async () => {
-          const screen = await Deno.readTextFile(`${fx.root}/screen`);
-          await Deno.writeTextFile(`${fx.root}/screen`, screen.replace("17% used", "95% used"));
-        }),
-      Error,
+    await refused(
+      deliver(async () => {
+        const screen = await Deno.readTextFile(`${fx.root}/screen`);
+        await Deno.writeTextFile(`${fx.root}/screen`, screen.replace("17% used", "95% used"));
+      }),
       "Insufficient claude-code",
     );
     // What is known about the other window still ends the new reading, up to the last look.

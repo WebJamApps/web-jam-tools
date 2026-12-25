@@ -43,11 +43,16 @@ for (const outcome of ["finished", "failed"] as const) {
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       const balances: Record<string, number[]> = { codex: [0.9], "agy-gemini": [0.9, 0.9] };
-      let late = 0;
+      let late = 0, saves = 0;
+      let saving: () => unknown = () => {};
       const options = fx.options(SESSION_A, {
         now: () => new Date(Date.now() + late),
         readAllowanceBalances: () => Promise.resolve(balances),
         allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+        beforeRename: async () => {
+          saves++;
+          await saving();
+        },
       });
       const run = await startRun(EPIC_SCOPE, options);
       const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
@@ -227,6 +232,33 @@ for (const outcome of ["finished", "failed"] as const) {
         "checkout changed during preparation",
       );
       assertEquals(prints, 4);
+      // Its evidence ends, or its contents change, while the notice is saved. Nothing is handed out.
+      let contents = digest;
+      const during: [() => unknown, string][] = [
+        [() => {
+          late = 6 * 60_000;
+          return list();
+        }, "capacity evidence expired"],
+        [() => contents = "d".repeat(64), "checkout changed during preparation"],
+      ];
+      for (const [happen, reason] of during) {
+        saves = 0;
+        // The claim is saved first, and the notice second.
+        saving = () => saves === 2 && happen();
+        const saved = { ...deps, fingerprint: () => Promise.resolve(contents) };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, saved),
+          Error,
+          reason,
+        );
+        [late, contents, saving] = [0, digest, () => {}];
+        await list();
+        assertEquals(saves, 3);
+        const left = await readRun(run.runId, options);
+        assert("record" in left);
+        const { native, outcome } = left.record.assignments[0].continuation!;
+        assertEquals([native, outcome?.attempted], [undefined, false]);
+      }
       // Another run starts to hold most of the reviewer's allowance during the last checks.
       looks = 0;
       const { runId } = run, other = `${runId.slice(0, -1)}${runId.endsWith("0") ? "1" : "0"}`;

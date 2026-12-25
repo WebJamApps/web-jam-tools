@@ -199,6 +199,7 @@ import {
   reconcileOpusTransfer,
   transferRecoveryEvidence,
   type TransferSource,
+  transferTarget,
 } from "../src/director/transfer.ts";
 import {
   attestRepairReassignment,
@@ -961,19 +962,19 @@ export async function directorCommand(
       );
       return { reconciled: true };
     }
-    const launched = await launchOpusTransfer(runId, rest[1], {
+    const settings = {
       source: options.transferSource ?? githubTransferSource(pickup, dir),
       pickup,
       director: dir,
       recheckReassignment: recheck,
       stopped: sources.workerStopped,
       fingerprint: sources.fingerprint,
-    });
+    };
+    const launched = await launchOpusTransfer(runId, rest[1], settings);
     return await startReturnedHandoff(runId, launched, "", {
-      director: options.director,
+      ...settings,
       launch: options.launchCodex,
-      stopped: sources.workerStopped,
-      fingerprint: sources.fingerprint,
+      target: transferTarget(settings),
     });
   }
   if (
@@ -1534,7 +1535,10 @@ export async function directorCommand(
       ...settings,
       launchAgy: options.launchTransfer,
     });
-    return await startReturnedHandoff(rest[0], launched, "", codexStart);
+    return await startReturnedHandoff(rest[0], launched, "", {
+      ...codexStart,
+      target: transferTarget(settings),
+    });
   }
   if (command === "start-epic" && rest.length === 3) {
     return await startOrContinue({

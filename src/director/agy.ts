@@ -1,7 +1,16 @@
 /** Structured Antigravity turns run only through the credential-scrubbing task wrapper. */
 import type { HandoffEvidence } from "./record.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
+import { REFUSAL_REASONS } from "./identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
+
+/** The line that the wrapper prints when its guard refused to start a transfer. */
+const GUARD_REFUSAL = new RegExp(
+  `^ERROR: Director transfer evidence could not be verified \\((${
+    [...REFUSAL_REASONS, "not-verified"].join("|")
+  })\\)\\.$`,
+  "m",
+);
 
 export interface AgyOutcome {
   evidence: HandoffEvidence;
@@ -71,8 +80,8 @@ export class AgyEvidence {
         text,
       )
     ) this.denied = true;
-    // The wrapper names only the kind of evidence that it could not verify.
-    this.refusal ??= /evidence could not be verified \(([a-z-]{1,40})\)/.exec(text)?.[1];
+    // Only the wrapper's own line counts, and only a reason that Director knows.
+    this.refusal ??= GUARD_REFUSAL.exec(text)?.[1];
   }
 
   started(): { sessionRef: string; model: string; cwd: string } | undefined {

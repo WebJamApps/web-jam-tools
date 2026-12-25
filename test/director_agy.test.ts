@@ -49,7 +49,16 @@ Deno.test("a launch that the wrapper refused keeps only the short reason that it
     refused("ERROR: Director transfer evidence could not be verified (terminal-busy).\n"),
     { ...outcome, refusal: "terminal-busy" },
   );
-  assertEquals(refused("ERROR: evidence could not be verified (/home/me SECRET=1).\n"), outcome);
+  const line = "ERROR: Director transfer evidence could not be verified";
+  for (
+    const text of [
+      "ERROR: evidence could not be verified (/home/me SECRET=1).\n",
+      `${line} (some-private-word).\n`,
+      `provider said: ${line} (terminal-busy).\n`,
+      `${line} (terminal-busy). And more\n`,
+    ]
+  ) assertEquals(refused(text), outcome, text);
+  assertEquals(refused(`Setup\n${line} (allowance).\nEnd\n`), { ...outcome, refusal: "allowance" });
 });
 
 Deno.test("agy rejects mismatched conversations, missing result and automatic mode", () => {
