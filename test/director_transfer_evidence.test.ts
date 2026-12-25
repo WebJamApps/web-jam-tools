@@ -570,9 +570,8 @@ Deno.test("a new Director request during the last checks of a launch ends it for
     assertEquals(activeAssignment(record, KEY)?.handoffs.at(-1)?.cliLaunch, undefined);
   }));
 
-for (const heldAgain of [false, true]) {
-  const name = heldAgain ? "that is held again" : "whose hold is gone";
-  Deno.test(`a recovery that was overtaken leaves a newer launch ${name} alone`, () =>
+for (const then of ["before a newer launch", "during one", "during one that is held"]) {
+  Deno.test(`a recovery that was overtaken ends nothing ${then}`, () =>
     withDirectorFixture(async (fx) => {
       const { director, launch, runId, saved } = await verifiedTransfer(fx);
       const hold = async () => {
@@ -601,10 +600,15 @@ for (const heldAgain of [false, true]) {
         }).catch(String);
         await read.promise;
         await recover(director);
+        if (then.startsWith("before")) overtaken.resolve();
       });
+      if (then.startsWith("before")) {
+        assertStringIncludes(`${await late}`, "hold or its launch changed");
+        return;
+      }
       const { found } = await launch(async ({ launchId }) => {
         assert(launchId !== first);
-        if (heldAgain) await hold();
+        if (then.endsWith("held")) await hold();
         const before = (await saved()).record;
         overtaken.resolve();
         const reason = await late;

@@ -215,6 +215,18 @@ for (const outcome of ["finished", "failed"] as const) {
         "worktree cannot be verified",
       );
       assertEquals(looks, 2);
+      // Its contents change while the worker's session is read for the last time.
+      prints = 0;
+      const edited = {
+        ...deps,
+        fingerprint: () => Promise.resolve(++prints < 4 ? digest : "d".repeat(64)),
+      };
+      await assertRejects(
+        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, edited),
+        Error,
+        "checkout changed during preparation",
+      );
+      assertEquals(prints, 4);
       // Another run starts to hold most of the reviewer's allowance during the last checks.
       looks = 0;
       const { runId } = run, other = `${runId.slice(0, -1)}${runId.endsWith("0") ? "1" : "0"}`;
