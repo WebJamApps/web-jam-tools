@@ -14,7 +14,11 @@ import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
+import {
+  agyCheckoutIdle,
+  resolveTerminalOriginDetail,
+  sameTerminalOrigin,
+} from "./terminal_capacity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 
 export interface AgyPrGuardOptions extends DirectorOptions {
@@ -193,12 +197,17 @@ export async function verifyAndConsumeAgyPr(
   };
   try {
     if (handoff.terminalOrigin) {
+      const resolved = await resolveTerminalOriginDetail(options);
       const originMatch = sameTerminalOrigin(
         handoff.terminalOrigin,
-        await resolveTerminalOrigin(options),
+        resolved.origin,
       );
       if (originMatch !== true) {
-        return await refuse("Terminal origin could not be verified before Antigravity launch");
+        return await refuse(
+          resolved.failureReason
+            ? `Terminal origin could not be verified before Antigravity launch: ${resolved.failureReason}`
+            : "Terminal origin could not be verified before Antigravity launch",
+        );
       }
     }
     if (!await agyCheckoutIdle(cwd, undefined, options)) {

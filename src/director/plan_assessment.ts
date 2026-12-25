@@ -31,7 +31,7 @@ import {
   nativeWorkersToListing,
   type PendingReservationRef,
   readExternalLocalJobs,
-  resolveTerminalOrigin,
+  resolveTerminalOriginDetail,
   verifyPendingReservation,
 } from "./terminal_capacity.ts";
 import {
@@ -461,10 +461,12 @@ export async function challengePlan(
   }
   const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
   const activeReservations = activeAllowanceReservations(runRecords).counts;
-  const currentTerminal = await resolveTerminalOrigin(options);
+  const terminalResolution = await resolveTerminalOriginDetail(options);
+  const currentTerminal = terminalResolution.origin;
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   const terminalCapacity = await countTerminalLiveJobs({
     currentTerminal,
+    terminalOriginFailure: terminalResolution.failureReason,
     coordinatorSessionId: identity.sessionId,
     runs: runRecords,
     nativeListing,
@@ -494,6 +496,7 @@ export async function challengePlan(
       remaining: terminalCapacity.remaining,
       elsewhereCount: terminalCapacity.elsewhereCount,
       finishedClaimCount: terminalCapacity.finishedClaimCount,
+      ...(terminalCapacity.originFailure ? { originFailure: terminalCapacity.originFailure } : {}),
       ...(terminalCapacity.waitReason ? { waitReason: terminalCapacity.waitReason } : {}),
     },
     invocation: call.arguments,
@@ -794,7 +797,8 @@ export async function readAssessedPlan(
   if (await nativeListingDigest(nativeListing) !== current.nativeDigest) {
     throw new Error("Native worker evidence changed");
   }
-  const currentTerminal = await resolveTerminalOrigin(options);
+  const terminalResolution = await resolveTerminalOriginDetail(options);
+  const currentTerminal = terminalResolution.origin;
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   let exclude: ReturnType<typeof verifyPendingReservation> | undefined;
   if (pendingClaim) {
@@ -823,6 +827,7 @@ export async function readAssessedPlan(
   }
   const terminalReport = await countTerminalLiveJobs({
     currentTerminal,
+    terminalOriginFailure: terminalResolution.failureReason,
     coordinatorSessionId: record.coordinator.sessionId,
     runs: runRecords,
     nativeListing,

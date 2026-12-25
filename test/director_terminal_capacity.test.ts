@@ -5,17 +5,19 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import {
   activeAllowanceReservations,
   agyCheckoutIdle,
   agyWorkerIdle,
   allowanceFitsWithReservations,
+  CODEX_CLIENT_START_BOUNDS_BASH,
   countTerminalLiveJobs,
   evaluateAllowanceFit,
   readAgyProcesses,
   readCoordinatorNativeListing,
   resolveTerminalOrigin,
+  resolveTerminalOriginDetail,
   verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
 import {
@@ -1204,3 +1206,1615 @@ Deno.test("each refresh saves when it read the pull requests, so a reopened one 
     assertEquals(held(await refresh("closed", "2026-12-24T13:00:00.000Z")), 0);
     assertEquals(held(await refresh("open", "2026-12-24T14:00:00.000Z")), 0.1);
   }));
+
+Deno.test("shared Codex background server verifies live tmux panes on Linux and fails closed on mismatches", async () => {
+  const root = await Deno.makeTempDir({ prefix: "codex-shared-tmux-" });
+  const sockDir = await Deno.makeTempDir({ prefix: "codex-sock-" });
+  const home = join(root, "home");
+  const serverBin = join(home, ".codex/packages/app-server-daemon/current/bin/codex");
+  const clientBin = join(home, ".codex/packages/standalone/current/bin/codex");
+  const otherBin = join(home, "other/codex");
+  const controlDir = join(home, ".codex/app-server-control");
+  const controlLink = join(controlDir, "app-server-control.sock");
+  const locksDir = join(home, ".codex/thread-writer-locks");
+  const snapshotsDir = join(home, ".codex/shell_snapshots");
+  const controlTarget = join(sockDir, "control.sock");
+  const tmuxSocket = join(sockDir, "tmux.sock");
+  const repoRoot = fromFileUrl(new URL("../", import.meta.url));
+  const terminalCapacityUrl = new URL("../src/director/terminal_capacity.ts", import.meta.url)
+    .href;
+  const basePath = Deno.env.get("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
+  const cleanEnv = {
+    HOME: home,
+    PATH: basePath,
+    USER: Deno.env.get("USER") ?? "joshua",
+    TMPDIR: Deno.env.get("TMPDIR") ?? "/tmp",
+    DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+  };
+
+  for (const executable of [serverBin, clientBin, otherBin]) {
+    await Deno.mkdir(join(executable, ".."), { recursive: true });
+    await Deno.copyFile(Deno.execPath(), executable);
+    await Deno.chmod(executable, 0o755);
+  }
+  await Deno.mkdir(controlDir, { recursive: true });
+  await Deno.mkdir(locksDir, { recursive: true });
+  await Deno.mkdir(snapshotsDir, { recursive: true });
+
+  const thread1 = "11111111-aaaa-4bbb-8ccc-deadbeef0001";
+  const thread2 = "22222222-aaaa-4bbb-8ccc-deadbeef0002";
+  const threadUnheld = "33333333-aaaa-4bbb-8ccc-deadbeef0003";
+  const threadNoSnap = "44444444-aaaa-4bbb-8ccc-deadbeef0004";
+  const threadAmbiguous = "55555555-aaaa-4bbb-8ccc-deadbeef0005";
+  const threadP3 = "66666666-aaaa-4bbb-8ccc-deadbeef0006";
+  const threadP4 = "77777777-aaaa-4bbb-8ccc-deadbeef0007";
+  const threadP5 = "88888888-aaaa-4bbb-8ccc-deadbeef0008";
+  const threadOpenUnlocked = "99999999-aaaa-4bbb-8ccc-deadbeef0009";
+  const threadCompeting = "aaaaaaaa-aaaa-4bbb-8ccc-deadbeef0010";
+  const threadRelease = "bbbbbbbb-aaaa-4bbb-8ccc-deadbeef0011";
+  const heldThreads = [
+    thread1,
+    thread2,
+    threadNoSnap,
+    threadAmbiguous,
+    threadP3,
+    threadP4,
+    threadP5,
+    threadRelease,
+  ];
+  for (const t of [...heldThreads, threadUnheld, threadOpenUnlocked, threadCompeting]) {
+    await Deno.writeTextFile(join(locksDir, `${t}.lock`), "");
+  }
+
+  const probeScript = join(root, "probe.ts");
+  await Deno.writeTextFile(
+    probeScript,
+    `import { resolveTerminalOriginDetail } from ${JSON.stringify(terminalCapacityUrl)};
+const timeoutRaw = Deno.env.get("TEST_PROBE_TIMEOUT_MS");
+const result = await resolveTerminalOriginDetail(
+  timeoutRaw ? { terminalProbeTimeoutMs: Number(timeoutRaw) } : {},
+);
+console.log(JSON.stringify(result));
+`,
+  );
+
+  const clientScript = join(root, "client.ts");
+  await Deno.writeTextFile(
+    clientScript,
+    `const [mode, socketPath, readyFile, stopFile, reconnectFile, reconnectedFile] = Deno.args;
+let conn: Deno.UnixConn | undefined;
+async function connectOnce() {
+  for (let i = 0; i < 100; i++) {
+    try {
+      return await Deno.connect({ transport: "unix", path: socketPath });
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  Deno.exit(1);
+}
+if (mode === "connect") {
+  conn = await connectOnce();
+}
+await Deno.writeTextFile(readyFile, String(Deno.pid));
+let didReconnect = false;
+for (;;) {
+  if (mode === "connect" && reconnectFile && reconnectedFile && !didReconnect) {
+    try {
+      await Deno.stat(reconnectFile);
+      didReconnect = true;
+      try { conn?.close(); } catch { /* ignore */ }
+      conn = await connectOnce();
+      await Deno.writeTextFile(reconnectedFile, String(Deno.pid));
+    } catch { /* not requested */ }
+  }
+  try {
+    await Deno.stat(stopFile);
+    break;
+  } catch { /* stay alive */ }
+  await new Promise((resolve) => setTimeout(resolve, 20));
+}
+conn?.close();
+`,
+  );
+
+  const serverScript = join(root, "server.ts");
+  await Deno.writeTextFile(
+    serverScript,
+    `const [
+  socketTarget,
+  socketLink,
+  reqDir,
+  denoBin,
+  probePath,
+  repoDir,
+  locksDirPath,
+  heldCsv,
+  openUnlockedId,
+  releaseId,
+] = Deno.args;
+// Wait for setsid's short-lived parent to exit before serving requests so caller ancestry stays stable.
+{
+  let previous = 0, stable = 0;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      const parent = Deno.ppid;
+      const status = await Deno.readTextFile("/proc/" + parent + "/status");
+      stable = parent === previous && !/^Name:\\s*setsid\\s*$/m.test(status) ? stable + 1 : 0;
+      previous = parent;
+      if (stable >= 5) break;
+    } catch { /* retry while setsid exits */ }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+const lockFiles = new Map<string, Deno.FsFile>();
+for (const threadId of heldCsv.split(",").filter(Boolean)) {
+  const file = await Deno.open(locksDirPath + "/" + threadId + ".lock", { read: true, write: true });
+  await file.lock(true);
+  lockFiles.set(threadId, file);
+}
+const unlockedFile = await Deno.open(locksDirPath + "/" + openUnlockedId + ".lock", {
+  read: true,
+  write: true,
+});
+let releasedOnce = false;
+const releaseWatcher = setInterval(async () => {
+  if (releasedOnce) return;
+  try {
+    await Deno.stat(reqDir + "/unlock-release");
+    releasedOnce = true;
+    const f = lockFiles.get(releaseId);
+    if (f) await f.unlock();
+    await Deno.writeTextFile(reqDir + "/unlocked-release", "1");
+  } catch { /* not requested */ }
+}, 15);
+const listener = Deno.listen({ transport: "unix", path: socketTarget });
+await Deno.symlink(socketTarget, socketLink);
+const conns: Deno.Conn[] = [];
+(async () => {
+  for await (const conn of listener) {
+    conns.push(conn);
+  }
+})().catch(() => {});
+await Deno.writeTextFile(reqDir + "/server-ready", String(Deno.pid));
+for (let index = 0;;) {
+  try {
+    await Deno.stat(reqDir + "/stop-server");
+    break;
+  } catch { /* continue */ }
+  const reqPath = reqDir + "/req-" + index + ".json";
+  try {
+    const req = JSON.parse(await Deno.readTextFile(reqPath));
+    const child = await new Deno.Command(denoBin, {
+      args: ["run", "--config", repoDir + "/deno.json", "-A", probePath, ...(req.extraArgs ?? [])],
+      cwd: repoDir,
+      clearEnv: true,
+      env: req.env,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    await Deno.writeTextFile(
+      reqDir + "/res-" + index + ".json",
+      JSON.stringify({
+        code: child.code,
+        stdout: new TextDecoder().decode(child.stdout),
+        stderr: new TextDecoder().decode(child.stderr),
+      }),
+    );
+    index++;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+clearInterval(releaseWatcher);
+for (const conn of conns) {
+  try { conn.close(); } catch { /* ignore */ }
+}
+try { unlockedFile.close(); } catch { /* ignore */ }
+for (const file of lockFiles.values()) {
+  try { file.close(); } catch { /* ignore */ }
+}
+try { listener.close(); } catch { /* ignore */ }
+`,
+  );
+
+  const waitForFile = async (path: string) => {
+    for (let i = 0; i < 150; i++) {
+      try {
+        return await Deno.readTextFile(path);
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+    }
+    throw new Error(`Timed out waiting for ${path}`);
+  };
+
+  const runTmux = async (args: string[]) => {
+    const out = await new Deno.Command("tmux", {
+      args: ["-S", tmuxSocket, ...args],
+      clearEnv: true,
+      env: cleanEnv,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+    return new TextDecoder().decode(out.stdout).trim();
+  };
+
+  try {
+    // Start detached shared app-server OUTSIDE tmux.
+    const started = await new Deno.Command("setsid", {
+      args: [
+        "-f",
+        serverBin,
+        "run",
+        "-A",
+        serverScript,
+        controlTarget,
+        controlLink,
+        root,
+        Deno.execPath(),
+        probeScript,
+        repoRoot,
+        locksDir,
+        heldThreads.join(","),
+        threadOpenUnlocked,
+        threadRelease,
+      ],
+      cwd: repoRoot,
+      clearEnv: true,
+      env: cleanEnv,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    assertEquals(started.code, 0);
+    await waitForFile(join(root, "server-ready"));
+
+    const parsePane = (line: string) => {
+      const [socketPath, serverPid, paneId, paneTty, panePid] = line.split("|");
+      return {
+        socketPath,
+        serverPid: Number(serverPid),
+        paneId,
+        paneTty,
+        panePid: Number(panePid),
+      };
+    };
+    const paneFmt = "#{socket_path}|#{pid}|#{pane_id}|#{pane_tty}|#{pane_pid}";
+
+    // Start real isolated tmux server with 5 panes:
+    // pane1: live standalone Codex client directly as pane_pid, connected to the shared server
+    // pane2: live standalone Codex client as a child of bash (matching real tmux shell -> codex), connected to the shared server
+    // pane3: mismatched executable connected to the shared server
+    // pane4: standalone Codex client NOT connected to the shared server
+    // pane5: non-Codex shell pane
+    const p1 = parsePane(
+      await runTmux([
+        "new-session",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-s",
+        "shared",
+        clientBin,
+        "run",
+        "-A",
+        clientScript,
+        "connect",
+        controlLink,
+        join(root, "ready-1"),
+        join(root, "stop-1"),
+        join(root, "reconnect-1"),
+        join(root, "reconnected-1"),
+      ]),
+    );
+    const p2 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        "bash",
+        "-c",
+        `"$@"
+while [ ! -f "${join(root, "start-2b")}" ] && [ ! -f "${
+          join(root, "stop-2b")
+        }" ]; do sleep 0.02; done
+if [ -f "${join(root, "start-2b")}" ]; then
+  "$1" run -A "$4" connect "$6" "${join(root, "ready-2b")}" "${join(root, "stop-2b")}"
+fi
+sleep 120`,
+        "pane2-shell",
+        clientBin,
+        "run",
+        "-A",
+        clientScript,
+        "connect",
+        controlLink,
+        join(root, "ready-2"),
+        join(root, "stop-2"),
+      ]),
+    );
+    const p3 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        otherBin,
+        "run",
+        "-A",
+        clientScript,
+        "connect",
+        controlLink,
+        join(root, "ready-3"),
+        join(root, "stop-3"),
+      ]),
+    );
+    const p4 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        clientBin,
+        "run",
+        "-A",
+        clientScript,
+        "idle",
+        controlLink,
+        join(root, "ready-4"),
+        join(root, "stop-4"),
+      ]),
+    );
+    const p5 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        "sleep",
+        "120",
+      ]),
+    );
+
+    for (const n of [1, 2, 3, 4]) {
+      await waitForFile(join(root, `ready-${n}`));
+    }
+    // Wait briefly so fresh thread snapshots clearly postdate client startup ticks on fast/CI runners.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    const nowNs = () => String(BigInt(Date.now()) * 1_000_000n);
+    const writeSnapshot = async (
+      threadId: string,
+      paneInfo: { socketPath: string; serverPid: number; paneId: string },
+      ts = nowNs(),
+    ) => {
+      const path = join(snapshotsDir, `${threadId}.${ts}.sh`);
+      await Deno.writeTextFile(
+        path,
+        `# Snapshot file\ndeclare -x TMUX="${paneInfo.socketPath},${paneInfo.serverPid},0"\ndeclare -x TMUX_PANE="${paneInfo.paneId}"\n`,
+      );
+      return path;
+    };
+    const snap1 = await writeSnapshot(thread1, p1);
+    await writeSnapshot(thread2, p2);
+    await writeSnapshot(threadP3, p3);
+    await writeSnapshot(threadP4, p4);
+    await writeSnapshot(threadP5, p5);
+
+    // Seed a reusable 6-record run (5 elsewhere + 1 originless uncertain) to verify failed lookups keep all 6 counted.
+    const sixRecordOtherOrigin = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/other:8888:%0",
+      tmuxSocket: "/tmp/tmux-1000/other",
+      tmuxServerPid: 8888,
+      tmuxPane: "%0",
+      tty: "/dev/pts/1",
+    };
+    const sixRecordRun = {
+      runId: "run-six-records",
+      status: "active" as const,
+      scope: EPIC_SCOPE,
+      coordinator: {
+        tool: "codex" as const,
+        sessionId: SESSION_A,
+        author: "Codex — GPT-6.3 Astra",
+        generation: 1,
+      },
+      previousCoordinators: [],
+      assignments: [1, 2, 3, 4, 5, 6].map((n) => ({
+        key: `${EPIC_SCOPE.repository}#920${n}`,
+        repository: EPIC_SCOPE.repository,
+        number: 9200 + n,
+        targetKind: "issue" as const,
+        skill: "work-issue" as const,
+        status: n <= 4 ? ("intended" as const) : ("uncertain" as const),
+        worker: { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" },
+        handoffs: [{
+          id: `handoff-${n}`,
+          requestedAt: new Date().toISOString(),
+          ...(n <= 5 ? { terminalOrigin: sixRecordOtherOrigin } : {}),
+        }],
+      })),
+      questions: [],
+      approvals: [],
+      usageLimits: [],
+      recoveryHolds: [],
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const assertCountsAllSix = async (
+      res: { origin?: { id: string }; failureReason?: string },
+    ) => {
+      assertEquals(res.origin, undefined);
+      const report = await countTerminalLiveJobs({
+        currentTerminal: undefined,
+        terminalOriginFailure: res.failureReason,
+        coordinatorSessionId: SESSION_A,
+        runs: [sixRecordRun as never],
+        nativeListing: { "/root": "running" },
+      });
+      assertEquals(report.occupied, 6);
+      assertEquals(report.remaining, 0);
+      assertEquals(report.elsewhereCount, 0);
+    };
+
+    const isPidAlive = async (pid: number): Promise<boolean> => {
+      try {
+        await Deno.stat(`/proc/${pid}`);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    let reqIndex = 0;
+    const canarySecretArg = "--secret-arg=PRIVATE_CANARY_ARG_VALUE";
+    const canaryEnvSecret = "PRIVATE_CANARY_ENV_VALUE";
+
+    const probeFromServer = async (
+      extraEnv: Record<string, string | undefined>,
+    ): Promise<{ origin?: { id: string; tmuxPane?: string }; failureReason?: string }> => {
+      const id = reqIndex++;
+      const env: Record<string, string> = {
+        ...cleanEnv,
+        CODEX_THREAD_ID: thread1,
+        PRIVATE_TEST_SECRET: canaryEnvSecret,
+      };
+      for (const [k, v] of Object.entries(extraEnv)) {
+        if (v === undefined) delete env[k];
+        else env[k] = v;
+      }
+      await Deno.writeTextFile(
+        join(root, `req-${id}.json`),
+        JSON.stringify({ env, extraArgs: [canarySecretArg] }),
+      );
+      const raw = JSON.parse(await waitForFile(join(root, `res-${id}.json`))) as {
+        code: number;
+        stdout: string;
+        stderr: string;
+      };
+      assertEquals(raw.code, 0, raw.stderr);
+      return JSON.parse(raw.stdout);
+    };
+
+    const assertNoPrivateLeak = (text: string | undefined) => {
+      for (
+        const secret of [
+          thread1,
+          thread2,
+          threadUnheld,
+          threadNoSnap,
+          threadAmbiguous,
+          threadOpenUnlocked,
+          threadCompeting,
+          threadRelease,
+          canarySecretArg,
+          canaryEnvSecret,
+          tmuxSocket,
+        ]
+      ) {
+        assert(!(text ?? "").includes(secret), `Diagnostic leaked private token: ${text}`);
+      }
+    };
+
+    // 1. Both connected tmux panes resolve for their own bound requests!
+    const res1 = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(
+      res1.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      res1.failureReason ?? "expected verified origin for pane 1",
+    );
+    assertEquals(res1.failureReason, undefined);
+
+    const res2 = await probeFromServer({
+      CODEX_THREAD_ID: thread2,
+      TMUX: `${p2.socketPath},${p2.serverPid},0`,
+      TMUX_PANE: p2.paneId,
+    });
+    assertEquals(
+      res2.origin?.id,
+      `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`,
+      res2.failureReason ?? "expected verified origin for pane 2",
+    );
+    assertEquals(res2.failureReason, undefined);
+
+    // 1b. Swapping pane claims between two live connected clients fails closed on BOTH sides!
+    const swap1to2 = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p2.socketPath},${p2.serverPid},0`,
+      TMUX_PANE: p2.paneId,
+    });
+    assertEquals(swap1to2.origin, undefined);
+    assertStringIncludes(swap1to2.failureReason ?? "", "does not match the claimed tmux pane");
+    assertNoPrivateLeak(swap1to2.failureReason);
+
+    const swap2to1 = await probeFromServer({
+      CODEX_THREAD_ID: thread2,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(swap2to1.origin, undefined);
+    assertStringIncludes(swap2to1.failureReason ?? "", "does not match the claimed tmux pane");
+    assertNoPrivateLeak(swap2to1.failureReason);
+
+    // 1c. Writer lock ownership checks: unheld lock, open-but-unlocked file, competing holder,
+    //     and lock release between passes all fail closed and keep all 6 jobs counted!
+    const unheldSnap = await writeSnapshot(threadUnheld, p1);
+    try {
+      const unheldRes = await probeFromServer({
+        CODEX_THREAD_ID: threadUnheld,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(
+        unheldRes.failureReason ?? "",
+        "does not hold the exclusive writer lock",
+      );
+      assertNoPrivateLeak(unheldRes.failureReason);
+      await assertCountsAllSix(unheldRes);
+    } finally {
+      await Deno.remove(unheldSnap).catch(() => {});
+    }
+
+    const openUnlockedSnap = await writeSnapshot(threadOpenUnlocked, p1);
+    try {
+      const openUnlockedRes = await probeFromServer({
+        CODEX_THREAD_ID: threadOpenUnlocked,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(
+        openUnlockedRes.failureReason ?? "",
+        "does not hold the exclusive writer lock",
+      );
+      assertNoPrivateLeak(openUnlockedRes.failureReason);
+      await assertCountsAllSix(openUnlockedRes);
+    } finally {
+      await Deno.remove(openUnlockedSnap).catch(() => {});
+    }
+
+    // Competing lock holder: a separate process holds the exclusive FLOCK on threadCompeting.lock.
+    const competingReady = join(root, "competing-ready");
+    const competingStop = join(root, "competing-stop");
+    const competingHolder = new Deno.Command(Deno.execPath(), {
+      args: [
+        "eval",
+        `const [lockPath, ready, stop] = Deno.args;
+const f = await Deno.open(lockPath, { read: true, write: true });
+await f.lock(true);
+await Deno.writeTextFile(ready, String(Deno.pid));
+for (;;) {
+  try { await Deno.stat(stop); break; } catch { /* wait */ }
+  await new Promise((r) => setTimeout(r, 20));
+}
+f.close();`,
+        join(locksDir, `${threadCompeting}.lock`),
+        competingReady,
+        competingStop,
+      ],
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).spawn();
+    const competingSnap = await writeSnapshot(threadCompeting, p1);
+    try {
+      await waitForFile(competingReady);
+      const competingRes = await probeFromServer({
+        CODEX_THREAD_ID: threadCompeting,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(competingRes.failureReason ?? "", "competing lock");
+      assertNoPrivateLeak(competingRes.failureReason);
+      await assertCountsAllSix(competingRes);
+    } finally {
+      await Deno.writeTextFile(competingStop, "1").catch(() => {});
+      await competingHolder.status.catch(() => {});
+      await Deno.remove(competingSnap).catch(() => {});
+    }
+
+    // Release writer lock between pass 1 and pass 2 (keeping the fd open!) -> fails closed!
+    const realTmuxPath = new TextDecoder().decode(
+      (await new Deno.Command("which", { args: ["tmux"], stdout: "piped" }).output()).stdout,
+    ).trim();
+    const releaseTmuxDir = join(root, "release-tmux");
+    await Deno.mkdir(releaseTmuxDir);
+    const releaseCountFile = join(root, "release-tmux-count");
+    await Deno.writeTextFile(
+      join(releaseTmuxDir, "tmux"),
+      `#!/bin/sh
+count=0
+if [ -f "${releaseCountFile}" ]; then count=$(cat "${releaseCountFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${releaseCountFile}"
+if [ "$count" -eq 2 ]; then
+  printf '1' > "${join(root, "unlock-release")}"
+  i=0
+  while [ ! -f "${join(root, "unlocked-release")}" ] && [ "$i" -lt 100 ]; do
+    sleep 0.02
+    i=$((i + 1))
+  done
+fi
+exec "${realTmuxPath}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const snap1Backup = join(root, "snap1-backup");
+    await Deno.rename(snap1, snap1Backup);
+    const releaseSnap = await writeSnapshot(threadRelease, p1);
+    try {
+      const releaseRes = await probeFromServer({
+        CODEX_THREAD_ID: threadRelease,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+        PATH: `${releaseTmuxDir}:${basePath}`,
+      });
+      assertEquals(await Deno.readTextFile(releaseCountFile), "2");
+      assertStringIncludes(
+        releaseRes.failureReason ?? "",
+        "does not hold the exclusive writer lock",
+      );
+      assertNoPrivateLeak(releaseRes.failureReason);
+      await assertCountsAllSix(releaseRes);
+    } finally {
+      await Deno.remove(releaseSnap).catch(() => {});
+      await Deno.rename(snap1Backup, snap1);
+    }
+
+    const noSnapRes = await probeFromServer({
+      CODEX_THREAD_ID: threadNoSnap,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(noSnapRes.origin, undefined);
+    assertStringIncludes(noSnapRes.failureReason ?? "", "no verified terminal snapshot binding");
+    assertNoPrivateLeak(noSnapRes.failureReason);
+
+    const ambigSnap = join(snapshotsDir, `${threadAmbiguous}.${nowNs()}.sh`);
+    await Deno.writeTextFile(
+      ambigSnap,
+      `declare -x TMUX="${p1.socketPath},${p1.serverPid},0"\ndeclare -x TMUX_PANE="${p1.paneId}"\ndeclare -x TMUX_PANE="${p2.paneId}"\n`,
+    );
+    try {
+      const ambigRes = await probeFromServer({
+        CODEX_THREAD_ID: threadAmbiguous,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertEquals(ambigRes.origin, undefined);
+      assertStringIncludes(ambigRes.failureReason ?? "", "binding is ambiguous");
+      assertNoPrivateLeak(ambigRes.failureReason);
+
+      // While another thread's fresh competing snapshot is ambiguous/conflicting, thread1 on pane 1
+      // must ALSO fail closed and keep all six jobs counted!
+      const blockedByAmbig = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(blockedByAmbig.failureReason ?? "", "binding is ambiguous");
+      assertNoPrivateLeak(blockedByAmbig.failureReason);
+      await assertCountsAllSix(blockedByAmbig);
+    } finally {
+      await Deno.remove(ambigSnap).catch(() => {});
+    }
+
+    // Malformed competing TMUX_PANE values (empty "" and truncated "%1) on the same tmux server
+    // do not establish a different pane and must fail closed as ambiguous while keeping all 6 jobs counted.
+    for (
+      const malformedPaneLine of [
+        `declare -x TMUX_PANE=""`,
+        `declare -x TMUX_PANE="%1`,
+      ]
+    ) {
+      const malformedCompSnap = join(snapshotsDir, `${threadAmbiguous}.${nowNs()}.sh`);
+      await Deno.writeTextFile(
+        malformedCompSnap,
+        `declare -x TMUX="${p1.socketPath},${p1.serverPid},0"\n${malformedPaneLine}\n`,
+      );
+      try {
+        const blockedByMalformedPane = await probeFromServer({
+          CODEX_THREAD_ID: thread1,
+          TMUX: `${p1.socketPath},${p1.serverPid},0`,
+          TMUX_PANE: p1.paneId,
+        });
+        assertStringIncludes(blockedByMalformedPane.failureReason ?? "", "binding is ambiguous");
+        assertNoPrivateLeak(blockedByMalformedPane.failureReason);
+        await assertCountsAllSix(blockedByMalformedPane);
+      } finally {
+        await Deno.remove(malformedCompSnap).catch(() => {});
+      }
+    }
+
+    // Unreadable fresh competing snapshot: start with an otherwise valid UNRELATED pane (p2),
+    // verify thread1 passes while readable, then deny read access (verifying read actually fails)
+    // and confirm thread1 now flips to failing closed and keeps all six jobs counted!
+    const unreadableCompSnap = join(snapshotsDir, `${threadAmbiguous}.${nowNs()}.sh`);
+    await Deno.writeTextFile(
+      unreadableCompSnap,
+      `declare -x TMUX="${p2.socketPath},${p2.serverPid},0"\ndeclare -x TMUX_PANE="${p2.paneId}"\n`,
+    );
+    try {
+      const readableUnrelated = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertEquals(
+        readableUnrelated.origin?.id,
+        `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+        readableUnrelated.failureReason ??
+          "expected readable unrelated-pane competing snapshot to allow thread1",
+      );
+
+      await Deno.chmod(unreadableCompSnap, 0o000);
+      let readDenied = false;
+      try {
+        await Deno.readTextFile(unreadableCompSnap);
+      } catch {
+        readDenied = true;
+      }
+      assert(readDenied, "expected chmod 000 fixture to actually deny read access on test runner");
+
+      const blockedByUnreadable = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(blockedByUnreadable.failureReason ?? "", "binding is ambiguous");
+      assertNoPrivateLeak(blockedByUnreadable.failureReason);
+      await assertCountsAllSix(blockedByUnreadable);
+    } finally {
+      await Deno.chmod(unreadableCompSnap, 0o600).catch(() => {});
+      await Deno.remove(unreadableCompSnap).catch(() => {});
+    }
+
+    // Positive control: with only valid unrelated-pane snapshots (thread2 -> p2), thread1 resolves cleanly!
+    const positiveControl = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(
+      positiveControl.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      positiveControl.failureReason ?? "expected positive control for thread1",
+    );
+
+    // 1c2. Mixed timestamp units & same-instant ties across snapshots for the same thread:
+    //      A newer ms snapshot for pane 2 must outrank an older ns snapshot for pane 1,
+    //      and two representations of the exact same instant (ms vs ns) must fail closed as ambiguous!
+    const baseMs = BigInt(Date.now()) + 1_000n;
+    const olderNsForP1 = String(baseMs * 1_000_000n);
+    const newerMsForP2 = String(baseMs + 1_000n);
+    const sameInstantNsForP1 = String((baseMs + 1_000n) * 1_000_000n);
+    const mixedOlderP1 = await writeSnapshot(thread1, p1, olderNsForP1);
+    const mixedNewerP2 = await writeSnapshot(thread1, p2, newerMsForP2);
+    try {
+      // Newer ms snapshot points to pane 2, so claiming pane 1 must fail as a mismatch (not pick older ns!).
+      const staleP1 = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(staleP1.failureReason ?? "", "does not match the claimed tmux pane");
+      assertNoPrivateLeak(staleP1.failureReason);
+      await assertCountsAllSix(staleP1);
+
+      // Two representations of the exact same instant (ms vs ns) must fail closed as ambiguous!
+      const tieNsP1 = await writeSnapshot(thread1, p1, sameInstantNsForP1);
+      try {
+        const tieRes = await probeFromServer({
+          CODEX_THREAD_ID: thread1,
+          TMUX: `${p1.socketPath},${p1.serverPid},0`,
+          TMUX_PANE: p1.paneId,
+        });
+        assertStringIncludes(tieRes.failureReason ?? "", "binding is ambiguous");
+        assertNoPrivateLeak(tieRes.failureReason);
+        await assertCountsAllSix(tieRes);
+      } finally {
+        await Deno.remove(tieNsP1).catch(() => {});
+      }
+    } finally {
+      await Deno.remove(mixedOlderP1).catch(() => {});
+      await Deno.remove(mixedNewerP2).catch(() => {});
+    }
+
+    // 1d. Reconnect between pass 1 and pass 2 with BOTH processes alive at the same PIDs fails closed!
+    const reconnectTmuxDir = join(root, "reconnect-tmux");
+    await Deno.mkdir(reconnectTmuxDir);
+    const tmuxCountFile = join(root, "tmux-call-count");
+    await Deno.writeTextFile(
+      join(reconnectTmuxDir, "tmux"),
+      `#!/bin/sh
+count=0
+if [ -f "${tmuxCountFile}" ]; then count=$(cat "${tmuxCountFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${tmuxCountFile}"
+if [ "$count" -eq 2 ]; then
+  printf '1' > "${join(root, "reconnect-1")}"
+  i=0
+  while [ ! -f "${join(root, "reconnected-1")}" ] && [ "$i" -lt 100 ]; do
+    sleep 0.02
+    i=$((i + 1))
+  done
+fi
+exec "${realTmuxPath}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const reconnectedRes = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${reconnectTmuxDir}:${basePath}`,
+    });
+    assertEquals(reconnectedRes.origin, undefined);
+    assertStringIncludes(reconnectedRes.failureReason ?? "", "changed during check");
+    assertNoPrivateLeak(reconnectedRes.failureReason);
+    await assertCountsAllSix(reconnectedRes);
+    // Confirm both processes stayed alive and the new stable connection resolves afterward.
+    const afterReconnect = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(
+      afterReconnect.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      afterReconnect.failureReason ?? "expected stable reconnected client to verify",
+    );
+
+    // 2. Mismatched client executable (p3), unconnected client (p4), non-Codex pane (p5) all fail closed!
+    for (
+      const [badThread, badPane] of [
+        [threadP3, p3],
+        [threadP4, p4],
+        [threadP5, p5],
+      ] as const
+    ) {
+      const res = await probeFromServer({
+        CODEX_THREAD_ID: badThread,
+        TMUX: `${badPane.socketPath},${badPane.serverPid},0`,
+        TMUX_PANE: badPane.paneId,
+      });
+      assertEquals(res.origin, undefined);
+      assertStringIncludes(res.failureReason ?? "", "no live interactive Codex client");
+      assertNoPrivateLeak(res.failureReason);
+    }
+
+    // 3. Shared server identity alone (no TMUX/TMUX_PANE) or malformed TMUX fails closed!
+    const noTmux = await probeFromServer({});
+    assertEquals(noTmux.origin, undefined);
+    assertStringIncludes(noTmux.failureReason ?? "", "terminal environment is missing");
+    assertNoPrivateLeak(noTmux.failureReason);
+
+    // 4. Competing tool marker or missing CODEX_THREAD_ID refuses shared-server fallback!
+    for (
+      const extra of [
+        { CODEX_THREAD_ID: undefined },
+        { CLAUDE_CODE_SESSION_ID: "claude-sess-1" },
+        { AGY_CONVERSATION_ID: "agy-conv-1" },
+      ]
+    ) {
+      const res = await probeFromServer({
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+        ...extra,
+      });
+      assertEquals(res.origin, undefined);
+      assertStringIncludes(res.failureReason ?? "", "outside the claimed tmux pane");
+      assertNoPrivateLeak(res.failureReason);
+    }
+
+    // 5. Unreadable socket lookup (`ss` failing on PATH) fails closed cleanly!
+    const failingSsDir = join(root, "fail-ss");
+    await Deno.mkdir(failingSsDir);
+    await Deno.writeTextFile(join(failingSsDir, "ss"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const badSs = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${failingSsDir}:${basePath}`,
+    });
+    assertEquals(badSs.origin, undefined);
+    assertStringIncludes(badSs.failureReason ?? "", "Unix socket state could not be read");
+    assertNoPrivateLeak(badSs.failureReason);
+
+    // 5b. Stalled socket lookup (`ss` hanging with child `sleep`) times out promptly AND terminates descendants!
+    const slowSsDir = join(root, "slow-ss");
+    const slowSsPidsFile = join(root, "slow-ss-pids");
+    await Deno.mkdir(slowSsDir);
+    await Deno.writeTextFile(
+      join(slowSsDir, "ss"),
+      `#!/bin/sh
+sleep 30 &
+child=$!
+printf '%s %s\\n' "$$" "$child" > "${slowSsPidsFile}"
+wait "$child"
+`,
+      { mode: 0o755 },
+    );
+    const slowStart = performance.now();
+    const slowSs = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${slowSsDir}:${basePath}`,
+      TEST_PROBE_TIMEOUT_MS: "250",
+    });
+    assert(performance.now() - slowStart < 3_500, "stalled ss probe should time out promptly");
+    assertEquals(slowSs.origin, undefined);
+    assertStringIncludes(slowSs.failureReason ?? "", "timed out");
+    assertNoPrivateLeak(slowSs.failureReason);
+    const slowSsPids = (await Deno.readTextFile(slowSsPidsFile)).trim().split(/\s+/).map(Number);
+    assertEquals(slowSsPids.length, 2);
+    for (const pid of slowSsPids) {
+      assertEquals(
+        await isPidAlive(pid),
+        false,
+        `stalled ss descendant pid ${pid} survived timeout`,
+      );
+    }
+
+    // 6. Unreadable tmux lookup (`tmux` failing on PATH) and stalled tmux lookup terminate descendants!
+    const failingTmuxDir = join(root, "fail-tmux");
+    await Deno.mkdir(failingTmuxDir);
+    await Deno.writeTextFile(join(failingTmuxDir, "tmux"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const badTmux = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${failingTmuxDir}:${basePath}`,
+    });
+    assertEquals(badTmux.origin, undefined);
+    assertStringIncludes(badTmux.failureReason ?? "", "tmux pane lookup failed");
+    assertNoPrivateLeak(badTmux.failureReason);
+
+    const slowTmuxDir = join(root, "slow-tmux");
+    const slowTmuxPidsFile = join(root, "slow-tmux-pids");
+    await Deno.mkdir(slowTmuxDir);
+    await Deno.writeTextFile(
+      join(slowTmuxDir, "tmux"),
+      `#!/bin/sh
+sleep 30 &
+child=$!
+printf '%s %s\\n' "$$" "$child" > "${slowTmuxPidsFile}"
+wait "$child"
+`,
+      { mode: 0o755 },
+    );
+    const slowTmux = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${slowTmuxDir}:${basePath}`,
+      TEST_PROBE_TIMEOUT_MS: "250",
+    });
+    assertEquals(slowTmux.origin, undefined);
+    assertStringIncludes(slowTmux.failureReason ?? "", "timed out");
+    assertNoPrivateLeak(slowTmux.failureReason);
+    const slowTmuxPids = (await Deno.readTextFile(slowTmuxPidsFile)).trim().split(/\s+/).map(
+      Number,
+    );
+    assertEquals(slowTmuxPids.length, 2);
+    for (const pid of slowTmuxPids) {
+      assertEquals(
+        await isPidAlive(pid),
+        false,
+        `stalled tmux descendant pid ${pid} survived timeout`,
+      );
+    }
+
+    // 7. When pane 2's client exits, pane 2 fails closed while pane 1 continues to resolve!
+    await Deno.writeTextFile(join(root, "stop-2"), "1");
+    let stoppedRes: { origin?: { id: string }; failureReason?: string } | undefined;
+    for (let i = 0; i < 40; i++) {
+      stoppedRes = await probeFromServer({
+        CODEX_THREAD_ID: thread2,
+        TMUX: `${p2.socketPath},${p2.serverPid},0`,
+        TMUX_PANE: p2.paneId,
+      });
+      if (!stoppedRes.origin) break;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    assertEquals(stoppedRes?.origin, undefined);
+    assertStringIncludes(stoppedRes?.failureReason ?? "", "no live interactive Codex client");
+    assertNoPrivateLeak(stoppedRes?.failureReason);
+
+    // 7b. Pane reuse: a NEW client starts immediately in the SAME pane 2 shell while only thread2's
+    //     OLD snapshot (or snapshots stamped just before replacement startup, e.g. 30 ms or 1 ms before)
+    //     remains! Must fail closed ("predates the live interactive client") and keep all 6 jobs counted!
+    await Deno.writeTextFile(join(root, "start-2b"), "1");
+    const replacementPid = Number((await waitForFile(join(root, "ready-2b"))).trim());
+    assert(Number.isSafeInteger(replacementPid) && replacementPid > 1);
+    const reusedPaneRes = await probeFromServer({
+      CODEX_THREAD_ID: thread2,
+      TMUX: `${p2.socketPath},${p2.serverPid},0`,
+      TMUX_PANE: p2.paneId,
+    });
+    assertStringIncludes(reusedPaneRes.failureReason ?? "", "predates the live interactive client");
+    assertNoPrivateLeak(reusedPaneRes.failureReason);
+    await assertCountsAllSix(reusedPaneRes);
+
+    // Anchor pre-startup controlled timestamps directly to the replacement client's actual kernel
+    // start time (so shell polling or slow CI runners cannot shift them outside the 50 ms window).
+    const replacementBoundOut = await new Deno.Command("/bin/bash", {
+      args: [
+        "-c",
+        `${CODEX_CLIENT_START_BOUNDS_BASH}
+clk_tck=$(getconf CLK_TCK 2>/dev/null || printf '100')
+t_before_ns=$(date +%s%N)
+now_stat=$(cat /proc/self/stat)
+t_after_ns=$(date +%s%N)
+nrest=\${now_stat##*)}
+read -ra nfields <<< "$nrest"
+cstat=$(<"/proc/$1/stat")
+crest=\${cstat##*)}
+read -ra cfields <<< "$crest"
+compute_client_start_bounds "$clk_tck" "$t_before_ns" "$t_after_ns" "\${nfields[19]}" "\${cfields[19]}"
+printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
+`,
+        "measure-client-start",
+        String(replacementPid),
+      ],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(replacementBoundOut.code, 0, new TextDecoder().decode(replacementBoundOut.stderr));
+    const [replacementLowerNs] = new TextDecoder().decode(replacementBoundOut.stdout).trim()
+      .split(/\s+/).map((v) => BigInt(v));
+    const replacementStartMs = Number(replacementLowerNs / 1_000_000n);
+
+    // Controlled pre-startup timestamps just before the replacement client's actual start time:
+    // neither filename time nor mtime within the old 50 ms window may be accepted as fresh.
+    for (
+      const spec of [
+        { nameOffsetMs: -30, mtimeOffsetMs: -30 },
+        { nameOffsetMs: -1, mtimeOffsetMs: -1 },
+        { nameOffsetMs: -5, mtimeOffsetMs: 500 },
+        { nameOffsetMs: 500, mtimeOffsetMs: -5 },
+      ]
+    ) {
+      const nameMs = replacementStartMs + spec.nameOffsetMs;
+      const mtimeDate = new Date(replacementStartMs + spec.mtimeOffsetMs);
+      const controlledSnap = await writeSnapshot(
+        thread2,
+        p2,
+        String(BigInt(nameMs) * 1_000_000n),
+      );
+      await Deno.utime(controlledSnap, mtimeDate, mtimeDate);
+      try {
+        const res = await probeFromServer({
+          CODEX_THREAD_ID: thread2,
+          TMUX: `${p2.socketPath},${p2.serverPid},0`,
+          TMUX_PANE: p2.paneId,
+        });
+        assertStringIncludes(res.failureReason ?? "", "predates the live interactive client");
+        assertNoPrivateLeak(res.failureReason);
+        await assertCountsAllSix(res);
+      } finally {
+        await Deno.remove(controlledSnap).catch(() => {});
+      }
+    }
+
+    // Positive control after pane reuse: a genuinely fresh snapshot created after replacement startup
+    // cleanly binds thread2 to the new live client in pane 2.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const freshAfterRestartSnap = await writeSnapshot(thread2, p2);
+    try {
+      const freshAfterRestartRes = await probeFromServer({
+        CODEX_THREAD_ID: thread2,
+        TMUX: `${p2.socketPath},${p2.serverPid},0`,
+        TMUX_PANE: p2.paneId,
+      });
+      assertEquals(
+        freshAfterRestartRes.origin?.id,
+        `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`,
+        freshAfterRestartRes.failureReason ??
+          "expected fresh post-restart snapshot to verify on replacement client",
+      );
+    } finally {
+      await Deno.remove(freshAfterRestartSnap).catch(() => {});
+    }
+
+    const stillP1 = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(
+      stillP1.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      stillP1.failureReason ?? "expected pane 1 to remain verified",
+    );
+
+    // 8. Distinct-executable invariant: replacing clientBin with a hard link to serverBin fails closed!
+    const backupClient = join(root, "client-backup");
+    await Deno.rename(clientBin, backupClient);
+    try {
+      await Deno.link(serverBin, clientBin);
+      const linked = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertEquals(linked.origin, undefined);
+      assertStringIncludes(linked.failureReason ?? "", "missing or not distinct");
+      assertNoPrivateLeak(linked.failureReason);
+    } finally {
+      await Deno.remove(clientBin).catch(() => {});
+      await Deno.rename(backupClient, clientBin);
+    }
+  } finally {
+    for (
+      const name of ["stop-1", "stop-2", "stop-2b", "stop-3", "stop-4", "stop-server"]
+    ) {
+      await Deno.writeTextFile(join(root, name), "1").catch(() => {});
+    }
+    await new Deno.Command("tmux", {
+      args: ["-S", tmuxSocket, "kill-server"],
+      clearEnv: true,
+      env: cleanEnv,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+    await Deno.remove(sockDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("shared-server mid-check exit and unreadable verification fail closed without discounting jobs or leaking session data", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const otherOrigin = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/other:8888:%0",
+      tmuxSocket: "/tmp/tmux-1000/other",
+      tmuxServerPid: 8888,
+      tmuxPane: "%0",
+      tty: "/dev/pts/1",
+    };
+    const pane = {
+      socketPath: "/tmp/tmux-1000/default",
+      serverPid: 10630,
+      paneId: "%3",
+      paneTty: "/dev/pts/4",
+      panePid: 661646,
+    };
+    const seedOrigin = (paneId: string) => ({
+      kind: "tmux" as const,
+      id: `tmux:/tmp/tmux-1000/other:8888:${paneId}`,
+      tmuxSocket: "/tmp/tmux-1000/other",
+      tmuxServerPid: 8888,
+      tmuxPane: paneId,
+      tty: "/dev/pts/1",
+    });
+    const optsForSeed = (paneId: string) =>
+      fixture.options(SESSION_A, {
+        readTerminalOrigin: () => Promise.resolve(seedOrigin(paneId)),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9, 0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+      });
+    const otherOpts = optsForSeed("%0");
+    const run = await startRun(EPIC_SCOPE, otherOpts);
+    // Reproduce the 6-record case: 5 records on another tmux server/pane (4 pending + 1 uncertain)
+    // plus 1 uncertain record lacking an origin.
+    for (
+      const [number, seedPane] of [[9101, "%0"], [9102, "%0"], [9103, "%0"], [9104, "%1"]] as const
+    ) {
+      await claimAssignment(run.runId, {
+        repository: EPIC_SCOPE.repository,
+        number,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+      }, optsForSeed(seedPane));
+    }
+    const uncOther = await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9105,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsForSeed("%1"));
+    await recordOutcome(
+      run.runId,
+      uncOther.key,
+      uncOther.handoffId,
+      { exitCode: 1 },
+      optsForSeed("%1"),
+    );
+
+    const uncOriginless = await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9106,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsForSeed("%1"));
+    await recordOutcome(
+      run.runId,
+      uncOriginless.key,
+      uncOriginless.handoffId,
+      { exitCode: 1 },
+      optsForSeed("%1"),
+    );
+    const saved = await readRun(run.runId, otherOpts);
+    assert("record" in saved);
+    const sixRecordRun = structuredClone(saved.record);
+    for (const assignment of sixRecordRun.assignments) {
+      if (assignment.number === 9106) delete assignment.handoffs[0].terminalOrigin;
+      else assignment.handoffs[0].terminalOrigin = otherOrigin;
+    }
+    await saveRecord(sixRecordRun, otherOpts);
+
+    const sharedEnv: Record<string, string | undefined> = {
+      ...fixture.env(SESSION_A),
+      TMUX: `${pane.socketPath},${pane.serverPid},0`,
+      TMUX_PANE: pane.paneId,
+    };
+
+    // 1. Verified shared-server session counts only the 1 originless record (2 places free).
+    const verified = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () =>
+        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646:2992040-2994729" }),
+    });
+    assertEquals(
+      verified.origin?.id,
+      `tmux:${pane.socketPath}:${pane.serverPid}:${pane.paneId}`,
+      verified.failureReason ?? "expected verified shared-server origin",
+    );
+    assertEquals(verified.failureReason, undefined);
+    const okReport = await countTerminalLiveJobs({
+      currentTerminal: verified.origin,
+      terminalOriginFailure: verified.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(okReport.occupied, 1);
+    assertEquals(okReport.remaining, 2);
+    assertEquals(okReport.elsewhereCount, 5);
+
+    // 2. Client reconnects between passes (same PIDs/PPIDs, new socket inodes) -> fails closed, counts all 6!
+    let reconnectPass = 0;
+    const reconnected = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => {
+        reconnectPass++;
+        return Promise.resolve({
+          ok: true,
+          pairingKey: reconnectPass === 1
+            ? "667199:4517:1231596:661646:2992040-2994729"
+            : "667199:4517:1231596:661646:3001111-3001112",
+        });
+      },
+    });
+    assertEquals(reconnected.origin, undefined);
+    assertStringIncludes(reconnected.failureReason ?? "", "changed during check");
+    assert(!(reconnected.failureReason ?? "").includes(SESSION_A));
+    const reconnectedReport = await countTerminalLiveJobs({
+      currentTerminal: reconnected.origin,
+      terminalOriginFailure: reconnected.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(reconnectedReport.occupied, 6);
+    assertEquals(reconnectedReport.remaining, 0);
+    assertEquals(reconnectedReport.elsewhereCount, 0);
+    assertStringIncludes(reconnectedReport.waitReason ?? "", "changed during check");
+
+    // 2b. Missing connection identity in pass 1 or pass 2 fails closed and retains all 6 jobs!
+    const missingPairKey = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => Promise.resolve({ ok: true }),
+    });
+    assertEquals(missingPairKey.origin, undefined);
+    assertStringIncludes(missingPairKey.failureReason ?? "", "changed during check");
+
+    // 2c. Client exits mid-check (pass 1 succeeds, pass 2 fails) -> fails closed, counts all 6!
+    let pass = 0;
+    const midExit = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => {
+        pass++;
+        return Promise.resolve(
+          pass === 1 ? { ok: true, pairingKey: "667199:4517:1231596:661646:2992040-2994729" } : {
+            ok: false,
+            failureReason: "interactive Codex client verification changed during check",
+          },
+        );
+      },
+    });
+    assertEquals(midExit.origin, undefined);
+    assertStringIncludes(midExit.failureReason ?? "", "changed during check");
+    assert(!(midExit.failureReason ?? "").includes(SESSION_A));
+
+    const midExitReport = await countTerminalLiveJobs({
+      currentTerminal: midExit.origin,
+      terminalOriginFailure: midExit.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(midExitReport.occupied, 6);
+    assertEquals(midExitReport.remaining, 0);
+    assertEquals(midExitReport.elsewhereCount, 0);
+    assertStringIncludes(midExitReport.originFailure ?? "", "changed during check");
+    assertStringIncludes(
+      midExitReport.waitReason ?? "",
+      "4 pending launches, 2 uncertain launches",
+    );
+    assertStringIncludes(midExitReport.waitReason ?? "", "changed during check");
+    assert(!(midExitReport.waitReason ?? "").includes(SESSION_A));
+
+    // 3. Pane state changes between tmux check 1 and tmux check 2 -> fails closed!
+    let paneReads = 0;
+    const paneChanged = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => {
+        paneReads++;
+        return Promise.resolve(paneReads === 1 ? pane : { ...pane, panePid: pane.panePid + 1 });
+      },
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () =>
+        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646:2992040-2994729" }),
+    });
+    assertEquals(paneChanged.origin, undefined);
+    assertStringIncludes(paneChanged.failureReason ?? "", "tmux pane state changed");
+
+    // 4. Unreadable lookup (verifier throws) -> fails closed, counts all 6!
+    const unreadable = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => Promise.reject(new Error(`leak:${SESSION_A}`)),
+    });
+    assertEquals(unreadable.origin, undefined);
+    assertStringIncludes(unreadable.failureReason ?? "", "could not be read");
+    assert(!(unreadable.failureReason ?? "").includes(SESSION_A));
+
+    const unreadableReport = await countTerminalLiveJobs({
+      currentTerminal: unreadable.origin,
+      terminalOriginFailure: unreadable.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(unreadableReport.occupied, 6);
+    assertEquals(unreadableReport.remaining, 0);
+    assertStringIncludes(unreadableReport.waitReason ?? "", "could not be read");
+    assert(!(unreadableReport.waitReason ?? "").includes(SESSION_A));
+
+    // All 6 records remain intact with their original owner.
+    const reloaded = await readRun(run.runId, otherOpts);
+    assert("record" in reloaded);
+    assertEquals(reloaded.record.assignments.length, 6);
+    assertEquals(reloaded.record.coordinator.sessionId, SESSION_A);
+  }));
+
+Deno.test(
+  "shared Codex client start bounds reject pre-startup and uncertain snapshots deterministically",
+  async () => {
+    if (Deno.build.os !== "linux") return;
+
+    const evalBounds = async (
+      clkTck: number,
+      tBeforeNs: bigint,
+      tAfterNs: bigint,
+      nowTicks: number,
+      startTicks: number,
+    ): Promise<
+      | { ok: true; lowerNs: bigint; upperNs: bigint }
+      | { ok: false; failCode: string }
+    > => {
+      const out = await new Deno.Command("/bin/bash", {
+        args: [
+          "-c",
+          `${CODEX_CLIENT_START_BOUNDS_BASH}
+if compute_client_start_bounds "$1" "$2" "$3" "$4" "$5"; then
+  printf 'OK %s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
+else
+  printf 'FAIL %s\\n' "$bound_fail_code"
+fi
+`,
+          "eval-bounds",
+          String(clkTck),
+          String(tBeforeNs),
+          String(tAfterNs),
+          String(nowTicks),
+          String(startTicks),
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+      const parts = new TextDecoder().decode(out.stdout).trim().split(/\s+/);
+      if (parts[0] === "OK") {
+        return { ok: true, lowerNs: BigInt(parts[1]), upperNs: BigInt(parts[2]) };
+      }
+      return { ok: false, failCode: parts[1] ?? "" };
+    };
+
+    const evalFresh = async (
+      snapTsNs: bigint,
+      snapMtimeNs: bigint,
+      upperNs: bigint,
+    ): Promise<boolean> => {
+      const out = await new Deno.Command("/bin/bash", {
+        args: [
+          "-c",
+          `${CODEX_CLIENT_START_BOUNDS_BASH}
+if is_snapshot_fresh_for_client "$1" "$2" "$3"; then printf 'FRESH\\n'; else printf 'STALE\\n'; fi
+`,
+          "eval-fresh",
+          String(snapTsNs),
+          String(snapMtimeNs),
+          String(upperNs),
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+      return new TextDecoder().decode(out.stdout).trim() === "FRESH";
+    };
+
+    const evalCompetingPredates = async (
+      rawOtherTs: string,
+      lowerNs: bigint,
+      snapTsNs: bigint,
+    ): Promise<boolean> => {
+      const out = await new Deno.Command("/bin/bash", {
+        args: [
+          "-c",
+          `${CODEX_CLIENT_START_BOUNDS_BASH}
+normalize_ts_ns "$1" || exit 2
+if is_competing_snapshot_predating "$norm_ns" "$norm_unit_ns" "$2" "$3"; then
+  printf 'SKIP\\n'
+else
+  printf 'INSPECT\\n'
+fi
+`,
+          "eval-competing",
+          rawOtherTs,
+          String(lowerNs),
+          String(snapTsNs),
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+      return new TextDecoder().decode(out.stdout).trim() === "SKIP";
+    };
+
+    // Controlled 100 Hz kernel clock (10 ms/tick): nominal client start T0 = 1_798_216_000_000_000_000 ns,
+    // 20 ticks (200 ms) elapsed with a 2 ms wall-clock bracket [T0+200ms, T0+202ms].
+    const t0 = 1_798_216_000_000_000_000n;
+    const ms = 1_000_000n;
+    const bounds = await evalBounds(100, t0 + 200n * ms, t0 + 202n * ms, 5020, 5000);
+    assert(bounds.ok);
+    // min age = 19 * 10ms = 190ms => upper = T0 + 12ms; max age = 21 * 10ms = 210ms => lower = T0 - 10ms.
+    assertEquals(bounds.lowerNs, t0 - 10n * ms);
+    assertEquals(bounds.upperNs, t0 + 12n * ms);
+
+    // Every pre-startup snapshot — including 30 ms and 1 ms before T0 (inside the former 50 ms window)
+    // as well as anything inside the [T0, upperNs) uncertainty band — MUST be rejected as stale!
+    assertEquals(await evalFresh(t0 - 30n * ms, t0 - 30n * ms, bounds.upperNs), false);
+    assertEquals(await evalFresh(t0 - 1n * ms, t0 - 1n * ms, bounds.upperNs), false);
+    assertEquals(await evalFresh(t0, t0, bounds.upperNs), false);
+    assertEquals(await evalFresh(bounds.upperNs - 1n, bounds.upperNs - 1n, bounds.upperNs), false);
+    // Both filename timestamp and mtime must meet client_start_upper_ns.
+    assertEquals(await evalFresh(bounds.upperNs, bounds.upperNs - 1n, bounds.upperNs), false);
+    assertEquals(await evalFresh(bounds.upperNs - 1n, bounds.upperNs, bounds.upperNs), false);
+    // Exact boundary and after-boundary snapshots are accepted.
+    assertEquals(await evalFresh(bounds.upperNs, bounds.upperNs, bounds.upperNs), true);
+    assertEquals(await evalFresh(t0 + 80n * ms, t0 + 80n * ms, bounds.upperNs), true);
+
+    // tick_delta = 0 and tick_delta = 1 collapse min_client_age_ns to 0 => upperNs == t_after_ns.
+    for (const delta of [0, 1]) {
+      const freshClient = await evalBounds(100, t0 + 5n * ms, t0 + 7n * ms, 5000 + delta, 5000);
+      assert(freshClient.ok);
+      assertEquals(freshClient.upperNs, t0 + 7n * ms);
+      assertEquals(
+        await evalFresh(t0 + 7n * ms - 1n, t0 + 7n * ms - 1n, freshClient.upperNs),
+        false,
+      );
+    }
+
+    // Non-dividing CLK_TCK (e.g., 300 Hz) rounds floor down for min_age and ceil up for max_age.
+    const bounds300 = await evalBounds(300, t0 + 100n * ms, t0 + 101n * ms, 1030, 1000);
+    assert(bounds300.ok);
+    assertEquals(bounds300.upperNs, t0 + 101n * ms - 29n * 3_333_333n);
+    assertEquals(bounds300.lowerNs, t0 + 100n * ms - 31n * 3_333_334n);
+
+    // Invalid clock ordering fails closed with the expected static error codes.
+    const backwardsWall = await evalBounds(100, t0 + 202n * ms, t0 + 200n * ms, 5020, 5000);
+    assertEquals(backwardsWall, { ok: false, failCode: "thread_binding_missing" });
+    const futureClientTick = await evalBounds(100, t0 + 200n * ms, t0 + 202n * ms, 5000, 5001);
+    assertEquals(futureClientTick, { ok: false, failCode: "verification_changed" });
+
+    // Competing snapshot cutoff uses lowerNs + coarse-unit upper bound so uncertain/overlapping
+    // competing snapshots are never skipped.
+    const verifiedSnapNs = t0 + 80n * ms;
+    assertEquals(
+      await evalCompetingPredates(String(bounds.lowerNs - 1n), bounds.lowerNs, verifiedSnapNs),
+      true,
+    );
+    assertEquals(
+      await evalCompetingPredates(String(bounds.lowerNs), bounds.lowerNs, verifiedSnapNs),
+      false,
+    );
+    // 13-digit ms timestamp whose 1 ms bucket overlaps a sub-ms lowerNs (even though norm_ns < lowerNs): must inspect!
+    const lowerWithSubMs = bounds.lowerNs + 500_000n;
+    const overlappingMs = String(bounds.lowerNs / 1_000_000n);
+    assertEquals(
+      await evalCompetingPredates(overlappingMs, lowerWithSubMs, verifiedSnapNs),
+      false,
+    );
+    // 13-digit ms timestamp strictly before lowerWithSubMs bucket: safely skipped.
+    const olderMs = String(bounds.lowerNs / 1_000_000n - 1n);
+    assertEquals(await evalCompetingPredates(olderMs, lowerWithSubMs, verifiedSnapNs), true);
+    // 10-digit s timestamp whose 1 s bucket overlaps lowerNs (t0 - 10 ms falls in second 1_798_215_999): must inspect!
+    assertEquals(
+      await evalCompetingPredates("1798215999", bounds.lowerNs, verifiedSnapNs),
+      false,
+    );
+    assertEquals(
+      await evalCompetingPredates("1798215998", bounds.lowerNs, verifiedSnapNs),
+      true,
+    );
+  },
+);
