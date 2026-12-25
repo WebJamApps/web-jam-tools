@@ -97,7 +97,7 @@ while [ $# -gt 0 ]; do
     HEADERS="\${HEADERS} -H $1"
   elif [ "$1" = "-w" ]; then
     shift
-    printf "%s" "\${FAKE_CURL_STATUS:-200}"
+    printf "%s" "\${FAKE_CURL_STATUS-200}"
   elif [ "$1" = "-L" ] || [ "$1" = "--location" ]; then
     exit 99
   fi
@@ -690,7 +690,7 @@ Deno.test("with an alert ID, a skipped or failed notification is reported and th
     assertEquals(await alert("limit-1", failing), 1);
     // curl exits 0 for a redirect, although nothing reached the phone.
     for (
-      const [status, code] of [["302", 1], ["307", 1], ["000", 1], ["", 0], ["204", 0]] as const
+      const [status, code] of [["302", 1], ["307", 1], ["000", 1], ["", 1], ["204", 0]] as const
     ) {
       assertEquals(await alert("limit-1", { FAKE_CURL_STATUS: status }), code, status);
     }
@@ -701,6 +701,63 @@ Deno.test("with an alert ID, a skipped or failed notification is reported and th
     assertEquals(await alert("", { FAKE_CURL_STATUS: "302" }), 0);
     assertEquals(await alert(""), 0);
     assertEquals(await Deno.readTextFile(curlArgs), "-H Priority: high");
+  });
+});
+
+Deno.test("with an alert ID, a .curlrc that follows redirects cannot turn one into a success", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const env = { TMUX_TMPDIR: tmpDir };
+    const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+    await tmux("new-session", "-d", "-s", "agents", "-n", "claude", "sleep 60");
+    const pane = await tmux("list-panes", "-t", "agents:claude", "-F", "#{pane_id}");
+    await Deno.writeTextFile(`${tmpDir}/.curlrc`, "location\n");
+    // The real curl sends to a local server that prints its port and then each requested path.
+    const serverFile = `${tmpDir}/server.ts`;
+    await Deno.writeTextFile(
+      serverFile,
+      `const onListen = ({ port }: { port: number }) => console.log(port);
+Deno.serve({ hostname: "127.0.0.1", port: 0, onListen }, (request) => {
+  const path = new URL(request.url).pathname;
+  console.log(path);
+  const status = Number(path.slice(1)) || 200;
+  return new Response(null, { status, headers: status > 299 ? { location: "/landed" } : {} });
+});
+`,
+    );
+    const server = new Deno.Command(Deno.execPath(), {
+      args: ["run", "--no-prompt", "--no-config", "--allow-net=127.0.0.1", serverFile],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).spawn();
+    const output = server.stdout.pipeThrough(new TextDecoderStream()).getReader();
+    let paths = "";
+    try {
+      const port = (await output.read()).value?.trim();
+      const alert = async (status: string, id: string) =>
+        (await run("bash", [ALERT_SCRIPT, "claude", "prompt"], {
+          ...env,
+          TMUX_PANE: pane.stdout.trim(),
+          TMUX_SOCKET: socketName,
+          HOME: tmpDir,
+          CURL_HOME: tmpDir,
+          NO_PROXY: "127.0.0.1",
+          NTFY_SERVER: `http://127.0.0.1:${port}`,
+          NTFY_TOPIC: status,
+          AGENT_ALERT_ID: id,
+        })).code;
+      assertEquals([await alert("302", "limit-1"), await alert("307", "limit-1")], [1, 1]);
+      assertEquals([await alert("500", "limit-1"), await alert("200", "limit-1")], [1, 0]);
+      // The hooks keep the user's settings, which also shows that this .curlrc is in effect.
+      assertEquals(await alert("302", ""), 0);
+    } finally {
+      server.kill("SIGKILL");
+      for (let part = await output.read(); !part.done; part = await output.read()) {
+        paths += part.value;
+      }
+      await server.status;
+    }
+    assertEquals(paths.trim().split("\n"), ["/302", "/307", "/500", "/200", "/302", "/landed"]);
   });
 });
 
