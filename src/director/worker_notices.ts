@@ -120,7 +120,14 @@ async function claudeTurn(a: Assignment, env: Env, start: number, end: number) {
 async function agyTurn(a: Assignment, env: Env, start: number, end: number) {
   const session = a.worker.sessionRef!;
   const log = env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl";
-  if (!await verifyAgySession(session, a.worker.model, log, a.worktree)) return;
+  // A pull request worker keeps its checkout on the action it was given and on its observed start.
+  const checkout = a.worktree ?? a.prAction?.worktree;
+  const started = a.handoffs.at(-1)!.started?.worktree;
+  const real = (path: string) => Deno.realPath(path).catch(() => path);
+  if (
+    !checkout || (started && await real(started) !== await real(checkout)) ||
+    !await verifyAgySession(session, a.worker.model, log, checkout)
+  ) return;
   const records = parseTranscriptJsonl(await Deno.readTextFile(log), true);
   const paths = new Set(
     records.filter((row) => row.conversationId === session).map((row) => row.transcriptPath),

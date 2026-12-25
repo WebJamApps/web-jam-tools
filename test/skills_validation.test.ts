@@ -1342,8 +1342,6 @@ for (const skill of ["design-issue", "fix-pr", "director"]) {
 
       const claudeSymlink = join(claudeDest, skill);
       if (skill === "director") {
-        // The Claude installation ships separately. Supply only its expected link in this home.
-        await Deno.symlink(join(fixtureCanonical, "skills/director"), claudeSymlink);
         await Deno.symlink(
           join(root, "scripts/director.ts"),
           join(fixtureCanonical, "scripts/director.ts"),

@@ -261,16 +261,20 @@ Deno.test("a legacy agy review needs one conversation, one prompt and its own pe
     entry.from = "agy " + session;
     const hook = join(fx.root, "hooks.jsonl");
     const transcript = join(fx.root, "conversation.jsonl");
+    const elsewhere = join(fx.root, "elsewhere");
+    await Deno.mkdir(elsewhere);
     fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = hook;
-    await Deno.writeTextFile(
-      hook,
-      JSON.stringify({
-        conversationId: session,
-        modelName: model,
-        transcriptPath: transcript,
-        cwd: fx.root,
-      }) + "\n",
-    );
+    const ranIn = (cwd: string) =>
+      Deno.writeTextFile(
+        hook,
+        JSON.stringify({
+          conversationId: session,
+          modelName: model,
+          transcriptPath: transcript,
+          cwd,
+        }) + "\n",
+      );
+    await ranIn(fx.root);
     const director = fx.options(SESSION_A);
     for (const reason of ["HUMAN", "UNKNOWN", "UNATTENDED"]) {
       const rows = [
@@ -296,6 +300,18 @@ Deno.test("a legacy agy review needs one conversation, one prompt and its own pe
           JSON.stringify({ ...row, step_index, timestamp: entry.askedAt })
         ).join("\n") + "\n",
       );
+      if (reason === "UNATTENDED") {
+        // The same refusal from another checkout, or a start recorded in one, proves nothing.
+        const before = structuredClone(record);
+        await ranIn(elsewhere);
+        assertEquals(await classifyWorkerNotices(record, director.env), false);
+        assertEquals(record, before);
+        await ranIn(fx.root);
+        attempt.started.worktree = elsewhere;
+        assertEquals(await classifyWorkerNotices(record, director.env), false);
+        assertEquals(record.pendingQuestions, [entry]);
+        attempt.started.worktree = fx.root;
+      }
       assertEquals(await classifyWorkerNotices(record, director.env), reason === "UNATTENDED");
     }
     assertEquals(attempt.notices?.[0].original, entry);

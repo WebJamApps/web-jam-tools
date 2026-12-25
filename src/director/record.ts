@@ -2266,20 +2266,20 @@ export function reportedTurn(outcome: {
 
 function saveWorkerNotice(
   record: RunRecord,
-  assignment: Assignment,
+  { worker }: Assignment,
+  handoff: Handoff,
   turn: string,
   evidence: HandoffEvidence,
   recordedAt: string,
 ) {
   if (!evidence.noticeReason) return;
-  const handoff = assignment.handoffs.at(-1)!;
   const { sessionRef, reportedModel, observedEffort, observedUltracode, exitCode } = evidence;
   (handoff.notices ??= []).push({
     id: crypto.randomUUID(),
     turn,
     reason: evidence.noticeReason,
     recordedAt,
-    worker: { ...assignment.worker },
+    worker: { ...worker },
     evidence: {
       ...(sessionRef ? { sessionRef } : {}),
       ...(reportedModel ? { reportedModel } : {}),
@@ -2404,7 +2404,7 @@ export function recordHandoffOutcome(
   if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
-  saveWorkerNotice(next, assignment, `handoff:${handoffId}`, evidence, now);
+  saveWorkerNotice(next, assignment, handoff, `handoff:${handoffId}`, evidence, now);
   if (decided.status === "failed") assignment.endedReason = decided.reason;
   if (
     handoff.allowanceReservation && !handoff.allowanceReservation.releasedAt &&
@@ -2830,7 +2830,8 @@ export function observeContinuation(
       : "Continuation outcome needs verification",
   };
   continuation.outcome.observedEffort = evidence.observedEffort ?? "unknown";
-  saveWorkerNotice(next, assignment, `continuation:${id}`, evidence, now);
+  const handoff = assignment.handoffs.at(-1)!;
+  saveWorkerNotice(next, assignment, handoff, `continuation:${id}`, evidence, now);
   continuation.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (verified && !evidence.notStarted && observableChange !== undefined) {
     continuation.outcome.observableChange = observableChange;

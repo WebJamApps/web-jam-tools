@@ -91,6 +91,21 @@ Deno.test("notice-aware runs fence older writers and never turn a worker stop in
   assertEquals(reportedTurn({ turn: "blocked", quota: {} }), { turnStatus: "blocked" });
 });
 
+Deno.test("a worker notice is saved on the attempt it names, not on the newest one", () => {
+  const record = intended(), { handoffs } = record.assignments[0];
+  handoffs.push({ ...structuredClone(handoffs[0]), id: "handoff-2" });
+  const { handoffs: saved } = recordHandoffOutcome(record, KEY, "handoff-1", {
+    ...reportedTurn({ turn: "blocked", permissionBlocked: true }),
+    sessionRef: "worker",
+    reportedModel: WORKERS.claude.model,
+    observedEffort: "xhigh",
+  }, LATER).assignments[0];
+  assertEquals(saved.map(({ notices }) => notices?.map(({ turn }) => turn)), [
+    ["handoff:handoff-1"],
+    undefined,
+  ]);
+});
+
 Deno.test("assignment tool and allowance survive recovery without moving an active worker", () => {
   const worker: WorkerRef = { tool: "agy", model: "claude-sonnet-5-5-high", effort: "high" };
   const saved = intended(worker);
