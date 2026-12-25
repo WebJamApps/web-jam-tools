@@ -2,9 +2,14 @@ import { assert, assertEquals, assertFalse, assertStringIncludes, assertThrows }
 
 const RETIRED_NAME = ["Haiku", "4.5"].join(" ");
 const RETIRED_SLUG = ["haiku", "4", "5"].join("-");
+/** Work signed before the change still reads as Haiku (tier-order design, "Author roster"). */
+const PAST_SIGNATURE_FILE = "src/director/pr_attribution.ts";
+const PAST_SIGNATURE_LINES = [RETIRED_NAME, `Claude ${RETIRED_NAME}`]
+  .map((name) => `"Claude Code — ${name}": "Haiku",`);
 
 function assertCurrentNames(file: string, text: string) {
   for (const [index, line] of text.split("\n").entries()) {
+    if (file === PAST_SIGNATURE_FILE && PAST_SIGNATURE_LINES.includes(line.trim())) continue;
     const lower = line.toLowerCase();
     assertFalse(
       lower.includes(RETIRED_NAME.toLowerCase()) || lower.includes(RETIRED_SLUG),
@@ -31,6 +36,15 @@ Deno.test("Haiku model names: scratch content reintroducing either old spelling 
   assertThrows(() =>
     assertCurrentNames("skills/pr-review/SKILL.md", `Already signed Claude ${RETIRED_NAME}`)
   );
+});
+
+Deno.test("Haiku model names: only the past signature lines in their own file may keep the old name", () => {
+  for (const line of PAST_SIGNATURE_LINES) {
+    assertCurrentNames(PAST_SIGNATURE_FILE, `  ${line}`);
+    assertThrows(() => assertCurrentNames("src/director/launch_models.ts", line));
+    assertThrows(() => assertCurrentNames(PAST_SIGNATURE_FILE, `${line} // and more`));
+  }
+  assertThrows(() => assertCurrentNames(PAST_SIGNATURE_FILE, `model: claude-${RETIRED_SLUG}`));
 });
 
 Deno.test("Haiku model names: new authors use the current roster and old PR footers retain their rule", async () => {

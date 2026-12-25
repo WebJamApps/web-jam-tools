@@ -10,12 +10,6 @@ const names = new Set([
   "Josh",
 ].map((item) => item.toLowerCase()));
 
-/** The exact Sonnet model that a signature names, because its two versions rank differently. */
-export function signedSonnet(author: string): string | undefined {
-  const version = /\bsonnet 5\.([56])\b/i.exec(author)?.[1];
-  return version && `claude-sonnet-5-${version}`;
-}
-
 export function modelIdentity(value: string): string | undefined {
   // Recognize review contributors independently of the agy launch allowlist.
   if (/^gemini-helium(?:-(?:low|medium|high|xhigh))?$/.test(value)) return "helium";
