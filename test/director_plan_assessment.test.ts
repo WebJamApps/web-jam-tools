@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
 import {
@@ -1734,4 +1734,346 @@ Deno.test("an estimated Claude Code assignment with unreadable windows waits dur
     ]);
     // Without an estimate there is nothing to size, so the report still allows the work.
     assertEquals((await planned({ codex: 0.1 }))[0], "candidate");
+  }));
+
+Deno.test("shared Codex background server and direct client agree across planning and launch on the six-record reproduction", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.session(SESSION_B);
+    await fixture.invocation(SESSION_B, "work on urgent issues");
+    const repo = EPIC_SCOPE.repository;
+    const otherOrigin = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/other:8888:%0",
+      tmuxSocket: "/tmp/tmux-1000/other",
+      tmuxServerPid: 8888,
+      tmuxPane: "%0",
+      tty: "/dev/pts/1",
+    };
+    const paneOne = {
+      socketPath: "/tmp/tmux-1000/default",
+      serverPid: 10630,
+      paneId: "%3",
+      paneTty: "/dev/pts/4",
+      panePid: 661646,
+    };
+    const paneTwo = {
+      socketPath: "/tmp/tmux-1000/default",
+      serverPid: 10630,
+      paneId: "%4",
+      paneTty: "/dev/pts/5",
+      panePid: 771747,
+    };
+    const seedOptsFor = (paneId: string) =>
+      fixture.options(SESSION_B, {
+        readTerminalOrigin: () =>
+          Promise.resolve({
+            ...otherOrigin,
+            id: `tmux:/tmp/tmux-1000/other:8888:${paneId}`,
+            tmuxPane: paneId,
+          }),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9, 0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+      });
+    const otherRunOpts = seedOptsFor("%0");
+    const otherRun = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Other terminal work",
+    }, otherRunOpts);
+
+    // Seed the exact 6-record reproduction:
+    // 5 records on a different tmux server/pane (4 pending + 1 uncertain) + 1 uncertain without origin.
+    for (
+      const [number, seedPane] of [[501, "%0"], [502, "%0"], [503, "%0"], [504, "%1"]] as const
+    ) {
+      await claimAssignment(otherRun.runId, {
+        repository: "WebJamApps/web-jam-back",
+        number,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+      }, seedOptsFor(seedPane));
+    }
+    const uncElsewhere = await claimAssignment(otherRun.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 505,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, seedOptsFor("%1"));
+    await recordOutcome(
+      otherRun.runId,
+      uncElsewhere.key,
+      uncElsewhere.handoffId,
+      { exitCode: 1 },
+      seedOptsFor("%1"),
+    );
+    const uncNoOrigin = await claimAssignment(otherRun.runId, {
+      repository: "WebJamApps/web-jam-back",
+      number: 506,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, seedOptsFor("%1"));
+    await recordOutcome(
+      otherRun.runId,
+      uncNoOrigin.key,
+      uncNoOrigin.handoffId,
+      { exitCode: 1 },
+      seedOptsFor("%1"),
+    );
+    const savedOther = await readRun(otherRun.runId, otherRunOpts);
+    if (!("record" in savedOther)) throw new Error("missing other run");
+    const seededOther = structuredClone(savedOther.record);
+    for (const assignment of seededOther.assignments) {
+      if (assignment.number === 506) delete assignment.handoffs[0].terminalOrigin;
+      else assignment.handoffs[0].terminalOrigin = otherOrigin;
+    }
+    await saveRecord(seededOther, otherRunOpts);
+
+    const makeTerminalOpts = (
+      pane: typeof paneOne,
+      mode: "shared-ok" | "shared-mid-exit" | "shared-unreadable" | "direct",
+    ) => {
+      let checkCount = 0;
+      const baseEnv: Record<string, string | undefined> = {
+        ...fixture.env(SESSION_A),
+        TMUX: `${pane.socketPath},${pane.serverPid},0`,
+        TMUX_PANE: pane.paneId,
+      };
+      return fixture.options(SESSION_A, {
+        env: (name) => baseEnv[name],
+        readTmuxPane: () => Promise.resolve(pane),
+        readCallerPids: () =>
+          Promise.resolve(
+            mode === "direct" ? [9901, pane.panePid, pane.serverPid, 1] : [9901, 667199, 4517, 1],
+          ),
+        ...(mode === "direct" ? {} : {
+          verifySharedCodexTerminal: () => {
+            checkCount++;
+            if (mode === "shared-ok") {
+              return Promise.resolve({
+                ok: true,
+                pairingKey: `667199:4517:${pane.panePid + 100}:${pane.panePid}:2992040-2994729`,
+              });
+            }
+            if (mode === "shared-mid-exit") {
+              return Promise.resolve(
+                checkCount % 2 === 1
+                  ? {
+                    ok: true,
+                    pairingKey: `667199:4517:${pane.panePid + 100}:${pane.panePid}:2992040-2994729`,
+                  }
+                  : {
+                    ok: false,
+                    failureReason: "interactive Codex client verification changed during check",
+                  },
+              );
+            }
+            return Promise.reject(new Error(`unreadable:${SESSION_A}`));
+          },
+        }),
+        readExternalJobs: () => Promise.resolve([]),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9, 0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+      });
+    };
+
+    const epicRoot = {
+      ref: { repo, number: 2352 },
+      title: "Director Epic",
+      body: "",
+      state: "open" as const,
+      epic: true,
+      priority: null,
+      labels: [],
+    };
+    const prereqs = [2601, 2602, 2603].map((number) => ({
+      ref: { repo, number },
+      title: `Prereq ${number}`,
+      body: "",
+      state: "open" as const,
+      epic: false,
+      priority: null,
+      labels: ["Terra"],
+    }));
+    const snapshot = {
+      selected: [epicRoot],
+      issues: [epicRoot, ...prereqs],
+      children: prereqs.map((child) => ({ parent: epicRoot.ref, child: child.ref })),
+      dependencies: [],
+      dependencyClear: prereqs,
+      cycles: [],
+      unverified: [],
+      selectedComplete: true,
+    };
+    const choices = prereqs.map((item, idx) => ({
+      key: `${repo.toLowerCase()}#${item.ref.number}`,
+      worker: "gpt-6.1-terra",
+      tool: "codex" as const,
+      effort: "high",
+      reviewer: "Astra",
+      minutes: 30 - idx * 5,
+      uncertain: true,
+      fitsCapacity: true,
+    }));
+    const planDeps = (director: ReturnType<typeof makeTerminalOpts>) => ({
+      director,
+      discover: () => Promise.resolve(snapshot),
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeListing: () => Promise.resolve({ "/root": "running" as const }),
+        capacities: () =>
+          Promise.resolve({
+            codex: { status: "available" as const, remaining: [0.9] },
+            "claude-code": { status: "unknown" as const, remaining: [] },
+            "agy-gemini": { status: "available" as const, remaining: [0.9, 0.9] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          }),
+      },
+      codexCapacity: () => Promise.resolve({ status: "available" as const }),
+      reviewRanks: () => Promise.resolve({ terra: 1, astra: 5 }),
+    });
+
+    const sharedOkOpts = makeTerminalOpts(paneOne, "shared-ok");
+    const run = await startRun(EPIC_SCOPE, sharedOkOpts);
+
+    // 1. Shared-server verified: planning reports 1 occupied, 2 remaining, 5 elsewhere, and admits 2 of 3 prereqs.
+    const chOk = await directorCommand(["challenge-plan", run.runId], planDeps(sharedOkOpts)) as {
+      digest: string;
+      terminalCapacity: {
+        occupied: number;
+        remaining: number;
+        elsewhereCount: number;
+        originFailure?: string;
+      };
+    };
+    assertEquals(chOk.terminalCapacity.occupied, 1);
+    assertEquals(chOk.terminalCapacity.remaining, 2);
+    assertEquals(chOk.terminalCapacity.elsewhereCount, 5);
+    assertEquals(chOk.terminalCapacity.originFailure, undefined);
+
+    await directorCommand(["attest-plan", run.runId], {
+      ...planDeps(sharedOkOpts),
+      assessmentInput: {
+        digest: chOk.digest,
+        places: 3,
+        minimums: { codex: 0.1 },
+        choices,
+      },
+    });
+    const planOk = await directorCommand(["plan", run.runId], planDeps(sharedOkOpts)) as Array<{
+      key: string;
+      status: string;
+    }>;
+    assertEquals(planOk.filter((r) => r.status === "candidate").length, 2);
+    assertEquals(planOk.filter((r) => r.status === "waiting").length, 1);
+
+    // 2. Shared-server mid-check exit & unreadable lookup fail closed identically across
+    //    challenge-plan, plan, and launch without leaking session identifiers.
+    for (
+      const [mode, expectedPhrase] of [
+        ["shared-mid-exit", "changed during check"],
+        ["shared-unreadable", "could not be read"],
+      ] as const
+    ) {
+      const failOpts = makeTerminalOpts(paneOne, mode);
+      const chFail = await directorCommand(["challenge-plan", run.runId], planDeps(failOpts)) as {
+        terminalCapacity: {
+          occupied: number;
+          remaining: number;
+          elsewhereCount: number;
+          originFailure?: string;
+          waitReason?: string;
+        };
+      };
+      assertEquals(chFail.terminalCapacity.occupied, 6);
+      assertEquals(chFail.terminalCapacity.remaining, 0);
+      assertEquals(chFail.terminalCapacity.elsewhereCount, 0);
+      assertStringIncludes(chFail.terminalCapacity.originFailure ?? "", expectedPhrase);
+      assertStringIncludes(chFail.terminalCapacity.waitReason ?? "", expectedPhrase);
+      assert(!(chFail.terminalCapacity.waitReason ?? "").includes(SESSION_A));
+
+      const planFail = await directorCommand(["plan", run.runId], planDeps(failOpts)) as Array<{
+        status: string;
+        waitDetail?: string;
+      }>;
+      assertEquals(planFail.filter((r) => r.status === "candidate").length, 0);
+      assertEquals(planFail.filter((r) => r.status === "waiting").length, 3);
+      for (const item of planFail) {
+        assertStringIncludes(item.waitDetail ?? "", expectedPhrase);
+        assert(!(item.waitDetail ?? "").includes(SESSION_A));
+      }
+
+      const err = await assertRejects(
+        () =>
+          claimAssignment(run.runId, {
+            repository: repo,
+            number: 2601,
+            skill: "work-issue",
+            worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          }, failOpts),
+        Error,
+        expectedPhrase,
+      );
+      assert(!err.message.includes(SESSION_A));
+    }
+
+    // 3. Direct-client path and shared-server path both allow claiming 2 local jobs (filling 3rd place)
+    //    and refuse the 4th total job (3rd new launch), while all 6 pre-existing assignments keep owners.
+    const directOpts = makeTerminalOpts(paneTwo, "direct");
+    const chDirect = await directorCommand(["challenge-plan", run.runId], planDeps(directOpts)) as {
+      terminalCapacity: { occupied: number; remaining: number; elsewhereCount: number };
+    };
+    assertEquals(chDirect.terminalCapacity.occupied, 1);
+    assertEquals(chDirect.terminalCapacity.remaining, 2);
+    assertEquals(chDirect.terminalCapacity.elsewhereCount, 5);
+
+    const claim1 = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2601,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, sharedOkOpts);
+    const claim2 = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2602,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, sharedOkOpts);
+    assertEquals(claim1.key, `${repo}#2601`);
+    assertEquals(claim2.key, `${repo}#2602`);
+
+    // 3rd local job (1 originless + 2 claimed = 3 occupied) is now full; 4th is refused in both planning and launch.
+    const chFull = await directorCommand(["challenge-plan", run.runId], planDeps(sharedOkOpts)) as {
+      terminalCapacity: { occupied: number; remaining: number };
+    };
+    assertEquals(chFull.terminalCapacity.occupied, 3);
+    assertEquals(chFull.terminalCapacity.remaining, 0);
+    await assertRejects(
+      () =>
+        claimAssignment(run.runId, {
+          repository: repo,
+          number: 2603,
+          skill: "work-issue",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+        }, sharedOkOpts),
+      Error,
+      "No workstream place is available",
+    );
+
+    // Direct client in paneTwo sees paneOne's 2 claimed jobs as elsewhere (still 1 occupied, 2 remaining)!
+    const chPaneTwo = await directorCommand(
+      ["challenge-plan", run.runId],
+      planDeps(directOpts),
+    ) as {
+      terminalCapacity: { occupied: number; remaining: number; elsewhereCount: number };
+    };
+    assertEquals(chPaneTwo.terminalCapacity.occupied, 1);
+    assertEquals(chPaneTwo.terminalCapacity.remaining, 2);
+    assertEquals(chPaneTwo.terminalCapacity.elsewhereCount, 7);
+
+    // All 6 original records in the other run retain their owners untouched.
+    const verifiedOther = await readRun(otherRun.runId, otherRunOpts);
+    if (!("record" in verifiedOther)) throw new Error("missing other run");
+    assertEquals(verifiedOther.record.assignments.length, 6);
+    assertEquals(verifiedOther.record.coordinator.sessionId, SESSION_B);
   }));
