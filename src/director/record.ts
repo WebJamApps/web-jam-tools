@@ -366,7 +366,7 @@ export interface Assignment {
     /** The tool the reviewer was selected on, which decides the allowance it draws on. */
     reviewerTool?: WorkerRef["tool"];
     launchConsumed?: boolean;
-    /** True when Astra performs the review directly inside the coordinator session (0 background places). */
+    /** True when the coordinator performs the review inside its own session (0 background places). */
     directReview?: true;
   };
   endedReason?: string;
@@ -571,7 +571,18 @@ export interface RunRecord {
   >;
   prRecoveryDecisions?: PrRecoveryDecision[];
   coordinatorAlerts?: Array<
-    { id: string; sessionId: string; observedAt: string; resetAt?: string; displayedAt?: string }
+    {
+      id: string;
+      sessionId: string;
+      observedAt: string;
+      resetAt?: string;
+      /** Counted before each attempt. Absent on records from before phone results were saved. */
+      phoneAttempts?: number;
+      phonedAt?: string;
+      /** When Director stopped trying to reach the phone. */
+      phoneFailedAt?: string;
+      displayedAt?: string;
+    }
   >;
   /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
   [key: string]: unknown;
@@ -1588,6 +1599,11 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       text(item.sessionId, `coordinatorAlerts[${index}].sessionId`);
       text(item.observedAt, `coordinatorAlerts[${index}].observedAt`);
       optionalText(item.resetAt, `coordinatorAlerts[${index}].resetAt`);
+      if (item.phoneAttempts !== undefined && item.phoneAttempts !== 0) {
+        positiveInt(item.phoneAttempts, `coordinatorAlerts[${index}].phoneAttempts`);
+      }
+      optionalText(item.phonedAt, `coordinatorAlerts[${index}].phonedAt`);
+      optionalText(item.phoneFailedAt, `coordinatorAlerts[${index}].phoneFailedAt`);
       optionalText(item.displayedAt, `coordinatorAlerts[${index}].displayedAt`);
     });
   }
