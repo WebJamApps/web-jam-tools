@@ -6,11 +6,12 @@ import {
   claimPullRequestAction,
   consumePrLaunch,
   type DirectorOptions,
+  finishPrPreparation,
   finishVerifiedPrAssignment,
+  prCheckouts,
   reconcileWorkerNotices,
   recordAgyPrStart,
   recordClaudePrStart,
-  recordOutcome,
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
   refreshPullRequestRun,
@@ -40,7 +41,14 @@ import { modelIdentity } from "./model_identity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
-import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
+import {
+  compareReadings,
+  readPullRequest,
+  reservedInspection,
+  sameInspection,
+  spelled,
+  spelledReview,
+} from "./pr_reading.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { openPrHistory } from "./pr_history.ts";
 import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
@@ -481,6 +489,30 @@ export async function finishPrHandoff(
   return { status: "completed" };
 }
 
+function inspectionDigest(
+  { review, pullRequest, ...rest }: QueueItemEvidence,
+  selection: PrSelection,
+  worker: WorkerRef,
+  run: RunRecord,
+  consumingCheckout = false,
+) {
+  const { repository, number } = pullRequest;
+  // A repair handoff consumes the created checkout. Its identity and contents stay fixed.
+  const checkouts = prCheckouts(run, repository, number).map((claim) =>
+    consumingCheckout && claim.status === "created" ? { ...claim, status: "consumed" } : claim
+  );
+  return invocationDigest(spelled([
+    run.coordinator.generation,
+    savedLink(run, repository, number)?.issues.map(issueKey).sort(),
+    checkouts,
+    readPullRequest(pullRequest),
+    rest,
+    review && spelledReview(review),
+    selection,
+    worker,
+  ]));
+}
+
 export async function preparePrHandoff(
   runId: string,
   target: {
@@ -595,8 +627,24 @@ export async function preparePrHandoff(
   const prompt =
     `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
   const link = savedLink(run.record, target.repository, target.number);
+  const consuming = target.skill === "fix-pr" &&
+    prCheckouts(run.record, target.repository, target.number).some((claim) =>
+      claim.status === "created"
+    );
+  const expected = reservedInspection(initial.item, link ? runId : undefined, consuming);
   const action = {
-    ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
+    ...(link
+      ? {
+        linkedIssues: link.issues.map(issueKey).sort(),
+        inspectionDigest: await inspectionDigest(
+          expected,
+          initial.selection,
+          worker,
+          run.record,
+          consuming,
+        ),
+      }
+      : {}),
     head: initial.item.pullRequest.head,
     headBranch: initial.item.pullRequest.headBranch,
     baseBranch: initial.item.pullRequest.baseBranch,
@@ -632,21 +680,15 @@ export async function preparePrHandoff(
     handoffId,
     options,
     live,
+    link ? run.record : undefined,
   );
   try {
     const current = await inspect();
     if (
-      !sameInspection(initial.item, current.item) || current.digest !== initial.digest ||
+      !sameInspection(expected, current.item) || current.digest !== initial.digest ||
       JSON.stringify(current.selection) !== JSON.stringify(initial.selection)
     ) throw new Error("PR evidence changed");
-  } catch {
-    await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options);
-    throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
-  }
-  return {
-    key: claim.key,
-    handoffId: claim.handoffId,
-    taskName: await nativeTaskName(
+    const taskName = await nativeTaskName(
       claim.handoffId,
       target.repository,
       target.number,
@@ -654,9 +696,14 @@ export async function preparePrHandoff(
       target.worker.model,
       target.worker.effort,
       action.promptDigest,
-    ),
-    prompt,
-  };
+    );
+    await finishPrPreparation(claim, false, options);
+    return { key: claim.key, handoffId: claim.handoffId, taskName, prompt };
+  } catch (error) {
+    await finishPrPreparation(claim, true, options);
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
+  }
 }
 
 /** Recheck the prepared action and use the existing provider adapter exactly once. */
@@ -677,7 +724,8 @@ export async function launchPrHandoff(
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
   const action = assignment?.prAction;
   if (
-    !assignment || !action || action.launchConsumed || assignment.status !== "intended" ||
+    !("record" in saved) || !assignment || !action || action.launchConsumed ||
+    assignment.status !== "intended" ||
     assignment.handoffs.at(-1)?.id !== handoffId || assignment.handoffs.at(-1)?.launchRefusal ||
     !assignment.pullRequest ||
     !["fix-pr", "pr-review"].includes(assignment.skill) ||
@@ -712,6 +760,9 @@ export async function launchPrHandoff(
     decision.action !== action.action || !selection || selection.eligible !== true ||
     selection.workerSettingsVerified !== true ||
     !independentSelection(assignment.worker, selection) ||
+    (action.linkedIssues &&
+      action.inspectionDigest !==
+        await inspectionDigest(item, selection, assignment.worker, saved.record)) ||
     selection.model !== assignment.worker.model || selection.skill !== skill ||
     selection.action !== action.action || selection.reviewer !== action.reviewer ||
     action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
@@ -759,6 +810,7 @@ export async function launchPrHandoff(
       worker.model,
       action,
       options.director,
+      saved.record,
     );
     try {
       outcome = await (options.launchClaude ?? runClaudeTurn)({
@@ -787,6 +839,11 @@ export async function launchPrHandoff(
   } else {
     const home = (options.director?.env ?? ((name) => Deno.env.get(name)))("HOME");
     if (!home) throw new DirectorRefusal("unreadable", "HOME is unavailable");
+    await finishPrPreparation(
+      { record: saved.record, key, handoffId },
+      false,
+      options.director ?? {},
+    );
     try {
       outcome = await (options.launchAgy ?? runAgyPrAction)({
         home,

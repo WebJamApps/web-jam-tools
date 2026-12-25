@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { RunRecord } from "../src/director/record.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { savedLinks, verifyLinkedAction } from "../src/director/issue_pr_links.ts";
 import { openPrHistory, type PrHistoryEntry, referencesIssue } from "../src/director/pr_history.ts";
@@ -12,7 +13,9 @@ import {
   smallFixWorkers,
 } from "../src/director/small_fix_assessment.ts";
 import { issueKey } from "../src/director/discovery.ts";
-import { finishPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
+import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
+import { prepareRepairCheckout } from "../src/director/repair_checkout.ts";
+import { ClaudeSession, OPUS_AUTHOR, OPUS_MODEL } from "./support/claude_fixture.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import {
@@ -21,6 +24,7 @@ import {
   claimPullRequestAction,
   recordAssignmentProgress,
   recordOutcome,
+  recordQuestion,
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
@@ -34,6 +38,7 @@ import {
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { challengePlan, githubPlanSource } from "../src/director/plan_assessment.ts";
 import {
+  type DirectorFixture,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -348,45 +353,560 @@ Deno.test("a draft with a linked issue worker in another run stays with that own
     assertEquals(saved.record.assignments, []);
   }));
 
-Deno.test("a linked review reserves the current head once and fails closed after a body edit", () =>
+async function linkedReview(fx: DirectorFixture, { claude = false, draft = false } = {}) {
+  const session = new ClaudeSession(fx, SESSION_A);
+  if (claude) await session.start();
+  else await fx.session(SESSION_A);
+  const limits = {
+    allowanceMinimums: { codex: 0.1, "claude-code": 0.1 },
+    readNativeListing: () => Promise.resolve({ "/root": "running" as const }),
+    readAllowanceBalances: () => Promise.resolve({ "claude-code": [0.9], codex: [0.9] }),
+  };
+  const options = claude ? session.options(limits) : fx.options(SESSION_A, limits);
+  const { runId } = await startRun(EPIC_SCOPE, options);
+  await refreshDirectorDiscovery(runId, discover, options);
+  const { data, queue } = fixture();
+  if (draft) {
+    data.pr.draft = true;
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+    const claim = await claimAssignment(runId, {
+      repository: repo,
+      number: local.number,
+      skill: "work-issue",
+      worker,
+    }, options);
+    const prior = await recordOutcome(runId, claim.key, claim.handoffId, {
+      sessionRef: SESSION_C,
+      reportedModel: worker.model,
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, options);
+    Object.assign(prior.assignments[0], {
+      status: "completed",
+      endedReason: "Verified worker pull request is ready for review",
+      worktree: fx.root,
+      worktreeDigest: "d".repeat(64),
+      pullRequest: { number: 11, verifiedHead: head },
+    });
+    await saveRecord(prior, options);
+  }
+  await refreshReviewQueue(runId, queue, undefined, options);
+  const prs = {
+    read: () => Promise.resolve({ ...data.pr }),
+    open: () => Promise.resolve([data.pr]),
+    baseTip: () => Promise.resolve(data.tip),
+  };
+  const stopped = () =>
+    Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const });
+  const live = githubQueueSource(
+    runId,
+    options,
+    prs,
+    stopped,
+    true,
+    async () => await queue.inspect(repo, 11),
+    (path) => Promise.resolve(String(path)),
+    undefined,
+    undefined,
+    () => Promise.resolve("c".repeat(64)),
+  );
+  const source = {
+    inspect: () => live.inspect(repo, 11, [local, remote]),
+    select: () =>
+      Promise.resolve({
+        eligible: true,
+        workerSettingsVerified: true,
+        contributors: ["Terra"],
+        model: "gpt-6.3-astra",
+        skill: "pr-review" as const,
+        action: "review" as const,
+        reviewer: "Astra",
+        reason: "Independent reviewer",
+      }),
+    checkout: () => Promise.resolve("c".repeat(64)),
+    stopped: () => Promise.resolve(true),
+  };
+  const prepare = (inspect = source.inspect) =>
+    preparePrHandoff(
+      runId,
+      {
+        repository: repo,
+        number: 11,
+        skill: "pr-review",
+        worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+        worktree: "/tmp/fixture",
+        instructions: "Review independently.",
+      },
+      { ...source, inspect },
+      options,
+    );
+  return { runId, options, data, queue, prs, prepare, inspect: source.inspect, source, stopped };
+}
+
+for (const mode of ["missing-first", "missing", "empty", "other", "extra"]) {
+  Deno.test(`linked preparation rejects ${mode} ownership evidence`, () =>
+    withDirectorFixture(async (fx) => {
+      const { runId, options, prepare, inspect } = await linkedReview(fx);
+      let reads = 0;
+      await assertRejects(() =>
+        prepare(async () => {
+          const item = await inspect();
+          if (++reads === (mode === "missing-first" ? 1 : 2)) {
+            item.ownerRuns = mode === "empty"
+              ? []
+              : mode === "other"
+              ? ["other"]
+              : mode === "extra"
+              ? [runId, "other"]
+              : undefined;
+          }
+          return item;
+        })
+      );
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      assertEquals(
+        saved.record.assignments.map((a) => a.status),
+        mode === "missing-first" ? [] : ["failed"],
+      );
+    }));
+}
+
+for (const mode of ["generation", "worker", "prompt", "target", "consumed", "prompt-and-error"]) {
+  Deno.test(`linked handoff preserves a changed ${mode} after inspection`, () =>
+    withDirectorFixture(async (fx) => {
+      const { runId, options, prepare, inspect } = await linkedReview(fx);
+      let reads = 0;
+      let replacement: RunRecord | undefined;
+      await assertRejects(() =>
+        prepare(async () => {
+          const item = await inspect();
+          if (++reads === 2) {
+            const saved = await readRun(runId, options);
+            assert("record" in saved);
+            const assignment = saved.record.assignments[0];
+            if (mode === "generation") saved.record.coordinator.generation++;
+            else if (mode === "worker") assignment.worker.effort = "medium";
+            else if (mode === "target") assignment.prAction!.baseBranch = "release";
+            else if (mode === "consumed") assignment.prAction!.launchConsumed = true;
+            else assignment.prAction!.promptDigest = "d".repeat(64);
+            await saveRecord(saved.record, options);
+            replacement = saved.record;
+            if (mode === "prompt-and-error") throw new Error("read interrupted");
+          }
+          return item;
+        })
+      );
+      assert(replacement);
+      const after = await readRun(runId, options);
+      assert("record" in after);
+      assertEquals(after.record, replacement);
+    }));
+}
+
+Deno.test("a competing checkout appearing after the last queue read prevents a linked launch", () =>
   withDirectorFixture(async (fx) => {
-    await fx.session(SESSION_A);
-    const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
-    const { runId } = await startRun(EPIC_SCOPE, options);
-    await refreshDirectorDiscovery(runId, discover, options);
-    const { data, queue } = fixture();
-    await refreshReviewQueue(runId, queue, undefined, options);
-    const source = {
-      inspect: queue.inspect,
-      select: () =>
-        Promise.resolve({
-          eligible: true,
-          workerSettingsVerified: true,
-          contributors: ["Terra"],
-          model: "gpt-6.3-astra",
-          skill: "pr-review" as const,
-          action: "review" as const,
-          reviewer: "Astra",
-          reason: "Independent reviewer",
+    const { runId, options, prepare, inspect } = await linkedReview(fx);
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "prs web-jam-tools");
+    const outside = fx.options(SESSION_B);
+    const second = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, outside);
+    second.repairCheckouts = [repairClaim()];
+    let reads = 0;
+    await assertRejects(
+      () =>
+        prepare(async () => {
+          const item = await inspect();
+          if (++reads === 2) {
+            assertEquals(item.ownerRuns, [runId]);
+            await saveRecord(second, outside);
+          }
+          return item;
         }),
-      checkout: () => Promise.resolve("c".repeat(64)),
-      stopped: () => Promise.resolve(true),
-    };
-    const prepare = () =>
-      preparePrHandoff(
+      Error,
+      "no longer exclusive",
+    );
+    const after = await readRun(second.runId, outside);
+    assert("record" in after);
+    assertEquals(after.record, second);
+    const own = await readRun(runId, options);
+    assert("record" in own);
+    const attempt = own.record.assignments[0];
+    assertEquals(attempt.status, "failed");
+    assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
+  }));
+
+for (
+  const [mode, refusal] of [
+    ["deselected issues", "no longer exclusive"],
+    ["partial selection", "no longer exclusive"],
+    ["unverified issues", "no longer exclusive"],
+    ["a blocking question", "pending decisions changed"],
+    ["a recovery hold", "held for restart reconciliation"],
+  ]
+) {
+  Deno.test(`linked review releases its attempt when the last checkout read finds ${mode}`, () =>
+    withDirectorFixture(async (fx) => {
+      const { runId, options, prepare, source } = await linkedReview(fx);
+      let reads = 0;
+      source.checkout = async () => {
+        if (++reads === 2) {
+          const saved = await readRun(runId, options);
+          assert("record" in saved);
+          const assignment = saved.record.assignments[0].key;
+          if (mode === "a blocking question") {
+            await recordQuestion(runId, {
+              id: "hold-review",
+              text: "Hold this review?",
+              from: `codex ${SESSION_A}`,
+              assignment,
+              askedAt: new Date().toISOString(),
+            }, options);
+          } else {
+            if (mode === "a recovery hold") saved.record.recoveryHolds = [assignment];
+            else if (mode === "unverified issues") savedLinks(saved.record)[0].unverified = true;
+            else saved.record.selectedIssueRefs = mode === "partial selection" ? [local] : [];
+            await saveRecord(saved.record, options);
+          }
+        }
+        return "c".repeat(64);
+      };
+      await assertRejects(() => prepare(), Error, refusal);
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.assignments.map((a) => a.status), ["failed"]);
+      const attempt = saved.record.assignments[0];
+      assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
+      if (mode === "a recovery hold") assertEquals(saved.record.recoveryHolds, [attempt.key]);
+      if (mode === "a blocking question") {
+        assertEquals(saved.record.pendingQuestions[0].id, "hold-review");
+        assertEquals(saved.record.pendingQuestions[0].answer, undefined);
+      }
+    }));
+}
+
+for (const repositoryFirst of [false, true]) {
+  Deno.test(`only the first queue launches and posts for a draft (repository first: ${repositoryFirst})`, () =>
+    withDirectorFixture(async (fx) => {
+      const { runId: epic, options: epicOptions, source, prs, queue, stopped, prepare, inspect } =
+        await linkedReview(fx, { draft: true });
+      await fx.session(SESSION_B);
+      await fx.invocation(SESSION_B, "prs web-jam-tools");
+      const outside = fx.options(SESSION_B, {
+        readAllowanceBalances: epicOptions.readAllowanceBalances,
+        allowanceMinimums: epicOptions.allowanceMinimums,
+      });
+      const second = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, outside);
+      const ordinary = githubQueueSource(
+        second.runId,
+        outside,
+        prs,
+        stopped,
+        true,
+        () => queue.inspect(repo, 11),
+      );
+      const runId = repositoryFirst ? second.runId : epic,
+        options = repositoryFirst ? outside : epicOptions;
+      const worker = {
+        tool: "claude-code" as const,
+        model: OPUS_MODEL,
+        effort: "high",
+        ultracode: false,
+      };
+      const selected = { ...await source.select(), model: worker.model, reviewer: "Opus" };
+      const live = {
+        ...source,
+        pullRequests: prs,
+        inspect: repositoryFirst ? () => ordinary.inspect(repo, 11) : inspect,
+        select: () => Promise.resolve(selected),
+      };
+      const handoff = await preparePrHandoff(
         runId,
         {
           repository: repo,
           number: 11,
           skill: "pr-review",
-          worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
-          worktree: "/tmp/fixture",
-          instructions: "Review independently.",
+          worker,
+          worktree: fx.root,
+          instructions: "Review.",
         },
-        source,
+        live,
         options,
       );
+      if (repositoryFirst) {
+        const item = await inspect();
+        assertEquals(item.ownerRuns, [runId]);
+        assertEquals(item.activeAuthor, true);
+        await assertRejects(prepare);
+      } else assertEquals((await ordinary.inspect(repo, 11)).activeAuthor, true);
+      let launches = 0;
+      const launch = (candidate = live) =>
+        launchPrHandoff(runId, handoff.key, handoff.handoffId, handoff.prompt, candidate, {
+          director: options,
+          launchClaude: () => {
+            launches++;
+            return Promise.resolve({
+              turn: "finished" as const,
+              evidence: {
+                sessionRef: crypto.randomUUID(),
+                reportedModel: worker.model,
+                observedEffort: "high",
+                observedUltracode: "off" as const,
+              },
+            });
+          },
+        });
+      if (!repositoryFirst) {
+        await assertRejects(() =>
+          launch({ ...live, inspect: async () => ({ ...await live.inspect(), ownerRuns: [] }) })
+        );
+        await assertRejects(() =>
+          launch({
+            ...live,
+            inspect: async () => {
+              const item = await live.inspect();
+              item.review!.findings = {
+                reviews: [],
+                comments: [{
+                  body: "Additional feedback",
+                  createdAt: "2026-12-24T00:00:00Z",
+                }],
+              };
+              return item;
+            },
+          })
+        );
+        await assertRejects(() =>
+          launch({
+            ...live,
+            select: () => Promise.resolve({ ...selected, contributors: ["Sonnet"] }),
+          })
+        );
+      }
+      assertEquals(launches, 0);
+      await launch();
+      await assertRejects(() => launch());
+      assertEquals(launches, 1);
+      const author = () => Promise.resolve(OPUS_AUTHOR);
+      const capture = () =>
+        captureReviewPost(
+          runId,
+          handoff.handoffId,
+          repo,
+          11,
+          head,
+          "## PR Review Summary\n**✅ Approved**\n🤖 Reviewed by " + OPUS_AUTHOR,
+          options,
+          prs,
+          author,
+          queue.issueHistory!(),
+        );
+      await saveReviewPost(await capture(), options, prs, author);
+      await assertRejects(capture);
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.reviewPosts?.map((post) => post.head), [head]);
+    }));
+}
+
+for (
+  const mode of [
+    "create",
+    "reuse",
+    "missing",
+    "question",
+    "deselected",
+    "unverified",
+    "generation",
+    "replaced",
+    "changed",
+    "during-fetch",
+    "during-create",
+    "during-reuse",
+  ]
+) {
+  Deno.test(`linked behind PR checks each checkout transition (${mode})`, () =>
+    withDirectorFixture(async (fx) => {
+      const { runId, options, source, prs, stopped } = await linkedReview(fx, {
+        claude: mode === "reuse",
+        draft: mode === "create",
+      });
+      const digest = "c".repeat(64), path = "/tmp/fix-pr-11";
+      const calls: string[] = [];
+      let reuse = false, reads = 0;
+      let replacement: RunRecord | undefined;
+      const replace = async () => {
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        const claim = saved.record.repairCheckouts!.at(-1)!;
+        if (mode === "generation") saved.record.coordinator.generation++;
+        else if (mode === "deselected") saved.record.selectedIssueRefs = [];
+        else if (mode === "unverified") savedLinks(saved.record)[0].unverified = true;
+        else if (mode === "changed") claim.headBranch = "replacement";
+        else claim.id = crypto.randomUUID();
+        await saveRecord(saved.record, options);
+        replacement = saved.record;
+      };
+      const inspect = async () => {
+        const item = await source.inspect();
+        if (item.branch) item.branch.state = "behind";
+        reads++;
+        if (reads === 2 && mode === "missing") delete item.ownerRuns;
+        if (reads === 3 && mode === "question") {
+          await recordQuestion(runId, {
+            id: "hold-checkout",
+            text: "Hold this repair?",
+            from: `codex ${SESSION_A}`,
+            assignment: `pr:${repo}#11`,
+            askedAt: new Date().toISOString(),
+          }, options);
+        }
+        if (reads === 3 && ["deselected", "unverified", "generation"].includes(mode)) {
+          await replace();
+        }
+        if (
+          reads === 2 && ["replaced", "changed"].includes(mode) ||
+          reuse && reads === 3 && mode === "during-reuse"
+        ) await replace();
+        return item;
+      };
+      const prepare = () =>
+        prepareRepairCheckout(runId, repo, 11, { pullRequests: prs, inspect }, options, {
+          absent: () => Promise.resolve(!reuse),
+          inspectWorker: stopped,
+          realPath: (value) => Promise.resolve(String(value)),
+          verify: () => Promise.resolve(digest),
+          git: async (_cwd, args) => {
+            const command = args[0];
+            if (command === "remote") return { code: 0, stdout: `https://github.com/${repo}.git` };
+            if (command === "show-ref") return { code: 1, stdout: "" };
+            if (command === "symbolic-ref") return { code: 0, stdout: "fix-pr/11" };
+            if (command === "rev-parse") {
+              return { code: 0, stdout: args[1] === "--verify" ? head : "/tmp/common" };
+            }
+            calls.push(command);
+            if (
+              mode === "during-fetch" && command === "fetch" ||
+              mode === "during-create" && command === "worktree"
+            ) await replace();
+            return { code: 0, stdout: "" };
+          },
+        });
+      const unchanged = async () => {
+        assert(replacement);
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        assertEquals(saved.record, replacement);
+      };
+      if (!["create", "reuse", "during-reuse"].includes(mode)) {
+        await assertRejects(prepare);
+        assertEquals(
+          calls,
+          mode === "during-fetch"
+            ? ["fetch"]
+            : mode === "during-create"
+            ? ["fetch", "worktree"]
+            : [],
+        );
+        if (["missing", "question", "deselected", "unverified"].includes(mode)) {
+          const saved = await readRun(runId, options);
+          assert("record" in saved);
+          assertEquals(saved.record.repairCheckouts?.[0].status, "cancelled");
+        } else await unchanged();
+        return;
+      }
+      const created = await prepare();
+      assertEquals(created.path, path);
+      assertEquals((await inspect()).ownerRuns, [runId]);
+      const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+      const task = await preparePrHandoff(runId, {
+        repository: repo,
+        number: 11,
+        worker,
+        skill: "fix-pr",
+        worktree: path,
+        instructions: "Repair.",
+      }, {
+        ...source,
+        inspect,
+        select: async () => ({
+          ...await source.select(),
+          model: worker.model,
+          skill: "fix-pr",
+          action: "repair-base",
+        }),
+      }, options);
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.repairCheckouts?.[0].status, "consumed");
+      assertEquals(calls, ["fetch", "worktree"]);
+      if (mode === "create") return;
+      const dispatched = await recordOutcome(runId, task.key, task.handoffId, {
+        sessionRef: SESSION_B,
+        reportedModel: worker.model,
+        observedEffort: "high",
+        turnStatus: "finished",
+      }, options);
+      const prior = dispatched.assignments[0];
+      prior.status = "completed";
+      prior.endedReason = "Verified PR action result";
+      prior.worktreeDigest = digest;
+      await saveRecord(dispatched, options);
+      reuse = true;
+      reads = 0;
+      if (mode === "during-reuse") {
+        await assertRejects(prepare);
+        await unchanged();
+      } else {
+        const reused = await prepare();
+        assertEquals(reused.path, path);
+        assert(reused.claimId !== created.claimId);
+      }
+      assertEquals(calls, ["fetch", "worktree"]);
+    }));
+}
+
+Deno.test("a linked review refuses a replaced handoff and leaves its replacement intact", () =>
+  withDirectorFixture(async (fx) => {
+    const { runId, options, prepare, inspect } = await linkedReview(fx);
+    let reads = 0;
+    let replacement = "";
+    await assertRejects(
+      () =>
+        prepare(async () => {
+          const evidence = await inspect();
+          if (++reads === 2) {
+            const saved = await readRun(runId, options);
+            assert("record" in saved);
+            const first = saved.record.assignments[0];
+            await recordOutcome(
+              runId,
+              first.key,
+              first.handoffs[0].id,
+              { notStarted: true },
+              options,
+            );
+            replacement = (await prepare()).handoffId;
+          }
+          return evidence;
+        }),
+      Error,
+      "no longer pending",
+    );
+    const saved = await readRun(runId, options);
+    assert("record" in saved && replacement);
+    assertEquals(saved.record.assignments.map((a) => a.status), ["failed", "intended"]);
+    assertEquals(saved.record.assignments[1].handoffs[0].id, replacement);
+  }));
+
+Deno.test("a linked review reserves the current head once and fails closed after a body edit", () =>
+  withDirectorFixture(async (fx) => {
+    const { runId, options, data, queue, prs, prepare } = await linkedReview(fx);
     await prepare();
+    const ordinary = githubQueueSource(runId, options, prs);
+    const outside = await ordinary.inspect(repo, 11, [local, remote]);
+    assertEquals(outside.ownerRuns, [runId]);
+    assertEquals(outside.activeAuthor, true);
     await assertRejects(prepare);
     const saved = await readRun(runId, options);
     assert("record" in saved);

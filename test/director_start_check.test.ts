@@ -34,6 +34,46 @@ const HEAD = "a".repeat(40);
 const NOT_NEXT = "not the oldest eligible";
 const noReviewer = { status: "cannot-start" as const, reason: "No independent reviewer" };
 
+for (const action of ["review", "checkout"]) {
+  Deno.test(`refreshing the ordered queue during ${action} releases only the unstarted attempt`, () =>
+    withOrderedRun(async ({ id, options, source, row, behind }) => {
+      if (action === "checkout") behind.add(1);
+      const racing = {
+        ...source,
+        inspect: async (repo: string, number: number) => {
+          const saved = await readRun(id, options);
+          assert("record" in saved);
+          if (
+            number === 1 && (saved.record.assignments[0]?.status === "intended" ||
+              saved.record.repairCheckouts?.[0].status === "reserved")
+          ) {
+            row(1).head = "e".repeat(40);
+            await refreshReviewQueue(id, source, undefined, options);
+          }
+          return await source.inspect(repo, number);
+        },
+      };
+      const start = (input: typeof source) =>
+        action === "review"
+          ? preparePrHandoff(id, reviewTarget(1), input, options)
+          : prepareRepairCheckout(id, ORDERED_REPO, 1, input, options, repairPlace(new Set()));
+      await assertRejects(async () => await start(racing), Error, "changed");
+      const saved = await readRun(id, options);
+      assert("record" in saved);
+      assertEquals(
+        saved.record.pullRequests?.find((p) => p.pullRequest.number === 1)?.pullRequest.head,
+        row(1).head,
+      );
+      if (action === "review") {
+        assertEquals(saved.record.assignments[0].status, "failed");
+        assert(saved.record.assignments[0].handoffs[0].allowanceReservation?.releasedAt);
+      } else assertEquals(saved.record.repairCheckouts?.[0].status, "cancelled");
+      row(1).head = HEAD;
+      await refreshReviewQueue(id, source, undefined, options);
+      await start(source);
+    }));
+}
+
 Deno.test("an oldest pull request that cannot start now lets only the next one start", () =>
   withOrderedRun(async ({ id, options, source, checks }) => {
     const start = (number: number) => preparePrHandoff(id, reviewTarget(number), source, options);
