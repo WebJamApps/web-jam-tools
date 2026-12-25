@@ -1554,6 +1554,30 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
 }
 
 /** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
+/** The queue's readings can release a reviewer's allowance, so they are never partly trusted. */
+function validateReadings(value: unknown): void {
+  const where = "reviewQueue.readings", seen = new Set<string>();
+  for (const reading of objects(value, where)) {
+    const repository = text(reading.repository, `${where}.repository`);
+    const key = `${repository.toLowerCase()}#${positiveInt(reading.number, `${where}.number`)}`;
+    if (!KEY_RE.test(key) || seen.has(key)) fail(where, "invalid or duplicate pull request");
+    seen.add(key);
+    oneOf(reading.state, ["open", "closed", "merged"], `${where}.state`);
+    optionalText(reading.baseBranch, `${where}.baseBranch`);
+    for (const ref of ["head", "baseTip"]) {
+      if (reading[ref] !== undefined && !/^[0-9a-f]{40}$/i.test(text(reading[ref], where))) {
+        fail(`${where}.${ref}`, "must be a commit");
+      }
+    }
+    const [began, ended] = ["readAt", "refreshedAt"].map((name) =>
+      reading[name] === undefined ? undefined : Date.parse(text(reading[name], `${where}.${name}`))
+    );
+    if (Number.isNaN(began) || Number.isNaN(ended) || (began ?? 0) > (ended ?? Infinity)) {
+      fail(where, "must have a valid read interval");
+    }
+  }
+}
+
 export function parseRunRecord(value: unknown, runId: string): RunRecord {
   if (!isObj(value)) fail("record", "must be an object");
   if (value.schema !== RECORD_SCHEMA && value.schema !== NOTICE_SCHEMA) {
@@ -1794,6 +1818,9 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       ids.add(id);
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
     }
+  }
+  if (isObj(value.reviewQueue) && value.reviewQueue.readings !== undefined) {
+    validateReadings(value.reviewQueue.readings);
   }
   optionalText(value.pullRequestsReadAt, "pullRequestsReadAt");
   optionalText(value.pullRequestsRefreshedAt, "pullRequestsRefreshedAt");

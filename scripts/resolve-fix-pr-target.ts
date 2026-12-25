@@ -36,7 +36,7 @@ import { type RepairContextOptions, verifyDirectorRepair } from "../src/director
 import { reassignedRepairHead } from "../src/director/reassigned_repair_target.ts";
 import { compareBaseToTip, isCommitSha } from "../src/director/branch_target.ts";
 import { gitLine, gitText, remoteCommit } from "../src/director/git_output.ts";
-import type { WorkerTool } from "../src/director/record.ts";
+import type { VerifiedRepairTarget, WorkerTool } from "../src/director/record.ts";
 
 export interface ResolvedFixPrTarget {
   repo: string;
@@ -104,6 +104,14 @@ interface DirectorPullRequestState {
   isCrossRepository?: unknown;
 }
 
+/** The fields that `readLiveRepair` has checked. */
+interface LivePullRequest {
+  headRefName: string;
+  headRefOid: string;
+  baseRefName: string;
+  baseRefOid: string;
+}
+
 async function currentBranch(repoDir: string): Promise<string | null> {
   try {
     const result = await new Deno.Command("git", {
@@ -160,6 +168,97 @@ async function compareCommitsViaGh(
   return JSON.parse(view.stdout);
 }
 
+/** Read a repair's live pull request with the remote tips of its branch and target, or refuse. */
+async function readLiveRepair(
+  target: { repository: string; pullRequest: number },
+  repoDir: string,
+  deps: ResolveCliDeps,
+): Promise<{ pr: LivePullRequest; baseTip: string }> {
+  const runGh = deps.runGh ?? runGhCommand;
+  let pr: DirectorPullRequestState;
+  try {
+    const view = await runGh([
+      "pr",
+      "view",
+      String(target.pullRequest),
+      "--repo",
+      target.repository,
+      "--json",
+      DIRECTOR_PR_FIELDS,
+    ]);
+    if (view.code !== 0) throw new Error("GitHub could not be read for the pull request");
+    pr = JSON.parse(view.stdout);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("GitHub could not be read")) {
+      throw error;
+    }
+    throw new Error("GitHub returned malformed pull request data");
+  }
+  if (
+    !pr || typeof pr !== "object" || pr.number !== target.pullRequest ||
+    typeof pr.headRefName !== "string" || typeof pr.baseRefName !== "string" ||
+    !isCommitSha(pr.headRefOid) || !isCommitSha(pr.baseRefOid)
+  ) {
+    throw new Error("GitHub returned malformed pull request data");
+  }
+  if (pr.state !== "OPEN") {
+    throw new Error(
+      `pull request ${target.repository}#${target.pullRequest} is ${pr.state}, not open`,
+    );
+  }
+  if (
+    pr.isCrossRepository !== false ||
+    typeof pr.headRepository?.nameWithOwner !== "string" ||
+    pr.headRepository.nameWithOwner.toLowerCase() !== target.repository.toLowerCase()
+  ) {
+    throw new Error("the pull request comes from another repository (a fork)");
+  }
+  if (
+    !pr.headRefName || pr.headRefName === "dev" || pr.headRefName === "main" ||
+    /^[+-]/.test(pr.headRefName) || !pr.baseRefName || /^[+-]/.test(pr.baseRefName)
+  ) {
+    throw new Error(`the pull request's head branch '${pr.headRefName}' is protected`);
+  }
+  const readRemote = deps.remoteRef ?? remoteRef;
+  const remoteHead = await readRemote(repoDir, `refs/heads/${pr.headRefName}`);
+  if (!remoteHead || !isCommitSha(remoteHead)) {
+    throw new Error("the remote pull request branch commit cannot be read");
+  }
+  if (remoteHead !== pr.headRefOid) {
+    throw new Error("the remote pull request branch moved and disagrees with GitHub");
+  }
+  const baseTip = await readRemote(repoDir, `refs/heads/${pr.baseRefName}`);
+  if (!baseTip || !isCommitSha(baseTip)) {
+    throw new Error("the live target branch tip cannot be read");
+  }
+  if (pr.baseRefOid !== baseTip) {
+    const compare = await (deps.compareCommits
+      ? deps.compareCommits(target.repository, pr.baseRefOid, baseTip)
+      : compareCommitsViaGh(target.repository, pr.baseRefOid, baseTip, runGh));
+    compareBaseToTip(compare, pr.baseRefOid, baseTip);
+  }
+  return { pr: pr as LivePullRequest, baseTip };
+}
+
+/** Refuse a verified repair target when its pull request or target branch has moved since then. */
+export async function recheckRepairTarget(
+  target: VerifiedRepairTarget,
+  deps: ResolveCliDeps = {},
+): Promise<void> {
+  const { repository, number, worktree } = target;
+  const { pr, baseTip } = await readLiveRepair(
+    { repository, pullRequest: number },
+    worktree,
+    deps,
+  );
+  if (
+    pr.headRefName !== target.branch || pr.headRefOid !== target.head ||
+    pr.baseRefName !== target.baseBranch || baseTip !== target.baseTip
+  ) {
+    throw new Error("The pull request or its target branch moved before delivery");
+  }
+}
+
 async function resolveFromDirector(
   args: string[],
   deps: ResolveCliDeps,
@@ -167,7 +266,6 @@ async function resolveFromDirector(
   try {
     const selected = parseDirectorRepairArgs(args);
     const target = repairTargetFromArgs(selected);
-    const runGh = deps.runGh ?? runGhCommand;
     const inspect = async (
       expected?: { generation: number; workerSession: string },
     ): Promise<DirectorBoundRepairTarget> => {
@@ -197,76 +295,15 @@ async function resolveFromDirector(
       if (!localHead || !isCommitSha(localHead)) {
         throw new Error("the repair checkout HEAD commit cannot be read");
       }
-      let pr: DirectorPullRequestState;
-      try {
-        const view = await runGh([
-          "pr",
-          "view",
-          String(target.pullRequest),
-          "--repo",
-          target.repository,
-          "--json",
-          DIRECTOR_PR_FIELDS,
-        ]);
-        if (view.code !== 0) throw new Error("GitHub could not be read for the pull request");
-        pr = JSON.parse(view.stdout);
-      } catch (error) {
-        if (error instanceof Error && error.message.includes("GitHub could not be read")) {
-          throw error;
-        }
-        throw new Error("GitHub returned malformed pull request data");
-      }
-      if (
-        !pr || typeof pr !== "object" || pr.number !== target.pullRequest ||
-        typeof pr.headRefName !== "string" || typeof pr.baseRefName !== "string" ||
-        !isCommitSha(pr.headRefOid) || !isCommitSha(pr.baseRefOid)
-      ) {
-        throw new Error("GitHub returned malformed pull request data");
-      }
-      if (pr.state !== "OPEN") {
-        throw new Error(
-          `pull request ${target.repository}#${target.pullRequest} is ${pr.state}, not open`,
-        );
-      }
-      if (
-        pr.isCrossRepository !== false ||
-        typeof pr.headRepository?.nameWithOwner !== "string" ||
-        pr.headRepository.nameWithOwner.toLowerCase() !== target.repository.toLowerCase()
-      ) {
-        throw new Error("the pull request comes from another repository (a fork)");
-      }
-      if (
-        !pr.headRefName || pr.headRefName === "dev" || pr.headRefName === "main" ||
-        /^[+-]/.test(pr.headRefName) || !pr.baseRefName || /^[+-]/.test(pr.baseRefName)
-      ) {
-        throw new Error(`the pull request's head branch '${pr.headRefName}' is protected`);
-      }
+      const { pr, baseTip } = await readLiveRepair(target, selected.repoDir, deps);
       if (checkoutBranch !== pr.headRefName && checkoutBranch !== `fix-pr/${target.pullRequest}`) {
         throw new Error("the repair checkout branch does not match the pull request");
-      }
-      const readRemote = deps.remoteRef ?? remoteRef;
-      const remoteHead = await readRemote(selected.repoDir, `refs/heads/${pr.headRefName}`);
-      if (!remoteHead || !isCommitSha(remoteHead)) {
-        throw new Error("the remote pull request branch commit cannot be read");
-      }
-      if (remoteHead !== pr.headRefOid) {
-        throw new Error("the remote pull request branch moved and disagrees with GitHub");
       }
       if (
         localHead !== pr.headRefOid &&
         reassignedRepairHead(verified.run, verified.assignment) !== localHead
       ) {
         throw new Error("the repair checkout commit does not match the live pull request head");
-      }
-      const baseTip = await readRemote(selected.repoDir, `refs/heads/${pr.baseRefName}`);
-      if (!baseTip || !isCommitSha(baseTip)) {
-        throw new Error("the live target branch tip cannot be read");
-      }
-      if (pr.baseRefOid !== baseTip) {
-        const compare = await (deps.compareCommits
-          ? deps.compareCommits(target.repository, pr.baseRefOid, baseTip)
-          : compareCommitsViaGh(target.repository, pr.baseRefOid, baseTip, runGh));
-        compareBaseToTip(compare, pr.baseRefOid, baseTip);
       }
       const action = verified.assignment.prAction;
       if (action) {

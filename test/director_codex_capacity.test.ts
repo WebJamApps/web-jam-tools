@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   CodexCapacityCache,
+  codexSnapshotEnd,
   parseCodexAccountRateLimits,
   parseCodexBalances,
   parseCodexCapacity,
@@ -24,6 +25,40 @@ const NOW = new Date("2026-12-20T18:11:00.000Z");
 const FUTURE_RESET_1 = Math.floor(Date.parse("2026-12-20T22:00:00.000Z") / 1000);
 const FUTURE_RESET_2 = Math.floor(Date.parse("2026-12-27T18:00:00.000Z") / 1000);
 const PAST_RESET = Math.floor(Date.parse("2026-12-20T17:00:00.000Z") / 1000);
+
+Deno.test("a Codex reading ends at its first reset, or five minutes after the session reported it", () => {
+  const report = (minutesAgo: number, resetsAt: number) =>
+    parseCodexSessionSnapshot(
+      JSON.stringify({
+        timestamp: new Date(NOW.getTime() - minutesAgo * 60_000).toISOString(),
+        type: "event_msg",
+        payload: {
+          type: "token_count",
+          rate_limits: {
+            limit_id: "codex",
+            primary: { used_percent: 20, window_minutes: 300, resets_at: resetsAt },
+            secondary: {
+              used_percent: 20,
+              window_minutes: WEEKLY_WINDOW_MINUTES,
+              resets_at: FUTURE_RESET_2,
+            },
+          },
+        },
+      }),
+      NOW,
+    );
+  const old = report(4, FUTURE_RESET_1);
+  assertEquals(old.status, "available");
+  assertEquals(codexSnapshotEnd(old), NOW.getTime() + 60_000);
+  const soon = Math.floor(NOW.getTime() / 1000) + 10;
+  assertEquals(codexSnapshotEnd(report(4, soon)), soon * 1000);
+  assertEquals(codexSnapshotEnd(parseCodexSessionSnapshot("", NOW)), undefined);
+  // A planning pass keeps it no longer than that either.
+  const cache = new CodexCapacityCache();
+  cache.set("k", old, NOW.getTime());
+  assertEquals(cache.get("k", NOW.getTime() + 59_000)?.status, "available");
+  assertEquals(cache.get("k", NOW.getTime() + 61_000), undefined);
+});
 
 Deno.test("locked reservation respects live account denial even with positive fractions", () =>
   withDirectorFixture(async (fx) => {

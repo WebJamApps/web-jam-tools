@@ -27,7 +27,7 @@ import {
   startRun,
   updateRun,
 } from "../src/director/run.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
+import { publishRecord, readRun, saveRecord } from "../src/director/store.ts";
 import {
   activeAllowanceReservations,
   type DirectorAllowance,
@@ -583,14 +583,16 @@ Deno.test(
     const start = () => startCodexHandoff(runId, prepared, fx.root, { director: options });
     await assertRejects(start, Error, "has a pending question");
     assertEquals(await cli.calls(), []);
-    // The claim stays, so the same handoff can start once the question is answered.
-    assertEquals((await assignment()).status, "intended");
+    // The command prints no handoff when it fails, so the claim ends and a new one can start.
     const saved = await readRun(runId, options);
     assert("record" in saved);
+    const [refused] = saved.record.assignments;
+    assertEquals([refused.status, refused.endedReason], ["failed", "The worker never started"]);
     const own = saved.record.pendingQuestions.find(({ id }) => id === "own")!;
     own.answer = { text: "Left", answeredAt: new Date().toISOString() };
     await saveRecord(saved.record, options);
-    await start();
+    await assertRejects(start, Error, "stale or consumed");
+    await startCodexHandoff(runId, await prepare(), fx.root, { director: options });
     assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
   }),
 );
@@ -664,14 +666,35 @@ Deno.test(
     await refused(() => {
       late = 5 * 60_000 + 1_000;
       return Promise.resolve();
-    }, "changed or expired before delivery");
+    }, "capacity evidence expired");
     balances["agy-gemini"] = [0.9, 0.9];
+    /** Run `during` once, while the worktree is read before the last step takes the locks. */
+    const prepared = (during: () => Promise<void>, last = () => Promise.resolve()) => {
+      let prints = 0, idles = 0;
+      return resume({
+        director,
+        fingerprint: async () => {
+          if (++prints === 1) await during();
+          return "a".repeat(64);
+        },
+        isIdle: async () => {
+          if (++idles === 2) await last();
+          return true;
+        },
+      });
+    };
+    const outage = async (allowance: DirectorAllowance, words: string) => {
+      await claude.say(words);
+      const { digest } = await challengeOperatorLimit(runId, allowance, director);
+      await attestOperatorLimit(runId, allowance, digest, true, director);
+    };
     // Josh reports an outage at that moment.
-    await refused(async () => {
-      await claude.say("Gemini is out of usage.");
-      const { digest } = await challengeOperatorLimit(runId, "agy-gemini", director);
-      await attestOperatorLimit(runId, "agy-gemini", digest, true, director);
-    }, "changed or expired before delivery");
+    await assertRejects(
+      () => prepared(() => outage("agy-gemini", "Gemini is out of usage.")),
+      Error,
+      "agy-gemini allowance is reported unavailable",
+    );
+    assertEquals((await cli.calls()).length, calls);
     await updateRun(runId, (record) => ({ ...record, operatorLimits: [] }), director);
     // The checkout changes while the balances are read.
     const { readAllowanceBalances: read } = director;
@@ -701,19 +724,181 @@ Deno.test(
         assignment,
         askedAt: new Date().toISOString(),
       }, director);
-    await attempt(async () => {
+    let locked = false;
+    await prepared(async () => {
       await ask("other", `${REPO}#2356`);
+      // Neither does an outage of an allowance that this work does not use.
+      await outage("claude-code", "Claude is out of usage.");
+    }, async () => {
+      // During the last step itself nothing about the run can change.
+      const change = updateRun(runId, (record) => ({ ...record, operatorLimits: [] }), {
+        ...director,
+        lockWaitMs: 50,
+      });
+      await assertRejects(() => change, Error, "held by another Director process");
+      locked = true;
     });
-    assertEquals((await cli.calls()).length, calls + 1);
+    assertEquals([locked, (await cli.calls()).length], [true, calls + 1]);
     await assertRejects(
       () =>
-        attempt(async () => {
+        prepared(async () => {
           await ask("own", KEY);
         }),
       Error,
       "has a pending question",
     );
     assertEquals((await cli.calls()).length, calls + 1);
+  }),
+);
+
+/** Another run whose finished work still holds `share` of Gemini for its review. */
+async function otherRun(runId: string, share: number, options: DirectorOptions): Promise<void> {
+  const saved = await readRun(runId, options);
+  assert("record" in saved);
+  const other = structuredClone(saved.record);
+  const [{ handoffs }] = other.assignments;
+  Object.assign(other, { runId: `${runId.slice(0, -1)}${runId.endsWith("0") ? "1" : "0"}` });
+  Object.assign(other.assignments[0], { key: `${REPO}#2360`, number: 2360 });
+  handoffs[0].allowanceReservation!.minimums = { codex: 0.1, "agy-gemini": share };
+  await publishRecord(other, options);
+}
+
+Deno.test(
+  "a smaller continuation keeps the earlier review share covered until its turn has run",
+  world(async (at) => {
+    const { runId } = at, { balances, director } = withGemini(at.options);
+    const sized = (gemini: number) => ({
+      ...director,
+      allowanceMinimums: { codex: 0.1, "agy-gemini": gemini },
+    });
+    const { resume } = await finished(at, { options: sized(0.2), request: NEON });
+    balances["agy-gemini"] = [0.25, 0.9];
+    let during: number[] = [], prints = 0;
+    await assertRejects(
+      () =>
+        resume({
+          director: sized(0.05),
+          fingerprint: async () => {
+            if (++prints > 1) return "c".repeat(64);
+            during = await held(runId, director);
+            await assertRejects(
+              () =>
+                claimAssignment(runId, {
+                  repository: REPO,
+                  number: 2356,
+                  skill: "work-issue",
+                  worker: WORKER,
+                  ...NEON,
+                }, sized(0.15)),
+              Error,
+              "20% reserved for other work",
+            );
+            return "a".repeat(64);
+          },
+        }),
+      Error,
+      "changed before delivery",
+    );
+    assertEquals(during, [0.1, 0.2]);
+    assertEquals(await held(runId, director), [0, 0.2]);
+  }),
+);
+
+Deno.test(
+  "work that another run starts to hold during the last checks stops a continuation",
+  world(async (at) => {
+    const { cli, runId } = at, { balances, director } = withGemini(at.options);
+    const { resume } = await finished(at, { options: director, request: NEON });
+    balances["agy-gemini"] = [0.15, 0.9];
+    const calls = (await cli.calls()).length;
+    let checks = 0;
+    await assertRejects(
+      () =>
+        resume({
+          director,
+          verifyWorktree: async () => {
+            if (++checks === 2) await otherRun(runId, 0.1, director);
+            return true;
+          },
+        }),
+      Error,
+      "Insufficient agy-gemini",
+    );
+    assertEquals([checks, (await cli.calls()).length], [2, calls]);
+  }),
+);
+
+Deno.test(
+  "a checkout that is no longer the saved one stops a continuation with the same contents",
+  world(async (at) => {
+    const { cli } = at, { resume } = await finished(at), calls = (await cli.calls()).length;
+    let checks = 0;
+    await assertRejects(
+      () => resume({ verifyWorktree: () => Promise.resolve(++checks < 2) }),
+      Error,
+      "worktree cannot be verified",
+    );
+    assertEquals([checks, (await cli.calls()).length], [2, calls]);
+  }),
+);
+
+Deno.test(
+  "a Codex window that resets, or grows old, before the work is sent stops it",
+  world(async (at) => {
+    const { fx, cli, options, prepare, assignment } = at;
+    const { readAllowanceBalances: _stub, ...real } = options;
+    let late = 0, reset = 86_400, during = () => {};
+    const director: DirectorOptions = {
+      ...real,
+      now: () => new Date(Date.now() + late),
+      allowanceMinimums: { codex: 0.1 },
+      readCodexAccount: () => {
+        const resetsAt = Math.floor((Date.now() + late) / 1000) + reset;
+        during();
+        return Promise.resolve({
+          ordinaryUsageAllowed: true,
+          accountId: "acct-local",
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              primary: { usedPercent: 16, windowDurationMins: 10_080, resetsAt },
+              secondary: null,
+            },
+          },
+        });
+      },
+    };
+    // The window resets while the first launch is checked, after its balance was read.
+    const first = await prepare({}, director);
+    [reset, during] = [10, () => late += 15_000];
+    await assertRejects(
+      () => startCodexHandoff(at.runId, first, fx.root, { director }),
+      Error,
+      "capacity evidence expired",
+    );
+    assertEquals(await cli.calls(), []);
+    [reset, during] = [86_400, () => {}];
+    const { resume } = await finished(at, { options: director });
+    const calls = (await cli.calls()).length;
+    // The same happens while the worktree is read for the last time.
+    let prints = 0;
+    reset = 10;
+    await assertRejects(
+      () =>
+        resume({
+          director,
+          fingerprint: () => {
+            if (++prints === 2) late += 15_000;
+            return Promise.resolve("a".repeat(64));
+          },
+        }),
+      Error,
+      "capacity evidence expired",
+    );
+    assertEquals([prints, (await cli.calls()).length], [2, calls]);
+    reset = 86_400;
+    assertEquals((await resume({ director })).turn, "finished");
+    assertEquals((await assignment()).continuation?.outcome?.turnStatus, "finished");
   }),
 );
 
@@ -847,7 +1032,7 @@ Deno.test(
     const { cli, assignment } = at;
     const { resume } = await finished(at);
     const { handoffs, worker } = await assignment();
-    const calls = (await cli.calls()).length;
+    let calls = (await cli.calls()).length;
     for (
       const [extra, reason] of [
         [{ isIdle: () => Promise.resolve(false) }, "still running"],
@@ -894,7 +1079,31 @@ Deno.test(
       Error,
       "changed before continuation",
     );
-    assertEquals((await cli.calls()).length, calls + 1);
+    // Only the two foreign turns ran, one in each reading of the worktree.
+    calls += 2;
+    assertEquals((await cli.calls()).length, calls);
+    // Another turn that ends during the last reading alone is noticed too.
+    let last = 0;
+    await assertRejects(
+      () =>
+        resume({
+          fingerprint: async () => {
+            if (++last === 2) {
+              await runCodexExecTurn({
+                cwd: at.fx.root,
+                prompt: "Someone else's turn",
+                model: WORKER.model,
+                effort: WORKER.effort,
+                sessionRef: worker.sessionRef,
+              }, at.options.env);
+            }
+            return digest;
+          },
+        }),
+      Error,
+      "changed before continuation",
+    );
+    assertEquals([last, (await cli.calls()).length], [2, ++calls]);
     // Another process still names the session or its handoff.
     const named = `/bin/sleep 20 # /codex exec -- ${worker.sessionRef} ${handoffs[0].id}`;
     const busy = new Deno.Command("/bin/bash", {
@@ -908,7 +1117,7 @@ Deno.test(
       busy.kill();
       await busy.status;
     }
-    assertEquals((await cli.calls()).length, calls + 1);
+    assertEquals((await cli.calls()).length, calls);
     // So does another turn that ends while the finished work is being read.
     const kept = (await assignment()).worktreeDigest;
     let prints = 0;

@@ -700,7 +700,11 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
       return minimums["agy-gemini"];
     };
     /** Another assignment for pull request 71, holding no allowance of its own. */
-    const later = (status: "completed" | "failed", intendedAt: string) => (next: typeof record) => {
+    const later = (
+      status: "completed" | "failed" | "dispatched",
+      intendedAt: string,
+    ) =>
+    (next: typeof record) => {
       const review = structuredClone(next.assignments[0]);
       Object.assign(review, { key, targetKind: "pr", number: 71, skill: "pr-review", status });
       review.handoffs[0].intendedAt = intendedAt;
@@ -723,7 +727,10 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     const ref = { repo: repository, number: 2356 }, old = "c".repeat(40);
     const receipt = { repository, number: 71, head, baseBranch: "dev", baseTip: head };
     const queue = (action: string, refreshedAt: string) => (next: typeof record) =>
-      next.reviewQueue = { items: [{ repository, number: 71, action }], refreshedAt };
+      next.reviewQueue = {
+        items: [{ repository, number: 71, action, reason: action }],
+        refreshedAt,
+      };
     const tracked = (state: "open" | "closed", readAt?: string) => (next: typeof record) => {
       next.pullRequests = [{ pullRequest: { ...pullRequest, state } }];
       next.pullRequestsReadAt = readAt;
@@ -735,6 +742,18 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
         undefined,
         later("failed", "2026-12-24T13:00:00.000Z"),
         later("completed", "2026-12-24T11:00:00.000Z"),
+        // A review that has ended counts only through a result that covers the current refs.
+        later("completed", "2026-12-24T13:00:00.000Z"),
+        (next: typeof record) => {
+          later("completed", "2026-12-24T13:00:00.000Z")(next);
+          next.reviewReceipts = [{ ...receipt, baseTip: old, reviewer: "Neon" }];
+        },
+        (next: typeof record) => {
+          later("dispatched", "2026-12-24T13:00:00.000Z")(next);
+          Object.assign(next.assignments[2].handoffs[0], {
+            outcome: { status: "dispatched", turnStatus: "finished" },
+          });
+        },
         (next: typeof record) => next.pullRequests = [{ pullRequest }],
         (next: typeof record) => next.assignments[0].pullRequest!.merge = "open",
         (next: typeof record) =>
@@ -772,6 +791,13 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
         (next: typeof record) =>
           next.reviewReceipts = [{ ...receipt, baseBranch: "main", reviewer: "Neon" }],
         queue("closed", "2026-12-24T11:00:00.000Z"),
+        // Only a queue that names the ending shows one.
+        (next: typeof record) => {
+          queue("closed", "2026-12-24T13:00:00.000Z")(next);
+          Object.assign((next.reviewQueue as { items: object[] }).items[0], {
+            reason: "unreadable",
+          });
+        },
         queue("blocked", "2026-12-24T13:00:00.000Z"),
       ]
     ) assertEquals(gemini(waiting), 0.3);
@@ -842,6 +868,21 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(reviewed(head), undefined, [moved, inside]), 0.3);
     const before = overlapping("2026-12-24T12:50:00.000Z", "2026-12-24T12:55:00.000Z");
     assertEquals(gemini(reviewed(old), undefined, [moved, before]), 0.15);
+    // A read that began before the work ended may have missed its result. A later one settles it.
+    const spanning = (readAt: string, refreshedAt: string) => {
+      const next = during();
+      Object.assign(next.reviewQueue as object, {
+        readings: [{ ...reading, readAt, refreshedAt }],
+      });
+      return next;
+    };
+    const across = spanning("2026-12-24T11:59:00.000Z", "2026-12-24T12:01:00.000Z");
+    assertEquals(gemini(reviewed(old), undefined, [across]), 0.3);
+    assertEquals(gemini(reviewed(head), undefined, [across]), 0.3);
+    const earlier = spanning("2026-12-24T11:59:00.000Z", "2026-12-24T11:59:59.000Z");
+    assertEquals(gemini(reviewed(old), undefined, [earlier]), 0.3);
+    const after = spanning("2026-12-24T12:00:01.000Z", "2026-12-24T12:01:00.000Z");
+    assertEquals(gemini(reviewed(old), undefined, [after]), 0.15);
     // A target that could not be read settles nothing.
     Object.assign(moved.reviewQueue as object, { readings: [{ ...reading, baseTip: undefined }] });
     assertEquals(gemini(reviewed(head), undefined, [moved]), 0.3);
@@ -850,7 +891,6 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     // One of them is reviewed, approved, closed, merged or no longer part of the run.
     for (
       const settled of [
-        later("completed", "2026-12-24T13:00:00.000Z"),
         (next: typeof record) => next.pullRequests = [{ pullRequest, approval }],
         (next: typeof record) =>
           next.pullRequests = [{ pullRequest: { ...pullRequest, state: "merged" } }],
@@ -865,6 +905,35 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     const unsized = (next: typeof record) =>
       delete next.assignments[0].handoffs[0].allowanceReservation!.minimums;
     assertEquals(gemini(unsized, undefined, [], 1), 0.15);
+    // A review that is still running holds its own share in place of the one it took over.
+    const running = structuredClone(record);
+    later("dispatched", "2026-12-24T13:00:00.000Z")(running);
+    delete running.assignments[2].handoffs[0].allowanceReservation!.releasedAt;
+    assertEquals(activeAllowanceReservations([running]).minimums["agy-gemini"], 0.3);
+    // A continuation covers the larger of its own estimate and the share it would give back.
+    const continued = (own?: number, before?: number) => {
+      const next = structuredClone(record), [work] = next.assignments;
+      const [{ allowanceReservation: held }] = work.handoffs;
+      const sized = (amount?: number) => ({
+        ...held!,
+        minimums: { codex: 0.1, ...(amount ? { "agy-gemini": amount } : {}) },
+      });
+      const { releasedAt: _none, ...proposed } = sized(own);
+      Object.assign(work, {
+        status: "dispatched",
+        continuation: {
+          id: "next",
+          heldReservation: sized(before),
+          allowanceReservation: proposed,
+        },
+      });
+      const { minimums, counts, unsized } = activeAllowanceReservations([next]);
+      return [minimums["agy-gemini"], counts["agy-gemini"], unsized["agy-gemini"], minimums.codex];
+    };
+    assertEquals(continued(0.05, 0.2), [0.35, 2, 0, 0.1]);
+    assertEquals(continued(0.2, 0.05), [0.35, 2, 0, 0.1]);
+    assertEquals(continued(undefined, 0.2), [0.15, 2, 1, 0.1]);
+    assertEquals(continued(0.05, undefined), [0.15, 2, 1, 0.1]);
     // A claim takes over its own pull request's share and leaves every other one in place.
     const own = { runId, key, onlyIntended: true };
     assertEquals(gemini(undefined, own), 0.15);

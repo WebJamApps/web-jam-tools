@@ -33,7 +33,10 @@ export interface QueueItemEvidence {
   };
 }
 
-/** What one verified read of a pull request showed, and when that read began and ended. */
+/**
+ * What one read of a pull request showed, and when that read began and ended. An open one without
+ * refs disagreed with another read, so no review is known to cover it.
+ */
 export interface PullRequestReading {
   repository: string;
   number: number;
@@ -68,7 +71,10 @@ export function savedReading(
   return item && {
     repository: item.repository,
     number: item.number,
-    state: item.action !== "closed" ? "open" : item.reason === "merged" ? "merged" : "closed",
+    // Only a queue that names the ending shows one.
+    state: item.action === "closed" && (item.reason === "merged" || item.reason === "closed")
+      ? item.reason
+      : "open",
     ...(queue?.readAt ? { readAt: queue.readAt } : {}),
     ...(queue?.refreshedAt ? { refreshedAt: queue.refreshedAt } : {}),
   };

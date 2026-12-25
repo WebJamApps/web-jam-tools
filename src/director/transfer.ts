@@ -21,7 +21,9 @@ import {
   recordAgyWorkerStart,
   recordTransferIntent,
   recordTransferOutcome,
+  requireAssessment,
   requireRecovered,
+  type TransferSizing,
 } from "./run.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
@@ -348,6 +350,17 @@ export async function transferRecoveryEvidence(
   return true;
 }
 
+/** Check right before a label edit that the assessment which chose this transfer is still current. */
+async function requireSavedAssessment(
+  runId: string,
+  sizing: TransferSizing,
+  options?: DirectorOptions,
+): Promise<void> {
+  const saved = await readRun(runId, options);
+  if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
+  requireAssessment(saved.record, sizing, options);
+}
+
 /** Reserve the replacement and verify metadata after the guarded label update; never launch here. */
 export async function prepareOpusTransfer(runId: string, key: string, options: {
   source: TransferSource;
@@ -488,7 +501,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
       : {}),
     selectionReason: `Opus quota transfer to ${label}; independent reviewer ${route.reviewer}`,
   };
-  await recordTransferIntent(runId, request, intent, options.director);
+  await recordTransferIntent(runId, request, intent, options.director, undefined, report);
   const latest = await options.source.snapshot(previous, "any-order");
   if (
     !validSnapshot(latest, previous) || JSON.stringify(latest) !== JSON.stringify(snapshot) ||
@@ -514,6 +527,7 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
     if (await digest(normalized(current)) !== metadataDigest) {
       throw new DirectorRefusal("conflict", "Issue metadata changed during transfer");
     }
+    await requireSavedAssessment(runId, report, options.director);
     await options.pickup.editLabels(previous.repository, previous.number, previousLabel, label);
     const after = await options.pickup.readIssue(previous.repository, previous.number);
     validateIssue(after, previous.repository, previous.number);
@@ -580,7 +594,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   ) {
     throw new DirectorRefusal("conflict", "The reserved transfer worker changed");
   }
-  let assessed: Awaited<ReturnType<typeof freshRoute>>["report"]["minimums"];
+  let sizing: TransferSizing | undefined;
   if (intent.repairReassignment) {
     if (!options.recheckReassignment) {
       throw new DirectorRefusal("conflict", "Reassignment verification is required");
@@ -614,7 +628,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
         "Capacity or independent reviewer changed before transfer",
       );
     }
-    assessed = report.minimums;
+    sizing = report;
   }
   if (current.skill === "work-issue") {
     const issue = await options.pickup.readIssue(current.repository, current.number);
@@ -642,7 +656,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     "launching",
     options.director,
     intent.repairReassignment ? () => options.recheckReassignment!(transferId) : undefined,
-    assessed,
+    sizing,
   );
   if (intent.workerLabel === "Terra") {
     return {
@@ -789,6 +803,7 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
       throw new DirectorRefusal("conflict", "Issue metadata changed while interrupted");
     }
     if (models[0] === intent.previousLabel) {
+      await requireSavedAssessment(runId, report, options.director);
       await options.pickup.editLabels(
         current.repository,
         current.number,

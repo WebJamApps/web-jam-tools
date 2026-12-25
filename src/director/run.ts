@@ -111,7 +111,7 @@ import {
   type ClaudeCapacityCache,
   readClaudeCapacity,
 } from "./claude_capacity.ts";
-import { readCodexSnapshot } from "./codex_capacity.ts";
+import { codexSnapshotEnd, readCodexSnapshot } from "./codex_capacity.ts";
 import { type Capacity, readAgyBalances } from "./quota.ts";
 import {
   listRuns,
@@ -417,15 +417,88 @@ export function savedPlanMinimums(
  */
 export type CurrentCapacity = "all" | "reviewer";
 
-/** What a capacity decision relied on. It holds only while the reports stay the same and current. */
+/** One reading of the provider balances, and the time until which all of it can be relied on. */
+interface AllowanceReading {
+  balances: Partial<Record<DirectorAllowance, number[]>>;
+  windowLabels: Partial<Record<DirectorAllowance, string[]>>;
+  validUntil: number;
+}
+
+/**
+ * A capacity decision. Its provider reading may be used again until it expires. Everything else that
+ * it relied on, such as other work and operator reports, is judged again each time.
+ */
 export interface CapacityApproval {
-  reports: string;
+  reading?: AllowanceReading;
   validUntil: number;
 }
 
 const APPROVAL_MS = 5 * 60_000;
-const operatorReports = (record: RunRecord): string =>
-  JSON.stringify([record.operatorLimits ?? null, record.operatorLimitWatermarks ?? null]);
+
+function requireUnexpired({ validUntil }: CapacityApproval, options: DirectorOptions): void {
+  if (!(Date.parse(nowIso(options)) < validUntil)) {
+    throw new DirectorRefusal("unreadable", "The capacity evidence expired; check it again");
+  }
+}
+
+/** Read the balances of `allowances`. A window that resets, or an old source, ends it sooner. */
+async function readAllowances(
+  allowances: readonly DirectorAllowance[],
+  options: DirectorOptions,
+): Promise<AllowanceReading> {
+  const latest = Date.parse(nowIso(options)) + APPROVAL_MS;
+  if (options.readAllowanceBalances) {
+    const balances = await options.readAllowanceBalances();
+    return { balances, windowLabels: {}, validUntil: latest };
+  }
+  const [claude, codex, agy] = await Promise.all([
+    allowances.includes("claude-code") ? readClaudeCapacity({ env: options.env }) : undefined,
+    allowances.includes("codex")
+      ? readCodexSnapshot({ ...options, codexCapacityCache: undefined })
+      : undefined,
+    allowances.some((name) => name === "agy-gemini" || name === "agy-claude-gpt")
+      ? readAgyBalances(options.now?.(), options.env)
+      : undefined,
+  ]);
+  const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
+    v.status === "exhausted"
+      ? [0]
+      : v.status !== "available" || v.weekly === undefined || v.fiveHour === undefined
+      ? []
+      : [v.weekly, v.fiveHour];
+  const ends = [
+    codex && codexSnapshotEnd(codex),
+    ...allowances.map((name) =>
+      name === "agy-gemini"
+        ? agy?.gemini.resetAt
+        : name === "agy-claude-gpt"
+        ? agy?.claude.resetAt
+        : undefined
+    ),
+  ].flatMap((end) => end === undefined ? [] : [typeof end === "number" ? end : Date.parse(end)]);
+  return {
+    balances: {
+      ...(claude ? { "claude-code": claude.remaining } : {}),
+      ...(codex
+        ? {
+          codex: codex.status === "exhausted"
+            ? [0]
+            : codex.status === "available"
+            ? codex.remaining
+            : [],
+        }
+        : {}),
+      ...(agy ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) } : {}),
+    },
+    windowLabels: {
+      ...(codex && codex.status !== "exhausted" && codex.windows.length === codex.remaining.length
+        ? { codex: codex.windows.map((window) => codexWindowLabel(window.durationMinutes)) }
+        : {}),
+      ...(agy ? { "agy-gemini": ["weekly", "5h"], "agy-claude-gpt": ["weekly", "5h"] } : {}),
+    },
+    validUntil: Math.min(latest, ...ends),
+  };
+}
 
 async function reserveTerminalAndAllowance(input: {
   identity: CoordinatorIdentity;
@@ -448,6 +521,8 @@ async function reserveTerminalAndAllowance(input: {
     continuationId?: string;
     onlyIntended?: boolean;
   };
+  /** Balances read a moment ago, to judge again against the work that is reserved now. */
+  reading?: AllowanceReading;
   options: DirectorOptions;
 }): Promise<{
   terminalOrigin?: TerminalOrigin;
@@ -455,8 +530,7 @@ async function reserveTerminalAndAllowance(input: {
   approval: CapacityApproval;
 }> {
   const approval: CapacityApproval = {
-    reports: operatorReports(input.record),
-    validUntil: Date.parse(nowIso(input.options)) + APPROVAL_MS,
+    validUntil: input.reading?.validUntil ?? Date.parse(nowIso(input.options)) + APPROVAL_MS,
   };
   const { worker, issueReviewer, prAction } = input.assignment;
   const reviewer = input.reviewerOverride ?? issueReviewer ?? prAction?.reviewer;
@@ -519,57 +593,15 @@ async function reserveTerminalAndAllowance(input: {
     input.reviewerTool,
   );
   if (allowanceReservation) {
-    let balances: Partial<Record<DirectorAllowance, number[]>>;
-    let windowLabels: Partial<Record<DirectorAllowance, string[]>> = {};
+    let reading = input.reading;
     try {
-      if (input.options.readAllowanceBalances) {
-        balances = await input.options.readAllowanceBalances();
-      } else {
-        const [claude, codex, agy] = await Promise.all([
-          allowanceReservation.allowances.includes("claude-code")
-            ? readClaudeCapacity({ env: input.options.env })
-            : Promise.resolve(undefined),
-          allowanceReservation.allowances.includes("codex")
-            ? readCodexSnapshot({ ...input.options, codexCapacityCache: undefined })
-            : Promise.resolve(undefined),
-          allowanceReservation.allowances.some((name) =>
-              name === "agy-gemini" || name === "agy-claude-gpt"
-            )
-            ? readAgyBalances(input.options.now?.(), input.options.env)
-            : Promise.resolve(undefined),
-        ]);
-        const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
-          v.status === "exhausted"
-            ? [0]
-            : v.status !== "available" || v.weekly === undefined || v.fiveHour === undefined
-            ? []
-            : [v.weekly, v.fiveHour];
-        balances = {
-          ...(claude ? { "claude-code": claude.remaining } : {}),
-          ...(codex
-            ? {
-              codex: codex.status === "exhausted"
-                ? [0]
-                : codex.status === "available"
-                ? codex.remaining
-                : [],
-            }
-            : {}),
-          ...(agy
-            ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) }
-            : {}),
-        };
-        windowLabels = {
-          ...(codex && codex.status !== "exhausted" &&
-              codex.windows.length === codex.remaining.length
-            ? { codex: codex.windows.map((window) => codexWindowLabel(window.durationMinutes)) }
-            : {}),
-          ...(agy ? { "agy-gemini": ["weekly", "5h"], "agy-claude-gpt": ["weekly", "5h"] } : {}),
-        };
-      }
+      reading ??= await readAllowances(allowanceReservation.allowances, input.options);
     } catch {
       throw new DirectorRefusal("unreadable", "Shared allowance balances cannot be verified");
     }
+    const { balances, windowLabels } = reading;
+    approval.reading = reading;
+    approval.validUntil = Math.min(approval.validUntil, reading.validUntil);
     const activity = await countTerminalLiveJobs({
       coordinatorSessionId: input.identity.sessionId,
       runs: input.runs,
@@ -679,6 +711,7 @@ async function reserveTerminalAndAllowance(input: {
       await requireCurrent(allowance, "available");
     }
     if (unsized.length) throw new UnsizedLaunch(unsized);
+    requireUnexpired(approval, input.options);
   }
   return {
     ...(currentTerminal ? { terminalOrigin: currentTerminal } : {}),
@@ -2694,21 +2727,24 @@ function consumeLaunch(
         if (transfer && transfer.status !== "launching") {
           throw new DirectorRefusal("conflict", "The transfer must be checked and launched again");
         }
-        const allowances = assignmentAllowances(item, routedReviewer(record, item));
-        if (hasBlockingQuestion(record, key, allowances)) {
-          throw new DirectorRefusal("conflict", `${key} has a pending question`);
-        }
-        const reserved = await reserveTerminalAndAllowance({
-          identity,
-          record,
-          runs: runs.map((run) => run.runId === runId ? record : run),
-          assignment: item,
-          reviewerOverride: routedReviewer(record, item),
-          requestMinimums: handoff.allowanceReservation?.minimums,
-          currentCapacity: item.worker.tool === "codex" ? "all" : undefined,
-          exclude: { runId, key, handoffId, onlyIntended: true },
-          options,
-        }).catch(async (error) => {
+        const reserve = async () => {
+          const reviewerOverride = routedReviewer(record, item);
+          if (hasBlockingQuestion(record, key, assignmentAllowances(item, reviewerOverride))) {
+            throw new DirectorRefusal("conflict", `${key} has a pending question`);
+          }
+          return await reserveTerminalAndAllowance({
+            identity,
+            record,
+            runs: runs.map((run) => run.runId === runId ? record : run),
+            assignment: item,
+            reviewerOverride,
+            requestMinimums: handoff.allowanceReservation?.minimums,
+            currentCapacity: item.worker.tool === "codex" ? "all" : undefined,
+            exclude: { runId, key, handoffId, onlyIntended: true },
+            options,
+          });
+        };
+        const reserved = await reserve().catch(async (error) => {
           if (item.worker.tool === "codex") {
             await save(releaseUnusedLaunch(record, item, handoffId, nowIso(options)), options);
           }
@@ -3307,10 +3343,77 @@ export function claimContinuation(
   });
 }
 
+/** The last checks of a claimed continuation. The locks are held, so they may not take one. */
+export interface ContinuationDelivery {
+  /** Its provider balances are used again. Everything else is judged from what is saved now. */
+  approval: CapacityApproval;
+  currentCapacity: CurrentCapacity;
+  /** Check the checkout and the pull request again, which can be slow. */
+  checkout: () => Promise<void>;
+  /** Check that the worker is still idle after the turn that was verified. It runs last. */
+  worker: () => Promise<void>;
+}
+
 /**
- * Check the capacity of a claimed continuation again after it was prepared, which took time. Its own
- * claim is left out and nothing is saved. Reading the providers takes time too, so the caller then
- * checks the worker and its checkout, and `confirmContinuation` has the last word.
+ * Judge a claimed continuation under the ownership and run locks, leaving out its own claim. Nothing
+ * is saved without `attach`.
+ */
+async function judgeContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  currentCapacity: CurrentCapacity,
+  options: DirectorOptions,
+  delivery?: ContinuationDelivery,
+  attach?: (record: RunRecord) => RunRecord,
+): Promise<{ record: RunRecord; approval: CapacityApproval }> {
+  let approval: CapacityApproval | undefined;
+  const record = await withFileLock(ownershipLockPath(options), async () => {
+    const identity = await verifyCoordinator(options);
+    return await changeRun(
+      runId,
+      async (record) => {
+        requireRecovered(record, key);
+        const assignment = activeAssignment(record, key), pending = assignment?.continuation;
+        if (
+          !assignment || assignment.status !== "dispatched" || pending?.id !== continuationId ||
+          pending.outcome || pending.coordinatorGeneration !== record.coordinator.generation
+        ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
+        const hold = continuationHold(record, assignment);
+        if (hold) throw new DirectorRefusal("conflict", hold);
+        await delivery?.checkout();
+        // Another run can change what it holds without the ownership lock, so this is read late.
+        const runs = (await listRuns(options)).map((entry) => {
+          if ("record" in entry) return entry.runId === runId ? record : entry.record;
+          throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+        });
+        ({ approval } = await reserveTerminalAndAllowance({
+          identity,
+          record,
+          runs,
+          assignment,
+          usePlanBudget: record.scope.kind !== "prs",
+          reviewerOverride: routedReviewer(record, assignment),
+          requestMinimums: pending.allowanceReservation?.minimums,
+          currentCapacity,
+          exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
+          reading: delivery?.approval.reading,
+          options,
+        }));
+        await delivery?.worker();
+        requireUnexpired(approval, options);
+        return attach?.(record);
+      },
+      true,
+      options,
+    );
+  }, options);
+  return { record, approval: approval! };
+}
+
+/**
+ * Check the capacity of a claimed continuation again, with new provider readings, after it was
+ * prepared. That takes time, so `confirmContinuation` has the last word.
  */
 export async function recheckContinuation(
   runId: string,
@@ -3319,86 +3422,20 @@ export async function recheckContinuation(
   currentCapacity: CurrentCapacity,
   options: DirectorOptions = {},
 ): Promise<CapacityApproval> {
-  let approval: CapacityApproval | undefined;
-  await withFileLock(ownershipLockPath(options), async () => {
-    const runs = (await listRuns(options)).map((entry) => {
-      if ("record" in entry) return entry.record;
-      throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
-    });
-    const identity = await verifyCoordinator(options);
-    return await changeRun(
-      runId,
-      async (record) => {
-        requireRecovered(record, key);
-        const assignment = activeAssignment(record, key), pending = assignment?.continuation;
-        if (!assignment || pending?.id !== continuationId || pending.outcome) {
-          throw new DirectorRefusal("conflict", "The continuation is no longer current");
-        }
-        ({ approval } = await reserveTerminalAndAllowance({
-          identity,
-          record,
-          runs: runs.map((run) => run.runId === runId ? record : run),
-          assignment,
-          usePlanBudget: record.scope.kind !== "prs",
-          reviewerOverride: routedReviewer(record, assignment),
-          requestMinimums: pending.allowanceReservation?.minimums,
-          currentCapacity,
-          exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
-          options,
-        }));
-        return undefined;
-      },
-      true,
-      options,
-    );
-  }, options);
-  return approval!;
-}
-
-/** Refuse a pending continuation when anything it was approved on has changed in the locked record. */
-function requireDeliverable(
-  record: RunRecord,
-  key: string,
-  continuationId: string,
-  approval: CapacityApproval,
-  options: DirectorOptions,
-): void {
-  requireRecovered(record, key);
-  const assignment = activeAssignment(record, key), pending = assignment?.continuation;
-  if (
-    !assignment || assignment.status !== "dispatched" || pending?.id !== continuationId ||
-    pending.outcome || pending.coordinatorGeneration !== record.coordinator.generation
-  ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
-  const hold = continuationHold(record, assignment);
-  if (hold) throw new DirectorRefusal("conflict", hold);
-  if (
-    approval.reports !== operatorReports(record) ||
-    !(Date.parse(nowIso(options)) <= approval.validUntil)
-  ) {
-    throw new DirectorRefusal(
-      "conflict",
-      "The capacity evidence changed or expired before delivery",
-    );
-  }
+  return (await judgeContinuation(runId, key, continuationId, currentCapacity, options)).approval;
 }
 
 /** The last step before a continuation is sent: nothing may be read or awaited after it. */
-export function confirmContinuation(
+export async function confirmContinuation(
   runId: string,
   key: string,
   continuationId: string,
-  approval: CapacityApproval,
+  delivery: ContinuationDelivery,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(
-    runId,
-    (record) => {
-      requireDeliverable(record, key, continuationId, approval, options);
-      return undefined;
-    },
-    true,
-    options,
-  );
+  const { currentCapacity } = delivery;
+  return (await judgeContinuation(runId, key, continuationId, currentCapacity, options, delivery))
+    .record;
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */
@@ -3440,37 +3477,33 @@ export function recordExternalContinuation(
   );
 }
 
-/** Attach a single native follow-up to its already reserved continuation. */
-export function recordNativeContinuation(
+/** Confirm a native follow-up and attach it to its reserved continuation in the same step. */
+export async function recordNativeContinuation(
   runId: string,
   key: string,
   id: string,
   evidence: NonNullable<NonNullable<RunRecord["assignments"][number]["continuation"]>["native"]>,
-  approval: CapacityApproval,
+  delivery: ContinuationDelivery,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(
-    runId,
-    (record) => {
-      requireDeliverable(record, key, id, approval, options);
-      const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
-      if (
-        !assignment || assignment.worker.tool !== "codex" || !continuation ||
-        continuation.id !== id || continuation.outcome || continuation.native ||
-        continuation.coordinatorGeneration !== record.coordinator.generation ||
-        evidence.read !== undefined || evidence.delivery !== undefined ||
-        assignment.worker.sessionRef !== evidence.sessionId ||
-        assignment.worktreeDigest !== evidence.worktreeDigest ||
-        record.coordinator.sessionId !== evidence.coordinatorSessionId
-      ) {
-        throw new DirectorRefusal("conflict", "The native continuation changed before preparation");
-      }
-      continuation.native = evidence;
-      return record;
-    },
-    true,
-    options,
-  );
+  const attach = (record: RunRecord) => {
+    const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
+    if (
+      !assignment || assignment.worker.tool !== "codex" || !continuation ||
+      continuation.id !== id || continuation.outcome || continuation.native ||
+      evidence.read !== undefined || evidence.delivery !== undefined ||
+      assignment.worker.sessionRef !== evidence.sessionId ||
+      assignment.worktreeDigest !== evidence.worktreeDigest ||
+      record.coordinator.sessionId !== evidence.coordinatorSessionId
+    ) {
+      throw new DirectorRefusal("conflict", "The native continuation changed before preparation");
+    }
+    continuation.native = evidence;
+    return record;
+  };
+  const { currentCapacity } = delivery;
+  return (await judgeContinuation(runId, key, id, currentCapacity, options, delivery, attach))
+    .record;
 }
 
 /** Atomically record a Codex worker's verified read under the ownership and run locks. */
@@ -3841,6 +3874,26 @@ export function claimRoutingLaunch(
   });
 }
 
+/** What sized a transfer: its amounts, and the whole saved assessment that gave them. */
+export interface TransferSizing {
+  minimums?: Partial<Record<DirectorAllowance, number>>;
+  assessment?: { saved: string; validUntil: string };
+}
+
+/** Refuse amounts whose assessment was replaced, changed or has expired since they were read. */
+export function requireAssessment(
+  record: RunRecord,
+  { assessment }: TransferSizing,
+  options: DirectorOptions = {},
+): void {
+  if (
+    assessment && (JSON.stringify(record.transferAssessment) !== assessment.saved ||
+      !(Date.parse(nowIso(options)) <= Date.parse(assessment.validUntil)))
+  ) {
+    throw new DirectorRefusal("conflict", "The transfer assessment changed or expired");
+  }
+}
+
 /** Atomically retain the previous worker and reserve its replacement under ownership lock. */
 export function recordTransferIntent(
   runId: string,
@@ -3848,6 +3901,7 @@ export function recordTransferIntent(
   intent: TransferIntent,
   options: DirectorOptions = {},
   recheckReassignment?: () => Promise<void>,
+  sizing: TransferSizing = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3886,6 +3940,7 @@ export function recordTransferIntent(
           exclude: { runId, key: intent.assignment, handoffId: intent.previousHandoffId },
           options,
         });
+        requireAssessment(record, sizing, options);
         const next = addTransferIntent(
           record,
           {
@@ -3912,7 +3967,7 @@ export function advanceTransferIntent(
   to: "verified" | "launching",
   options: DirectorOptions = {},
   recheckReassignment?: () => Promise<void>,
-  assessed?: Partial<Record<DirectorAllowance, number>>,
+  sizing: TransferSizing = {},
 ): Promise<RunRecord> {
   if (to !== "launching") {
     return changeRun(
@@ -3967,7 +4022,7 @@ export function advanceTransferIntent(
             reviewerOverride: intent.reviewer,
             currentCapacity: intent.repairReassignment ? "all" : undefined,
             // The transfer's own assessment sizes it, not the run's plan for other work.
-            requestMinimums: assessed ??
+            requestMinimums: sizing.minimums ??
               assignment.handoffs.at(-1)?.allowanceReservation?.minimums,
             exclude: {
               runId,
@@ -3977,6 +4032,7 @@ export function advanceTransferIntent(
             },
             options,
           });
+          requireAssessment(record, sizing, options);
           const next = advanceTransfer(record, id, from, to);
           const handoff = activeAssignment(next, intent.assignment)?.handoffs.at(-1);
           if (handoff) {

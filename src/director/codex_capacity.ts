@@ -26,6 +26,15 @@ export interface CodexCapacitySnapshot {
   resetAt?: string;
   denied?: boolean;
   source: "session" | "account" | "none";
+  /** When the session reported this, which can be minutes before it was read. */
+  observedAt?: string;
+}
+
+/** When a snapshot stops being evidence: at its first window reset, or once its source is too old. */
+export function codexSnapshotEnd(snapshot: CodexCapacitySnapshot): number | undefined {
+  const ends = snapshot.windows.map((window) => Date.parse(window.resetAt));
+  if (snapshot.observedAt) ends.push(Date.parse(snapshot.observedAt) + FIVE_MINUTES_MS);
+  return ends.length ? Math.min(...ends) : undefined;
 }
 
 export interface CodexAccountQueryContext {
@@ -77,7 +86,7 @@ export class CodexCapacityCache {
     }
     this.#entries.set(key, {
       key,
-      observedAtMs: nowMs,
+      observedAtMs: snapshot.observedAt ? Date.parse(snapshot.observedAt) : nowMs,
       earliestResetMs: resets.length ? Math.min(...resets) : undefined,
       observedAccountId,
       snapshot: cloneSnapshot(snapshot),
@@ -368,9 +377,12 @@ export function parseCodexSessionSnapshot(
   const accountScoped = sessionMeta?.account_scoped === true;
   const hasCreatorAccount = typeof sessionMeta?.creator_account_id === "string" &&
     sessionMeta.creator_account_id.trim().length > 0;
-  return evaluateRateLimitEntry(raw, "session", nowMs, {
+  const snapshot = evaluateRateLimitEntry(raw, "session", nowMs, {
     accountVerified: !accountScoped || hasCreatorAccount,
   });
+  return snapshot.source === "none"
+    ? snapshot
+    : { ...snapshot, observedAt: new Date(time).toISOString() };
 }
 
 /**

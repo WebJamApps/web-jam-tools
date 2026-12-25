@@ -156,13 +156,32 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       capacities,
       ranks: () => Promise.resolve({ opus: 1, neon: 2, terra: 2, astra: 3 }),
     };
+    /** Runs once, during the first issue read that comes after the newest capacity check. */
+    let duringRead: (() => Promise<unknown>) | undefined, checked = 0;
     const pickup: PickupSource = {
-      readIssue: () => Promise.resolve(structuredClone(issue)),
+      readIssue: async () => {
+        const during = duringRead;
+        if (during && checked < 0) {
+          duringRead = undefined;
+          await during();
+        }
+        return structuredClone(issue);
+      },
       editLabels: (_repo, _number, remove, add) => {
         issue = { ...issue, labels: issue.labels.filter((label) => label !== remove).concat(add) };
         return Promise.resolve();
       },
-      capacity: () => assessedTransferCapacity(run.runId, prior.key, pickup, director, sources),
+      capacity: async () => {
+        const report = await assessedTransferCapacity(
+          run.runId,
+          prior.key,
+          pickup,
+          director,
+          sources,
+        );
+        if (duringRead && --checked === 0) checked = -1;
+        return report;
+      },
     };
     const options = {
       director,
@@ -198,10 +217,12 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       fitsReview: true,
       minimums: { codex: 0.1, "agy-gemini": 0.1 },
     };
-    await directorCommand(["attest-transfer", run.runId, prior.key], {
-      ...options,
-      assessmentInput: judgment,
-    });
+    const attest = (amount: number) =>
+      directorCommand(["attest-transfer", run.runId, prior.key], {
+        ...options,
+        assessmentInput: { ...judgment, minimums: { codex: amount, "agy-gemini": amount } },
+      });
+    await attest(0.1);
     neon = "exhausted";
     await assertRejects(
       () => directorCommand(["prepare-opus-transfer", run.runId, prior.key], options),
@@ -241,11 +262,26 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       const { handoffs } = activeAssignment(saved.record, prior.key)!;
       return handoffs.at(-1)!.allowanceReservation?.minimums;
     };
-    const prepared = await directorCommand(
-      ["prepare-opus-transfer", run.runId, prior.key],
-      options,
-    ) as { transferId: string };
-    assertEquals(await reserved(), { codex: 0.1, "agy-gemini": 0.1 });
+    // A new assessment during the last read before the label edit stops the edit.
+    [checked, duringRead] = [2, () => attest(0.2)];
+    await assertRejects(
+      () => directorCommand(["prepare-opus-transfer", run.runId, prior.key], options),
+      Error,
+      "assessment changed or expired",
+    );
+    assertEquals([issue.labels, await reserved()], [["Opus"], { codex: 0.1, "agy-gemini": 0.1 }]);
+    const interrupted = await readRun(run.runId, director);
+    assert("record" in interrupted);
+    const prepared = { transferId: interrupted.record.transferIntents![0].id };
+    // The same happens while the interrupted transfer is reconciled.
+    [checked, duringRead] = [1, () => attest(0.1)];
+    await assertRejects(
+      () => directorCommand(["reconcile-opus-transfer", run.runId, prepared.transferId], options),
+      Error,
+      "assessment changed or expired",
+    );
+    assertEquals(issue.labels, ["Opus"]);
+    await directorCommand(["reconcile-opus-transfer", run.runId, prepared.transferId], options);
     assertEquals(issue.labels, ["Neon"]);
     // A saved transfer is compared in the form that it saved, which an older one did not name.
     const pending = await readRun(run.runId, director);
@@ -257,9 +293,17 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       await directorCommand(["challenge-transfer", run.runId, prior.key], options);
       assertEquals(form, saved);
     }
+    // Nothing starts on amounts that a newer assessment replaced during the last issue read.
+    [checked, duringRead] = [1, () => attest(0.15)];
+    await assertRejects(
+      () => directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options),
+      Error,
+      "assessment changed or expired",
+    );
+    assertEquals([launches, await reserved()], [0, { codex: 0.1, "agy-gemini": 0.1 }]);
     await directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options);
     assertEquals(launches, 1);
-    assertEquals(await reserved(), { codex: 0.1, "agy-gemini": 0.1 });
+    assertEquals(await reserved(), { codex: 0.15, "agy-gemini": 0.15 });
   }));
 
 Deno.test("transfer requires freshly attributed PR contributors as well as the stopped worker", () =>

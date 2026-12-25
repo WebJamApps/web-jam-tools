@@ -506,27 +506,24 @@ export async function prepareNativeContinuation(
     ) {
       throw new Error("The native worker or checkout is not verified stopped");
     }
-    if (
-      !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
-        ? await verifyRepairWorktree(
-          assignment.worktree,
-          assignment.repository,
-          assignment.prAction?.worktree,
-        )
-        : await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
-          assignment.worktree,
-          assignment.repository,
-          assignment.number,
-        ))
-    ) {
-      throw new Error("The saved issue worktree cannot be verified");
-    }
+    const { worktree, repository, number, prAction } = assignment;
+    /** Its folder, branch and origin. The digest below shows only the commit and the changes. */
+    const verifyCheckout = async () => {
+      if (
+        !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
+          ? await verifyRepairWorktree(worktree, repository, prAction?.worktree)
+          : await (dependencies.verifyWorktree ?? verifyAgyWorktree)(worktree, repository, number))
+      ) {
+        throw new Error("The saved issue worktree cannot be verified");
+      }
+    };
+    await verifyCheckout();
     const before = await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree);
     if (before !== assignment.worktreeDigest) {
       throw new Error("The saved worktree changed before continuation");
     }
-    // Preparing took time, so both the reviewer's evidence and the worker's may have expired. What
-    // follows checks everything that could have changed during these reads.
+    // Preparing took time, so both the reviewer's evidence and the worker's may have expired. The
+    // last step then judges everything else once more while it holds the locks.
     const approval = await recheckContinuation(
       runId,
       key,
@@ -536,25 +533,6 @@ export async function prepareNativeContinuation(
     );
     if (await capacity() !== "available") {
       throw new Error("The Codex allowance became unavailable during preparation");
-    }
-    const again = await workerEvidence(assignment, identity.sessionId, options);
-    if (
-      again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
-      again.turnId !== evidence.turnId
-    ) {
-      throw new Error("The native worker or checkout changed during preparation");
-    }
-    if (repair) {
-      const checked = await verifyStoppedRepair(runId, key, options, {
-        ...dependencies.repair,
-        pendingContinuationId: claimed.continuationId,
-      });
-      if (JSON.stringify(checked.target) !== JSON.stringify(repair.target)) {
-        throw new Error("The repair target changed before continuation");
-      }
-    }
-    if (await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) !== before) {
-      throw new Error("The native worker or checkout changed during preparation");
     }
     const firstTarget = repair && !previous.handoffs.at(-1)?.verifiedTarget &&
       !previous.continuation &&
@@ -586,7 +564,34 @@ export async function prepareNativeContinuation(
         noticeDigest: await invocationDigest(notice),
         ...(repairRefsDigest ? { repairRefsDigest } : {}),
       },
-      approval,
+      {
+        approval,
+        currentCapacity: "reviewer",
+        checkout: async () => {
+          if (repair) {
+            const checked = await verifyStoppedRepair(runId, key, options, {
+              ...dependencies.repair,
+              pendingContinuationId: claimed.continuationId,
+            });
+            if (JSON.stringify(checked.target) !== JSON.stringify(repair.target)) {
+              throw new Error("The repair target changed before continuation");
+            }
+          }
+          await verifyCheckout();
+          if (await (dependencies.fingerprint ?? worktreeFingerprint)(worktree) !== before) {
+            throw new Error("The native worker or checkout changed during preparation");
+          }
+        },
+        worker: async () => {
+          const again = await workerEvidence(assignment, identity.sessionId, options);
+          if (
+            again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
+            again.turnId !== evidence.turnId
+          ) {
+            throw new Error("The native worker or checkout changed during preparation");
+          }
+        },
+      },
       options,
     );
     return { key, continuationId: claimed.continuationId, target: evidence.path, prompt, notice };

@@ -53,6 +53,7 @@ import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
 import {
   type DirectorBoundRepairTarget,
+  recheckRepairTarget,
   type ResolveCliDeps,
   resolveTargetCli,
 } from "../../scripts/resolve-fix-pr-target.ts";
@@ -1141,7 +1142,7 @@ export async function verifyPrRepairTarget(
 export interface DeliverRepairTargetOptions extends VerifyRepairTargetOptions {
   claude?: Omit<Parameters<typeof resumeClaude>[3], "director">;
   agy?: Omit<Parameters<typeof resumeAgy>[3], "director">;
-  codex?: Omit<ResumeCodexOptions, "director" | "repairTarget" | "repair">;
+  codex?: Omit<ResumeCodexOptions, "director" | "repairTarget" | "recheckTarget" | "repair">;
 }
 
 /**
@@ -1183,6 +1184,7 @@ export async function deliverPrRepairTarget(
       ...options.codex,
       director,
       repairTarget: verified.verifiedTarget,
+      recheckTarget: (target) => recheckRepairTarget(target, options.resolveDeps),
     });
     return { delivered: true, mode: "codex-exec", ...verified, outcome };
   }

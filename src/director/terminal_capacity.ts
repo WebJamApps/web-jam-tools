@@ -965,19 +965,30 @@ function newestReadings(runs: RunRecord[], pr: string): { at: number; seen: Pull
   return { at, seen: seen.map(({ reading }) => reading) };
 }
 
+/** Whether an assignment's worker is running, or about to, and so holds its own reservation. */
+function holdsTurn(assignment: Assignment): boolean {
+  const { continuation } = assignment;
+  return isActive(assignment) && !launchRetired(assignment) &&
+    ((!!continuation && continuation.outcome?.status !== "observed") ||
+      latestVerifiedTurnStatus(assignment) === undefined);
+}
+
 /** Whether saved evidence shows that the finished work needs no further review. */
 function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number): boolean {
   const { pullRequest, prAction } = assignment, pr = pullRequestKey(assignment);
   if (pullRequest?.merge === "merged") return true;
   const { at, seen } = pr ? newestReadings(runs, pr) : { at: -Infinity, seen: [] };
   const current = at >= since;
-  if (current && seen.every(({ state }) => state !== "open")) return true;
-  // The queue asks for a review of what it read last, so a review of older refs settles nothing.
-  const targets: Partial<PullRequestReading>[] = current ? seen : [{
+  if (current && seen.every(({ state }) => state === "closed" || state === "merged")) return true;
+  const worked: Partial<PullRequestReading> = {
     head: pullRequest?.verifiedHead,
     baseBranch: pullRequest?.baseBranch ?? prAction?.baseBranch,
     baseTip: pullRequest?.baseTip ?? prAction?.baseTip,
-  }];
+  };
+  // The queue asks for a review of what it read last, so a review of older refs settles nothing. A
+  // read that began before the work ended may have missed its result, so that needs a review too.
+  const missed = seen.some(({ readAt }) => !(Date.parse(readAt ?? "") >= since));
+  const targets = !current ? [worked] : missed ? [...seen, worked] : seen;
   const covers = (review: { head: string; baseBranch?: string; baseTip: string }) =>
     targets.every(({ head, baseBranch, baseTip }) =>
       !!head && !!baseBranch && !!baseTip && review.head === head &&
@@ -986,9 +997,11 @@ function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number)
   const samePr = (item: { repository: string; number: number }) =>
     lower(assignmentKey(item.repository, item.number, "pr")) === pr;
   return runs.some((run) =>
-    // A later assignment for the same work holds its own share.
+    // A later assignment for the same work holds its own share. A review that has ended holds none,
+    // and only its result, which has to cover the current refs, settles anything.
     run.assignments.some((item) =>
       item !== assignment && !["failed", "released"].includes(item.status) &&
+      !launchRetired(item) && (item.skill !== "pr-review" || holdsTurn(item)) &&
       (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
       Date.parse(item.handoffs.at(-1)?.intendedAt ?? "") >= since
     ) ||
@@ -1007,8 +1020,9 @@ function pendingReviewShare(
   runs: RunRecord[],
   run: RunRecord,
   assignment: Assignment,
+  reservation = latestReservation(assignment),
 ): { reservation: AllowanceReservation; allowances: DirectorAllowance[] } | undefined {
-  const { skill, worker, prAction } = assignment, reservation = latestReservation(assignment);
+  const { skill, worker, prAction } = assignment;
   if (
     skill === "pr-review" || run.status === "complete" || !reservation?.releasedAt ||
     (assignment.status === "completed" && !pullRequestKey(assignment))
@@ -1108,11 +1122,23 @@ export function activeAllowanceReservations(
         finished(run, assignment);
         continue;
       }
-      const reservation = pendingCont || uncertainCont
-        ? (assignment.continuation?.allowanceReservation ?? handoff.allowanceReservation)
-        : handoff.allowanceReservation;
+      const continuation = pendingCont || uncertainCont ? assignment.continuation : undefined;
+      const reservation = continuation?.allowanceReservation ?? handoff.allowanceReservation;
       if (reservation && !reservation.releasedAt) {
-        count(reservation.allowances, reservation.minimums);
+        // Refusing a continuation gives back the review share from before it, so until the turn is
+        // known to have run, the larger of the two amounts is held for each allowance.
+        const before = continuation?.heldReservation &&
+          pendingReviewShare(runs, run, assignment, continuation.heldReservation);
+        const minimums = { ...reservation.minimums };
+        for (const allowance of before?.allowances ?? []) {
+          const held = before!.reservation.minimums?.[allowance];
+          if (!reservation.allowances.includes(allowance)) minimums[allowance] = held;
+          else if (held === undefined) delete minimums[allowance];
+          else if (minimums[allowance] !== undefined) {
+            minimums[allowance] = Math.max(held, minimums[allowance]);
+          }
+        }
+        count([...new Set([...reservation.allowances, ...before?.allowances ?? []])], minimums);
         continue;
       }
       // Fallback for older records without an explicit allowanceReservation.

@@ -1320,19 +1320,24 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       source,
       director,
     );
+    /** The pull request that GitHub and the remote show, from the given read on. */
+    let views = 0, movedFrom = Infinity;
+    const liveHead = () => views >= movedFrom ? "9".repeat(40) : headSha;
     const options = {
       director,
       prHandoffSource: source,
       toolCapacity: () => Promise.resolve("available" as const),
       resolveRepairDeps: {
+        remoteRef: (_path: string, ref: string) =>
+          Promise.resolve(ref === "refs/heads/dev" ? baseSha : liveHead()),
         runGh: () =>
           Promise.resolve({
-            code: 0,
+            code: ++views * 0,
             stdout: JSON.stringify({
               number,
               state: "OPEN",
               headRefName: pr.headBranch,
-              headRefOid: headSha,
+              headRefOid: liveHead(),
               baseRefName: "dev",
               baseRefOid: baseSha,
               headRepository: { nameWithOwner: repo },
@@ -1350,6 +1355,11 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     assertEquals(launched.turn, "finished");
     const { sessionRef } = launched.evidence;
     await assertRejects(launch, Error, "unavailable");
+    // Someone pushes after the target was verified, while the continuation is being prepared.
+    [views, movedFrom] = [0, 3];
+    await assertRejects(deliver, Error, "moved before delivery");
+    assertEquals([views, (await cli.calls()).length], [3, 1]);
+    movedFrom = Infinity;
     const delivered = await deliver() as Record<string, unknown>;
     assertEquals(
       [delivered.mode, delivered.delivered, delivered.workerSession],

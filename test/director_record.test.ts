@@ -561,6 +561,13 @@ Deno.test("an invalid record is unreadable, never partly trusted; later fields a
   const withLater = { ...good, waitDeadline: LATER, alerts: [{ id: "a-1" }] };
   assertEquals(parseRunRecord(withLater, RUN_ID).waitDeadline, LATER);
   const assignment = (good.assignments as Record<string, unknown>[])[0];
+  const read = {
+    repository: "WebJamApps/web-jam-tools",
+    number: 71,
+    state: "closed",
+    readAt: NOW,
+    refreshedAt: LATER,
+  };
   const broken: Array<[(record: Record<string, unknown>) => void, string]> = [
     [(r) => (r.schema = 2), "schema"],
     [(r) => (r.runId = "20261218T090000Z-ffffffff"), "runId"],
@@ -620,7 +627,23 @@ Deno.test("an invalid record is unreadable, never partly trusted; later fields a
       "outcome.status",
     ],
     [(r) => (r.dependencies = [{ issue: KEY }]), "dependencies[0].blockedBy"],
+    [(r) => (r.reviewQueue = { readings: "none" }), "reviewQueue.readings"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, state: "unreadable" }] }), "readings.state"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, state: undefined }] }), "readings.state"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, number: 0 }] }), "readings.number"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, repository: "x" }] }), "invalid or duplicate"],
+    [(r) => (r.reviewQueue = { readings: [read, { ...read }] }), "invalid or duplicate"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, head: "abc" }] }), "must be a commit"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, readAt: "today" }] }), "read interval"],
+    [
+      (r) => (r.reviewQueue = { readings: [{ ...read, readAt: LATER, refreshedAt: NOW }] }),
+      "read interval",
+    ],
   ];
+  assertEquals(
+    parseRunRecord({ ...good, reviewQueue: { readings: [read] } }, RUN_ID).reviewQueue,
+    { readings: [read] },
+  );
   for (const [damage, field] of broken) {
     const copy = structuredClone(good);
     damage(copy);

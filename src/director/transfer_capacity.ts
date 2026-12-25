@@ -12,6 +12,8 @@ import { type DirectorOptions, updateRun } from "./run.ts";
 import { githubTransferSource, opusOrigin, type TransferSource } from "./transfer.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
 
+const ASSESSMENT_MS = 10 * 60_000;
+
 interface Receipt {
   digest: string;
   key: string;
@@ -219,7 +221,7 @@ export async function assessedTransferCapacity(
     !receipt || receipt.key !== key.toLowerCase() ||
     receipt.sessionId !== record.coordinator.sessionId ||
     !Number.isFinite(observed) || observed! > now.getTime() ||
-    now.getTime() - observed! > 10 * 60_000 ||
+    now.getTime() - observed! > ASSESSMENT_MS ||
     typeof receipt.neon !== "boolean" || typeof receipt.terra !== "boolean" ||
     typeof receipt.fitsNeon !== "boolean" || typeof receipt.fitsTerra !== "boolean" ||
     typeof receipt.fitsReview !== "boolean" || !receipt.minimums ||
@@ -263,6 +265,10 @@ export async function assessedTransferCapacity(
       ].filter((model) => restrictionAllows(record.scope, model)),
     },
     minimums: receipt.minimums,
+    assessment: {
+      saved: JSON.stringify(receipt),
+      validUntil: new Date(observed! + ASSESSMENT_MS).toISOString(),
+    },
     sourceRef: `transfer:${record.coordinator.sessionId}:${receipt.digest}`,
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 60_000).toISOString(),

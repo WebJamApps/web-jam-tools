@@ -201,9 +201,11 @@ exact follow-up and new terminal turn before recording progress; an uncertain re
 On Claude Code there is no native Codex child. There `handoff-codex`, and `launch-pr` for a Codex
 worker, start the worker through the Codex CLI, wait for its turn and record its session, model and
 result. So do the stale, fallback, transfer and reassignment launches. Run them in the background,
-and never launch the same handoff again. If the command was interrupted, find the worker's session
-and run `observe-codex` once; Director checks the exact instruction, model, effort, folder and a
-stopped process before it records anything. Continue a finished or stopped worker with
+and never launch the same handoff again. When a start is refused before its worker ran, such as for a
+pending question or missing capacity, settle the reason, then prepare the work again or launch the
+same transfer again. If the command was interrupted, find the worker's session and run
+`observe-codex` once; Director checks the exact instruction, model, effort, folder and a stopped
+process before it records anything. Continue a finished or stopped worker with
 `resume-codex <run-id> <assignment-key> <instructions>`, which returns the outcome of the new turn.
 If that response was lost, use `observe-external-continuation`. A Codex coordinator uses the same
 two commands for a worker that the CLI started. The three `codex-continuation` commands are only

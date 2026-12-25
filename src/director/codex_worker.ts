@@ -259,7 +259,9 @@ export interface ResumeCodexOptions {
   isIdle?: typeof codexExecIdle;
   verifyWorktree?: typeof verifyAgyWorktree;
   fingerprint?: typeof worktreeFingerprint;
+  /** The first target of a repair, and a check that it still matches the live pull request. */
   repairTarget?: VerifiedRepairTarget;
+  recheckTarget?: (target: VerifiedRepairTarget) => Promise<void>;
   repair?: RepairResumeDependencies;
 }
 
@@ -271,6 +273,10 @@ export async function resumeCodex(
   options: ResumeCodexOptions = {},
 ): Promise<CodexExecOutcome> {
   if (!prompt.trim()) throw new DirectorRefusal("conflict", "A continuation needs instructions");
+  const { repairTarget, recheckTarget } = options;
+  if (repairTarget && !recheckTarget) {
+    throw new DirectorRefusal("unreadable", "A repair target needs a live check before delivery");
+  }
   const { director } = options, env = environment(director);
   const fingerprint = options.fingerprint ?? worktreeFingerprint;
   const idle = options.isIdle ?? codexExecIdle;
@@ -324,14 +330,18 @@ export async function resumeCodex(
       throw new DirectorRefusal("conflict", "Codex capacity is unavailable or unknown");
     }
     const { worktree, repository, number, prAction } = assignment;
-    const verified = options.verifyWorktree
-      ? options.verifyWorktree(worktree, repository, number)
-      : assignment.skill === "fix-pr"
-      ? verifyRepairWorktree(worktree, repository, prAction?.worktree)
-      : verifyAgyWorktree(worktree, repository, number);
-    if (!await verified) {
-      throw new DirectorRefusal("unreadable", "The saved Codex worktree cannot be verified");
-    }
+    /** Its folder, branch and origin. The digest below shows only the commit and the changes. */
+    const verifyCheckout = async () => {
+      const verified = options.verifyWorktree
+        ? options.verifyWorktree(worktree, repository, number)
+        : assignment.skill === "fix-pr"
+        ? verifyRepairWorktree(worktree, repository, prAction?.worktree)
+        : verifyAgyWorktree(worktree, repository, number);
+      if (!await verified) {
+        throw new DirectorRefusal("unreadable", "The saved Codex worktree cannot be verified");
+      }
+    };
+    await verifyCheckout();
     const handoffId = assignment.handoffs.at(-1)?.id;
     const turns = await settledTurns(handoffId);
     before = await fingerprint(worktree);
@@ -358,41 +368,54 @@ export async function resumeCodex(
       sessionRef,
     };
     receipt = await prepareExternalReceipt("codex", sessionRef, turn.prompt, env);
-    // Preparing took time, so capacity is read again. What follows is quick and checks everything
-    // that could have changed during that read. The locked record has the last word.
-    const approval = await recheckContinuation(runId, key, continuationId, "all", director);
     if (repair) {
-      await recheckContinuedRepair(
-        runId,
-        key,
-        continuationId,
-        before,
-        repair,
-        director,
-        options.repair,
-      );
       const { pr, tip } = repair.target;
-      const refs = await invocationDigest(JSON.stringify({ pr, tip }));
       await recordExternalContinuation(
         runId,
         key,
         continuationId,
         receipt,
         before,
-        refs,
+        await invocationDigest(JSON.stringify({ pr, tip })),
         director,
       );
     }
-    if (options.repairTarget) {
-      await verifyReservedRepairCheckout(options.repairTarget, expected, options.fingerprint);
-    }
-    if (await settledTurns(handoffId) !== turns) {
-      throw new DirectorRefusal("conflict", "The saved Codex session changed before continuation");
-    }
-    if (await fingerprint(worktree) !== before) {
-      throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
-    }
-    await confirmContinuation(runId, key, continuationId, approval, director);
+    // Preparing took time, so the providers are read again. The last step then judges everything
+    // else once more while it holds the locks.
+    const approval = await recheckContinuation(runId, key, continuationId, "all", director);
+    await confirmContinuation(runId, key, continuationId, {
+      approval,
+      currentCapacity: "all",
+      checkout: async () => {
+        if (repair) {
+          await recheckContinuedRepair(
+            runId,
+            key,
+            continuationId,
+            before,
+            repair,
+            director,
+            options.repair,
+          );
+        }
+        if (repairTarget) {
+          await recheckTarget!(repairTarget);
+          await verifyReservedRepairCheckout(repairTarget, expected, options.fingerprint);
+        }
+        await verifyCheckout();
+        if (await fingerprint(worktree) !== before) {
+          throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
+        }
+      },
+      worker: async () => {
+        if (await settledTurns(handoffId) !== turns) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The saved Codex session changed before continuation",
+          );
+        }
+      },
+    }, director);
   } catch (error) {
     const end = undefined;
     await recordContinuation(

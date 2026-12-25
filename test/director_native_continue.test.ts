@@ -26,7 +26,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
-import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { publishRecord, readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   ASTRA_AUTHOR,
   ASTRA_MODEL,
@@ -128,7 +128,7 @@ for (const outcome of ["finished", "failed"] as const) {
           },
           {
             type: "response_item",
-            timestamp: new Date().toISOString(),
+            timestamp: new Date(Date.now() + late).toISOString(),
             payload: {
               type: "function_call_output",
               call_id: call,
@@ -189,18 +189,55 @@ for (const outcome of ["finished", "failed"] as const) {
       let prints = 0;
       const expiring = {
         ...deps,
-        fingerprint: () => {
-          if (++prints === 2) late = 6 * 60_000;
-          return Promise.resolve(digest);
+        fingerprint: async () => {
+          if (++prints === 2) {
+            late = 6 * 60_000;
+            await list();
+          }
+          return digest;
         },
       };
       await assertRejects(
         () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, expiring),
         Error,
-        "changed or expired before delivery",
+        "capacity evidence expired",
       );
       assertEquals(prints, 2);
       late = 0;
+      await list();
+      // Its contents can stay the same while it stops being the saved checkout.
+      let looks = 0;
+      const switched = { ...deps, verifyWorktree: () => Promise.resolve(++looks < 2) };
+      await assertRejects(
+        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, switched),
+        Error,
+        "worktree cannot be verified",
+      );
+      assertEquals(looks, 2);
+      // Another run starts to hold most of the reviewer's allowance during the last checks.
+      looks = 0;
+      const { runId } = run, other = `${runId.slice(0, -1)}${runId.endsWith("0") ? "1" : "0"}`;
+      const competing = {
+        ...deps,
+        verifyWorktree: async () => {
+          if (++looks < 2) return true;
+          const saved = await readRun(runId, options);
+          assert("record" in saved);
+          const next = structuredClone(saved.record), [work] = next.assignments;
+          next.runId = other;
+          Object.assign(work, { key: `${EPIC_SCOPE.repository}#2360`, number: 2360 });
+          delete work.continuation;
+          work.handoffs[0].allowanceReservation!.minimums = { codex: 0.1, "agy-gemini": 0.85 };
+          await publishRecord(next, options);
+          return true;
+        },
+      };
+      await assertRejects(
+        () => prepareNativeContinuation(runId, claim.key, "Too late.", options, competing),
+        Error,
+        "Insufficient agy-gemini",
+      );
+      await Deno.remove(runPaths(other, options).dir, { recursive: true });
       const prepared = await prepareNativeContinuation(
         run.runId,
         claim.key,

@@ -1,6 +1,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import type { RunRecord } from "../src/director/record.ts";
+import type { SavedQueue } from "../src/director/review_queue.ts";
 import {
   claimAssignment,
   completePrRun,
@@ -189,6 +190,80 @@ Deno.test("queue inspection bounds concurrent reads and isolates errors", () =>
     assertEquals(peak, 4);
     assertEquals(result.uncertain, 1);
     assertEquals(result.items.filter((item) => item.action === "active").length, 100);
+  }));
+
+Deno.test("a read that disagrees with the tracked refs lets no saved review settle the work", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    let at = "2026-12-24T13:00:00.000Z";
+    const options = fixture.options(SESSION_A, { now: () => new Date(at) });
+    const { runId } = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    const [before, moved] = ["c".repeat(40), "d".repeat(40)];
+    let listed = before, seen: string | undefined = before;
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve([pr(71)]),
+        read: () => Promise.resolve(pr(71)),
+        baseTip: () => Promise.resolve(listed),
+      },
+      inspect: (_repository: string, number: number) =>
+        seen === undefined ? Promise.reject(new Error("offline")) : Promise.resolve({
+          pullRequest: pr(number),
+          currentBaseTip: seen,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+        }),
+    };
+    /** What a repair that finished at noon still holds, next to a review of the earlier refs. */
+    const held = async (time: string) => {
+      at = `2026-12-24T${time}:00.000Z`;
+      await refreshReviewQueue(runId, source, undefined, options);
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      const receipt = { repository: repo, number: 71, head, baseBranch: "dev", baseTip: before };
+      const repair = {
+        ...saved.record,
+        runId: "repair",
+        pullRequests: undefined,
+        reviewQueue: undefined,
+        reviewReceipts: [{ ...receipt, reviewer: "Astra" }],
+        assignments: [{
+          key: `pr:${repo}#71`,
+          targetKind: "pr",
+          repository: repo,
+          number: 71,
+          skill: "fix-pr",
+          status: "completed",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          pullRequest: { number: 71 },
+          handoffs: [{
+            id: "repair",
+            intendedAt: "2026-12-24T11:00:00.000Z",
+            allowanceReservation: {
+              allowances: ["codex"],
+              minimums: { codex: 0.2 },
+              reservedAt: "2026-12-24T11:00:00.000Z",
+              releasedAt: "2026-12-24T12:00:00.000Z",
+            },
+          }],
+        }],
+      } as unknown as RunRecord;
+      const { readings } = saved.record.reviewQueue as SavedQueue;
+      return [readings!.length, activeAllowanceReservations([repair, saved.record]).minimums.codex];
+    };
+    assertEquals(await held("13:00"), [1, 0]);
+    // The list still saw the earlier target, and the inspection after it a newer one.
+    seen = moved;
+    assertEquals(await held("14:00"), [1, 0.2]);
+    seen = listed = moved;
+    assertEquals(await held("15:00"), [1, 0.2]);
+    // A failed inspection keeps the last one, next to what the newer list saw.
+    seen = undefined;
+    assertEquals(await held("16:00"), [1, 0.2]);
+    seen = listed = before;
+    assertEquals(await held("17:00"), [1, 0]);
   }));
 
 Deno.test("a failed queue read keeps the last verified state of a pull request and its refs", () =>

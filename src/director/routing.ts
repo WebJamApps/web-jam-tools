@@ -258,6 +258,8 @@ export interface CapacityReport {
   holdReason?: string;
   /** What the work and its review were assessed to need, when the assessment gave amounts. */
   minimums?: Partial<Record<"codex" | "agy-gemini", number>>;
+  /** The whole saved assessment behind the amounts, and when it expires. */
+  assessment?: { saved: string; validUntil: string };
 }
 
 export async function freshRoute(

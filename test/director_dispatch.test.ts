@@ -29,11 +29,15 @@ import {
   recordAssignmentProgress,
   recordObstacleReview,
   recordOutcome,
+  recordQuestion,
   refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
 import { MAX_RUNNING_SUBAGENTS } from "../hooks/lib/check_agent_concurrency.ts";
-import { DIRECTOR_TERMINAL_LIMIT } from "../src/director/terminal_capacity.ts";
+import {
+  activeAllowanceReservations,
+  DIRECTOR_TERMINAL_LIMIT,
+} from "../src/director/terminal_capacity.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
@@ -45,6 +49,9 @@ import {
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
+import { readDirectorInvocation } from "../src/director/invocation.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { CodexCli } from "./support/codex_exec_fixture.ts";
 import { INSTALLED_TIER_ORDER, OPUS_56_ROW } from "./support/model_label_cases.ts";
 
 const request: HandoffRequest = {
@@ -157,6 +164,113 @@ Deno.test("Director hands an Opus issue to Astra with separately reserved Claude
     const reservation = assignment.handoffs[0].allowanceReservation!;
     assertEquals(reservation.allowances, ["codex", "claude-code"]);
     assertEquals(reservation.minimums, minimums);
+  }));
+
+Deno.test("a question before a Codex launch leaves the public command ready to run again", () =>
+  withDirectorFixture(async (fx) => {
+    const cli = await CodexCli.install(fx), claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start("epic 2352");
+    const balances = { codex: [0.5], "claude-code": [0.75, 0.5] };
+    const director = claude.options({
+      env: cli.env(SESSION_A, claude.env()),
+      readAllowanceBalances: () => Promise.resolve(balances),
+    });
+    const { runId } = await startRun(EPIC_SCOPE, director);
+    const reading = (remaining: number[]) => ({ status: "available" as const, remaining });
+    const unknown = { status: "unknown" as const, remaining: [] };
+    const { repository, number } = request, key = `${repository}#${number}`;
+    const model = "gpt-6.3-astra";
+    const options = {
+      director,
+      discover: discoverFixture,
+      readiness: ready,
+      codexLevels: () => Promise.resolve(["high"]),
+      queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+      toolCapacity: () => Promise.resolve("available" as const),
+      planSource: {
+        nativeWorkers: () => Promise.resolve([]),
+        inspect: () => Promise.resolve("clean" as const),
+        capacities: () =>
+          Promise.resolve({
+            codex: reading(balances.codex),
+            "claude-code": reading(balances["claude-code"]),
+            "agy-gemini": unknown,
+            "agy-claude-gpt": unknown,
+          }),
+      },
+    };
+    const design = join(claude.env().HOME!, "Dropbox/web-jam-llms/Token_Savings");
+    await Deno.mkdir(design, { recursive: true });
+    await Deno.writeTextFile(
+      join(design, "model-tier-order-design-2026-10-02.md"),
+      INSTALLED_TIER_ORDER.replace("## Next", OPUS_56_ROW),
+    );
+    const assess = async () => {
+      const { digest } = await directorCommand(["challenge-plan", runId], options) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", runId], {
+        ...options,
+        assessmentInput: {
+          digest,
+          places: 1,
+          minimums: { codex: 0.2, "claude-code": 0.1 },
+          choices: [{
+            key: key.toLowerCase(),
+            worker: model,
+            tool: "codex",
+            effort: "high",
+            reviewer: "Opus",
+            minutes: 50,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+      });
+    };
+    await assess();
+    const command = ["handoff-codex", runId, repository, String(number), fx.root, model, "high"];
+    const id = "which-way";
+    // The question is saved after the claim and before the launch takes its locks.
+    let asked = false;
+    const asking: typeof director = {
+      ...director,
+      readInvocation: async (identity, checks) => {
+        const saved = await readRun(runId, director);
+        if (!asked && "record" in saved && activeAssignment(saved.record, key)) {
+          asked = true;
+          await recordQuestion(runId, {
+            id,
+            text: "Which way?",
+            from: "coordinator",
+            assignment: key,
+            askedAt: new Date().toISOString(),
+          }, director);
+        }
+        return await readDirectorInvocation(identity, checks);
+      },
+    };
+    await assertRejects(
+      () => directorCommand([...command, "Fixture"], { ...options, director: asking }),
+      Error,
+      "has a pending question",
+    );
+    assertEquals([asked, await cli.calls()], [true, []]);
+    const held = async () => {
+      const saved = await readRun(runId, director);
+      assert("record" in saved);
+      const { counts } = activeAllowanceReservations([saved.record]);
+      return { record: saved.record, counts: [counts.codex, counts["claude-code"]] };
+    };
+    const { record, counts } = await held();
+    assertEquals([record.assignments[0].status, counts], ["failed", [0, 0]]);
+    record.pendingQuestions[0].answer = { text: "Left", answeredAt: new Date().toISOString() };
+    await saveRecord(record, director);
+    await assess();
+    await directorCommand([...command, "Fixture"], options);
+    assertEquals((await cli.calls()).length, 1);
+    const after = await held();
+    assertEquals(activeAssignment(after.record, key)?.handoffs[0].outcome?.turnStatus, "finished");
   }));
 
 Deno.test("Astra handoff stops when the reserved reviewer changes before launch", () =>

@@ -342,7 +342,7 @@ export async function refreshReviewQueue(
   );
   const evidence: QueueItemEvidence[] = [];
   const unreadable: QueueItemDecision[] = [];
-  const verifiedReads = new Map<string, QueueItemEvidence>();
+  const verifiedReads = new Map<string, QueueItemEvidence>(), conflicting = new Set<string>();
   reads.forEach((read, index) => {
     const target = references[index];
     const url = `https://github.com/${target.repository}/pull/${target.number}`;
@@ -397,6 +397,7 @@ export async function refreshReviewQueue(
       } else evidence.push(read.value);
     } else {
       retain();
+      if (read?.status === "fulfilled") conflicting.add(key);
       unreadable.push({
         ...target,
         url,
@@ -428,7 +429,8 @@ export async function refreshReviewQueue(
   const refreshedAt = (options.now?.() ?? new Date()).toISOString();
   const readings = references.flatMap((target): PullRequestReading[] => {
     const key = itemKey(target.repository, target.number), read = verifiedReads.get(key);
-    const state = read?.pullRequest.state ?? knownClosed.get(key);
+    const state = read?.pullRequest.state ?? knownClosed.get(key) ??
+      (conflicting.has(key) ? "open" : undefined);
     if (!state) return [savedReading(priorQueue as SavedQueue | undefined, target) ?? []].flat();
     const { head, baseBranch } = read?.pullRequest ?? {}, baseTip = read?.currentBaseTip;
     return [{
