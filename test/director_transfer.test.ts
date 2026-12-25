@@ -24,6 +24,7 @@ import { directorCommand } from "../scripts/director.ts";
 import { assessedTransferCapacity } from "../src/director/transfer_capacity.ts";
 import {
   claimPullRequestAction,
+  consumeCodexLaunch,
   recordAssignmentProgress,
   recordOutcome,
   refreshPullRequestRun,
@@ -888,6 +889,28 @@ for (const interrupt of [false, true]) {
       const pending = await readRun(run.runId, director);
       assert("record" in pending);
       assertEquals(pending.record.transferIntents?.at(-1)?.status, "launching");
+      // A CLI launch refused for its allowance leaves the transfer ready to launch once more.
+      await assertRejects(
+        () =>
+          consumeCodexLaunch(
+            run.runId,
+            prior.key,
+            terra.handoffId,
+            { model: "gpt-6.1-terra", effort: "xhigh" },
+            { promptDigest: "a".repeat(64), cwd: "/tmp" },
+            { ...director, readAllowanceBalances: () => Promise.resolve({ codex: [0] }) },
+          ),
+        Error,
+        "codex allowance is unavailable",
+      );
+      const refused = await readRun(run.runId, director);
+      assert("record" in refused);
+      assertEquals(refused.record.transferIntents?.at(-1)?.status, "verified");
+      assertEquals(activeAssignment(refused.record, prior.key)?.status, "intended");
+      assertEquals(
+        await launchOpusTransfer(run.runId, terra.transferId, { ...settings, source: nextSource }),
+        native,
+      );
       assertEquals(pending.record.transferIntents?.at(-1)?.originalModel, "claude-opus-5-6");
       assertEquals(activeAssignment(pending.record, prior.key)?.worker.sessionRef, undefined);
       const childPath = `/root/${native.taskName}`;

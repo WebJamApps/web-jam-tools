@@ -9,10 +9,13 @@ import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { DirectorRefusal } from "./identity.ts";
 import {
+  allowanceForWorker,
   type AllowanceReservation,
   type Assignment,
   assignmentAllowances,
+  assignmentKey,
   isActive,
+  reviewerAllowances,
   type RunRecord,
   type TerminalOrigin,
   type WorkerRef,
@@ -898,9 +901,71 @@ export async function countTerminalLiveJobs(
   };
 }
 
+const lower = (key: string) => key.toLowerCase();
+
+/** The `pr:` key of the pull request that an assignment works on, once it has one. */
+function pullRequestKey(item: Assignment): string | undefined {
+  if (item.targetKind === "pr") return lower(item.key);
+  const number = item.pullRequest?.number;
+  return number === undefined ? undefined : lower(assignmentKey(item.repository, number, "pr"));
+}
+
 /**
- * Sum live (unreleased) allowance reservations across all runs.
- * Verified finished turns no longer reserve worker execution allowance.
+ * The estimated allowance that finished work still holds for its independent review. A later
+ * assignment for the same work takes it over. An approval, a review of that head, a merge, a close
+ * or leaving the run ends it. Without an estimate there is no amount to hold.
+ */
+function pendingReviewShare(
+  runs: RunRecord[],
+  run: RunRecord,
+  assignment: Assignment,
+  isExcluded: (run: RunRecord, item: Assignment) => boolean,
+): { reservation: AllowanceReservation; allowances: DirectorAllowance[] } | undefined {
+  const { skill, pullRequest, worker, prAction } = assignment, pr = pullRequestKey(assignment);
+  const reservation = assignment.continuation?.allowanceReservation ??
+    assignment.handoffs.at(-1)?.allowanceReservation;
+  if (
+    skill === "pr-review" || run.status === "complete" || !reservation?.releasedAt ||
+    pullRequest?.merge || (assignment.status === "completed" && !pr)
+  ) return;
+  // Discovery keeps only open, selected issues here, and Director reviews nothing outside them.
+  const issues = skill === "fix-pr" ? prAction?.linkedIssues ?? [] : [assignment.key];
+  const selected = run.selectedIssueRefs?.map(({ repo, number }) =>
+    lower(assignmentKey(repo, number))
+  );
+  if (selected && issues.length && !issues.some((key) => selected.includes(lower(key)))) return;
+  const ended = Date.parse(reservation.releasedAt);
+  const settled = runs.some((other) =>
+    other.assignments.some((item) =>
+      item !== assignment && !["failed", "released"].includes(item.status) &&
+      (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
+      Date.parse(item.handoffs.at(-1)?.intendedAt ?? "") >= ended && !isExcluded(other, item)
+    ) ||
+    other.pullRequests?.some(({ pullRequest: seen, approval }) =>
+      lower(assignmentKey(seen.repository, seen.number, "pr")) === pr &&
+      (seen.state !== "open" || !!approval)
+    ) ||
+    other.reviewReceipts?.some((receipt) =>
+      lower(assignmentKey(receipt.repository, receipt.number, "pr")) === pr &&
+      receipt.head === pullRequest?.verifiedHead
+    )
+  );
+  if (settled) return;
+  const own = assignment.allowance ?? allowanceForWorker(worker);
+  const reviewer = skill === "fix-pr"
+    ? reviewerAllowances(prAction?.reviewer, prAction?.reviewerTool)
+    : reviewerAllowances(assignment.issueReviewer);
+  const separate = reservation.allowances.filter((name) => name !== own || reviewer.includes(name));
+  // One amount covers a worker and a reviewer that share an allowance, so it is kept whole.
+  const held = separate.length ? separate : reservation.allowances;
+  return { reservation, allowances: held.filter((name) => reservation.minimums?.[name]) };
+}
+
+/**
+ * Sum the allowance that live work and pending reviews hold across all runs. A finished turn gives
+ * back its worker's share and keeps its reviewer's until the review takes it over. A claim for a
+ * pull request, named by `exclude`, takes over what that pull request holds. A review that does so
+ * was already admitted, so shares that only wait for other reviews cannot hold it back.
  */
 export function activeAllowanceReservations(
   runs: RunRecord[],
@@ -912,6 +977,7 @@ export function activeAllowanceReservations(
     onlyIntended?: boolean;
   },
   observedLive = new Set<string>(),
+  claimsReview = false,
 ): {
   counts: Record<DirectorAllowance, number>;
   minimums: Record<DirectorAllowance, number>;
@@ -930,50 +996,65 @@ export function activeAllowanceReservations(
     "agy-claude-gpt": 0,
   };
   const unsized = { ...minimums };
-  for (const run of runs) {
-    for (const assignment of run.assignments.filter(isActive)) {
-      const handoff = assignment.handoffs.at(-1);
-      if (!handoff) continue;
-      if (
-        exclude &&
-        run.runId === exclude.runId &&
-        assignment.key.toLowerCase() === exclude.key.toLowerCase() &&
-        (!exclude.handoffId || handoff.id === exclude.handoffId) &&
-        (!exclude.continuationId || assignment.continuation?.id === exclude.continuationId) &&
-        (!exclude.onlyIntended || assignment.status === "intended")
-      ) {
-        continue;
+  const count = (
+    allowances: readonly DirectorAllowance[],
+    amounts: AllowanceReservation["minimums"],
+  ) => {
+    for (const allowance of allowances) {
+      counts[allowance]++;
+      const amount = amounts?.[allowance];
+      if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
+        minimums[allowance] += amount;
+      } else {
+        unsized[allowance]++;
       }
+    }
+  };
+  const isExcluded = (run: RunRecord, assignment: Assignment) =>
+    !!exclude &&
+    run.runId === exclude.runId &&
+    lower(assignment.key) === lower(exclude.key) &&
+    (!exclude.handoffId || assignment.handoffs.at(-1)?.id === exclude.handoffId) &&
+    (!exclude.continuationId || assignment.continuation?.id === exclude.continuationId) &&
+    (!exclude.onlyIntended || assignment.status === "intended");
+  const pendingReviews: NonNullable<ReturnType<typeof pendingReviewShare>>[] = [];
+  let takesOver = false;
+  const finished = (run: RunRecord, assignment: Assignment) => {
+    const share = pendingReviewShare(runs, run, assignment, isExcluded);
+    if (!share) return;
+    if (exclude && pullRequestKey(assignment) === lower(exclude.key)) takesOver = true;
+    else pendingReviews.push(share);
+  };
+  for (const run of runs) {
+    for (const assignment of run.assignments) {
+      const handoff = assignment.handoffs.at(-1);
+      if (!handoff || isExcluded(run, assignment)) continue;
+      if (assignment.status === "completed") finished(run, assignment);
+      if (!isActive(assignment)) continue;
       const verifiedTurn = latestVerifiedTurnStatus(assignment);
       const pendingCont = assignment.continuation && !assignment.continuation.outcome;
       const uncertainCont = assignment.continuation?.outcome?.status === "uncertain";
-      // Finished turns release their execution reservation; only live/pending/uncertain work reserves.
       if (
         assignment.status === "dispatched" && verifiedTurn !== undefined && !pendingCont &&
         !uncertainCont && !observedLive.has(`${run.runId}\0${assignment.key.toLowerCase()}`)
       ) {
+        finished(run, assignment);
         continue;
       }
       const reservation = pendingCont || uncertainCont
         ? (assignment.continuation?.allowanceReservation ?? handoff.allowanceReservation)
         : handoff.allowanceReservation;
       if (reservation && !reservation.releasedAt) {
-        for (const allowance of reservation.allowances) {
-          counts[allowance]++;
-          const amount = reservation.minimums?.[allowance];
-          if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
-            minimums[allowance] += amount;
-          } else {
-            unsized[allowance]++;
-          }
-        }
+        count(reservation.allowances, reservation.minimums);
         continue;
       }
       // Fallback for older records without an explicit allowanceReservation.
-      for (const allowance of assignmentAllowances(assignment) ?? ["codex" as const]) {
-        counts[allowance]++;
-        unsized[allowance]++;
-      }
+      count(assignmentAllowances(assignment) ?? ["codex"], undefined);
+    }
+  }
+  if (!(claimsReview && takesOver)) {
+    for (const { allowances, reservation } of pendingReviews) {
+      count(allowances, reservation.minimums);
     }
   }
   return { counts, minimums, unsized };

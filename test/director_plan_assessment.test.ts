@@ -1285,8 +1285,9 @@ Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle 
     assertEquals(plan3.find((r) => r.key === `${repo.toLowerCase()}#2359`)?.status, "active");
     assertEquals(plan3.find((r) => r.key === `${repo.toLowerCase()}#2358`)?.status, "waiting");
 
-    // Reviewer capacity for just 1 job (codexRemaining = [0.15], minimum = 0.1 -> 1 Astra slot).
-    codexRemaining = [0.15];
+    // Both finished repairs still hold 0.1 for their Astra reviews. Of 0.35, that leaves 0.15, which
+    // is enough for just 1 job at a minimum of 0.1 -> 1 Astra slot.
+    codexRemaining = [0.35];
     const plan1Reviewer = await directorCommand(["plan", epicRun.runId], makePlanOpts()) as Array<{
       key: string;
       status: string;

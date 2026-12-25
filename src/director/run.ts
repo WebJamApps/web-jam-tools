@@ -552,6 +552,7 @@ async function reserveTerminalAndAllowance(input: {
       input.runs,
       input.exclude,
       observedLive,
+      input.assignment.skill === "pr-review",
     );
     const unsized: DirectorAllowance[] = [];
     for (const allowance of allowanceReservation.allowances) {
@@ -575,7 +576,7 @@ async function reserveTerminalAndAllowance(input: {
               : `Cannot size overlapping ${allowance} reservations against a current balance`,
           );
         }
-        if (input.verifyFallbackBalances && allowance !== "claude-code") {
+        if (input.verifyFallbackBalances) {
           const { operatorCapacity } = await import("./operator_capacity.ts");
           if (
             await operatorCapacity(input.record.runId, allowance, input.options) !== "available"
@@ -2409,6 +2410,7 @@ export function claimPullRequestAction(
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           directReview: request.prAction?.directReview === true,
           requestMinimums: request.allowanceReservation?.minimums,
+          exclude: { runId, key, onlyIntended: true },
           options,
         });
         const next = addHandoffIntent(
@@ -2460,6 +2462,35 @@ export function consumeAgyPrLaunch(
 type LaunchedAssignment = RunRecord["assignments"][number];
 type LaunchedHandoff = LaunchedAssignment["handoffs"][number];
 
+/**
+ * Free a current, unused Codex CLI launch whose place or allowance was refused, so that it can be
+ * prepared once more. A transfer took over earlier work, so it returns to its last verified step.
+ */
+function releaseUnusedLaunch(
+  record: RunRecord,
+  { key, repository, prAction }: LaunchedAssignment,
+  handoffId: string,
+  now: string,
+): RunRecord {
+  const next = structuredClone(record);
+  const transfer = next.transferIntents?.find((item) =>
+    item.nextHandoffId === handoffId && item.status === "launching"
+  );
+  if (transfer) {
+    transfer.status = "verified";
+    return next;
+  }
+  const checkout = next.repairCheckouts?.findLast((item) =>
+    item.repository.toLowerCase() === repository.toLowerCase() &&
+    item.path === prAction?.worktree
+  );
+  if (
+    checkout?.status === "consumed" && checkout.head === prAction?.head &&
+    checkout.baseTip === prAction.baseTip
+  ) checkout.status = "created";
+  return recordHandoffOutcome(next, key, handoffId, { notStarted: true }, now);
+}
+
 /** Use up a prepared launch once, under the locks that also decide who owns the run. */
 function consumeLaunch(
   runId: string,
@@ -2497,14 +2528,23 @@ function consumeLaunch(
         ) {
           throw new DirectorRefusal("conflict", `The prepared ${name} is stale or consumed`);
         }
+        const route = record.routingIntents?.find((intent) => intent.handoffId === handoffId) ??
+          record.transferIntents?.find((intent) => intent.nextHandoffId === handoffId);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
           runs: runs.map((run) => run.runId === runId ? record : run),
           assignment: item,
+          reviewerOverride: route?.reviewer,
           requestMinimums: handoff.allowanceReservation?.minimums,
+          verifyFallbackBalances: item.worker.tool === "codex",
           exclude: { runId, key, handoffId, onlyIntended: true },
           options,
+        }).catch(async (error) => {
+          if (item.worker.tool === "codex") {
+            await save(releaseUnusedLaunch(record, item, handoffId, nowIso(options)), options);
+          }
+          throw error;
         });
         handoff.terminalOrigin = reserved.terminalOrigin;
         handoff.allowanceReservation = reserved.allowanceReservation;

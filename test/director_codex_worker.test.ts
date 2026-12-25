@@ -11,14 +11,20 @@ import { invocationDigest } from "../src/director/invocation.ts";
 import { activeAssignment, type RunRecord } from "../src/director/record.ts";
 import {
   claimAssignment,
+  claimPullRequestAction,
   consumeCodexLaunch,
   type DirectorOptions,
+  finishAssignment,
   recordAssignmentProgress,
   recordOutcome,
   startOrResumeRun,
   startRun,
 } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
+import {
+  activeAllowanceReservations,
+  type DirectorAllowance,
+} from "../src/director/terminal_capacity.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { CodexCli } from "./support/codex_exec_fixture.ts";
 import {
@@ -37,6 +43,9 @@ const LIMITS = {
   allowanceMinimums: { codex: 0.1, "claude-code": 0.1 },
 };
 
+/** An independent reviewer on another allowance than the worker's. */
+const NEON = { issueReviewer: "gemini-4-neon-high" };
+
 interface World {
   fx: DirectorFixture;
   cli: CodexCli;
@@ -44,7 +53,7 @@ interface World {
   runId: string;
   options: DirectorOptions;
   /** Reserve a worker and return the handoff that a Codex coordinator would give its agent tool. */
-  prepare: () => Promise<{
+  prepare: (request?: { issueReviewer?: string }, as?: DirectorOptions) => Promise<{
     kind: string;
     key: string;
     handoffId: string;
@@ -67,13 +76,14 @@ const world = (test: (world: World) => Promise<void>) => () =>
       claude,
       runId,
       options,
-      prepare: async () => {
+      prepare: async (request = {}, as = options) => {
         const { key, handoffId } = await claimAssignment(runId, {
           repository: REPO,
           number: 2355,
           skill: "work-issue",
           worker: WORKER,
-        }, options);
+          ...request,
+        }, as);
         const prompt = `Director handoff: ${handoffId}\n$work-issue web-jam-tools#2355\n\nGo.`;
         const { model, effort } = WORKER;
         return { kind: "native-handoff", key, handoffId, model, effort, prompt };
@@ -85,6 +95,28 @@ const world = (test: (world: World) => Promise<void>) => () =>
       },
     });
   });
+
+/** The saved estimates of Codex and Gemini that a new claim would have to leave free. */
+const held = async (runId: string, options: DirectorOptions) => {
+  const saved = await readRun(runId, options);
+  assert("record" in saved);
+  const { minimums } = activeAllowanceReservations([saved.record]);
+  return [minimums.codex, minimums["agy-gemini"]];
+};
+
+/** Limits with a Gemini balance, which a test can change between two steps. */
+const withGemini = (options: DirectorOptions) => {
+  const balances: Partial<Record<DirectorAllowance, number[]>> = {
+    codex: [0.9],
+    "agy-gemini": [0.9, 0.9],
+  };
+  const director: DirectorOptions = {
+    ...options,
+    readAllowanceBalances: () => Promise.resolve(balances),
+    allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+  };
+  return { balances, director };
+};
 
 const outcome = ({ handoffs }: RunRecord["assignments"][number]) => {
   const { status, turnStatus } = handoffs.at(-1)!.outcome!;
@@ -318,12 +350,117 @@ Deno.test(
   }),
 );
 
+for (
+  const [name, balance, reason] of [
+    ["can no longer be read", [], "Missing current agy-gemini capacity evidence"],
+    ["no longer fits", [0.05, 0.9], "Insufficient agy-gemini capacity"],
+  ] as const
+) {
+  Deno.test(
+    `a launch whose reviewer's balance ${name} never starts, and frees its claim for one retry`,
+    world(async ({ fx, cli, runId, options, prepare, assignment }) => {
+      const { balances, director } = withGemini(options);
+      const prepared = await prepare(NEON, director);
+      assertEquals(await held(runId, director), [0.1, 0.1]);
+      const start = (handoff = prepared) =>
+        startCodexHandoff(runId, handoff, fx.root, { director });
+      balances["agy-gemini"] = [...balance];
+      await assertRejects(() => start(), Error, reason);
+      const saved = await readRun(runId, director);
+      assert("record" in saved);
+      const [refused] = saved.record.assignments;
+      assertEquals([refused.status, refused.endedReason], ["failed", "The worker never started"]);
+      assertEquals(await held(runId, director), [0, 0]);
+      balances["agy-gemini"] = [0.9, 0.9];
+      // The refused handoff is spent. A fresh one starts once.
+      await assertRejects(() => start(), Error, "stale or consumed");
+      assertEquals(await cli.calls(), []);
+      const retry = await prepare(NEON, director);
+      await start(retry);
+      // A launch that was used keeps its state, whatever the balance is now.
+      balances["agy-gemini"] = [...balance];
+      await assertRejects(() => start(retry), Error, "stale or consumed");
+      assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
+      assertEquals((await cli.calls()).length, 1);
+    }),
+  );
+}
+
+Deno.test(
+  "a finished worker keeps its reviewer's share until the review takes it over",
+  world(async ({ fx, runId, options, prepare }) => {
+    const { balances, director } = withGemini(options);
+    const prepared = await prepare(NEON, director);
+    await startCodexHandoff(runId, prepared, fx.root, { director });
+    assertEquals(await held(runId, director), [0, 0.1]);
+    const compete = () =>
+      claimAssignment(runId, {
+        repository: REPO,
+        number: 2356,
+        skill: "work-issue",
+        worker: WORKER,
+        ...NEON,
+      }, director);
+    balances["agy-gemini"] = [0.15, 0.9];
+    await assertRejects(compete, Error, "10% reserved for other work");
+    await recordAssignmentProgress(runId, KEY, prepared.handoffId, {
+      pullRequest: { number: 71 },
+    }, director);
+    await finishAssignment(runId, KEY, prepared.handoffId, "completed", "Ready", director);
+    await assertRejects(compete, Error, "10% reserved for other work");
+    // The review itself fits, because it is what the share was kept for.
+    const oid = "a".repeat(40);
+    await claimPullRequestAction(
+      runId,
+      {
+        repository: REPO,
+        number: 71,
+        targetKind: "pr",
+        skill: "pr-review",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+        pullRequest: { number: 71 },
+        prAction: {
+          head: oid,
+          baseBranch: "dev",
+          baseTip: "b".repeat(40),
+          promptDigest: "c".repeat(64),
+          worktree: "/tmp/review-pr-71",
+          worktreeDigest: "d".repeat(64),
+          action: "review",
+          reviewer: "Neon",
+        },
+      },
+      crypto.randomUUID(),
+      director,
+    );
+    assertEquals(await held(runId, director), [0, 0.1]);
+    await assertRejects(compete, Error, "10% reserved for other work");
+    balances["agy-gemini"] = [0.2, 0.9];
+    await compete();
+    assertEquals(await held(runId, director), [0.1, 0.2]);
+  }),
+);
+
 /** A finished CLI worker with a saved worktree, ready to continue. */
-async function finished(at: World) {
-  const { fx, runId, options, prepare } = at;
-  const prepared = await prepare(), worktree = `${fx.root}/worktree`;
+async function finished(
+  at: World,
+  start: {
+    options?: DirectorOptions;
+    request?: { issueReviewer?: string };
+    during?: () => Promise<void>;
+  } = {},
+) {
+  const { fx, runId, prepare } = at, options = start.options ?? at.options;
+  const prepared = await prepare(start.request, options), worktree = `${fx.root}/worktree`;
   await Deno.mkdir(worktree);
-  await startCodexHandoff(runId, prepared, fx.root, { director: options });
+  const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+  await startCodexHandoff(runId, prepared, fx.root, {
+    director: options,
+    launch: async (turn) => {
+      await start.during?.();
+      return await runCodexExecTurn(turn, options.env);
+    },
+  });
   let digest = "a".repeat(64);
   await recordAssignmentProgress(runId, KEY, prepared.handoffId, {
     worktree,
@@ -475,13 +612,29 @@ Deno.test(
 Deno.test(
   "a CLI worker outlives its coordinator, and either tool can continue it",
   world(async (at) => {
-    const { fx, cli, runId, options, assignment } = at;
-    const { resume } = await finished(at);
+    const { fx, cli, runId, assignment } = at;
+    const { director: options } = withGemini(at.options);
+    const reserved = async (as: DirectorOptions) => [
+      (await assignment(as)).issueReviewer,
+      ...await held(runId, as),
+    ];
+    const both = [NEON.issueReviewer, 0.1, 0.1];
+    let started: unknown, continued: unknown;
+    const { resume } = await finished(at, {
+      options,
+      request: NEON,
+      during: async () => {
+        started = await reserved(options);
+      },
+    });
+    assertEquals(started, both);
+    assertEquals(await reserved(options), [NEON.issueReviewer, 0, 0.1]);
     await fx.session(SESSION_B);
     await new Promise((done) => setTimeout(done, 3));
     await fx.invocation(SESSION_B, "epic 2352");
     const second = fx.options(SESSION_B, {
-      ...LIMITS,
+      readAllowanceBalances: options.readAllowanceBalances,
+      allowanceMinimums: options.allowanceMinimums,
       env: cli.env(SESSION_B),
       readNativeListing: () => Promise.resolve({ "/root": "running" }),
     });
@@ -489,7 +642,16 @@ Deno.test(
     const calls = (await cli.calls()).length;
     await assertRejects(() => resume(), Error, "does not own the active run");
     assertEquals((await cli.calls()).length, calls);
-    assertEquals((await resume({ director: second })).turn, "finished");
+    const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    const resumed = await resume({
+      director: second,
+      launch: async (turn) => {
+        continued = await reserved(second);
+        return await runCodexExecTurn(turn, second.env);
+      },
+    });
+    assertEquals([resumed.turn, continued], ["finished", both]);
+    assertEquals(await reserved(second), [NEON.issueReviewer, 0, 0.1]);
     assertEquals((await assignment(second)).continuation?.outcome?.status, "observed");
     await assertRejects(() => startOrResumeRun(EPIC_SCOPE, options), Error, "not newer");
     assertEquals(runId.length > 0, true);

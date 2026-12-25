@@ -654,3 +654,98 @@ Deno.test("pending reservation verification reproduces 54% vs 42% math and fails
     // Ensure saving modified record was never needed for the real stored run.
     await saveRecord(savedA.record, optsA);
   }));
+
+Deno.test("a finished worker's reviewer share ends with its review, and never holds a review back", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const director = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9, 0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+    });
+    const { runId } = await startRun(EPIC_SCOPE, director), repository = EPIC_SCOPE.repository;
+    for (const number of [2355, 2356]) {
+      await claimAssignment(runId, {
+        repository,
+        number,
+        skill: "work-issue",
+        worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+        issueReviewer: "gemini-4-neon-high",
+      }, director);
+    }
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const { record } = saved, ended = "2026-12-24T12:00:00.000Z", head = "a".repeat(40);
+    record.assignments.forEach((item, index) => {
+      item.status = "completed";
+      item.pullRequest = { number: 71 + index, verifiedHead: head };
+      item.handoffs[0].allowanceReservation!.releasedAt = ended;
+    });
+    const key = `pr:${repository}#71`;
+    const gemini = (
+      change: (next: typeof record) => void = () => {},
+      ...claim: [Parameters<typeof activeAllowanceReservations>[1]?, boolean?]
+    ) => {
+      const next = structuredClone(record);
+      change(next);
+      const { minimums, counts, unsized } = activeAllowanceReservations(
+        [next],
+        claim[0],
+        undefined,
+        claim[1],
+      );
+      assertEquals([minimums.codex, counts.codex, unsized["agy-gemini"]], [0, 0, 0]);
+      return minimums["agy-gemini"];
+    };
+    /** Another assignment for pull request 71, holding no allowance of its own. */
+    const later = (status: "completed" | "failed", intendedAt: string) => (next: typeof record) => {
+      const review = structuredClone(next.assignments[0]);
+      Object.assign(review, { key, targetKind: "pr", number: 71, skill: "pr-review", status });
+      review.handoffs[0].intendedAt = intendedAt;
+      next.assignments.push(review);
+    };
+    const pullRequest = {
+      repository,
+      number: 71,
+      title: "Finished work",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      headBranch: "feature",
+      head,
+      base: head,
+      baseBranch: "dev",
+    };
+    const approval = { head, baseTip: head, reviewer: "Neon" };
+    const ref = { repo: repository, number: 2356 };
+    // Both finished issues still wait for their reviews.
+    for (
+      const waiting of [
+        undefined,
+        later("failed", "2026-12-24T13:00:00.000Z"),
+        later("completed", "2026-12-24T11:00:00.000Z"),
+        (next: typeof record) => next.pullRequests = [{ pullRequest }],
+      ]
+    ) assertEquals(gemini(waiting), 0.3);
+    // One of them is reviewed, approved, closed, merged or no longer part of the run.
+    for (
+      const settled of [
+        later("completed", "2026-12-24T13:00:00.000Z"),
+        (next: typeof record) => next.pullRequests = [{ pullRequest, approval }],
+        (next: typeof record) =>
+          next.pullRequests = [{ pullRequest: { ...pullRequest, state: "merged" } }],
+        (next: typeof record) => next.assignments[0].pullRequest!.merge = "merged",
+        (next: typeof record) =>
+          next.reviewReceipts = [{ repository, number: 71, head, baseTip: head, reviewer: "Neon" }],
+        (next: typeof record) => next.selectedIssueRefs = [ref],
+        (next: typeof record) =>
+          delete next.assignments[0].handoffs[0].allowanceReservation!.minimums,
+      ]
+    ) assertEquals(gemini(settled), 0.15);
+    // A repair takes over its own share only. A review was admitted with its share already.
+    const own = { runId, key, onlyIntended: true };
+    assertEquals(gemini(undefined, own), 0.15);
+    assertEquals(gemini(undefined, own, true), 0);
+    // A review that nothing was kept for waits behind both.
+    assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }, true), 0.3);
+  }));

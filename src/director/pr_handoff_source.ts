@@ -482,7 +482,14 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       (!!reviewAllowance && reviewCheck.status === "available");
     if ((options.readAllowanceBalances || claude) && (available || reviewerAvailable)) {
       const balances = await options.readAllowanceBalances?.();
-      const reserved = await launchReservations(record, options, runs, exclude);
+      const reserved = await launchReservations(
+        record,
+        options,
+        runs,
+        exclude,
+        undefined,
+        skill === "pr-review",
+      );
       const fits = (allowance: Allowance, remaining: number[]) => {
         const required = minimums?.[allowance];
         if (allowance === "agy-claude-gpt") {
