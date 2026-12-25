@@ -633,17 +633,22 @@ export async function preparePrHandoff(
     options,
     live,
   );
+  // A linked PR with no prior owner now has this run's reservation. Keep all
+  // queue readers reporting actual ownership, including competing claims.
+  const expected = link && initial.item.ownerRuns?.length === 0
+    ? { ...initial.item, ownerRuns: [runId] }
+    : initial.item;
   try {
     const current = await inspect();
     if (
-      !sameInspection(initial.item, current.item) || current.digest !== initial.digest ||
+      !sameInspection(expected, current.item) || current.digest !== initial.digest ||
       JSON.stringify(current.selection) !== JSON.stringify(initial.selection)
     ) throw new Error("PR evidence changed");
   } catch {
     await recordOutcome(runId, claim.key, claim.handoffId, { notStarted: true }, options);
     throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
   }
-  return {
+  const prepared = {
     key: claim.key,
     handoffId: claim.handoffId,
     taskName: await nativeTaskName(
@@ -657,6 +662,22 @@ export async function preparePrHandoff(
     ),
     prompt,
   };
+  if (!link) return prepared;
+  // A run can release this attempt and reserve another one for the same PR
+  // during the second inspection. Only return the exact pending handoff.
+  return await withFileLock(runPaths(runId, options).lock, async () => {
+    const saved = await readRun(runId, options);
+    const active = "record" in saved ? activeAssignment(saved.record, claim.key) : undefined;
+    const latest = active?.handoffs.at(-1);
+    if (
+      !("record" in saved) || saved.record.status !== "active" ||
+      saved.record.coordinator.generation !== claim.record.coordinator.generation ||
+      active?.status !== "intended" || latest?.id !== claim.handoffId ||
+      latest.started || latest.launchRefusal || latest.outcome ||
+      active.prAction?.promptDigest !== action.promptDigest || active.prAction.launchConsumed
+    ) throw new DirectorRefusal("conflict", "The linked PR handoff is no longer pending");
+    return prepared;
+  }, options);
 }
 
 /** Recheck the prepared action and use the existing provider adapter exactly once. */

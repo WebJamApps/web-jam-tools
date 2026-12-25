@@ -34,6 +34,7 @@ import {
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { challengePlan, githubPlanSource } from "../src/director/plan_assessment.ts";
 import {
+  type DirectorFixture,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -348,45 +349,100 @@ Deno.test("a draft with a linked issue worker in another run stays with that own
     assertEquals(saved.record.assignments, []);
   }));
 
+async function linkedReview(fx: DirectorFixture) {
+  await fx.session(SESSION_A);
+  const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
+  const { runId } = await startRun(EPIC_SCOPE, options);
+  await refreshDirectorDiscovery(runId, discover, options);
+  const { data, queue } = fixture();
+  await refreshReviewQueue(runId, queue, undefined, options);
+  const prs = {
+    read: () => Promise.resolve({ ...data.pr }),
+    open: () => Promise.resolve([data.pr]),
+    baseTip: () => Promise.resolve(data.tip),
+  };
+  const live = githubQueueSource(
+    runId,
+    options,
+    prs,
+    undefined,
+    true,
+    async () => await queue.inspect(repo, 11),
+  );
+  const source = {
+    inspect: () => live.inspect(repo, 11, [local, remote]),
+    select: () =>
+      Promise.resolve({
+        eligible: true,
+        workerSettingsVerified: true,
+        contributors: ["Terra"],
+        model: "gpt-6.3-astra",
+        skill: "pr-review" as const,
+        action: "review" as const,
+        reviewer: "Astra",
+        reason: "Independent reviewer",
+      }),
+    checkout: () => Promise.resolve("c".repeat(64)),
+    stopped: () => Promise.resolve(true),
+  };
+  const prepare = (inspect = source.inspect) =>
+    preparePrHandoff(
+      runId,
+      {
+        repository: repo,
+        number: 11,
+        skill: "pr-review",
+        worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
+        worktree: "/tmp/fixture",
+        instructions: "Review independently.",
+      },
+      { ...source, inspect },
+      options,
+    );
+  return { runId, options, data, queue, prs, prepare, inspect: source.inspect };
+}
+
+Deno.test("a linked review refuses a replaced handoff and leaves its replacement intact", () =>
+  withDirectorFixture(async (fx) => {
+    const { runId, options, prepare, inspect } = await linkedReview(fx);
+    let reads = 0;
+    let replacement = "";
+    await assertRejects(
+      () =>
+        prepare(async () => {
+          const evidence = await inspect();
+          if (++reads === 2) {
+            const saved = await readRun(runId, options);
+            assert("record" in saved);
+            const first = saved.record.assignments[0];
+            await recordOutcome(
+              runId,
+              first.key,
+              first.handoffs[0].id,
+              { notStarted: true },
+              options,
+            );
+            replacement = (await prepare()).handoffId;
+          }
+          return evidence;
+        }),
+      Error,
+      "no longer pending",
+    );
+    const saved = await readRun(runId, options);
+    assert("record" in saved && replacement);
+    assertEquals(saved.record.assignments.map((a) => a.status), ["failed", "intended"]);
+    assertEquals(saved.record.assignments[1].handoffs[0].id, replacement);
+  }));
+
 Deno.test("a linked review reserves the current head once and fails closed after a body edit", () =>
   withDirectorFixture(async (fx) => {
-    await fx.session(SESSION_A);
-    const options = fx.options(SESSION_A, { allowanceMinimums: { codex: 0.1 } });
-    const { runId } = await startRun(EPIC_SCOPE, options);
-    await refreshDirectorDiscovery(runId, discover, options);
-    const { data, queue } = fixture();
-    await refreshReviewQueue(runId, queue, undefined, options);
-    const source = {
-      inspect: queue.inspect,
-      select: () =>
-        Promise.resolve({
-          eligible: true,
-          workerSettingsVerified: true,
-          contributors: ["Terra"],
-          model: "gpt-6.3-astra",
-          skill: "pr-review" as const,
-          action: "review" as const,
-          reviewer: "Astra",
-          reason: "Independent reviewer",
-        }),
-      checkout: () => Promise.resolve("c".repeat(64)),
-      stopped: () => Promise.resolve(true),
-    };
-    const prepare = () =>
-      preparePrHandoff(
-        runId,
-        {
-          repository: repo,
-          number: 11,
-          skill: "pr-review",
-          worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" },
-          worktree: "/tmp/fixture",
-          instructions: "Review independently.",
-        },
-        source,
-        options,
-      );
+    const { runId, options, data, queue, prs, prepare } = await linkedReview(fx);
     await prepare();
+    const ordinary = githubQueueSource(runId, options, prs);
+    const outside = await ordinary.inspect(repo, 11, [local, remote]);
+    assertEquals(outside.ownerRuns, [runId]);
+    assertEquals(outside.activeAuthor, true);
     await assertRejects(prepare);
     const saved = await readRun(runId, options);
     assert("record" in saved);
