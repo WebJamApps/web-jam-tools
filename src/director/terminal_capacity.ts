@@ -152,7 +152,9 @@ export interface TerminalCapacityReport {
 const TTY_PATH_RE = /^\/dev\/(?:pts\/[0-9]+|tty[A-Za-z0-9_.-]+)$/;
 const TMUX_PANE_RE = /^%[0-9]+$/;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+$/;
+const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*$/;
+const DEFAULT_TERMINAL_PROBE_TIMEOUT_MS = 5_000;
 
 const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   caller_not_codex_server: "caller process does not descend from the installed Codex app server",
@@ -160,6 +162,13 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   installation_layout:
     "installed Codex client and app-server executables are missing or not distinct",
   server_binary_mismatch: "caller Codex process does not match the installed app-server executable",
+  thread_lock_missing: "Codex thread writer lock is missing or not owned by this user",
+  thread_lock_not_held:
+    "caller Codex app server does not hold the active writer lock for this thread",
+  thread_binding_missing: "Codex thread has no verified terminal snapshot binding",
+  thread_binding_ambiguous: "Codex thread terminal snapshot binding is ambiguous",
+  thread_binding_mismatch:
+    "Codex thread terminal snapshot binding does not match the claimed tmux pane",
   control_socket_missing: "Codex app-server control socket is missing or not owned by this user",
   socket_lookup_unreadable:
     "Unix socket state could not be read to verify the Codex app-server connection",
@@ -171,6 +180,92 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   ambiguous_pane_clients: "multiple live interactive Codex clients matched the claimed tmux pane",
   verification_changed: "interactive Codex client verification changed during check",
 };
+
+async function runBoundedCommand(
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ success: boolean; stdout: string; timedOut: boolean }> {
+  const boundMs = Math.max(50, Math.min(30_000, Math.floor(timeoutMs)));
+  const child = new Deno.Command(command, {
+    args,
+    clearEnv: true,
+    env,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).spawn();
+  const reader = child.stdout.getReader();
+  const chunks: Uint8Array[] = [];
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+
+  const readAll = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) chunks.push(value);
+      }
+    } catch {
+      // Cancelled on timeout or process termination.
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+
+  const timeoutPromise = new Promise<"timeout">((resolve) => {
+    timerId = setTimeout(() => {
+      try {
+        child.kill("SIGTERM");
+      } catch { /* already exited */ }
+      reader.cancel().catch(() => {});
+      resolve("timeout");
+    }, boundMs);
+  });
+
+  try {
+    const outcome = await Promise.race([
+      Promise.all([child.status, readAll]).then(([status]) => status),
+      timeoutPromise,
+    ]);
+    if (outcome === "timeout") {
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const exited = await Promise.race([
+          child.status.then(() => true).catch(() => true),
+          new Promise<false>((resolve) => {
+            killTimer = setTimeout(() => resolve(false), 100);
+          }),
+        ]);
+        if (!exited) {
+          try {
+            child.kill("SIGKILL");
+          } catch { /* already exited */ }
+          await child.status.catch(() => {});
+        }
+      } finally {
+        if (killTimer !== undefined) clearTimeout(killTimer);
+      }
+      await readAll.catch(() => {});
+      return { success: false, stdout: "", timedOut: true };
+    }
+    const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return {
+      success: outcome.success,
+      stdout: new TextDecoder().decode(merged),
+      timedOut: false,
+    };
+  } finally {
+    if (timerId !== undefined) clearTimeout(timerId);
+  }
+}
 
 function parseTmuxEnv(raw: string): { socketPath: string; serverPid: number } | undefined {
   const parts = raw.split(",");
@@ -187,6 +282,7 @@ async function defaultReadTmuxPaneDetailed(
   tmux: string,
   pane: string,
   env: (name: string) => string | undefined,
+  timeoutMs: number,
 ): Promise<{ ok: true; info: TmuxPaneInfo } | { ok: false; failureReason: string }> {
   const safeEnv: Record<string, string> = { TMUX: tmux, TMUX_PANE: pane };
   for (const name of ["HOME", "PATH", "USER", "TMPDIR"]) {
@@ -194,22 +290,21 @@ async function defaultReadTmuxPaneDetailed(
     if (value !== undefined) safeEnv[name] = value;
   }
   try {
-    const result = await new Deno.Command("tmux", {
-      args: [
+    const result = await runBoundedCommand(
+      "tmux",
+      [
         "display-message",
         "-p",
         "-t",
         pane,
         "#{socket_path}\t#{pid}\t#{pane_id}\t#{pane_tty}\t#{pane_pid}",
       ],
-      clearEnv: true,
-      env: safeEnv,
-      stdin: "null",
-      stdout: "piped",
-      stderr: "null",
-    }).output();
+      safeEnv,
+      timeoutMs,
+    );
+    if (result.timedOut) return { ok: false, failureReason: "tmux pane lookup timed out" };
     if (!result.success) return { ok: false, failureReason: "tmux pane lookup failed" };
-    const fields = new TextDecoder().decode(result.stdout).trim().split("\t");
+    const fields = result.stdout.trim().split("\t");
     if (fields.length < 4) {
       return { ok: false, failureReason: "tmux pane lookup returned malformed data" };
     }
@@ -241,19 +336,27 @@ async function defaultReadTmuxPaneDetailed(
 }
 
 /**
- * Verify on Linux that this command descends from the installed Codex shared app-server daemon,
- * that the daemon is listening on the installed control socket, and that a unique live standalone
- * Codex client inside the claimed tmux pane (attached to the pane tty) holds an established
- * Unix domain socket connection to that daemon.
+ * Verify on Linux that:
+ * 1. This command descends from the installed Codex shared app-server daemon.
+ * 2. That daemon holds the active thread-writer lock for `threadId` and the thread's newest
+ *    Codex shell snapshot binds `threadId` to the claimed tmux server and pane.
+ * 3. The daemon is listening on the installed control socket, and a unique live standalone
+ *    Codex client inside the claimed tmux pane (attached to the pane tty) holds an established
+ *    bidirectional Unix domain socket pair to that daemon.
+ * 4. Across both verification passes, the server PID/PPID, client PID/PPID, and exact kernel
+ *    socket connection inode pair remain unchanged.
  *
- * Reads only `/proc/<pid>/status` (`Name`, `PPid`), `/proc/<pid>/exe`, `/proc/<pid>/fd/*`, and
- * kernel Unix socket pairs from `ss -xnH`. Never reads process arguments, environment contents,
- * or session identifiers.
+ * Reads only `/proc/<pid>/status` (`Name`, `PPid`), `/proc/<pid>/exe`, `/proc/<pid>/fd/*`,
+ * `TMUX`/`TMUX_PANE` lines from the thread's shell snapshot, and kernel Unix socket pairs from
+ * `ss -xnH`. Never reads process arguments, arbitrary environment contents, or logs session IDs.
  */
 async function defaultVerifySharedCodexTerminal(
   home: string,
+  observedSocket: string,
   pane: TmuxPaneInfo,
+  threadId: string,
   env: (name: string) => string | undefined,
+  timeoutMs: number,
   expectedPairingKey?: string,
 ): Promise<SharedCodexTerminalCheck> {
   if (
@@ -261,6 +364,9 @@ async function defaultVerifySharedCodexTerminal(
     !TTY_PATH_RE.test(pane.paneTty)
   ) {
     return { ok: false, failureReason: "tmux pane process ID is missing" };
+  }
+  if (!CODEX_UUID_RE.test(threadId)) {
+    return { ok: false, failureReason: "Codex thread identifier is malformed" };
   }
   if (expectedPairingKey !== undefined && !PAIRING_KEY_RE.test(expectedPairingKey)) {
     return { ok: false, failureReason: SHARED_TERMINAL_FAILURE_REASONS.verification_changed };
@@ -275,9 +381,15 @@ home=$1
 pane_pid=$2
 pane_tty=$3
 expected=$4
+thread_id=$5
+expected_tmux_sock=$6
+expected_tmux_srv_pid=$7
+expected_tmux_pane=$8
 server_bin="$home/.codex/packages/app-server-daemon/current/bin/codex"
 client_bin="$home/.codex/packages/standalone/current/bin/codex"
 control_link="$home/.codex/app-server-control/app-server-control.sock"
+thread_lock="$home/.codex/thread-writer-locks/$thread_id.lock"
+snap_dir="$home/.codex/shell_snapshots"
 
 read_status() {
   local snapshot line
@@ -293,6 +405,16 @@ read_status() {
   st_name=\${st_name%"\${st_name##*[![:space:]]}"}
   [[ -n "$st_name" && "$st_ppid" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || return 1
   st_ppid=$((st_ppid))
+}
+
+compare_num_str() {
+  local a=\${1#"\${1%%[!0]*}"} b=\${2#"\${2%%[!0]*}"}
+  a=\${a:-0}; b=\${b:-0}
+  if (( \${#a} > \${#b} )); then return 0; fi
+  if (( \${#a} < \${#b} )); then return 2; fi
+  if [[ "$a" > "$b" ]]; then return 0; fi
+  if [[ "$a" < "$b" ]]; then return 2; fi
+  return 1
 }
 
 pid=$PPID; hops=0; intermediaries=0; server_pid=; server_ppid=
@@ -342,6 +464,89 @@ if [[ ! "/proc/$server_pid/exe" -ef "$server_bin" ]]; then
   exit 0
 fi
 
+if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
+  printf 'FAIL:thread_lock_missing\\n'
+  exit 0
+fi
+
+newest_snap=; newest_ts=; snap_tie=0
+for cand_snap in "$snap_dir/$thread_id."*.sh; do
+  base=\${cand_snap##*/}
+  if [[ ! "$base" =~ ^$thread_id\\.([0-9]+)\\.sh$ ]]; then
+    continue
+  fi
+  ts=\${BASH_REMATCH[1]}
+  if [[ ! -f "$cand_snap" || -L "$cand_snap" || ! -O "$cand_snap" || ! -r "$cand_snap" ]]; then
+    printf 'FAIL:thread_binding_missing\\n'
+    exit 0
+  fi
+  if [[ -z "$newest_snap" ]]; then
+    newest_snap=$cand_snap
+    newest_ts=$ts
+    snap_tie=0
+  else
+    compare_num_str "$ts" "$newest_ts"
+    cmp=$?
+    if (( cmp == 0 )); then
+      newest_snap=$cand_snap
+      newest_ts=$ts
+      snap_tie=0
+    elif (( cmp == 1 )); then
+      snap_tie=1
+    fi
+  fi
+done
+if [[ -z "$newest_snap" ]]; then
+  printf 'FAIL:thread_binding_missing\\n'
+  exit 0
+fi
+if (( snap_tie == 1 )); then
+  printf 'FAIL:thread_binding_ambiguous\\n'
+  exit 0
+fi
+
+snap_tmux=; snap_tmux_count=0
+snap_pane=; snap_pane_count=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+  if [[ "$line" =~ ^(declare[[:space:]]+-x|export)[[:space:]]+TMUX=(.*)$ ]]; then
+    val=\${BASH_REMATCH[2]}
+    if [[ "$val" =~ ^\\"([^\\"]*)\\"$ ]]; then val=\${BASH_REMATCH[1]}
+    elif [[ "$val" =~ ^\\'([^\\']*)\\'$ ]]; then val=\${BASH_REMATCH[1]}
+    fi
+    if (( snap_tmux_count > 0 )) && [[ "$val" != "$snap_tmux" ]]; then
+      printf 'FAIL:thread_binding_ambiguous\\n'
+      exit 0
+    fi
+    snap_tmux=$val
+    (( snap_tmux_count += 1 ))
+  elif [[ "$line" =~ ^(declare[[:space:]]+-x|export)[[:space:]]+TMUX_PANE=(.*)$ ]]; then
+    val=\${BASH_REMATCH[2]}
+    if [[ "$val" =~ ^\\"([^\\"]*)\\"$ ]]; then val=\${BASH_REMATCH[1]}
+    elif [[ "$val" =~ ^\\'([^\\']*)\\'$ ]]; then val=\${BASH_REMATCH[1]}
+    fi
+    if (( snap_pane_count > 0 )) && [[ "$val" != "$snap_pane" ]]; then
+      printf 'FAIL:thread_binding_ambiguous\\n'
+      exit 0
+    fi
+    snap_pane=$val
+    (( snap_pane_count += 1 ))
+  fi
+done < "$newest_snap" || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
+if (( snap_tmux_count == 0 || snap_pane_count == 0 )); then
+  printf 'FAIL:thread_binding_missing\\n'
+  exit 0
+fi
+IFS=, read -r snap_sock snap_srv_pid snap_rest <<< "$snap_tmux"
+if [[ -z "$snap_sock" || "$snap_sock" != /* || ! "$snap_srv_pid" =~ ^[0-9]+$ || -z "$snap_rest" ]]; then
+  printf 'FAIL:thread_binding_mismatch\\n'
+  exit 0
+fi
+snap_sock_real=$(readlink -f "$snap_sock" 2>/dev/null || printf '%s' "$snap_sock")
+if [[ "$snap_sock_real" != "$expected_tmux_sock" || "$snap_srv_pid" != "$expected_tmux_srv_pid" || "$snap_pane" != "$expected_tmux_pane" ]]; then
+  printf 'FAIL:thread_binding_mismatch\\n'
+  exit 0
+fi
+
 control_sock=$(readlink -f "$control_link" 2>/dev/null || true)
 if [[ -z "$control_sock" || ! -S "$control_sock" || ! -O "$control_sock" ]]; then
   printf 'FAIL:control_socket_missing\\n'
@@ -353,12 +558,20 @@ if [[ ! -r "/proc/$server_pid/fd" ]]; then
   exit 0
 fi
 declare -A srv_inodes=()
+server_holds_lock=0
 for fd in "/proc/$server_pid/fd/"*; do
+  if [[ "$fd" -ef "$thread_lock" ]]; then
+    server_holds_lock=1
+  fi
   target=$(readlink "$fd" 2>/dev/null || true)
   if [[ "$target" =~ ^socket:\\[([0-9]+)\\]$ ]]; then
     srv_inodes["\${BASH_REMATCH[1]}"]=1
   fi
 done
+if (( server_holds_lock == 0 )); then
+  printf 'FAIL:thread_lock_not_held\\n'
+  exit 0
+fi
 
 ss_bin=$(command -v ss 2>/dev/null || true)
 if [[ -z "$ss_bin" ]]; then
@@ -405,7 +618,7 @@ while IFS= read -r line; do
   read -r netid _recvq _sendq _laddr lport _paddr pport _rest <<< "$line"
   [[ "$netid" == u_str && "$lport" =~ ^[0-9]+$ && "$pport" =~ ^[0-9]+$ ]] || continue
   if [[ "\${srv_peer_inodes[$lport]:-}" == "$pport" ]]; then
-    reciprocal_ok["$lport"]=1
+    reciprocal_ok["$lport"]="$pport"
   fi
 done <<< "$established"
 
@@ -415,6 +628,7 @@ pane_tty_real=$(readlink -f "$pane_tty" 2>/dev/null || printf '%s' "$pane_tty")
 matched_count=0
 verified_client=
 verified_client_ppid=
+verified_conn_sig=
 for dir in /proc/[0-9]*; do
   cand=\${dir##*/}
   (( cand == server_pid )) && continue
@@ -443,20 +657,30 @@ for dir in /proc/[0-9]*; do
   (( in_pane == 1 )) || continue
   cand_tty=$(readlink -f "/proc/$cand/fd/0" 2>/dev/null || true)
   [[ "$cand_tty" == "$pane_tty_real" ]] || continue
-  connected=0
+  unset seen_conn
+  declare -A seen_conn=()
+  conn_list=()
   for fd in "/proc/$cand/fd/"*; do
     target=$(readlink "$fd" 2>/dev/null || true)
     if [[ "$target" =~ ^socket:\\[([0-9]+)\\]$ ]]; then
-      if [[ -n "\${reciprocal_ok[\${BASH_REMATCH[1]}]:-}" ]]; then
-        connected=1
-        break
+      cli_ino=\${BASH_REMATCH[1]}
+      srv_ino=\${reciprocal_ok[$cli_ino]:-}
+      if [[ -n "$srv_ino" && -z "\${seen_conn[$srv_ino-$cli_ino]:-}" ]]; then
+        seen_conn["$srv_ino-$cli_ino"]=1
+        conn_list+=("$srv_ino-$cli_ino")
       fi
     fi
   done
-  (( connected == 1 )) || continue
+  (( \${#conn_list[@]} > 0 )) || continue
+  if (( \${#conn_list[@]} > 1 )); then
+    IFS=$'\\n' conn_list=($(printf '%s\\n' "\${conn_list[@]}" | LC_ALL=C sort))
+    unset IFS
+  fi
+  conn_sig=$(IFS=,; printf '%s' "\${conn_list[*]}")
   (( matched_count += 1 ))
   verified_client=$cand
   verified_client_ppid=$cand_ppid
+  verified_conn_sig=$conn_sig
 done
 
 if (( matched_count == 0 )); then
@@ -476,15 +700,27 @@ read_status "$verified_client" && [[ "$st_name" == codex && "$st_ppid" == "$veri
   printf 'FAIL:verification_changed\\n'
   exit 0
 }
-pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid"
+still_holds_lock=0
+for fd in "/proc/$server_pid/fd/"*; do
+  if [[ "$fd" -ef "$thread_lock" ]]; then
+    still_holds_lock=1
+    break
+  fi
+done
+if (( still_holds_lock == 0 )); then
+  printf 'FAIL:verification_changed\\n'
+  exit 0
+fi
+pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid:$verified_conn_sig"
 if [[ -n "$expected" && "$pair" != "$expected" ]]; then
   printf 'FAIL:verification_changed\\n'
   exit 0
 fi
 printf 'OK:%s\\n' "$pair"`;
   try {
-    const result = await new Deno.Command("/bin/bash", {
-      args: [
+    const result = await runBoundedCommand(
+      "/bin/bash",
+      [
         "-c",
         script,
         "verify-shared-codex-terminal",
@@ -492,20 +728,27 @@ printf 'OK:%s\\n' "$pair"`;
         String(pane.panePid),
         pane.paneTty,
         expectedPairingKey ?? "",
+        threadId,
+        observedSocket,
+        String(pane.serverPid),
+        pane.paneId,
       ],
-      clearEnv: true,
-      env: safeEnv,
-      stdin: "null",
-      stdout: "piped",
-      stderr: "null",
-    }).output();
+      safeEnv,
+      timeoutMs,
+    );
+    if (result.timedOut) {
+      return {
+        ok: false,
+        failureReason: "shared Codex server terminal verification timed out",
+      };
+    }
     if (!result.success) {
       return {
         ok: false,
         failureReason: "shared Codex server terminal verification could not be read",
       };
     }
-    const output = new TextDecoder().decode(result.stdout).trim();
+    const output = result.stdout.trim();
     if (output.startsWith("OK:")) {
       const pairingKey = output.slice(3);
       if (PAIRING_KEY_RE.test(pairingKey)) {
@@ -649,6 +892,7 @@ export async function resolveTerminalOriginDetail(
     if (!parsed) {
       return { failureReason: "tmux server environment is malformed" };
     }
+    const probeTimeoutMs = options.terminalProbeTimeoutMs ?? DEFAULT_TERMINAL_PROBE_TIMEOUT_MS;
     const readPane = async (): Promise<
       { ok: true; info: TmuxPaneInfo } | { ok: false; failureReason: string }
     > => {
@@ -662,7 +906,7 @@ export async function resolveTerminalOriginDetail(
           return { ok: false, failureReason: "tmux pane lookup failed" };
         }
       }
-      return await defaultReadTmuxPaneDetailed(tmux, pane, env);
+      return await defaultReadTmuxPaneDetailed(tmux, pane, env, probeTimeoutMs);
     };
     const firstPane = await readPane();
     if (!firstPane.ok) {
@@ -709,12 +953,16 @@ export async function resolveTerminalOriginDetail(
       if (pids.includes(info.panePid)) {
         return { origin };
       }
-      const isCodexOnlyCaller = Boolean(env("CODEX_THREAD_ID")) &&
+      const threadId = env("CODEX_THREAD_ID");
+      const isCodexOnlyCaller = Boolean(threadId) &&
         !env("CLAUDECODE") &&
         !env("CLAUDE_CODE_SESSION_ID") &&
         !isAgySession({ ...options, env });
       if (!isCodexOnlyCaller) {
         return { failureReason: "caller process is outside the claimed tmux pane" };
+      }
+      if (!CODEX_UUID_RE.test(threadId!)) {
+        return { failureReason: "Codex thread identifier is malformed" };
       }
       const canUseProductionSharedVerifier = !options.readCallerAncestry &&
         !options.readTmuxPane && !options.readCallerPids;
@@ -733,8 +981,16 @@ export async function resolveTerminalOriginDetail(
         expectedPairingKey?: string,
       ): Promise<SharedCodexTerminalCheck> =>
         options.verifySharedCodexTerminal
-          ? options.verifySharedCodexTerminal(targetPane, expectedPairingKey)
-          : defaultVerifySharedCodexTerminal(home!, targetPane, env, expectedPairingKey);
+          ? options.verifySharedCodexTerminal(targetPane, expectedPairingKey, threadId!)
+          : defaultVerifySharedCodexTerminal(
+            home!,
+            observedSocket,
+            targetPane,
+            threadId!,
+            env,
+            probeTimeoutMs,
+            expectedPairingKey,
+          );
       let firstCheck: SharedCodexTerminalCheck;
       try {
         firstCheck = await verifyShared(info);
@@ -746,6 +1002,9 @@ export async function resolveTerminalOriginDetail(
           failureReason: firstCheck.failureReason ??
             "shared Codex server terminal verification failed",
         };
+      }
+      if (!firstCheck.pairingKey) {
+        return { failureReason: SHARED_TERMINAL_FAILURE_REASONS.verification_changed };
       }
       const secondPane = await readPane();
       if (!secondPane.ok) {
@@ -768,8 +1027,8 @@ export async function resolveTerminalOriginDetail(
         return { failureReason: "shared Codex server terminal verification could not be read" };
       }
       if (
-        !secondCheck.ok ||
-        (firstCheck.pairingKey !== undefined && secondCheck.pairingKey !== firstCheck.pairingKey)
+        !secondCheck.ok || !secondCheck.pairingKey ||
+        secondCheck.pairingKey !== firstCheck.pairingKey
       ) {
         return {
           failureReason: secondCheck.failureReason ??

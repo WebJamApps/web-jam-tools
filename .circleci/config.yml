@@ -125,7 +125,7 @@ jobs:
             # addresses have answered 404 for packages their own index lists, and each try looks the
             # mirror up again.
             for attempt in 1 2 3; do
-              if sudo apt-get update -y && sudo apt-get install -y pipx xz-utils tmux poppler-utils ffmpeg; then
+              if sudo apt-get update -y && sudo apt-get install -y pipx xz-utils tmux iproute2 poppler-utils ffmpeg; then
                 break
               fi
               if [ "$attempt" = 3 ]; then
@@ -169,7 +169,7 @@ jobs:
           name: Tool versions
           command: |
             deno --version && node -v && npm -v && trivy --version && semgrep --version
-            shellcheck --version && gitleaks version && tmux -V
+            shellcheck --version && gitleaks version && tmux -V && ss -V
       - restore_cache:
           keys:
             - deno-deps-v1-{{ checksum "deno.json" }}-{{ checksum "deno.lock" }}

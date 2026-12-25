@@ -179,7 +179,10 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   verifySharedCodexTerminal?: (
     pane: TmuxPaneInfo,
     expectedPairingKey?: string,
+    threadId?: string,
   ) => Promise<SharedCodexTerminalCheck>;
+  /** Bounded timeout (ms) for local terminal / shared-server verification probes. */
+  terminalProbeTimeoutMs?: number;
   /** Test or adapter seam for live local external jobs/helpers outside Director records. */
   readExternalJobs?: (origin?: TerminalOrigin) => Promise<ExternalLocalJob[]>;
   /** Test or adapter seam for the coordinator's unfiltered native worker listing. */

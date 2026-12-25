@@ -665,6 +665,8 @@ Deno.test("shared Codex background server verifies live tmux panes on Linux and 
   const otherBin = join(home, "other/codex");
   const controlDir = join(home, ".codex/app-server-control");
   const controlLink = join(controlDir, "app-server-control.sock");
+  const locksDir = join(home, ".codex/thread-writer-locks");
+  const snapshotsDir = join(home, ".codex/shell_snapshots");
   const controlTarget = join(sockDir, "control.sock");
   const tmuxSocket = join(sockDir, "tmux.sock");
   const repoRoot = fromFileUrl(new URL("../", import.meta.url));
@@ -685,12 +687,38 @@ Deno.test("shared Codex background server verifies live tmux panes on Linux and 
     await Deno.chmod(executable, 0o755);
   }
   await Deno.mkdir(controlDir, { recursive: true });
+  await Deno.mkdir(locksDir, { recursive: true });
+  await Deno.mkdir(snapshotsDir, { recursive: true });
+
+  const thread1 = "11111111-aaaa-4bbb-8ccc-deadbeef0001";
+  const thread2 = "22222222-aaaa-4bbb-8ccc-deadbeef0002";
+  const threadUnheld = "33333333-aaaa-4bbb-8ccc-deadbeef0003";
+  const threadNoSnap = "44444444-aaaa-4bbb-8ccc-deadbeef0004";
+  const threadAmbiguous = "55555555-aaaa-4bbb-8ccc-deadbeef0005";
+  const threadP3 = "66666666-aaaa-4bbb-8ccc-deadbeef0006";
+  const threadP4 = "77777777-aaaa-4bbb-8ccc-deadbeef0007";
+  const threadP5 = "88888888-aaaa-4bbb-8ccc-deadbeef0008";
+  const heldThreads = [
+    thread1,
+    thread2,
+    threadNoSnap,
+    threadAmbiguous,
+    threadP3,
+    threadP4,
+    threadP5,
+  ];
+  for (const t of [...heldThreads, threadUnheld]) {
+    await Deno.writeTextFile(join(locksDir, `${t}.lock`), "");
+  }
 
   const probeScript = join(root, "probe.ts");
   await Deno.writeTextFile(
     probeScript,
     `import { resolveTerminalOriginDetail } from ${JSON.stringify(terminalCapacityUrl)};
-const result = await resolveTerminalOriginDetail();
+const timeoutRaw = Deno.env.get("TEST_PROBE_TIMEOUT_MS");
+const result = await resolveTerminalOriginDetail(
+  timeoutRaw ? { terminalProbeTimeoutMs: Number(timeoutRaw) } : {},
+);
 console.log(JSON.stringify(result));
 `,
   );
@@ -698,25 +726,38 @@ console.log(JSON.stringify(result));
   const clientScript = join(root, "client.ts");
   await Deno.writeTextFile(
     clientScript,
-    `const [mode, socketPath, readyFile, stopFile] = Deno.args;
+    `const [mode, socketPath, readyFile, stopFile, reconnectFile, reconnectedFile] = Deno.args;
 let conn: Deno.UnixConn | undefined;
-if (mode === "connect") {
-  for (let i = 0; i < 100 && !conn; i++) {
+async function connectOnce() {
+  for (let i = 0; i < 100; i++) {
     try {
-      conn = await Deno.connect({ transport: "unix", path: socketPath });
+      return await Deno.connect({ transport: "unix", path: socketPath });
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
-  if (!conn) Deno.exit(1);
+  Deno.exit(1);
+}
+if (mode === "connect") {
+  conn = await connectOnce();
 }
 await Deno.writeTextFile(readyFile, String(Deno.pid));
+let didReconnect = false;
 for (;;) {
+  if (mode === "connect" && reconnectFile && reconnectedFile && !didReconnect) {
+    try {
+      await Deno.stat(reconnectFile);
+      didReconnect = true;
+      try { conn?.close(); } catch { /* ignore */ }
+      conn = await connectOnce();
+      await Deno.writeTextFile(reconnectedFile, String(Deno.pid));
+    } catch { /* not requested */ }
+  }
   try {
     await Deno.stat(stopFile);
     break;
   } catch { /* stay alive */ }
-  await new Promise((resolve) => setTimeout(resolve, 25));
+  await new Promise((resolve) => setTimeout(resolve, 20));
 }
 conn?.close();
 `,
@@ -725,7 +766,11 @@ conn?.close();
   const serverScript = join(root, "server.ts");
   await Deno.writeTextFile(
     serverScript,
-    `const [socketTarget, socketLink, reqDir, denoBin, probePath, repoDir] = Deno.args;
+    `const [socketTarget, socketLink, reqDir, denoBin, probePath, repoDir, locksDirPath, heldCsv] = Deno.args;
+const lockFiles: Deno.FsFile[] = [];
+for (const threadId of heldCsv.split(",").filter(Boolean)) {
+  lockFiles.push(await Deno.open(locksDirPath + "/" + threadId + ".lock", { read: true, write: true }));
+}
 const listener = Deno.listen({ transport: "unix", path: socketTarget });
 await Deno.symlink(socketTarget, socketLink);
 const conns: Deno.Conn[] = [];
@@ -768,6 +813,9 @@ for (let index = 0;;) {
 }
 for (const conn of conns) {
   try { conn.close(); } catch { /* ignore */ }
+}
+for (const file of lockFiles) {
+  try { file.close(); } catch { /* ignore */ }
 }
 try { listener.close(); } catch { /* ignore */ }
 `,
@@ -812,6 +860,8 @@ try { listener.close(); } catch { /* ignore */ }
         Deno.execPath(),
         probeScript,
         repoRoot,
+        locksDir,
+        heldThreads.join(","),
       ],
       cwd: repoRoot,
       clearEnv: true,
@@ -858,6 +908,8 @@ try { listener.close(); } catch { /* ignore */ }
         controlLink,
         join(root, "ready-1"),
         join(root, "stop-1"),
+        join(root, "reconnect-1"),
+        join(root, "reconnected-1"),
       ]),
     );
     const p2 = parsePane(
@@ -939,8 +991,27 @@ try { listener.close(); } catch { /* ignore */ }
       await waitForFile(join(root, `ready-${n}`));
     }
 
+    const writeSnapshot = (
+      threadId: string,
+      paneInfo: { socketPath: string; serverPid: number; paneId: string },
+      ts = "1798166201658935078",
+    ) =>
+      Deno.writeTextFile(
+        join(snapshotsDir, `${threadId}.${ts}.sh`),
+        `# Snapshot file\ndeclare -x TMUX="${paneInfo.socketPath},${paneInfo.serverPid},0"\ndeclare -x TMUX_PANE="${paneInfo.paneId}"\n`,
+      );
+    await writeSnapshot(thread1, p1);
+    await writeSnapshot(thread2, p2);
+    await writeSnapshot(threadUnheld, p1);
+    await writeSnapshot(threadP3, p3);
+    await writeSnapshot(threadP4, p4);
+    await writeSnapshot(threadP5, p5);
+    await Deno.writeTextFile(
+      join(snapshotsDir, `${threadAmbiguous}.1798166201658935078.sh`),
+      `declare -x TMUX="${p1.socketPath},${p1.serverPid},0"\ndeclare -x TMUX_PANE="${p1.paneId}"\ndeclare -x TMUX_PANE="${p2.paneId}"\n`,
+    );
+
     let reqIndex = 0;
-    const canarySession = "99999999-aaaa-4bbb-8ccc-deadbeefcafe";
     const canarySecretArg = "--secret-arg=PRIVATE_CANARY_ARG_VALUE";
     const canaryEnvSecret = "PRIVATE_CANARY_ENV_VALUE";
 
@@ -950,7 +1021,7 @@ try { listener.close(); } catch { /* ignore */ }
       const id = reqIndex++;
       const env: Record<string, string> = {
         ...cleanEnv,
-        CODEX_THREAD_ID: canarySession,
+        CODEX_THREAD_ID: thread1,
         PRIVATE_TEST_SECRET: canaryEnvSecret,
       };
       for (const [k, v] of Object.entries(extraEnv)) {
@@ -971,29 +1042,151 @@ try { listener.close(); } catch { /* ignore */ }
     };
 
     const assertNoPrivateLeak = (text: string | undefined) => {
-      for (const secret of [canarySession, canarySecretArg, canaryEnvSecret, tmuxSocket]) {
+      for (
+        const secret of [
+          thread1,
+          thread2,
+          threadUnheld,
+          threadNoSnap,
+          threadAmbiguous,
+          canarySecretArg,
+          canaryEnvSecret,
+          tmuxSocket,
+        ]
+      ) {
         assert(!(text ?? "").includes(secret), `Diagnostic leaked private token: ${text}`);
       }
     };
 
-    // 1. Both connected tmux panes resolve to their respective verified origins!
+    // 1. Both connected tmux panes resolve for their own bound requests!
     const res1 = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
       TMUX: `${p1.socketPath},${p1.serverPid},0`,
       TMUX_PANE: p1.paneId,
     });
-    assertEquals(res1.origin?.id, `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`);
+    assertEquals(
+      res1.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      res1.failureReason ?? "expected verified origin for pane 1",
+    );
     assertEquals(res1.failureReason, undefined);
 
     const res2 = await probeFromServer({
+      CODEX_THREAD_ID: thread2,
       TMUX: `${p2.socketPath},${p2.serverPid},0`,
       TMUX_PANE: p2.paneId,
     });
-    assertEquals(res2.origin?.id, `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`);
+    assertEquals(
+      res2.origin?.id,
+      `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`,
+      res2.failureReason ?? "expected verified origin for pane 2",
+    );
     assertEquals(res2.failureReason, undefined);
 
+    // 1b. Swapping pane claims between two live connected clients fails closed on BOTH sides!
+    const swap1to2 = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p2.socketPath},${p2.serverPid},0`,
+      TMUX_PANE: p2.paneId,
+    });
+    assertEquals(swap1to2.origin, undefined);
+    assertStringIncludes(swap1to2.failureReason ?? "", "does not match the claimed tmux pane");
+    assertNoPrivateLeak(swap1to2.failureReason);
+
+    const swap2to1 = await probeFromServer({
+      CODEX_THREAD_ID: thread2,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(swap2to1.origin, undefined);
+    assertStringIncludes(swap2to1.failureReason ?? "", "does not match the claimed tmux pane");
+    assertNoPrivateLeak(swap2to1.failureReason);
+
+    // 1c. Unheld thread lock, missing snapshot binding, and ambiguous snapshot binding all fail closed!
+    const unheldRes = await probeFromServer({
+      CODEX_THREAD_ID: threadUnheld,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(unheldRes.origin, undefined);
+    assertStringIncludes(unheldRes.failureReason ?? "", "does not hold the active writer lock");
+    assertNoPrivateLeak(unheldRes.failureReason);
+
+    const noSnapRes = await probeFromServer({
+      CODEX_THREAD_ID: threadNoSnap,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(noSnapRes.origin, undefined);
+    assertStringIncludes(noSnapRes.failureReason ?? "", "no verified terminal snapshot binding");
+    assertNoPrivateLeak(noSnapRes.failureReason);
+
+    const ambigRes = await probeFromServer({
+      CODEX_THREAD_ID: threadAmbiguous,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(ambigRes.origin, undefined);
+    assertStringIncludes(ambigRes.failureReason ?? "", "binding is ambiguous");
+    assertNoPrivateLeak(ambigRes.failureReason);
+
+    // 1d. Reconnect between pass 1 and pass 2 with BOTH processes alive at the same PIDs fails closed!
+    const reconnectTmuxDir = join(root, "reconnect-tmux");
+    await Deno.mkdir(reconnectTmuxDir);
+    const realTmuxPath = new TextDecoder().decode(
+      (await new Deno.Command("which", { args: ["tmux"], stdout: "piped" }).output()).stdout,
+    ).trim();
+    const tmuxCountFile = join(root, "tmux-call-count");
+    await Deno.writeTextFile(
+      join(reconnectTmuxDir, "tmux"),
+      `#!/bin/sh
+count=0
+if [ -f "${tmuxCountFile}" ]; then count=$(cat "${tmuxCountFile}"); fi
+count=$((count + 1))
+printf '%s' "$count" > "${tmuxCountFile}"
+if [ "$count" -eq 2 ]; then
+  printf '1' > "${join(root, "reconnect-1")}"
+  i=0
+  while [ ! -f "${join(root, "reconnected-1")}" ] && [ "$i" -lt 100 ]; do
+    sleep 0.02
+    i=$((i + 1))
+  done
+fi
+exec "${realTmuxPath}" "$@"
+`,
+      { mode: 0o755 },
+    );
+    const reconnectedRes = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${reconnectTmuxDir}:${basePath}`,
+    });
+    assertEquals(reconnectedRes.origin, undefined);
+    assertStringIncludes(reconnectedRes.failureReason ?? "", "changed during check");
+    assertNoPrivateLeak(reconnectedRes.failureReason);
+    // Confirm both processes stayed alive and the new stable connection resolves afterward.
+    const afterReconnect = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(
+      afterReconnect.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      afterReconnect.failureReason ?? "expected stable reconnected client to verify",
+    );
+
     // 2. Mismatched client executable (p3), unconnected client (p4), non-Codex pane (p5) all fail closed!
-    for (const badPane of [p3, p4, p5]) {
+    for (
+      const [badThread, badPane] of [
+        [threadP3, p3],
+        [threadP4, p4],
+        [threadP5, p5],
+      ] as const
+    ) {
       const res = await probeFromServer({
+        CODEX_THREAD_ID: badThread,
         TMUX: `${badPane.socketPath},${badPane.serverPid},0`,
         TMUX_PANE: badPane.paneId,
       });
@@ -1039,7 +1232,23 @@ try { listener.close(); } catch { /* ignore */ }
     assertStringIncludes(badSs.failureReason ?? "", "Unix socket state could not be read");
     assertNoPrivateLeak(badSs.failureReason);
 
-    // 6. Unreadable tmux lookup (`tmux` failing on PATH) fails closed cleanly!
+    // 5b. Stalled socket lookup (`ss` hanging on PATH) times out promptly with a static diagnostic!
+    const slowSsDir = join(root, "slow-ss");
+    await Deno.mkdir(slowSsDir);
+    await Deno.writeTextFile(join(slowSsDir, "ss"), "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
+    const slowStart = performance.now();
+    const slowSs = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${slowSsDir}:${basePath}`,
+      TEST_PROBE_TIMEOUT_MS: "250",
+    });
+    assert(performance.now() - slowStart < 3_500, "stalled ss probe should time out promptly");
+    assertEquals(slowSs.origin, undefined);
+    assertStringIncludes(slowSs.failureReason ?? "", "timed out");
+    assertNoPrivateLeak(slowSs.failureReason);
+
+    // 6. Unreadable tmux lookup (`tmux` failing on PATH) and stalled tmux lookup fail closed cleanly!
     const failingTmuxDir = join(root, "fail-tmux");
     await Deno.mkdir(failingTmuxDir);
     await Deno.writeTextFile(join(failingTmuxDir, "tmux"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
@@ -1052,11 +1261,27 @@ try { listener.close(); } catch { /* ignore */ }
     assertStringIncludes(badTmux.failureReason ?? "", "tmux pane lookup failed");
     assertNoPrivateLeak(badTmux.failureReason);
 
+    const slowTmuxDir = join(root, "slow-tmux");
+    await Deno.mkdir(slowTmuxDir);
+    await Deno.writeTextFile(join(slowTmuxDir, "tmux"), "#!/bin/sh\nexec sleep 5\n", {
+      mode: 0o755,
+    });
+    const slowTmux = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${slowTmuxDir}:${basePath}`,
+      TEST_PROBE_TIMEOUT_MS: "250",
+    });
+    assertEquals(slowTmux.origin, undefined);
+    assertStringIncludes(slowTmux.failureReason ?? "", "timed out");
+    assertNoPrivateLeak(slowTmux.failureReason);
+
     // 7. When pane 2's client exits, pane 2 fails closed while pane 1 continues to resolve!
     await Deno.writeTextFile(join(root, "stop-2"), "1");
     let stoppedRes: { origin?: { id: string }; failureReason?: string } | undefined;
     for (let i = 0; i < 40; i++) {
       stoppedRes = await probeFromServer({
+        CODEX_THREAD_ID: thread2,
         TMUX: `${p2.socketPath},${p2.serverPid},0`,
         TMUX_PANE: p2.paneId,
       });
@@ -1068,10 +1293,15 @@ try { listener.close(); } catch { /* ignore */ }
     assertNoPrivateLeak(stoppedRes?.failureReason);
 
     const stillP1 = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
       TMUX: `${p1.socketPath},${p1.serverPid},0`,
       TMUX_PANE: p1.paneId,
     });
-    assertEquals(stillP1.origin?.id, `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`);
+    assertEquals(
+      stillP1.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      stillP1.failureReason ?? "expected pane 1 to remain verified",
+    );
 
     // 8. Distinct-executable invariant: replacing clientBin with a hard link to serverBin fails closed!
     const backupClient = join(root, "client-backup");
@@ -1201,9 +1431,13 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
       readTmuxPane: () => Promise.resolve(pane),
       readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
       verifySharedCodexTerminal: () =>
-        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646" }),
+        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646:2992040-2994729" }),
     });
-    assertEquals(verified.origin?.id, `tmux:${pane.socketPath}:${pane.serverPid}:${pane.paneId}`);
+    assertEquals(
+      verified.origin?.id,
+      `tmux:${pane.socketPath}:${pane.serverPid}:${pane.paneId}`,
+      verified.failureReason ?? "expected verified shared-server origin",
+    );
     assertEquals(verified.failureReason, undefined);
     const okReport = await countTerminalLiveJobs({
       currentTerminal: verified.origin,
@@ -1216,7 +1450,48 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
     assertEquals(okReport.remaining, 2);
     assertEquals(okReport.elsewhereCount, 5);
 
-    // 2. Client exits mid-check (pass 1 succeeds, pass 2 fails) -> fails closed, counts all 6!
+    // 2. Client reconnects between passes (same PIDs/PPIDs, new socket inodes) -> fails closed, counts all 6!
+    let reconnectPass = 0;
+    const reconnected = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => {
+        reconnectPass++;
+        return Promise.resolve({
+          ok: true,
+          pairingKey: reconnectPass === 1
+            ? "667199:4517:1231596:661646:2992040-2994729"
+            : "667199:4517:1231596:661646:3001111-3001112",
+        });
+      },
+    });
+    assertEquals(reconnected.origin, undefined);
+    assertStringIncludes(reconnected.failureReason ?? "", "changed during check");
+    assert(!(reconnected.failureReason ?? "").includes(SESSION_A));
+    const reconnectedReport = await countTerminalLiveJobs({
+      currentTerminal: reconnected.origin,
+      terminalOriginFailure: reconnected.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(reconnectedReport.occupied, 6);
+    assertEquals(reconnectedReport.remaining, 0);
+    assertEquals(reconnectedReport.elsewhereCount, 0);
+    assertStringIncludes(reconnectedReport.waitReason ?? "", "changed during check");
+
+    // 2b. Missing connection identity in pass 1 or pass 2 fails closed and retains all 6 jobs!
+    const missingPairKey = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => Promise.resolve({ ok: true }),
+    });
+    assertEquals(missingPairKey.origin, undefined);
+    assertStringIncludes(missingPairKey.failureReason ?? "", "changed during check");
+
+    // 2c. Client exits mid-check (pass 1 succeeds, pass 2 fails) -> fails closed, counts all 6!
     let pass = 0;
     const midExit = await resolveTerminalOriginDetail({
       env: (name) => sharedEnv[name],
@@ -1225,7 +1500,7 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
       verifySharedCodexTerminal: () => {
         pass++;
         return Promise.resolve(
-          pass === 1 ? { ok: true, pairingKey: "667199:4517:1231596:661646" } : {
+          pass === 1 ? { ok: true, pairingKey: "667199:4517:1231596:661646:2992040-2994729" } : {
             ok: false,
             failureReason: "interactive Codex client verification changed during check",
           },
@@ -1264,7 +1539,7 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
       },
       readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
       verifySharedCodexTerminal: () =>
-        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646" }),
+        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646:2992040-2994729" }),
     });
     assertEquals(paneChanged.origin, undefined);
     assertStringIncludes(paneChanged.failureReason ?? "", "tmux pane state changed");

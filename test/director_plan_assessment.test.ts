@@ -1852,13 +1852,16 @@ Deno.test("shared Codex background server and direct client agree across plannin
             if (mode === "shared-ok") {
               return Promise.resolve({
                 ok: true,
-                pairingKey: `667199:4517:${pane.panePid + 100}:${pane.panePid}`,
+                pairingKey: `667199:4517:${pane.panePid + 100}:${pane.panePid}:2992040-2994729`,
               });
             }
             if (mode === "shared-mid-exit") {
               return Promise.resolve(
                 checkCount % 2 === 1
-                  ? { ok: true, pairingKey: `667199:4517:${pane.panePid + 100}:${pane.panePid}` }
+                  ? {
+                    ok: true,
+                    pairingKey: `667199:4517:${pane.panePid + 100}:${pane.panePid}:2992040-2994729`,
+                  }
                   : {
                     ok: false,
                     failureReason: "interactive Codex client verification changed during check",
