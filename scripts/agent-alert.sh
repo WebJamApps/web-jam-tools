@@ -23,6 +23,10 @@
 #
 # Never fails: always exits 0 even if curl fails or times out.
 #
+# Exception for a caller that must know the result, such as Director: with AGENT_ALERT_ID set, it exits 0
+# only when ntfy accepted the notification, 3 when it was skipped, and 1 when it failed. The ID is sent as
+# ntfy's sequence ID, so a repeat with the same ID replaces the notification instead of adding one.
+#
 # Design reference:
 #   ~/Dropbox/web-jam-llms/Operations/agent-remote-access-design-2026-09-26.md
 #   ("The waiting alert", "When the alert stays silent", "What it refuses to do").
@@ -32,16 +36,21 @@
 set -euo pipefail
 
 # Refuse to fail or block an agent under any circumstances.
-trap 'exit 0' ERR
+ALERT_ID="${AGENT_ALERT_ID:-}"
+trap 'if [ -n "$ALERT_ID" ]; then exit 1; fi; exit 0' ERR
+skip() {
+  if [ -n "$ALERT_ID" ]; then exit 3; fi
+  exit 0
+}
 
 AGENT="${1:-}"
 if [ -z "$AGENT" ]; then
-  exit 0
+  skip
 fi
 
 # Silent case 1: $TMUX_PANE is not set.
 if [ -z "${TMUX_PANE:-}" ]; then
-  exit 0
+  skip
 fi
 
 TMUX_CMD=(tmux)
@@ -52,13 +61,13 @@ fi
 # Silent case 2: tmux session is not named "agents".
 SESSION_NAME=$("${TMUX_CMD[@]}" display-message -p -t "$TMUX_PANE" "#{session_name}" 2>/dev/null || true)
 if [ "$SESSION_NAME" != "agents" ]; then
-  exit 0
+  skip
 fi
 
 # Silent case 3: tab name does not match the agent argument.
 WINDOW_NAME=$("${TMUX_CMD[@]}" display-message -p -t "$TMUX_PANE" "#{window_name}" 2>/dev/null || true)
 if [ "$WINDOW_NAME" != "$AGENT" ]; then
-  exit 0
+  skip
 fi
 
 # Silent case 4: Codex title-writing step at the start of conversation.
@@ -67,7 +76,7 @@ fi
 if [ "$AGENT" = "codex" ]; then
   TITLE_STEP='"input-messages"[[:space:]]*:[[:space:]]*\[[[:space:]]*"Generate a concise, single-line task title'
   if [[ "${3:-}" =~ $TITLE_STEP ]]; then
-    exit 0
+    skip
   fi
 fi
 
@@ -82,7 +91,7 @@ fi
 
 # For a finished turn, the alert only marks the tab.
 if [ "$MOMENT" = "finished" ]; then
-  exit 0
+  skip
 fi
 
 # 2. Format notification message.
@@ -110,6 +119,14 @@ fi
 # Send notification with high priority (Firebase push to wake Android from Doze mode)
 # and short timeout, never failing on error or timeout.
 NTFY_SERVER="${NTFY_SERVER:-https://ntfy.sh}"
+if [ -n "$ALERT_ID" ]; then
+  # curl counts a redirect as a success, so the response must also be a 2xx. "-q" has to come first: it
+  # ignores the user's .curlrc, which could follow redirects and report the wrong server's answer.
+  STATUS=$(curl -q -s --fail --max-time 3 -o /dev/null -w '%{http_code}' -H "Priority: high" \
+    -H "X-Sequence-ID: ${ALERT_ID:0:64}" -d "$MESSAGE" "$NTFY_SERVER/$TOPIC" 2>/dev/null) || exit 1
+  if [[ "$STATUS" != 2[0-9][0-9] ]]; then exit 1; fi
+  exit 0
+fi
 curl -s --max-time 3 -H "Priority: high" -d "$MESSAGE" "$NTFY_SERVER/$TOPIC" >/dev/null 2>&1 || true
 
 exit 0

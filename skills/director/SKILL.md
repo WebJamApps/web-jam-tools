@@ -263,7 +263,8 @@ him which one he means. Never choose for him, and never count your own words or 
 his. Tell him what the command reports about unpublished work. If it stops, tell him what it found,
 leave the checkout and session alone and keep the draft held. A later commit needs his word again.
 
-When Director verifies that the coordinator is eligible to review directly in this session, use
+A Claude Code coordinator can review directly only while Ultracode is off. When Director verifies
+that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>
 <repo-dir> <instructions>`. Perform the review against
 the returned captured head, then post it through `deno task post-pr-review` with the returned
@@ -432,5 +433,7 @@ text or reply, send only the saved wording, a blank line and
 ask again. Continue unrelated work, and keep guarded confirmation and merge decisions with Josh. Use
 `prepare-wait` and `monitor` for a verified merge-only wait; recheck the queue and plan after
 changes. Preserve the recorded worker, tool, allowance and effort on resume. Starting a run also
-starts a local observer of the coordinator's usage; if it cannot attach to the session and a local
-alert channel, the command reports failure and the saved run needs attention.
+starts a local observer of the coordinator's own usage on Codex or Claude Code. When a limit stops
+the coordinator, the observer pauses the run, shows a laptop alert and notifies the phone once. If
+the phone cannot be reached after five tries, the laptop says so. If it cannot attach to the session and a local alert channel, the command reports failure and the saved
+run needs attention.

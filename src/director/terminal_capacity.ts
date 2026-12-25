@@ -14,6 +14,7 @@ import {
   assignmentAllowances,
   isActive,
   type RunRecord,
+  sameCoordinator,
   type TerminalOrigin,
   type WorkerRef,
   type WorkerTool,
@@ -368,12 +369,14 @@ export function sameTerminalOrigin(
   return a.id === b.id;
 }
 
-/** Direct coordinator reviews happen inside Astra's own session and take 0 background places. */
+/** Direct reviews happen inside a coordinator's own session and take 0 background places. */
 export function isDirectCoordinatorReview(run: RunRecord, assignment: Assignment): boolean {
-  if (assignment.skill !== "pr-review" || assignment.worker.tool !== "codex") return false;
+  if (assignment.skill !== "pr-review") return false;
   if (assignment.prAction?.directReview === true) return true;
   const session = assignment.worker.sessionRef ?? assignment.handoffs.at(-1)?.outcome?.sessionRef;
-  return !!session && session === run.coordinator.sessionId;
+  const { tool } = assignment.worker;
+  return !!session && tool !== "agy" &&
+    sameCoordinator(run.coordinator, { tool, sessionId: session });
 }
 
 /** Return the verified terminal turn status of a dispatched assignment, or undefined if still live/uncertain. */
