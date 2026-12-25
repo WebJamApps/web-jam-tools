@@ -365,6 +365,8 @@ export interface Assignment {
   };
   prAction?: {
     linkedIssues?: string[];
+    /** Bind linked launch to the full inspection and independent selection at reservation. */
+    inspectionDigest?: string;
     head: string;
     /** The source branch that was inspected for this handoff. Older actions do not have it. */
     headBranch?: string;
@@ -1507,6 +1509,10 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       fail(`${where}.prAction.worktreeDigest`, "must be a SHA-256 digest");
     }
     const linked = value.prAction.linkedIssues;
+    if (
+      value.prAction.inspectionDigest !== undefined &&
+      (!linked || !/^[0-9a-f]{64}$/.test(text(value.prAction.inspectionDigest, "inspectionDigest")))
+    ) fail(`${where}.prAction.inspectionDigest`, "requires a linked inspection fingerprint");
     if (
       linked !== undefined && (!Array.isArray(linked) || !linked.length ||
         new Set(linked).size !== linked.length ||
