@@ -639,6 +639,14 @@ Deno.test("an invalid record is unreadable, never partly trusted; later fields a
       (r) => (r.reviewQueue = { readings: [{ ...read, readAt: LATER, refreshedAt: NOW }] }),
       "read interval",
     ],
+    ...["readAt", "refreshedAt"].map((name): typeof broken[number] => [
+      (r) => (r.reviewQueue = { readings: [{ ...read, [name]: undefined }] }),
+      "read interval",
+    ]),
+    [
+      (r) => (r.assignments = [{ ...assignment, pullRequest: { number: 7, refreshedAt: NOW } }]),
+      "pullRequest: must have a valid read interval",
+    ],
   ];
   assertEquals(
     parseRunRecord({ ...good, reviewQueue: { readings: [read] } }, RUN_ID).reviewQueue,

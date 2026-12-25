@@ -224,7 +224,7 @@ Deno.test("Director picks a released standalone draft up while its author keeps 
       "Verified PR action result",
       director,
       undefined,
-      pr.head,
+      { head: pr.head, readAt: new Date().toISOString() },
     );
     const next = await repaired.inspect(repository, 7);
     assertEquals(next.draftAuthor, proof);

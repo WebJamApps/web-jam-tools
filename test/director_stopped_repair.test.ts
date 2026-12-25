@@ -72,7 +72,11 @@ for (
       };
       await fx.session(SESSION_A);
       await fx.invocation(SESSION_A, "prs web-jam-tools");
-      const options = fx.options(SESSION_A), repo = "WebJamApps/web-jam-tools";
+      let codex = [0.9];
+      const options = fx.options(SESSION_A, {
+        readAllowanceBalances: () => Promise.resolve({ codex }),
+      });
+      const repo = "WebJamApps/web-jam-tools";
       let head = "a".repeat(40), startDigest = "d".repeat(64);
       const oldTip = "b".repeat(40), tip = "c".repeat(40);
       const git = async (cwd: string, args: string[]) => {
@@ -761,17 +765,15 @@ for (
       let fingerprintReads = 0;
       const deps = {
         verifyWorktree: () => Promise.resolve(mode !== "invalid-worktree"),
-        fingerprint: () =>
-          Promise.resolve(
+        fingerprint: () => {
+          if (mode === "unavailable-capacity") codex = [];
+          return Promise.resolve(
             mode === "changed-fingerprint" ||
               (mode === "racing-fingerprint" && ++fingerprintReads > 1)
               ? changedDigest
               : digest,
-          ),
-        capacity: () =>
-          Promise.resolve(
-            mode === "unavailable-capacity" ? "unknown" as const : "available" as const,
-          ),
+          );
+        },
         repair,
       };
       if (

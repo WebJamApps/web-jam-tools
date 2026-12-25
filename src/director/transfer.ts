@@ -21,8 +21,8 @@ import {
   recordAgyWorkerStart,
   recordTransferIntent,
   recordTransferOutcome,
-  requireAssessment,
   requireRecovered,
+  type TransferEdit,
   type TransferSizing,
 } from "./run.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
@@ -350,15 +350,32 @@ export async function transferRecoveryEvidence(
   return true;
 }
 
-/** Check right before a label edit that the assessment which chose this transfer is still current. */
-async function requireSavedAssessment(
-  runId: string,
-  sizing: TransferSizing,
-  options?: DirectorOptions,
-): Promise<void> {
-  const saved = await readRun(runId, options);
-  if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
-  requireAssessment(saved.record, sizing, options);
+/** Give the issue the label of its new worker, unless an interrupted step already did. */
+function labelEdit(intent: TransferIntent, issue: Assignment, pickup: PickupSource): TransferEdit {
+  const { repository, number } = issue, { previousLabel, workerLabel } = intent;
+  /** Whether the issue has the new label. Everything else must be as it was before the transfer. */
+  const edited = async (): Promise<boolean> => {
+    const current = await pickup.readIssue(repository, number);
+    validateIssue(current, repository, number);
+    const [model, ...others] = current.labels.filter((label) => loadModelLabels().has(label));
+    if (others.length || ![previousLabel, workerLabel].includes(model as typeof previousLabel)) {
+      throw new DirectorRefusal("conflict", "The model assignment changed during transfer");
+    }
+    const original = [...current.labels.filter((label) => label !== model), previousLabel];
+    if (await digest(normalized(current, original)) !== intent.metadataDigest) {
+      throw new DirectorRefusal("conflict", "Issue metadata changed during transfer");
+    }
+    return model === workerLabel;
+  };
+  return {
+    prepare: async () =>
+      await edited() ? undefined : async () => {
+        await pickup.editLabels(repository, number, previousLabel, workerLabel);
+        if (!await edited()) {
+          throw new DirectorRefusal("unreadable", "The transfer label readback did not match");
+        }
+      },
+  };
 }
 
 /** Reserve the replacement and verify metadata after the guarded label update; never launch here. */
@@ -521,27 +538,16 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
   ) {
     throw new DirectorRefusal("conflict", "Capacity or reviewer changed during transfer");
   }
-  if (issue) {
-    const current = await options.pickup.readIssue(previous.repository, previous.number);
-    validateIssue(current, previous.repository, previous.number);
-    if (await digest(normalized(current)) !== metadataDigest) {
-      throw new DirectorRefusal("conflict", "Issue metadata changed during transfer");
-    }
-    await requireSavedAssessment(runId, report, options.director);
-    await options.pickup.editLabels(previous.repository, previous.number, previousLabel, label);
-    const after = await options.pickup.readIssue(previous.repository, previous.number);
-    validateIssue(after, previous.repository, previous.number);
-    if (
-      after.labels.filter((item) => item === label).length !== 1 ||
-      await digest(normalized(after, [
-          ...after.labels.filter((item) => item !== label),
-          previousLabel,
-        ])) !== metadataDigest
-    ) {
-      throw new DirectorRefusal("unreadable", "The complete transfer label readback did not match");
-    }
-  }
-  await advanceTransferIntent(runId, transferId, "intended", "verified", options.director);
+  await advanceTransferIntent(
+    runId,
+    transferId,
+    "intended",
+    "verified",
+    options.director,
+    undefined,
+    fresh.report,
+    issue && labelEdit(intent, previous, options.pickup),
+  );
   return { transferId, handoffId, model: label };
 }
 
@@ -788,40 +794,14 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
   ) {
     throw new DirectorRefusal("unreadable", "Transfer evidence changed while interrupted");
   }
-  if (current.skill === "work-issue") {
-    let issue = await options.pickup.readIssue(current.repository, current.number);
-    validateIssue(issue, current.repository, current.number);
-    const models = issue.labels.filter((label) => loadModelLabels().has(label));
-    if (
-      models.length !== 1 ||
-      ![intent.previousLabel, intent.workerLabel].includes(models[0] as "Opus" | "Neon" | "Terra")
-    ) throw new DirectorRefusal("conflict", "The model assignment changed while interrupted");
-    const original = models[0] === intent.previousLabel
-      ? issue.labels
-      : [...issue.labels.filter((label) => label !== intent.workerLabel), intent.previousLabel];
-    if (await digest(normalized(issue, original)) !== intent.metadataDigest) {
-      throw new DirectorRefusal("conflict", "Issue metadata changed while interrupted");
-    }
-    if (models[0] === intent.previousLabel) {
-      await requireSavedAssessment(runId, report, options.director);
-      await options.pickup.editLabels(
-        current.repository,
-        current.number,
-        intent.previousLabel,
-        intent.workerLabel,
-      );
-      issue = await options.pickup.readIssue(current.repository, current.number);
-      validateIssue(issue, current.repository, current.number);
-      if (
-        issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
-        await digest(normalized(issue, [
-            ...issue.labels.filter((label) => label !== intent.workerLabel),
-            intent.previousLabel,
-          ])) !== intent.metadataDigest
-      ) {
-        throw new DirectorRefusal("unreadable", "The transfer label readback was ambiguous");
-      }
-    }
-  }
-  await advanceTransferIntent(runId, transferId, "intended", "verified", options.director);
+  await advanceTransferIntent(
+    runId,
+    transferId,
+    "intended",
+    "verified",
+    options.director,
+    undefined,
+    report,
+    current.skill === "work-issue" ? labelEdit(intent, current, options.pickup) : undefined,
+  );
 }

@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { BranchCheckError } from "../src/director/branch_target.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import type { RunRecord } from "../src/director/record.ts";
 import type { SavedQueue } from "../src/director/review_queue.ts";
@@ -289,16 +290,20 @@ Deno.test("a failed queue read keeps the last verified state of a pull request a
       turnStatus: "finished",
     }, options);
     await recordAssignmentProgress(runId, key, handoffId, { pullRequest: { number: 71 } }, options);
-    let state: "open" | "closed" | "unreadable" = "open", baseTip = sha;
+    let state: "open" | "closed" | "unreadable" | "moving" = "open", baseTip = sha;
     const source = {
       inspect: (_repository: string, number: number) =>
-        state === "unreadable" ? Promise.reject(new Error("offline")) : Promise.resolve({
-          pullRequest: { ...pr(number), state },
-          currentBaseTip: baseTip,
-          activeAuthor: false,
-          repairInProgress: false,
-          repairAccess: "allowed" as const,
-        }),
+        state === "unreadable"
+          ? Promise.reject(new Error("offline"))
+          : state === "moving"
+          ? Promise.reject(new BranchCheckError("prRefsChanged"))
+          : Promise.resolve({
+            pullRequest: { ...pr(number), state },
+            currentBaseTip: baseTip,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed" as const,
+          }),
     };
     /** What the finished work still holds after a refresh, next to what another run has saved. */
     const held = async (to: typeof state, hour: number, others: Partial<RunRecord> = {}) => {
@@ -310,6 +315,7 @@ Deno.test("a failed queue read keeps the last verified state of a pull request a
       return activeAllowanceReservations([saved.record, { ...other, ...others }]).minimums.codex;
     };
     const closed: Partial<RunRecord> = {
+      updatedAt: "2026-12-24T23:00:00.000Z",
       pullRequests: [{ pullRequest: { ...pr(71), state: "closed" } }],
       pullRequestsReadAt: "2026-12-24T13:00:00.000Z",
       pullRequestsRefreshedAt: "2026-12-24T13:00:00.000Z",
@@ -332,6 +338,9 @@ Deno.test("a failed queue read keeps the last verified state of a pull request a
     assertEquals(await held("open", 18), 0.2);
     assertEquals(await held("open", 19, { reviewReceipts }), 0);
     assertEquals(await held("unreadable", 20, { reviewReceipts }), 0);
+    // Reads that contradict each other show that the refs moved, so the last ones no longer count.
+    assertEquals(await held("moving", 21, { reviewReceipts }), 0.2);
+    assertEquals(await held("unreadable", 22, { reviewReceipts }), 0.2);
     baseTip = "c".repeat(40);
-    assertEquals(await held("open", 21, { reviewReceipts }), 0.2);
+    assertEquals(await held("open", 23, { reviewReceipts }), 0.2);
   }));

@@ -1330,9 +1330,10 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       resolveRepairDeps: {
         remoteRef: (_path: string, ref: string) =>
           Promise.resolve(ref === "refs/heads/dev" ? baseSha : liveHead()),
-        runGh: () =>
-          Promise.resolve({
-            code: ++views * 0,
+        runGh: () => {
+          views++;
+          return Promise.resolve({
+            code: 0,
             stdout: JSON.stringify({
               number,
               state: "OPEN",
@@ -1343,7 +1344,8 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
               headRepository: { nameWithOwner: repo },
               isCrossRepository: false,
             }),
-          }),
+          });
+        },
       },
     };
     const deliver = () =>

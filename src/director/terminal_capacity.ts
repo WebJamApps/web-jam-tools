@@ -926,43 +926,58 @@ export const latestReservation = ({ continuation, handoffs }: Assignment) =>
 const launchRetired = (assignment: Assignment): boolean =>
   assignment.status === "intended" && !!latestReservation(assignment)?.releasedAt;
 
+/** A reading with the moments between which it was made. */
+interface TimedReading extends PullRequestReading {
+  from: number;
+  to: number;
+}
+
 /**
  * The newest verified readings of the pull request `pr` across all runs, or one that saw it merged. A
  * read takes time, and a closed pull request can reopen. So a closed answer counts from when its read
  * began and an open one from when it ended, and an overlap of the two keeps it open.
  */
-function newestReadings(runs: RunRecord[], pr: string): { at: number; seen: PullRequestReading[] } {
-  const all: { at: number; reading: PullRequestReading }[] = [];
-  const add = (reading: PullRequestReading | undefined) => {
+function newestReadings(runs: RunRecord[], pr: string): { at: number; seen: TimedReading[] } {
+  const all: TimedReading[] = [];
+  const add = (run: RunRecord, reading: PullRequestReading | undefined) => {
     if (!reading) return;
-    const { state, readAt, refreshedAt } = reading;
-    const at = Date.parse((state === "open" ? refreshedAt : readAt) ?? readAt ?? refreshedAt ?? "");
-    all.push({ at, reading });
+    // No read can end after its run was saved. An unknown or impossible time makes a closed answer
+    // useless, because it may be older than a reopening, and leaves an open one possible throughout.
+    const saved = Date.parse(run.updatedAt);
+    let [from, to] = [reading.readAt, reading.refreshedAt].map((time) => Date.parse(time ?? ""));
+    if (!(to <= saved)) to = NaN;
+    if (!(from <= (Number.isNaN(to) ? saved : to))) from = NaN;
+    if (reading.state === "closed" && Number.isNaN(from + to)) return;
+    all.push({
+      ...reading,
+      from: Number.isNaN(from) ? -Infinity : from,
+      to: Number.isNaN(to) ? saved : to,
+    });
   };
   for (const run of runs) {
     for (const { pullRequest, baseTip } of run.pullRequests ?? []) {
       const { repository, number, state, head, baseBranch } = pullRequest;
       if (lower(assignmentKey(repository, number, "pr")) !== pr) continue;
       const { pullRequestsReadAt: readAt, pullRequestsRefreshedAt: refreshedAt } = run;
-      add({ repository, number, state, head, baseBranch, baseTip, readAt, refreshedAt });
+      add(run, { repository, number, state, head, baseBranch, baseTip, readAt, refreshedAt });
     }
     const queue = run.reviewQueue as SavedQueue | undefined;
     for (const item of queue?.readings ?? queue?.items ?? []) {
       if (lower(assignmentKey(item.repository, item.number, "pr")) === pr) {
-        add(savedReading(queue, item));
+        add(run, savedReading(queue, item));
       }
     }
   }
-  const merged = all.find(({ reading }) => reading.state === "merged");
-  if (merged) return { at: Infinity, seen: [merged.reading] };
-  const at = Math.max(...all.flatMap((item) => Number.isFinite(item.at) ? [item.at] : []));
-  const newest = all.filter((item) => item.at === at);
-  const began = Math.min(...newest.map(({ reading }) => Date.parse(reading.readAt ?? "")));
+  const merged = all.find(({ state }) => state === "merged");
+  if (merged) return { at: Infinity, seen: [merged] };
+  const counts = (item: TimedReading) => item.state === "open" ? item.to : item.from;
+  const at = Math.max(...all.map(counts));
+  const began = Math.min(...all.flatMap((item) => counts(item) === at ? [item.from] : []));
   // An open read that ended after the newest one began may have seen the later refs, so both count.
   const seen = all.filter((item) =>
-    item.at === at || (item.reading.state === "open" && item.at >= began)
+    counts(item) === at || (item.state === "open" && item.to >= began)
   );
-  return { at, seen: seen.map(({ reading }) => reading) };
+  return { at, seen };
 }
 
 /** Whether an assignment's worker is running, or about to, and so holds its own reservation. */
@@ -978,17 +993,21 @@ function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number)
   const { pullRequest, prAction } = assignment, pr = pullRequestKey(assignment);
   if (pullRequest?.merge === "merged") return true;
   const { at, seen } = pr ? newestReadings(runs, pr) : { at: -Infinity, seen: [] };
-  const current = at >= since;
-  if (current && seen.every(({ state }) => state === "closed" || state === "merged")) return true;
+  // Director may read the worker's own refs after the work ended. Only a read that began after that
+  // one replaces them, and one that ended before it began shows nothing newer.
+  const [began, confirmed] = [pullRequest?.readAt, pullRequest?.refreshedAt].map((time) =>
+    Math.max(since, Date.parse(time ?? "") || since)
+  );
+  if (at >= confirmed && seen.every(({ state }) => state !== "open")) return true;
   const worked: Partial<PullRequestReading> = {
     head: pullRequest?.verifiedHead,
     baseBranch: pullRequest?.baseBranch ?? prAction?.baseBranch,
     baseTip: pullRequest?.baseTip ?? prAction?.baseTip,
   };
   // The queue asks for a review of what it read last, so a review of older refs settles nothing. A
-  // read that began before the work ended may have missed its result, so that needs a review too.
-  const missed = seen.some(({ readAt }) => !(Date.parse(readAt ?? "") >= since));
-  const targets = !current ? [worked] : missed ? [...seen, worked] : seen;
+  // read that began too early may have missed the worker's result, so that needs a review too.
+  const missed = seen.some(({ from }) => from < confirmed);
+  const targets = at < began ? [worked] : missed ? [...seen, worked] : seen;
   const covers = (review: { head: string; baseBranch?: string; baseTip: string }) =>
     targets.every(({ head, baseBranch, baseTip }) =>
       !!head && !!baseBranch && !!baseTip && review.head === head &&
@@ -997,14 +1016,6 @@ function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number)
   const samePr = (item: { repository: string; number: number }) =>
     lower(assignmentKey(item.repository, item.number, "pr")) === pr;
   return runs.some((run) =>
-    // A later assignment for the same work holds its own share. A review that has ended holds none,
-    // and only its result, which has to cover the current refs, settles anything.
-    run.assignments.some((item) =>
-      item !== assignment && !["failed", "released"].includes(item.status) &&
-      !launchRetired(item) && (item.skill !== "pr-review" || holdsTurn(item)) &&
-      (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
-      Date.parse(item.handoffs.at(-1)?.intendedAt ?? "") >= since
-    ) ||
     run.pullRequests?.some(({ pullRequest: { baseBranch, ...item }, approval }) =>
       samePr(item) && !!approval && covers({ baseBranch, ...approval })
     ) ||
@@ -1013,15 +1024,46 @@ function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number)
 }
 
 /**
- * The allowance that finished work still holds for its independent review, until a later assignment
- * takes it over, saved evidence settles the review or the work leaves its run.
+ * The later assignments that took over finished work, oldest first. A review that has ended is not
+ * one of them: only its result, which has to cover the current refs, settles anything.
+ */
+function successors(runs: RunRecord[], assignment: Assignment, since: number): Assignment[] {
+  const pr = pullRequestKey(assignment);
+  const intended = (item: Assignment) => Date.parse(item.handoffs.at(-1)?.intendedAt ?? "");
+  return runs.flatMap((run) => run.assignments).filter((item) =>
+    item !== assignment && !["failed", "released"].includes(item.status) &&
+    !launchRetired(item) && (item.skill !== "pr-review" || holdsTurn(item)) &&
+    (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
+    intended(item) >= since
+  ).sort((a, b) => intended(a) - intended(b));
+}
+
+/** What work holds: allowances, and the estimated amount of each when there is one. */
+type Commitment = Pick<AllowanceReservation, "allowances" | "minimums">;
+
+/** The larger of two commitments for each allowance. One that has no estimate stays unknown. */
+function larger(own: Commitment, other: Commitment): Commitment {
+  const minimums = { ...own.minimums };
+  for (const name of other.allowances) {
+    const amount = other.minimums?.[name], held = minimums[name];
+    if (!own.allowances.includes(name)) minimums[name] = amount;
+    else if (amount === undefined) delete minimums[name];
+    else if (held !== undefined) minimums[name] = Math.max(held, amount);
+  }
+  return { allowances: [...new Set([...own.allowances, ...other.allowances])], minimums };
+}
+
+/**
+ * The allowance that finished work still holds for its independent review, until saved evidence or
+ * completed later work settles the review or the work leaves its run. A later assignment that is not
+ * completed can still give the share back, so it is named as the `heir` that has to cover it.
  */
 function pendingReviewShare(
   runs: RunRecord[],
   run: RunRecord,
   assignment: Assignment,
   reservation = latestReservation(assignment),
-): { reservation: AllowanceReservation; allowances: DirectorAllowance[] } | undefined {
+): Commitment & { heir?: Assignment } | undefined {
   const { skill, worker, prAction } = assignment;
   if (
     skill === "pr-review" || run.status === "complete" || !reservation?.releasedAt ||
@@ -1033,7 +1075,11 @@ function pendingReviewShare(
     lower(assignmentKey(repo, number))
   );
   if (selected && issues.length && !issues.some((key) => selected.includes(lower(key)))) return;
-  if (reviewSettled(runs, assignment, Date.parse(reservation.releasedAt))) return;
+  const since = Date.parse(reservation.releasedAt);
+  if (reviewSettled(runs, assignment, since)) return;
+  const later = successors(runs, assignment, since);
+  if (later.some(({ status }) => status === "completed")) return;
+  const share = { minimums: reservation.minimums, heir: later.at(-1) };
   const own = assignment.allowance ?? allowanceForWorker(worker);
   const routed = routedReviewer(run, assignment);
   const named = routed
@@ -1041,15 +1087,16 @@ function pendingReviewShare(
     : skill === "fix-pr"
     ? reviewerAllowances(prAction?.reviewer, prAction?.reviewerTool)
     : reviewerAllowances(assignment.issueReviewer);
-  if (named.length) return { reservation, allowances: named };
+  if (named.length) return { ...share, allowances: named };
   // Work without a recorded reviewer is reviewed on Codex, as `assignmentAllowances` assumes too.
   const others = reservation.allowances.filter((name) => name !== own);
-  return { reservation, allowances: others.length ? others : ["codex"] };
+  return { ...share, allowances: others.length ? others : ["codex"] };
 }
 
 /**
  * Sum the allowance that live work and pending reviews hold across all runs. A finished turn gives
- * back its worker's share and keeps its reviewer's until the review takes it over. A claim for a
+ * back its worker's share and keeps its reviewer's until the review is settled. While a review or a
+ * repair runs in its place, the larger of the two amounts is held for each allowance. A claim for a
  * pull request, named by `exclude`, replaces what that pull request holds and nothing else.
  */
 export function activeAllowanceReservations(
@@ -1080,20 +1127,7 @@ export function activeAllowanceReservations(
     "agy-claude-gpt": 0,
   };
   const unsized = { ...minimums };
-  const count = (
-    allowances: readonly DirectorAllowance[],
-    amounts: AllowanceReservation["minimums"],
-  ) => {
-    for (const allowance of allowances) {
-      counts[allowance]++;
-      const amount = amounts?.[allowance];
-      if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
-        minimums[allowance] += amount;
-      } else {
-        unsized[allowance]++;
-      }
-    }
-  };
+  const held = new Map<Assignment, Commitment>(), handedOver: [Assignment, Commitment][] = [];
   const isExcluded = (run: RunRecord, assignment: Assignment) =>
     !!exclude &&
     run.runId === exclude.runId &&
@@ -1104,7 +1138,8 @@ export function activeAllowanceReservations(
   const finished = (run: RunRecord, assignment: Assignment) => {
     if (exclude && pullRequestKey(assignment) === lower(exclude.key)) return;
     const share = pendingReviewShare(runs, run, assignment);
-    if (share) count(share.allowances, share.reservation.minimums);
+    if (share?.heir) handedOver.push([share.heir, share]);
+    else if (share) held.set(assignment, share);
   };
   for (const run of runs) {
     for (const assignment of run.assignments) {
@@ -1129,20 +1164,27 @@ export function activeAllowanceReservations(
         // known to have run, the larger of the two amounts is held for each allowance.
         const before = continuation?.heldReservation &&
           pendingReviewShare(runs, run, assignment, continuation.heldReservation);
-        const minimums = { ...reservation.minimums };
-        for (const allowance of before?.allowances ?? []) {
-          const held = before!.reservation.minimums?.[allowance];
-          if (!reservation.allowances.includes(allowance)) minimums[allowance] = held;
-          else if (held === undefined) delete minimums[allowance];
-          else if (minimums[allowance] !== undefined) {
-            minimums[allowance] = Math.max(held, minimums[allowance]);
-          }
-        }
-        count([...new Set([...reservation.allowances, ...before?.allowances ?? []])], minimums);
+        held.set(assignment, before ? larger(reservation, before) : reservation);
         continue;
       }
       // Fallback for older records without an explicit allowanceReservation.
-      count(assignmentAllowances(assignment) ?? ["codex"], undefined);
+      held.set(assignment, { allowances: assignmentAllowances(assignment) ?? ["codex"] });
+    }
+  }
+  for (const [heir, share] of handedOver) {
+    // One that holds nothing was excluded, or its own review is settled and so is the earlier one.
+    const own = held.get(heir);
+    if (own) held.set(heir, larger(own, share));
+  }
+  for (const { allowances, minimums: amounts } of held.values()) {
+    for (const allowance of allowances) {
+      counts[allowance]++;
+      const amount = amounts?.[allowance];
+      if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
+        minimums[allowance] += amount;
+      } else {
+        unsized[allowance]++;
+      }
     }
   }
   return { counts, minimums, unsized };

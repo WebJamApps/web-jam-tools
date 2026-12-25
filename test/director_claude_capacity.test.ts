@@ -2,7 +2,14 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { parseClaudeUsage, readClaudeCapacity } from "../src/director/claude_capacity.ts";
 import { planningCapacities } from "../src/director/plan_assessment.ts";
-import { claimAssignment, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  claimContinuation,
+  confirmContinuation,
+  recheckContinuation,
+  recordOutcome,
+  startRun,
+} from "../src/director/run.ts";
 import { toolCapacity } from "../src/director/tool_capacity.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
@@ -46,6 +53,153 @@ Deno.test("Claude /usage requires two unambiguous completed windows and ignores 
     assertEquals(parseClaudeUsage(bad), unknown);
   }
 });
+
+Deno.test("Claude /usage tells when the first of its windows resets, or that it cannot be told", () => {
+  const at = (session: string, week: string, now: string) =>
+    parseClaudeUsage(
+      display.replace("2:30am (America/New_York)", session)
+        .replace("Dec 22, 7pm (America/New_York)", week),
+      new Date(now),
+    ).resetAt;
+  const [soon, later] = ["2:30am (America/New_York)", "Dec 22, 7pm (America/New_York)"];
+  // The display rounds to the minute, so the reading ends one minute earlier.
+  const cases: [string, string, string, string | undefined][] = [
+    [soon, later, "2026-12-20T05:00:00Z", "2026-12-20T07:29:00.000Z"],
+    // The next day of that time zone, and a week that ends before the session does.
+    [soon, later, "2026-12-20T03:00:00Z", "2026-12-20T07:29:00.000Z"],
+    ["11pm (UTC)", later, "2026-12-22T22:00:00Z", "2026-12-22T22:59:00.000Z"],
+    [
+      "2am (America/New_York)",
+      "Dec 22 at 11pm (America/New_York)",
+      "2026-12-23T03:00:00Z",
+      "2026-12-23T03:59:00.000Z",
+    ],
+    // Across the end of the year, and across a change of the clocks.
+    ["11pm (UTC)", "Jan 1, 1am (UTC)", "2026-12-31T21:00:00Z", "2026-12-31T22:59:00.000Z"],
+    ["2am (UTC)", "Jan 1, 1am (UTC)", "2026-12-31T23:00:00Z", "2027-01-01T00:59:00.000Z"],
+    [
+      "3:30am (America/New_York)",
+      "Mar 20, 7pm (America/New_York)",
+      "2027-03-14T06:00:00Z",
+      "2027-03-14T07:29:00.000Z",
+    ],
+    // A time that has passed, is too far away or names no known zone tells nothing.
+    [soon, later, "2026-12-20T07:31:00Z", undefined],
+    [soon, later, "2026-12-23T05:00:00Z", undefined],
+    [soon, "Dec 22, 7pm (Nowhere/Else)", "2026-12-20T05:00:00Z", undefined],
+    [soon, "Dez 22, 7pm (UTC)", "2026-12-20T05:00:00Z", undefined],
+  ];
+  for (const [session, week, now, reset] of cases) {
+    assertEquals(at(session, week, now), reset, `${session}, ${week} at ${now}`);
+  }
+});
+
+Deno.test("a Claude reviewer's reading ends at its window reset, or is read again when that is unknown", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const bin = `${fx.root}/bin`, env: Record<string, string> = fx.env(SESSION_A);
+    await Deno.mkdir(bin);
+    Object.assign(env, { PATH: bin, HOME: fx.root });
+    await Deno.writeTextFile(
+      `${bin}/tmux`,
+      `#!/bin/sh
+case "$5" in
+  new-session) echo read >> "$HOME/reads" ;;
+  capture-pane) /bin/cat "$HOME/screen" ;;
+esac`,
+      { mode: 0o755 },
+    );
+    /** The screen of a session that resets in some minutes, or at a time that nobody can tell. */
+    const show = (minutes?: number) => {
+      const reset = new Date(Date.now() + (minutes ?? 0) * 60_000).toISOString();
+      const [day, time] = [reset.slice(0, 10), reset.slice(11, 16).split(":").map(Number)];
+      const clock = `${time[0] % 12 || 12}:${`${time[1]}`.padStart(2, "0")}`;
+      const week = new Date(Date.parse(day) + 2 * 86_400_000);
+      const month = week.toLocaleString("en-US", { month: "short", timeZone: "UTC" });
+      return Deno.writeTextFile(
+        `${fx.root}/screen`,
+        display.replace(
+          "2:30am (America/New_York)",
+          minutes ? `${clock}${time[0] < 12 ? "am" : "pm"} (UTC)` : "9am (Nowhere/Else)",
+        ).replace("Dec 22, 7pm (America/New_York)", `${month} ${week.getUTCDate()}, 7pm (UTC)`),
+      );
+    };
+    const reads = async () =>
+      (await Deno.readTextFile(`${fx.root}/reads`)).trim().split("\n").length;
+    let late = 0;
+    const director = fx.options(SESSION_A, {
+      now: () => new Date(Date.now() + late),
+      readCodexAccount: () =>
+        Promise.resolve({
+          ordinaryUsageAllowed: true,
+          accountId: "acct-local",
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              primary: {
+                usedPercent: 10,
+                windowDurationMins: 10_080,
+                resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+              },
+              secondary: null,
+            },
+          },
+        }),
+      allowanceMinimums: { codex: 0.1, "claude-code": 0.1 },
+    });
+    const { runId } = await startRun(EPIC_SCOPE, director);
+    await show(60);
+    const { key, handoffId } = await claimAssignment(runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+      issueReviewer: "claude-opus-5-6",
+    }, director);
+    await recordOutcome(runId, key, handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      sessionRef: "terra",
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, director);
+    const { continuationId } = await claimContinuation(runId, key, director);
+    let looks = 0;
+    const deliver = async (during: () => Promise<unknown>) => {
+      looks = 0;
+      const approval = await recheckContinuation(runId, key, continuationId, director);
+      const before = await reads();
+      await confirmContinuation(runId, key, continuationId, {
+        approval,
+        checkout: async () => {
+          if (++looks === 1) await during();
+        },
+        worker: () => Promise.resolve(),
+      }, director);
+      return await reads() - before;
+    };
+    // A known reset ends the reading that was made before it.
+    await show(3);
+    assertEquals([await deliver(() => Promise.resolve()), looks], [0, 1]);
+    await assertRejects(
+      () => deliver(() => Promise.resolve(void (late = 4 * 60_000))),
+      Error,
+      "capacity evidence expired",
+    );
+    late = 0;
+    // An unknown one makes the last step read the display again, which now shows too little.
+    await show();
+    // That takes seconds, so the checkout is looked at once more after it.
+    assertEquals([await deliver(() => Promise.resolve()), looks], [1, 2]);
+    await assertRejects(
+      () =>
+        deliver(async () => {
+          const screen = await Deno.readTextFile(`${fx.root}/screen`);
+          await Deno.writeTextFile(`${fx.root}/screen`, screen.replace("17% used", "95% used"));
+        }),
+      Error,
+      "Insufficient claude-code",
+    );
+  }));
 
 Deno.test("Claude display is isolated, refreshed between passes and rechecked under the claim lock", () =>
   withDirectorFixture(async (fx) => {

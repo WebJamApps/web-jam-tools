@@ -27,12 +27,15 @@ import {
   startRun,
   updateRun,
 } from "../src/director/run.ts";
+import { refreshDirectorDiscovery } from "../src/director/discovery_seam.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { publishRecord, readRun, saveRecord } from "../src/director/store.ts";
 import {
   activeAllowanceReservations,
   type DirectorAllowance,
 } from "../src/director/terminal_capacity.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { CodexCli } from "./support/codex_exec_fixture.ts";
 import {
   type DirectorFixture,
@@ -839,6 +842,92 @@ Deno.test(
       "worktree cannot be verified",
     );
     assertEquals([checks, (await cli.calls()).length], [2, calls]);
+  }),
+);
+
+Deno.test(
+  "no other run restores a share while a continuation is judged, and an extra turn stops it",
+  world(async (at) => {
+    const { cli, runId } = at, { director } = withGemini({ ...at.options, lockWaitMs: 300 });
+    const { resume } = await finished(at, { options: director, request: NEON });
+    const calls = (await cli.calls()).length;
+    const { sessionRef } = (await at.assignment()).worker;
+    const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    let probes = 0, held = 0;
+    const isIdle = async () => {
+      if (++probes < 2) return true;
+      // A refresh can show a closed pull request open again, or select its issue. It has to wait.
+      for (
+        const refresh of [
+          () => refreshReviewQueue(runId, { inspect: () => Promise.reject() }, undefined, director),
+          () => refreshDirectorDiscovery(runId, discoverFixture, director),
+        ]
+      ) {
+        await assertRejects(refresh, Error, "ownership.lock is held by another Director process");
+        held++;
+      }
+      // Another turn starts and ends while the running processes are looked up.
+      await runCodexExecTurn({
+        cwd: at.fx.root,
+        prompt: "Another turn",
+        model: WORKER.model,
+        effort: WORKER.effort,
+        sessionRef,
+      }, director.env);
+      return true;
+    };
+    await assertRejects(() => resume({ isIdle }), Error, "session changed before continuation");
+    assertEquals([probes, held], [2, 2]);
+    // Only the extra turn ran.
+    assertEquals((await cli.calls()).length, calls + 1);
+  }),
+);
+
+Deno.test(
+  "another branch or origin with the same contents stops a continuation at the last look",
+  world(async (at) => {
+    const { fx, cli, runId, assignment } = at, { resume } = await finished(at);
+    const path = `/tmp/agy-worktrees/test-${crypto.randomUUID()}`;
+    const git = async (...args: string[]) => {
+      const { success, stderr } = await new Deno.Command("git", { args, cwd: path }).output();
+      assert(success, new TextDecoder().decode(stderr));
+    };
+    try {
+      await Deno.mkdir(path, { recursive: true });
+      await git("init", "-q", "-b", "agy/2355-first");
+      const author = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+      await git(...author, "commit", "-q", "--allow-empty", "-m", "Work");
+      await git("branch", "agy/2355-second");
+      await git("remote", "add", "origin", `https://github.com/${REPO}.git`);
+      const { handoffs } = await assignment();
+      await recordAssignmentProgress(runId, KEY, handoffs[0].id, {
+        worktree: path,
+        worktreeDigest: "a".repeat(64),
+      }, at.options);
+      const calls = (await cli.calls()).length;
+      for (
+        const change of [
+          ["checkout", "-q", "agy/2355-second"],
+          ["remote", "set-url", "--push", "origin", `git@github.com:${REPO}.git`],
+        ]
+      ) {
+        let prints = 0;
+        const fingerprint = async () => {
+          if (++prints === 2) await git(...change);
+          return "a".repeat(64);
+        };
+        await assertRejects(
+          () => resume({ verifyWorktree: undefined, fingerprint }),
+          Error,
+          "changed before delivery",
+        );
+        assertEquals([prints, (await cli.calls()).length], [2, calls]);
+      }
+      assertEquals((await resume({ verifyWorktree: undefined })).turn, "finished");
+      assertEquals(fx.root === path, false);
+    } finally {
+      await Deno.remove(path, { recursive: true });
+    }
   }),
 );
 

@@ -1124,6 +1124,27 @@ export async function dispatchAgy(
   return { key: claim.key, handoffId: claim.handoffId, outcome };
 }
 
+/** The folder, branch and origin of a checkout as one value, which changes with any of them. */
+export async function checkoutIdentity(path: string): Promise<string> {
+  const git = async (...args: string[]) => {
+    const { success, stdout } = await new Deno.Command("git", {
+      args,
+      cwd: path,
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!success) throw new DirectorRefusal("unreadable", "The saved worktree cannot be read");
+    return new TextDecoder().decode(stdout);
+  };
+  return JSON.stringify([
+    await Deno.realPath(path),
+    await git("rev-parse", "--show-toplevel"),
+    await git("symbolic-ref", "HEAD"),
+    await git("remote", "get-url", "--all", "origin"),
+    await git("remote", "get-url", "--push", "--all", "origin"),
+  ]);
+}
+
 export async function verifyRepairWorktree(
   path: string,
   repo: string,

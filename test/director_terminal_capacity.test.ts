@@ -729,11 +729,16 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     const queue = (action: string, refreshedAt: string) => (next: typeof record) =>
       next.reviewQueue = {
         items: [{ repository, number: 71, action, reason: action }],
+        readAt: refreshedAt,
         refreshedAt,
       };
-    const tracked = (state: "open" | "closed", readAt?: string) => (next: typeof record) => {
+    const tracked = (state: "open" | "closed", readAt?: string, refreshedAt = readAt) =>
+    (
+      next: typeof record,
+    ) => {
       next.pullRequests = [{ pullRequest: { ...pullRequest, state } }];
       next.pullRequestsReadAt = readAt;
+      next.pullRequestsRefreshedAt = refreshedAt;
     };
     // Both finished issues still wait for their reviews. Evidence about an older commit, another
     // target branch, an open pull request or an earlier queue read settles nothing.
@@ -772,7 +777,21 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
           next.pullRequests = [{ pullRequest, approval }];
         },
         tracked("closed", "2026-12-24T11:00:00.000Z"),
+        // A closure whose time is unknown, incomplete, reversed or in the future may be an old one.
         tracked("closed"),
+        tracked("closed", undefined, "2026-12-24T13:00:00.000Z"),
+        tracked("closed", "2026-12-24T13:00:00.000Z", null as unknown as string),
+        tracked("closed", "2026-12-24T14:00:00.000Z", "2026-12-24T13:00:00.000Z"),
+        tracked("closed", "2099-12-24T13:00:00.000Z"),
+        (next: typeof record) => {
+          queue("closed", "2026-12-24T13:00:00.000Z")(next);
+          delete (next.reviewQueue as { readAt?: string }).readAt;
+        },
+        // An open answer without a time may be the newest one.
+        (next: typeof record) => {
+          queue("closed", "2026-12-24T13:00:00.000Z")(next);
+          tracked("open")(next);
+        },
         // Reopened after it was closed, whichever of the two reads saw it last.
         (next: typeof record) => {
           queue("closed", "2026-12-24T13:00:00.000Z")(next);
@@ -883,6 +902,30 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(reviewed(old), undefined, [earlier]), 0.3);
     const after = spanning("2026-12-24T12:00:01.000Z", "2026-12-24T12:01:00.000Z");
     assertEquals(gemini(reviewed(old), undefined, [after]), 0.15);
+    // Director read the worker's own refs after the work ended. An earlier read of the queue says
+    // nothing about them, one at the same time leaves both open, and a later one replaces them.
+    const verified = (tip: string) => (next: typeof record) => {
+      Object.assign(next.assignments[0].pullRequest!, {
+        readAt: "2026-12-24T12:10:00.000Z",
+        refreshedAt: "2026-12-24T12:20:00.000Z",
+      });
+      reviewed(tip)(next);
+    };
+    for (
+      const [from, to, seen, own] of [
+        ["12:02", "12:05", 0.3, 0.15],
+        ["12:05", "12:15", 0.3, 0.3],
+        ["12:15", "12:30", 0.3, 0.3],
+        ["12:20", "12:30", 0.15, 0.3],
+      ] as const
+    ) {
+      const read = spanning(`2026-12-24T${from}:00.000Z`, `2026-12-24T${to}:00.000Z`);
+      assertEquals(gemini(verified(old), undefined, [read]), seen, from);
+      assertEquals(gemini(verified(head), undefined, [read]), own, from);
+    }
+    const early = other("closed", "2026-12-24T12:15:00.000Z");
+    assertEquals(gemini(verified(old), undefined, [early]), 0.3);
+    assertEquals(gemini(verified(old), undefined, [closed]), 0.15);
     // A target that could not be read settles nothing.
     Object.assign(moved.reviewQueue as object, { readings: [{ ...reading, baseTip: undefined }] });
     assertEquals(gemini(reviewed(head), undefined, [moved]), 0.3);
@@ -891,7 +934,7 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     // One of them is reviewed, approved, closed, merged or no longer part of the run.
     for (
       const settled of [
-        (next: typeof record) => next.pullRequests = [{ pullRequest, approval }],
+        (next: typeof record) => next.pullRequests = [{ pullRequest, baseTip: head, approval }],
         (next: typeof record) =>
           next.pullRequests = [{ pullRequest: { ...pullRequest, state: "merged" } }],
         (next: typeof record) => next.assignments[0].pullRequest!.merge = "merged",
@@ -910,6 +953,29 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     later("dispatched", "2026-12-24T13:00:00.000Z")(running);
     delete running.assignments[2].handoffs[0].allowanceReservation!.releasedAt;
     assertEquals(activeAllowanceReservations([running]).minimums["agy-gemini"], 0.3);
+    // It gives that share back if it ends without a result, so the larger of the two is held.
+    const [, , review] = running.assignments, { allowanceReservation } = review.handoffs[0];
+    const replaced = (own?: number, before?: number, other: Partial<typeof review> = {}) => {
+      const next = structuredClone(running), [work, , taken] = next.assignments;
+      Object.assign(taken, other);
+      const set = (item: typeof work, amount?: number) =>
+        item.handoffs[0].allowanceReservation!.minimums = amount ? { "agy-gemini": amount } : {};
+      set(work, before);
+      set(taken, own);
+      taken.handoffs[0].allowanceReservation!.allowances = ["agy-gemini"];
+      const { minimums, counts, unsized } = activeAllowanceReservations([next]);
+      return [minimums["agy-gemini"], counts["agy-gemini"], unsized["agy-gemini"]];
+    };
+    assertEquals(allowanceReservation!.releasedAt, undefined);
+    assertEquals(replaced(0.05, 0.2), [0.35, 2, 0]);
+    assertEquals(replaced(0.2, 0.05), [0.35, 2, 0]);
+    assertEquals(replaced(undefined, 0.2), [0.15, 2, 1]);
+    assertEquals(replaced(0.05, undefined), [0.15, 2, 1]);
+    // So does a repair that takes over, but one that is completed has settled the earlier work.
+    assertEquals(replaced(0.05, 0.2, { skill: "fix-pr" }), [0.35, 2, 0]);
+    assertEquals(replaced(0.05, 0.2, { skill: "fix-pr", status: "completed" }), [0.15, 1, 0]);
+    // A review that has ended without a result gives the share back and holds nothing itself.
+    assertEquals(replaced(0.05, 0.2, { status: "failed" }), [0.35, 2, 0]);
     // A continuation covers the larger of its own estimate and the share it would give back.
     const continued = (own?: number, before?: number) => {
       const next = structuredClone(record), [work] = next.assignments;

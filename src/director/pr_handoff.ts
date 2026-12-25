@@ -309,6 +309,7 @@ export async function finishPrHandoff(
   }
   const decision =
     reviewQueue([{ ...item, activeAuthor: false, repairInProgress: false }]).items[0];
+  let repaired: { head: string; readAt: string } | undefined;
   let receipt: {
     repository: string;
     number: number;
@@ -380,7 +381,8 @@ export async function finishPrHandoff(
     if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }
-    const prs = source.pullRequests;
+    const prs = source.pullRequests, readAt = (options.now?.() ?? new Date()).toISOString();
+    repaired = { head: item.pullRequest.head, readAt };
     const reread = () => confirmed.read(prs, assignment.repository, prNumber);
     const latest = await reread();
     const latestBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
@@ -458,7 +460,7 @@ export async function finishPrHandoff(
         "Verified repair checks failed",
         options,
         undefined,
-        item.pullRequest.head,
+        repaired,
       );
       return { status: "failed" };
     }
@@ -480,7 +482,7 @@ export async function finishPrHandoff(
     "Verified PR action result",
     options,
     receipt,
-    assignment.skill === "fix-pr" ? item.pullRequest.head : undefined,
+    repaired,
   );
   return { status: "completed" };
 }

@@ -27,7 +27,9 @@ import {
   consumeCodexLaunch,
   recordAssignmentProgress,
   recordOutcome,
+  recordQuestion,
   refreshPullRequestRun,
+  resumeRun,
   startRun,
   updateRun,
 } from "../src/director/run.ts";
@@ -80,7 +82,12 @@ const capacity = () => ({
 Deno.test("live transfer assessment follows stopped ownership and fresh independent capacity", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
-    const director = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    let late = 0;
+    const director = fx.options(SESSION_A, {
+      now: () => new Date(Date.now() + late),
+      lockWaitMs: 300,
+    });
+    const run = await startRun(EPIC_SCOPE, director);
     const prior = await dispatchClaude(run.runId, request, {
       cwd: fx.root,
       prompt: "work",
@@ -158,6 +165,8 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
     };
     /** Runs once, during the first issue read that comes after the newest capacity check. */
     let duringRead: (() => Promise<unknown>) | undefined, checked = 0;
+    /** Runs once, at the end of a capacity check, before the transfer takes any lock. */
+    let afterCheck: (() => Promise<unknown>) | undefined;
     const pickup: PickupSource = {
       readIssue: async () => {
         const during = duringRead;
@@ -180,6 +189,9 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
           sources,
         );
         if (duringRead && --checked === 0) checked = -1;
+        const after = afterCheck;
+        afterCheck = undefined;
+        await after?.();
         return report;
       },
     };
@@ -262,8 +274,9 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       const { handoffs } = activeAssignment(saved.record, prior.key)!;
       return handoffs.at(-1)!.allowanceReservation?.minimums;
     };
-    // A new assessment during the last read before the label edit stops the edit.
-    [checked, duringRead] = [2, () => attest(0.2)];
+    /** The route relies on balances for a minute, which can end while the issue is read. */
+    const expire = () => Promise.resolve(void (late += 65_000));
+    [checked, duringRead] = [2, expire];
     await assertRejects(
       () => directorCommand(["prepare-opus-transfer", run.runId, prior.key], options),
       Error,
@@ -273,16 +286,43 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
     const interrupted = await readRun(run.runId, director);
     assert("record" in interrupted);
     const prepared = { transferId: interrupted.record.transferIntents![0].id };
-    // The same happens while the interrupted transfer is reconciled.
-    [checked, duringRead] = [1, () => attest(0.1)];
-    await assertRejects(
-      () => directorCommand(["reconcile-opus-transfer", run.runId, prepared.transferId], options),
-      Error,
-      "assessment changed or expired",
-    );
-    assertEquals(issue.labels, ["Opus"]);
-    await directorCommand(["reconcile-opus-transfer", run.runId, prepared.transferId], options);
-    assertEquals(issue.labels, ["Neon"]);
+    const reconcile = () =>
+      directorCommand(["reconcile-opus-transfer", run.runId, prepared.transferId], options);
+    // A question or a new assessment that comes after the checks and before the lock also stops it.
+    const ask = () =>
+      recordQuestion(run.runId, {
+        id: "late",
+        text: "Which way?",
+        from: "coordinator",
+        assignment: prior.key,
+        askedAt: new Date().toISOString(),
+      }, director);
+    const answered = async () => {
+      const saved = await readRun(run.runId, director);
+      assert("record" in saved);
+      assertEquals(saved.record.pendingQuestions.map(({ id }) => id), ["late"]);
+      await saveRecord({ ...saved.record, pendingQuestions: [] }, director);
+    };
+    afterCheck = ask;
+    await assertRejects(reconcile, Error, "pending question");
+    await answered();
+    afterCheck = () => attest(0.2);
+    await assertRejects(reconcile, Error, "assessment changed or expired");
+    assertEquals([issue.labels, await reserved()], [["Opus"], { codex: 0.1, "agy-gemini": 0.1 }]);
+    // While the label is edited, the run is locked: an assessment or a takeover has to wait.
+    await fx.session(SESSION_B, { at: new Date(Date.now() + 1000) });
+    let refused = 0;
+    [checked, duringRead] = [1, async () => {
+      const second = { ...director, env: fx.options(SESSION_B).env };
+      for (const change of [() => attest(0.3), () => resumeRun(run.runId, second)]) {
+        await assertRejects(change, Error, "held by another Director process");
+        refused++;
+      }
+    }];
+    await reconcile();
+    // The label follows a reservation of what the newest assessment asks for.
+    assertEquals([issue.labels, refused], [["Neon"], 2]);
+    assertEquals(await reserved(), { codex: 0.2, "agy-gemini": 0.2 });
     // A saved transfer is compared in the form that it saved, which an older one did not name.
     const pending = await readRun(run.runId, director);
     assert("record" in pending);
@@ -293,14 +333,24 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       await directorCommand(["challenge-transfer", run.runId, prior.key], options);
       assertEquals(form, saved);
     }
-    // Nothing starts on amounts that a newer assessment replaced during the last issue read.
-    [checked, duringRead] = [1, () => attest(0.15)];
-    await assertRejects(
-      () => directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options),
-      Error,
-      "assessment changed or expired",
-    );
-    assertEquals([launches, await reserved()], [0, { codex: 0.1, "agy-gemini": 0.1 }]);
+    // Nothing starts on amounts that a newer assessment replaced during the last issue read, on a
+    // balance that grew old in the meantime, or next to a question that came up.
+    for (
+      const [during, reason] of [
+        [() => attest(0.15), "assessment changed or expired"],
+        [expire, "assessment changed or expired"],
+        [ask, "pending question"],
+      ] as const
+    ) {
+      [checked, duringRead] = [1, during];
+      await assertRejects(
+        () => directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options),
+        Error,
+        reason,
+      );
+      assertEquals([launches, await reserved()], [0, { codex: 0.2, "agy-gemini": 0.2 }]);
+    }
+    await answered();
     await directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options);
     assertEquals(launches, 1);
     assertEquals(await reserved(), { codex: 0.15, "agy-gemini": 0.15 });
@@ -954,15 +1004,24 @@ for (const interrupt of [false, true]) {
         return activeAllowanceReservations([saved.record]).counts.codex;
       };
       const reserved = await codexHolds();
+      const relaunch = () =>
+        launchOpusTransfer(run.runId, terra.transferId, {
+          ...settings,
+          source: nextSource,
+        }) as Promise<typeof native>;
       // A CLI launch refused for its allowance gives it up and leaves the transfer ready to launch.
-      const consume = (codex: number, launchId = native.launchId) =>
+      const consume = (codex: number, launchId = native.launchId, late = 0) =>
         consumeCodexLaunch(
           run.runId,
           prior.key,
           terra.handoffId,
           { model: "gpt-6.1-terra", effort: "xhigh", launchId },
           { promptDigest: "a".repeat(64), cwd: "/tmp" },
-          { ...director, readAllowanceBalances: () => Promise.resolve({ codex: [codex] }) },
+          {
+            ...director,
+            now: () => new Date(Date.now() + late),
+            readAllowanceBalances: () => Promise.resolve({ codex: [codex] }),
+          },
         );
       await assertRejects(() => consume(0), Error, "codex allowance is unavailable");
       const refused = await readRun(run.runId, director);
@@ -973,10 +1032,17 @@ for (const interrupt of [false, true]) {
       // The refused preparation cannot run, even with allowance to spare. It must launch again.
       await assertRejects(() => consume(0.9), Error, "checked and launched again");
       assertEquals(await codexHolds(), reserved - 1);
-      const second = await launchOpusTransfer(run.runId, terra.transferId, {
-        ...settings,
-        source: nextSource,
-      }) as typeof native;
+      // A launch keeps to the route and the assessment that prepared it, until the CLI starts.
+      const { launchId: aged } = await relaunch();
+      await assertRejects(() => consume(0.9, aged, 65_000), Error, "changed or expired");
+      assertEquals(await codexHolds(), reserved - 1);
+      const { launchId: replaced } = await relaunch();
+      const reassessed = await readRun(run.runId, director);
+      assert("record" in reassessed);
+      reassessed.record.transferIntents!.at(-1)!.assessment = "{}";
+      await saveRecord(reassessed.record, director);
+      await assertRejects(() => consume(0.9, replaced), Error, "changed or expired");
+      const second = await relaunch();
       // The transfer and its checkout stay the same, but this is another launch.
       assertEquals({ ...second, launchId: native.launchId }, native);
       assert(second.launchId && second.launchId !== native.launchId);

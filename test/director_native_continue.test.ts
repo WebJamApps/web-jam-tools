@@ -157,7 +157,6 @@ for (const outcome of ["finished", "failed"] as const) {
       const deps = {
         verifyWorktree: () => Promise.resolve(true),
         fingerprint: () => Promise.resolve(digest),
-        capacity: () => Promise.resolve("available" as const),
       };
       // The reviewer's evidence disappears while the continuation is being prepared.
       const lapsing = {
@@ -174,17 +173,19 @@ for (const outcome of ["finished", "failed"] as const) {
       );
       balances["agy-gemini"] = [0.9, 0.9];
       // So does the evidence for the worker's own allowance.
-      let checks = 0;
       const exhausting = {
         ...deps,
-        capacity: () => Promise.resolve(checks++ ? "unknown" as const : "available" as const),
+        fingerprint: () => {
+          delete balances.codex;
+          return Promise.resolve(digest);
+        },
       };
       await assertRejects(
         () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, exhausting),
         Error,
-        "became unavailable during preparation",
+        "Missing current codex capacity evidence",
       );
-      assertEquals(checks, 2);
+      balances.codex = [0.9];
       // The evidence can also expire after it was read, while the worker and checkout are read again.
       let prints = 0;
       const expiring = {
@@ -238,13 +239,29 @@ for (const outcome of ["finished", "failed"] as const) {
         "Insufficient agy-gemini",
       );
       await Deno.remove(runPaths(other, options).dir, { recursive: true });
-      const prepared = await prepareNativeContinuation(
-        run.runId,
-        claim.key,
-        "Continue the saved work.",
-        options,
-        deps,
-      );
+      // Whichever read first shows too little stops it, up to the last one before the work is sent.
+      let prepared: Awaited<ReturnType<typeof prepareNativeContinuation>> | undefined;
+      let enough = 0, reads = 0;
+      for (; !prepared; enough++) {
+        reads = 0;
+        const falling = {
+          ...options,
+          readAllowanceBalances: () =>
+            Promise.resolve({ ...balances, codex: [reads++ < enough ? 0.9 : 0.02] }),
+        };
+        try {
+          prepared = await prepareNativeContinuation(
+            run.runId,
+            claim.key,
+            "Continue the saved work.",
+            falling,
+            deps,
+          );
+        } catch (error) {
+          assertStringIncludes(String(error), "Insufficient codex");
+        }
+      }
+      assertEquals([reads, enough - 1], [2, 2]);
       assertEquals(prepared.target, path);
       await assertRejects(() =>
         prepareNativeContinuation(run.runId, claim.key, "duplicate", options, deps)
@@ -402,7 +419,9 @@ async function setupRepairWorkerRead(
 ): Promise<RepairReadFixture> {
   await fx.session(SESSION_A);
   await fx.invocation(SESSION_A, "prs web-jam-tools");
-  const coordinatorOptions = fx.options(SESSION_A);
+  const coordinatorOptions = fx.options(SESSION_A, {
+    readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+  });
   const repo = "WebJamApps/web-jam-tools";
   const number = 77;
   const checkoutPath = `/tmp/fix-pr-${number}`;
@@ -638,7 +657,6 @@ async function setupRepairWorkerRead(
     director: coordinatorOptions,
     verifyAgyWorktree: () => Promise.resolve(true),
     fingerprint: () => Promise.resolve(currentCheckout.digest),
-    toolCapacity: () => Promise.resolve("available" as const),
     stoppedRepairDependencies: repairDeps,
     queueSource: repairDeps.source,
     recoveryInspect: () =>
@@ -2050,7 +2068,6 @@ Deno.test("controls: issue continuations across Codex, Claude Code and agy keep 
       {
         verifyWorktree: () => Promise.resolve(true),
         fingerprint: () => Promise.resolve(worktreeDigest),
-        capacity: () => Promise.resolve("available" as const),
       },
     );
     await append(SESSION_A, [

@@ -1364,10 +1364,13 @@ export async function directorCommand(
     });
   }
   if (command === "prepare-codex-continuation" && rest.length === 3) {
-    return await prepareNativeContinuation(rest[0], rest[1], rest[2], options.director, {
-      ...nativeReceipt,
-      capacity: () => liveCapacity("codex"),
-    });
+    return await prepareNativeContinuation(
+      rest[0],
+      rest[1],
+      rest[2],
+      options.director,
+      nativeReceipt,
+    );
   }
   if (command === "observe-codex-continuation" && rest.length === 3) {
     return await observeNativeContinuation(

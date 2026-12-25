@@ -54,6 +54,8 @@ export async function verifyAgyTransfer(
     current.pullRequest?.number !== intent.pullRequest ||
     !Number.isFinite(Date.parse(intent.capacityValidUntil)) ||
     Date.parse(intent.capacityValidUntil) <= Date.now() ||
+    (intent.assessment !== undefined &&
+      JSON.stringify(saved.record.transferAssessment) !== intent.assessment) ||
     hasBlockingQuestion(saved.record, key, assignmentAllowances(current, intent.reviewer))
   ) return false;
   if (handoff.terminalOrigin) {

@@ -358,6 +358,9 @@ export interface Assignment {
     baseBranch?: string;
     reportedBase?: string;
     baseTip?: string;
+    /** When the read that verified these refs began, and when it ended. Older records have neither. */
+    readAt?: string;
+    refreshedAt?: string;
   };
   prAction?: {
     linkedIssues?: string[];
@@ -492,6 +495,8 @@ export interface TransferIntent {
   capacitySourceRef: string;
   capacityObservedAt: string;
   capacityValidUntil: string;
+  /** The whole saved assessment that sized this transfer. Older transfers do not have it. */
+  assessment?: string;
   status: "intended" | "verified" | "launching" | "completed";
   recordedAt: string;
 }
@@ -1458,6 +1463,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       fail(where, "verified PR head must be a commit SHA");
     }
     optionalText(value.pullRequest.baseBranch, `${where}.pullRequest.baseBranch`);
+    if (value.pullRequest.readAt !== undefined || value.pullRequest.refreshedAt !== undefined) {
+      validateReadInterval(value.pullRequest, `${where}.pullRequest`);
+    }
     if (
       value.pullRequest.reportedBase !== undefined &&
       !/^[0-9a-f]{40}$/i.test(
@@ -1553,7 +1561,17 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
   }
 }
 
-/** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
+/** A read has a beginning and an end. Whoever relies on it also compares it with the saved time. */
+function validateReadInterval(
+  { readAt, refreshedAt }: Record<string, unknown>,
+  where: string,
+): void {
+  const [began, ended] = [readAt, refreshedAt].map((time) =>
+    typeof time === "string" ? Date.parse(time) : NaN
+  );
+  if (!(began <= ended)) fail(where, "must have a valid read interval");
+}
+
 /** The queue's readings can release a reviewer's allowance, so they are never partly trusted. */
 function validateReadings(value: unknown): void {
   const where = "reviewQueue.readings", seen = new Set<string>();
@@ -1569,15 +1587,11 @@ function validateReadings(value: unknown): void {
         fail(`${where}.${ref}`, "must be a commit");
       }
     }
-    const [began, ended] = ["readAt", "refreshedAt"].map((name) =>
-      reading[name] === undefined ? undefined : Date.parse(text(reading[name], `${where}.${name}`))
-    );
-    if (Number.isNaN(began) || Number.isNaN(ended) || (began ?? 0) > (ended ?? Infinity)) {
-      fail(where, "must have a valid read interval");
-    }
+    validateReadInterval(reading, where);
   }
 }
 
+/** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
 export function parseRunRecord(value: unknown, runId: string): RunRecord {
   if (!isObj(value)) fail("record", "must be an object");
   if (value.schema !== RECORD_SCHEMA && value.schema !== NOTICE_SCHEMA) {
@@ -2054,6 +2068,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       oneOf(item.workerLabel, ["Neon", "Terra"], `${where}.workerLabel`);
       text(item.capacityObservedAt, `${where}.capacityObservedAt`);
       text(item.capacityValidUntil, `${where}.capacityValidUntil`);
+      optionalText(item.assessment, `${where}.assessment`);
       if (item.pullRequest !== undefined) positiveInt(item.pullRequest, `${where}.pullRequest`);
       if (item.evidenceForm !== undefined) {
         oneOf(item.evidenceForm, ["any-order"], `${where}.evidenceForm`);

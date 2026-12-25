@@ -18,6 +18,7 @@ import {
   verifyCodexExecSession,
 } from "./codex_exec.ts";
 import {
+  checkoutIdentity,
   continuationInstructions,
   recheckContinuedRepair,
   repairRecheck,
@@ -280,12 +281,12 @@ export async function resumeCodex(
   const { director } = options, env = environment(director);
   const fingerprint = options.fingerprint ?? worktreeFingerprint;
   const idle = options.isIdle ?? codexExecIdle;
-  /** The session's turns, once none of them is running and no process names the worker. */
+  /** The session's turns, read once no process names the worker, so that none can be missed. */
   const settledTurns = async (handoffId: string | undefined): Promise<string> => {
-    const { turns } = await verifyCodexExecSession(sessionRef, model, effort, env);
     if (!await idle(sessionRef, handoffId)) {
       throw new DirectorRefusal("conflict", "The saved Codex session is still running");
     }
+    const { turns } = await verifyCodexExecSession(sessionRef, model, effort, env);
     return turns.map(({ id }) => id).join();
   };
   const held = await readRun(runId, director);
@@ -330,8 +331,9 @@ export async function resumeCodex(
       throw new DirectorRefusal("conflict", "Codex capacity is unavailable or unknown");
     }
     const { worktree, repository, number, prAction } = assignment;
-    /** Its folder, branch and origin. The digest below shows only the commit and the changes. */
-    const verifyCheckout = async () => {
+    /** Its verified folder, branch and origin. The digest shows only the commit and the changes. */
+    const verifyCheckout = async (): Promise<string> => {
+      const found = options.verifyWorktree ? "" : await checkoutIdentity(worktree);
       const verified = options.verifyWorktree
         ? options.verifyWorktree(worktree, repository, number)
         : assignment.skill === "fix-pr"
@@ -340,8 +342,9 @@ export async function resumeCodex(
       if (!await verified) {
         throw new DirectorRefusal("unreadable", "The saved Codex worktree cannot be verified");
       }
+      return found;
     };
-    await verifyCheckout();
+    const checkout = await verifyCheckout();
     const handoffId = assignment.handoffs.at(-1)?.id;
     const turns = await settledTurns(handoffId);
     before = await fingerprint(worktree);
@@ -382,10 +385,9 @@ export async function resumeCodex(
     }
     // Preparing took time, so the providers are read again. The last step then judges everything
     // else once more while it holds the locks.
-    const approval = await recheckContinuation(runId, key, continuationId, "all", director);
+    const approval = await recheckContinuation(runId, key, continuationId, director);
     await confirmContinuation(runId, key, continuationId, {
       approval,
-      currentCapacity: "all",
       checkout: async () => {
         if (repair) {
           await recheckContinuedRepair(
@@ -402,8 +404,7 @@ export async function resumeCodex(
           await recheckTarget!(repairTarget);
           await verifyReservedRepairCheckout(repairTarget, expected, options.fingerprint);
         }
-        await verifyCheckout();
-        if (await fingerprint(worktree) !== before) {
+        if (await fingerprint(worktree) !== before || await verifyCheckout() !== checkout) {
           throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
         }
       },

@@ -1188,7 +1188,7 @@ Deno.test("issue-linked PR recovers a busy Claude Code launch without an issue p
       beforeLink.record.assignments[0],
       issueClaim.handoffId,
       77,
-      head,
+      { head, readAt: t0.toISOString() },
       director,
       { baseBranch: "dev", reportedBase: base, baseTip: base },
     );

@@ -397,7 +397,10 @@ export async function refreshReviewQueue(
       } else evidence.push(read.value);
     } else {
       retain();
-      if (read?.status === "fulfilled") conflicting.add(key);
+      // Reads that contradict each other say that the refs moved. A failed read says nothing.
+      if (read && (read.status === "fulfilled" || evidenceChanged(read.reason))) {
+        conflicting.add(key);
+      }
       unreadable.push({
         ...target,
         url,

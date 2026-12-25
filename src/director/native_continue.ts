@@ -8,6 +8,7 @@ import { requireOwnedRun } from "./authority.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
 import {
+  checkoutIdentity,
   matchesNativeSpawn,
   repairTargetPrompt,
   verifyAgyWorktree,
@@ -32,7 +33,6 @@ import {
   recordContinuation,
   recordNativeContinuation,
 } from "./run.ts";
-import { toolCapacity } from "./tool_capacity.ts";
 import { type StoppedRepairDependencies, verifyStoppedRepair } from "./stopped_repair.ts";
 
 export {
@@ -67,7 +67,6 @@ export function nativeContinuationNotice(
 export type NativeContinuationDependencies = {
   verifyWorktree?: typeof verifyAgyWorktree;
   fingerprint?: typeof worktreeFingerprint;
-  capacity?: () => Promise<"available" | "exhausted" | "unknown">;
   repair?: StoppedRepairDependencies;
 };
 
@@ -486,17 +485,12 @@ export async function prepareNativeContinuation(
         return again;
       }
       : undefined,
-    // The worker's own allowance is checked below, after its claim and again before delivery.
-    "reviewer",
+    "all",
   );
   const assignment = activeAssignment(claimed.record, key);
-  const capacity = dependencies.capacity ?? (() => toolCapacity(runId, "codex", options));
   try {
-    if (
-      !assignment || !assignment.worktree || !assignment.worktreeDigest ||
-      await capacity() !== "available"
-    ) {
-      throw new Error("The native worker or Codex allowance is unavailable");
+    if (!assignment || !assignment.worktree || !assignment.worktreeDigest) {
+      throw new Error("The native worker is unavailable");
     }
     const evidence = await workerEvidence(assignment, identity.sessionId, options);
     const observed = await localRecoverySource(options)(assignment);
@@ -507,8 +501,9 @@ export async function prepareNativeContinuation(
       throw new Error("The native worker or checkout is not verified stopped");
     }
     const { worktree, repository, number, prAction } = assignment;
-    /** Its folder, branch and origin. The digest below shows only the commit and the changes. */
-    const verifyCheckout = async () => {
+    /** Its verified folder, branch and origin. The digest shows only the commit and the changes. */
+    const verifyCheckout = async (): Promise<string> => {
+      const found = dependencies.verifyWorktree ? "" : await checkoutIdentity(worktree);
       if (
         !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
           ? await verifyRepairWorktree(worktree, repository, prAction?.worktree)
@@ -516,24 +511,21 @@ export async function prepareNativeContinuation(
       ) {
         throw new Error("The saved issue worktree cannot be verified");
       }
+      return found;
     };
-    await verifyCheckout();
+    const checkout = await verifyCheckout();
     const before = await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree);
     if (before !== assignment.worktreeDigest) {
       throw new Error("The saved worktree changed before continuation");
     }
-    // Preparing took time, so both the reviewer's evidence and the worker's may have expired. The
-    // last step then judges everything else once more while it holds the locks.
+    // Preparing took time, so the balances are read once more, for the worker and its reviewer. The
+    // last step then judges everything else with that reading while it holds the locks.
     const approval = await recheckContinuation(
       runId,
       key,
       claimed.continuationId,
-      "reviewer",
       options,
     );
-    if (await capacity() !== "available") {
-      throw new Error("The Codex allowance became unavailable during preparation");
-    }
     const firstTarget = repair && !previous.handoffs.at(-1)?.verifiedTarget &&
       !previous.continuation &&
       previous.worktreeDigest === previous.prAction?.worktreeDigest;
@@ -566,7 +558,6 @@ export async function prepareNativeContinuation(
       },
       {
         approval,
-        currentCapacity: "reviewer",
         checkout: async () => {
           if (repair) {
             const checked = await verifyStoppedRepair(runId, key, options, {
@@ -577,8 +568,10 @@ export async function prepareNativeContinuation(
               throw new Error("The repair target changed before continuation");
             }
           }
-          await verifyCheckout();
-          if (await (dependencies.fingerprint ?? worktreeFingerprint)(worktree) !== before) {
+          if (
+            await (dependencies.fingerprint ?? worktreeFingerprint)(worktree) !== before ||
+            await verifyCheckout() !== checkout
+          ) {
             throw new Error("The native worker or checkout changed during preparation");
           }
         },
