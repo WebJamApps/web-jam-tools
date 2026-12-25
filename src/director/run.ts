@@ -2673,6 +2673,8 @@ function requirePendingPr(
   before: RunRecord,
   failed = false,
 ) {
+  // Report a recovery hold first on launch, but still let the same unstarted attempt fail.
+  if (!failed) requireRecovered(record, key);
   const item = activeAssignment(record, key);
   const latest = item?.handoffs.at(-1);
   if (
@@ -2684,7 +2686,6 @@ function requirePendingPr(
     spelled(item) !== spelled(activeAssignment(before, key))
   ) throw new DirectorRefusal("conflict", "The PR handoff is no longer pending");
   if (failed) return item;
-  requireRecovered(record, key);
   requireSamePr(record, before, item.repository, item.number);
   const checkouts = (run: RunRecord) => prCheckouts(run, item.repository, item.number);
   if (

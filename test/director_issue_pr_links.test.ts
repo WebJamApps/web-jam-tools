@@ -536,8 +536,16 @@ Deno.test("a competing checkout appearing after the last queue read prevents a l
     assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
   }));
 
-for (const mode of ["deselected", "partial", "unverified"]) {
-  Deno.test(`linked review releases its attempt when the last checkout read finds ${mode} issues`, () =>
+for (
+  const [mode, refusal] of [
+    ["deselected issues", "no longer exclusive"],
+    ["partial selection", "no longer exclusive"],
+    ["unverified issues", "no longer exclusive"],
+    ["a blocking question", "pending decisions changed"],
+    ["a recovery hold", "held for restart reconciliation"],
+  ]
+) {
+  Deno.test(`linked review releases its attempt when the last checkout read finds ${mode}`, () =>
     withDirectorFixture(async (fx) => {
       const { runId, options, prepare, source } = await linkedReview(fx);
       let reads = 0;
@@ -545,16 +553,35 @@ for (const mode of ["deselected", "partial", "unverified"]) {
         if (++reads === 2) {
           const saved = await readRun(runId, options);
           assert("record" in saved);
-          if (mode === "unverified") savedLinks(saved.record)[0].unverified = true;
-          else saved.record.selectedIssueRefs = mode === "partial" ? [local] : [];
-          await saveRecord(saved.record, options);
+          const assignment = saved.record.assignments[0].key;
+          if (mode === "a blocking question") {
+            await recordQuestion(runId, {
+              id: "hold-review",
+              text: "Hold this review?",
+              from: `codex ${SESSION_A}`,
+              assignment,
+              askedAt: new Date().toISOString(),
+            }, options);
+          } else {
+            if (mode === "a recovery hold") saved.record.recoveryHolds = [assignment];
+            else if (mode === "unverified issues") savedLinks(saved.record)[0].unverified = true;
+            else saved.record.selectedIssueRefs = mode === "partial selection" ? [local] : [];
+            await saveRecord(saved.record, options);
+          }
         }
         return "c".repeat(64);
       };
-      await assertRejects(() => prepare(), Error, "no longer exclusive");
+      await assertRejects(() => prepare(), Error, refusal);
       const saved = await readRun(runId, options);
       assert("record" in saved);
       assertEquals(saved.record.assignments.map((a) => a.status), ["failed"]);
+      const attempt = saved.record.assignments[0];
+      assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
+      if (mode === "a recovery hold") assertEquals(saved.record.recoveryHolds, [attempt.key]);
+      if (mode === "a blocking question") {
+        assertEquals(saved.record.pendingQuestions[0].id, "hold-review");
+        assertEquals(saved.record.pendingQuestions[0].answer, undefined);
+      }
     }));
 }
 
