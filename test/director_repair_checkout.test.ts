@@ -904,7 +904,7 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       record: Parameters<typeof githubQueueFacts>[2],
       home: string,
       _run?: Parameters<typeof githubQueueFacts>[4],
-      stoppedCheckout?: string,
+      stoppedCheckout?: string | string[],
       claimedCheckout?: string,
       stoppedRepairCheckout?: string,
       claimedCheckoutHead?: string,
