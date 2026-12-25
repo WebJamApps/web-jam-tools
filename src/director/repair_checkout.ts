@@ -6,7 +6,13 @@ import { verifiedPrCheckout } from "./agy_pr_guard.ts";
 import { compareBaseToTip, isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
-import { compareReadings, readPullRequest, sameInspection } from "./pr_reading.ts";
+import {
+  compareReadings,
+  readPullRequest,
+  reservedInspection,
+  sameInspection,
+} from "./pr_reading.ts";
+import { savedLink } from "./issue_pr_links.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, type QueueSource, refreshForStart } from "./queue_run.ts";
@@ -239,13 +245,28 @@ export async function prepareRepairCheckout(
     path,
     status: "reserved" as const,
   };
-  await reserveRepairCheckout(runId, claim, options, live);
+  const link = savedLink(record, repository, number);
+  const expected = reservedInspection(initial, link ? runId : undefined);
+  const reserved = await reserveRepairCheckout(
+    runId,
+    claim,
+    options,
+    live,
+    link ? record : undefined,
+  );
   let phase: "reserved" | "fetching" | "creating" = "reserved";
-  try {
-    const current = await source.inspect(repository, number);
-    if (!sameInspection(initial, current)) {
+  const advance = (
+    to: Parameters<typeof advanceRepairCheckout>[3],
+    digest?: string,
+    prior?: Assignment,
+  ) => advanceRepairCheckout(runId, claim.id, phase, to, digest, options, { reserved, prior });
+  const recheck = async () => {
+    if (!sameInspection(expected, await source.inspect(repository, number))) {
       throw new Error("The PR changed before checkout");
     }
+  };
+  try {
+    await recheck();
     const runGit = dependencies.git ?? git, branch = `fix-pr/${number}`;
     const prior = await inspectRepairPlace(
       runId,
@@ -277,16 +298,17 @@ export async function prepareRepairCheckout(
       if (
         state.worker !== "stopped" || state.worktree !== "unchanged" ||
         await verifyRepairCheckout(repository, number, path, claim.head, options, dependencies) !==
-          digest ||
-        !sameInspection(initial, await source.inspect(repository, number))
+          digest
       ) {
         throw new Error("The existing repair checkout changed during inspection");
       }
-      await advanceRepairCheckout(runId, claim.id, "reserved", "created", digest, options);
+      await recheck();
+      await advance("created", digest, assignment);
       return { claimId: claim.id, path, head: claim.head, baseTip: claim.baseTip };
     }
     await check();
-    await advanceRepairCheckout(runId, claim.id, "reserved", "fetching", undefined, options);
+    if (link) await recheck();
+    await advance("fetching");
     phase = "fetching";
     if ((await runGit(directory, ["fetch", "origin", `refs/pull/${number}/head`])).code !== 0) {
       throw new Error("The PR head could not be fetched");
@@ -296,19 +318,8 @@ export async function prepareRepairCheckout(
       throw new Error("The fetched PR head changed");
     }
     await check();
-    const latest = await requireOwnedRun(runId, options);
-    if (
-      latest.record.recoveryPending !== undefined || latest.record.recoveryHolds?.some((key) =>
-        key.toLowerCase() === `pr:${repository}#${number}`.toLowerCase()
-      ) ||
-      !latest.record.repairCheckouts?.some((item) =>
-        item.id === claim.id && item.status === "fetching"
-      ) ||
-      hasBlockingQuestion(latest.record, `pr:${repository}#${number}`, [])
-    ) {
-      throw new Error("The repair checkout claim or coordinator changed");
-    }
-    await advanceRepairCheckout(runId, claim.id, "fetching", "creating", undefined, options);
+    if (link) await recheck();
+    await advance("creating");
     phase = "creating";
     if ((await runGit(directory, ["worktree", "add", "-b", branch, path, claim.head])).code !== 0) {
       throw new Error("The isolated repair checkout could not be created");
@@ -322,11 +333,12 @@ export async function prepareRepairCheckout(
       dependencies,
     );
     await check();
-    await advanceRepairCheckout(runId, claim.id, "creating", "created", digest, options);
+    if (link) await recheck();
+    await advance("created", digest);
     return { claimId: claim.id, path, head: claim.head, baseTip: claim.baseTip };
   } catch (error) {
     if (phase === "reserved") {
-      await advanceRepairCheckout(runId, claim.id, "reserved", "cancelled", undefined, options);
+      await advance("cancelled");
     }
     throw error;
   }

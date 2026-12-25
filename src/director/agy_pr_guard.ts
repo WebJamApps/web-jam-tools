@@ -249,7 +249,7 @@ export async function verifyAndConsumeAgyPr(
     return await refuse("Pull request or checkout evidence could not be verified before launch");
   }
   try {
-    await consumeAgyPrLaunch(runId, key, handoffId, model, action, options);
+    await consumeAgyPrLaunch(runId, key, handoffId, model, action, options, saved.record);
   } catch {
     return await refuse("Terminal or allowance reservation could not be verified before launch");
   }

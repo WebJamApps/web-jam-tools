@@ -10,6 +10,7 @@ import { issueKey } from "./discovery.ts";
 import type { PullRequest } from "./pull_requests.ts";
 import type { ReviewEvidence } from "./review_decision.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
+import { DirectorRefusal } from "./identity.ts";
 
 type Field =
   | "title"
@@ -266,4 +267,19 @@ export function sameInspection(before: QueueItemEvidence, latest: QueueItemEvide
         readPullRequest(before.pullRequest),
         readPullRequest(latest.pullRequest),
       ) === "same" && others(before) === others(latest);
+}
+
+/** Only a verified link reports owners. Predict the reservation without hiding it from readers. */
+export function reservedInspection(
+  before: QueueItemEvidence,
+  linkedRun?: string,
+  consumingCheckout = false,
+): QueueItemEvidence {
+  if (!linkedRun) return before;
+  const owners = before.ownerRuns;
+  if (
+    !Array.isArray(owners) ||
+    (consumingCheckout ? owners.length !== 1 || owners[0] !== linkedRun : owners.length !== 0)
+  ) throw new DirectorRefusal("conflict", "The linked PR owners do not match the reservation");
+  return { ...before, ownerRuns: [linkedRun] };
 }
