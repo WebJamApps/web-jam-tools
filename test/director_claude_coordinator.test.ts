@@ -23,8 +23,10 @@ import {
   operatorCapacity,
 } from "../src/director/operator_capacity.ts";
 import {
+  claimAssignment,
   recordAnswer,
   recordQuestion,
+  requestWorkerDecision,
   resumeRun,
   startRun,
   useApproval,
@@ -1029,6 +1031,38 @@ const BRANCH_QUESTION = "Update the branch?\n1. Rebase\n2. Hold";
 const PASSED = "Tests passed.";
 
 for (const tool of ["claude-code", "codex"] as const) {
+  opus(`one numbered decision and alert for an agy assignment (${tool})`, async (claude, fx) => {
+    const { options, show, say } = await urgentHost(tool, claude, fx);
+    options.readNativeListing = () => Promise.resolve({ "/root": "running" });
+    options.readAllowanceBalances = () => Promise.resolve({ "agy-gemini": [1, 1], codex: [1, 1] });
+    const { runId } = await startRun(URGENT_SCOPE, options);
+    const { key } = await claimAssignment(runId, {
+      repository: URGENT_SCOPE.repository,
+      number: 7,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+    }, options);
+    const ask = () => requestWorkerDecision(runId, key, BRANCH_QUESTION, options);
+    const { question, created } = await ask();
+    // The installed coordinator prompts and alerts only when ask returns created.
+    assert(created);
+    assertEquals(await ask(), { question, created: false });
+    await show(PASSED);
+    await show(question.text);
+    const id = await say("1");
+    const answer = (assignment: string) =>
+      recordAnswer(runId, question.id, id, options, assignment);
+    const before = await snapshot(fx.stateDir);
+    await assertRejects(() => answer("other"), DirectorRefusal);
+    assertEquals(await snapshot(fx.stateDir), before);
+    const result = await answer(key);
+    const saved = await snapshot(fx.stateDir);
+    assertEquals(unansweredQuestions(result), []);
+    assertEquals(result.approvals, []);
+    assertEquals(await answer(key), result);
+    assertEquals(await snapshot(fx.stateDir), saved);
+  });
+
   // Each exchange gets its own run and transcript, including each refusal.
   const numbered = (
     name: string,
