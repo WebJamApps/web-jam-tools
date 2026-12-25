@@ -660,6 +660,38 @@ Deno.test("exits 0 when curl times out or fails", async () => {
   });
 });
 
+Deno.test("with an alert ID, a skipped or failed notification is reported and the ID is sent", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir, fakeBinDir) => {
+    const env = { TMUX_TMPDIR: tmpDir };
+    const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+    await tmux("new-session", "-d", "-s", "agents", "-n", "claude", "sleep 60");
+    const pane = await tmux("list-panes", "-t", "agents:claude", "-F", "#{pane_id}");
+    const curlArgs = `${tmpDir}/curl_args.txt`;
+    const alert = async (id: string, extra: Record<string, string> = {}, moment = "prompt") =>
+      (await run("bash", [ALERT_SCRIPT, "claude", moment], {
+        ...env,
+        TMUX_PANE: pane.stdout.trim(),
+        TMUX_SOCKET: socketName,
+        PATH: `${fakeBinDir}:${Deno.env.get("PATH") ?? ""}`,
+        CURL_ARGS_OUT: curlArgs,
+        HOME: tmpDir,
+        AGENT_ALERT_ID: id,
+        ...extra,
+      })).code;
+    const failing = { FAKE_CURL_EXIT_CODE: "22" }, elsewhere = { TMUX_PANE: "" };
+    assertEquals(await alert("a".repeat(70)), 0);
+    const sent = await Deno.readTextFile(curlArgs);
+    assertEquals(sent, `-H Priority: high -H X-Sequence-ID: ${"a".repeat(64)}`);
+    assertEquals(await alert("limit-1", failing), 1);
+    assertEquals(await alert("limit-1", elsewhere), 3);
+    assertEquals(await alert("limit-1", {}, "finished"), 3);
+    // Without an ID, the hooks still never see a failure.
+    assertEquals([await alert("", failing), await alert("", elsewhere)], [0, 0]);
+    assertEquals(await alert(""), 0);
+    assertEquals(await Deno.readTextFile(curlArgs), "-H Priority: high");
+  });
+});
+
 Deno.test("mark clears on tab switch", async () => {
   await withThrowawayTmux(async (socketName, tmpDir, _fakeBinDir) => {
     await run("tmux", [
