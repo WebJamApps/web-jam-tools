@@ -34,6 +34,16 @@ Deno.test("separate implementation restriction applies independently of the queu
   assertThrows(() => parseUrgentInvocation(`${link} do not use only Terra`));
 });
 
+Deno.test("a restriction to Helium or a retired queue label never widens the work", () => {
+  const start = (text: string) => urgentScopeFor("WebJamApps/web-jam-tools", "urgent", text);
+  const scope = start(`${link} use only Helium`);
+  assertEquals(scope.workerRestriction, ["Helium"]);
+  for (const name of ["Hydrogen", "Sonnet"]) assertEquals(restrictionAllows(scope, name), false);
+  assertEquals(restrictionAllows(scope, "Helium"), true);
+  // The saved filter keeps the retired label, so GitHub matches nothing instead of everything.
+  assertEquals(start(link.replace("Terra", "Hydrogen")).selection?.label, "Hydrogen");
+});
+
 Deno.test("unsupported or malformed query data never broadens the selection", () => {
   for (
     const value of [

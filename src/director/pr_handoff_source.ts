@@ -389,7 +389,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         !smallWorkers.some((candidate) => modelIdentity(candidate) === identity)
       ) return [];
     }
-    if (action === "repair-base" && !["luna", "haiku"].includes(identity)) return [];
+    if (action === "repair-base" && !["luna", "haiku", "helium"].includes(identity)) return [];
     const independent = (reviewer: WorkerRef) =>
       reviewerEligible(
         contributors[0],

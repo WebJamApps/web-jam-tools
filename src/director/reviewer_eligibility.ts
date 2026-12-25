@@ -26,19 +26,18 @@ export function parseReviewRanks(document: string, labels: ReadonlySet<string>):
       ranks[name.toLowerCase()] = index;
     }
   }
-  // The GitHub labels coexist during migration. Only the single installed
-  // name on rung four can supply its counterpart's rank. Identities stay distinct.
-  if (labels.has("Hydrogen") && labels.has("Helium")) {
-    const shared = rungs[3]?.trim();
-    if (shared === "Hydrogen" && !Object.hasOwn(ranks, "helium")) {
-      ranks.helium = ranks.hydrogen;
-    } else if (shared === "Helium" && !Object.hasOwn(ranks, "hydrogen")) {
-      ranks.hydrogen = ranks.helium;
-    } else {
-      throw new Error("Expected one shared model on the fourth review rung");
-    }
+  // Only the single installed name on rung four can supply its counterpart's rank. The line and
+  // the label list switch separately, so a line naming a label the list lacks was refused above.
+  // Hydrogen keeps its rank as a past contributor after its label is gone. Identities stay distinct.
+  const shared = rungs[3]?.trim();
+  if (shared === "Hydrogen" && !Object.hasOwn(ranks, "helium")) {
+    if (labels.has("Helium")) ranks.helium = ranks.hydrogen;
+  } else if (shared === "Helium" && !Object.hasOwn(ranks, "hydrogen")) {
+    ranks.hydrogen = ranks.helium;
+  } else {
+    throw new Error("Expected one shared model on the fourth review rung");
   }
-  if (Object.keys(ranks).length !== labels.size) {
+  if ([...labels].some((label) => !Object.hasOwn(ranks, label.toLowerCase()))) {
     throw new Error("The model tier order is incomplete");
   }
   // During the 5.6 rollout the machine line still groups Opus with Sol.
@@ -86,7 +85,7 @@ export async function readReviewRanks(
 
 /**
  * A model's review rung. Sonnet 5.6 shares Helium's and Sonnet 5.5 keeps the one written for the
- * Sonnet label. Where the version is unknown, take the rung that cannot admit a wrong review: the
+ * Sonnet label. Opus 5.5 stays beside Sol, whichever rung the Opus label has now. Where the version is unknown, take the rung that cannot admit a wrong review: the
  * `highest` for a contributor and the `lowest` for a reviewer.
  */
 export function reviewRank(
@@ -96,6 +95,7 @@ export function reviewRank(
 ): number | undefined {
   const identity = modelIdentity(model);
   if (!identity) return undefined;
+  if (/^claude-opus-5-5(-high)?$/.test(model)) return ranks.sol ?? ranks.opus;
   if (identity !== "sonnet" || model.startsWith("claude-sonnet-5-5")) return ranks[identity];
   const current = ranks.helium ?? ranks.hydrogen ?? ranks.sonnet;
   if (model === "claude-sonnet-5-6") return current;

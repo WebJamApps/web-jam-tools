@@ -1,4 +1,4 @@
-import { assertEquals, assertThrows } from "@std/assert";
+import { assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import {
   decide,
   loadModelLabels as loadGuardLabels,
@@ -22,6 +22,46 @@ Deno.test("guard and shared label check agree on every model-label case", () => 
         `${mode}: ${JSON.stringify({ labels, reason })}`,
       );
     }
+  }
+});
+
+Deno.test("a list without Hydrogen refuses it as retired and keeps every Helium decision", () => {
+  const tiers = new Set([...loadModelLabels()].filter((label) => label !== "Hydrogen"));
+  const check = (labels: string[], reason?: string) => [
+    modelLabelViolation(labels, tiers, reason),
+    ...(["cli", "mcp"] as const).map((mode) => decide(labels, tiers, reason, undefined, mode)),
+  ];
+  const mixed = [["Opus", "Hydrogen"], ["Helium", "Hydrogen"]].map((labels) => ({ labels }));
+  for (const { labels, reason } of [...MODEL_LABEL_CASES, ...mixed] as typeof MODEL_LABEL_CASES) {
+    if (!labels.includes("Hydrogen")) continue;
+    for (const result of check(labels, reason)) {
+      assertStringIncludes(result ?? "", "retired model label", JSON.stringify(labels));
+    }
+  }
+  for (const { labels, reason, error } of MODEL_LABEL_CASES) {
+    if (labels.includes("Hydrogen") && labels.includes("Helium")) continue;
+    const renamed = labels.map((label) => label === "Hydrogen" ? "Helium" : label);
+    const [shared, ...guard] = check(renamed, reason);
+    assertEquals(shared === undefined, !error, JSON.stringify({ renamed, reason }));
+    for (const result of guard) assertEquals(result === "PASS", !error, JSON.stringify(renamed));
+  }
+});
+
+Deno.test("an outdated list cannot bring back Flash or Argon", () => {
+  for (const retired of ["Flash", "Argon"]) {
+    const stale = new Set([...loadModelLabels(), retired]);
+    for (const labels of [[retired], [retired, "Terra"], [retired, "Josh"]]) {
+      const results = [
+        modelLabelViolation(labels, stale),
+        ...(["cli", "mcp"] as const).map((mode) => decide(labels, stale, null, undefined, mode)),
+      ];
+      for (const result of results) {
+        assertStringIncludes(result ?? "", `retired model label (${retired})`, labels.join());
+        assertEquals(result!.split("Valid model labels:")[1]?.includes(retired) ?? false, false);
+      }
+    }
+    assertEquals(modelLabelViolation(["Hydrogen"], stale), undefined);
+    assertEquals(decide(["Hydrogen"], stale), "PASS");
   }
 });
 
