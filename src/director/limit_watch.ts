@@ -8,7 +8,12 @@ import { readCodexSession } from "../shared/codex_running_model.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readClaudeRecord } from "./claude_session.ts";
 import { parseCodexCapacity } from "./codex_capacity.ts";
-import { captureCoordinatorLimit, type CoordinatorLimitEvent } from "./coordinator_limit.ts";
+import {
+  type AlertChannels,
+  alertUnfinished,
+  captureCoordinatorLimit,
+  type CoordinatorLimitEvent,
+} from "./coordinator_limit.ts";
 import { invocationDigest } from "./invocation.ts";
 import type { CoordinatorTool, RunRecord } from "./record.ts";
 import { resolveResetTime } from "./reset_time.ts";
@@ -18,11 +23,17 @@ async function notificationCommand(
   command: string,
   args: string[],
   timeoutMs = 3000,
+  env: Record<string, string> = {},
 ): Promise<boolean> {
   let child: Deno.ChildProcess;
   try {
-    child = new Deno.Command(command, { args, stdin: "null", stdout: "null", stderr: "null" })
-      .spawn();
+    child = new Deno.Command(command, {
+      args,
+      env,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).spawn();
   } catch {
     return false;
   }
@@ -84,11 +95,21 @@ export async function showLocalAlert(message: string): Promise<void> {
   }
 }
 
-/** Ask the shared alert command to notify the phone. It names only the waiting tool. */
-async function showPhoneAlert(tool: CoordinatorTool): Promise<void> {
-  const script = fromFileUrl(new URL("../../scripts/agent-alert.sh", import.meta.url));
+/**
+ * Ask the shared alert command to notify the phone. It names only the waiting tool. With an alert ID
+ * the command reports a skipped or failed notification instead of always succeeding.
+ */
+export async function showPhoneAlert(
+  tool: CoordinatorTool,
+  id: string,
+  script = fromFileUrl(new URL("../../scripts/agent-alert.sh", import.meta.url)),
+  shell = "/bin/bash",
+): Promise<void> {
   const agent = tool === "claude-code" ? "claude" : "codex";
-  await notificationCommand("/bin/bash", [script, agent, "prompt"], 6000);
+  const env = { AGENT_ALERT_ID: id };
+  if (!await notificationCommand(shell, [script, agent, "prompt"], 6000, env)) {
+    throw new Error("The phone alert could not be sent");
+  }
 }
 
 /** The two independent channels that announce an interruption: the laptop display and the phone. */
@@ -96,14 +117,16 @@ export function coordinatorAlert(
   runId: string,
   tool: CoordinatorTool,
   send = { local: showLocalAlert, phone: showPhoneAlert },
-): { display: () => Promise<void>; phone: () => Promise<void> } {
+): Required<AlertChannels> {
   const name = tool === "claude-code" ? "Claude Code" : "Codex";
   return {
-    display: () =>
+    display: (phoneFailed) =>
       send.local(
-        `Director ${runId} paused: the ${name} coordinator reached a usage limit. Resume the saved run when capacity returns.`,
+        `Director ${runId} paused: the ${name} coordinator reached a usage limit. Resume the saved run when capacity returns.${
+          phoneFailed ? " The phone could not be notified." : ""
+        }`,
       ),
-    phone: () => send.phone(tool),
+    phone: (id) => send.phone(tool, id),
   };
 }
 
@@ -175,13 +198,11 @@ export async function limitEvent(
   return await savedEvent(sessionId, observedAt, capacity.resetAt);
 }
 
-type WatchOptions = StoreOptions & {
+/** A given `display` replaces both real channels, so `phone` is used only when it is given too. */
+type WatchOptions = StoreOptions & AlertChannels & {
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   readSession?: (sessionId: string) => Promise<string>;
-  /** Replaces both real channels; `phone` is then notified only when it is given too. */
-  display?: () => Promise<void>;
-  phone?: () => Promise<void>;
   ready?: () => Promise<void>;
   intervalMs?: number;
 };
@@ -241,52 +262,56 @@ async function watchOwnership(
       },
     );
   };
+  if (options.phone && !options.display) {
+    throw new Error("A replacement phone channel needs a replacement display");
+  }
   const alert = options.display ? options : { ...options, ...coordinatorAlert(runId, tool) };
+  // An alert from before the current ownership is over: the run was resumed.
+  const unfinished = (record: RunRecord) =>
+    (record.coordinatorAlerts ?? []).filter((item) =>
+      item.sessionId === sessionId &&
+      Date.parse(item.observedAt) >= Date.parse(record.coordinator.since) &&
+      alertUnfinished(item, alert.phone !== undefined)
+    );
   const sleep = options.sleep ??
     ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const interval = options.intervalMs ?? 15_000;
   if (!Number.isSafeInteger(interval) || interval < 1_000 || interval > 60_000) {
     throw new Error("Invalid watcher interval");
   }
-  const hasPending = initial.coordinatorAlerts?.some((item) =>
-    item.sessionId === sessionId && !item.displayedAt
-  );
-  let first = hasPending ? undefined : { event: await observe() };
+  let first = unfinished(initial).length > 0 ? undefined : { event: await observe() };
   await options.ready?.();
   for (;;) {
     const current = await readRun(runId, options);
     if (!("record" in current)) throw new Error("The watched run is unreadable");
     if (current.record.coordinator.generation !== generation) return "stopped";
-    const pending = (current.record.coordinatorAlerts ?? []).filter((item) =>
-      item.sessionId === sessionId && !item.displayedAt
-    );
+    const pending = unfinished(current.record);
     if (pending.length > 1) throw new Error("The pending coordinator alerts are ambiguous");
     if (pending.length === 1) {
       try {
-        await captureCoordinatorLimit(runId, () => Promise.resolve(pending[0]), alert);
-        return "recorded";
-      } catch {
-        await sleep(interval);
-        continue;
-      }
+        const result = await captureCoordinatorLimit(
+          runId,
+          () => Promise.resolve(pending[0]),
+          alert,
+        );
+        if (result !== "pending") return "recorded";
+      } catch { /* tried again below */ }
+      await sleep(interval);
+      continue;
     }
     if (current.record.status !== "active") return "stopped";
     const { event } = first ?? { event: await observe() };
     first = undefined;
     if (event && Date.parse(event.observedAt) >= Date.parse(current.record.coordinator.since)) {
       try {
-        await captureCoordinatorLimit(runId, () => Promise.resolve(event), alert);
-        return "recorded";
+        const result = await captureCoordinatorLimit(runId, () => Promise.resolve(event), alert);
+        if (result !== "pending") return "recorded";
       } catch (error) {
         const saved = await readRun(runId, options);
         if (
           !("record" in saved) ||
-          !saved.record.coordinatorAlerts?.some((item) =>
-            item.id === event.id && item.sessionId === sessionId && !item.displayedAt
-          )
+          !unfinished(saved.record).some((item) => item.id === event.id)
         ) throw error;
-        await sleep(interval);
-        continue;
       }
     }
     await sleep(interval);

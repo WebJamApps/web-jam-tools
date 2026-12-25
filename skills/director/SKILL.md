@@ -426,5 +426,5 @@ ask again. Continue unrelated work, and keep guarded confirmation and merge deci
 changes. Preserve the recorded worker, tool, allowance and effort on resume. Starting a run also
 starts a local observer of the coordinator's own usage on Codex or Claude Code. When a limit stops
 the coordinator, the observer pauses the run, shows a laptop alert and notifies the phone once. If
-it cannot attach to the session and a local alert channel, the command reports failure and the saved
+the phone cannot be reached after five tries, the laptop says so. If it cannot attach to the session and a local alert channel, the command reports failure and the saved
 run needs attention.

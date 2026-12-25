@@ -1,15 +1,22 @@
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { readClaudeRecord } from "../src/director/claude_session.ts";
+import { PHONE_ATTEMPTS } from "../src/director/coordinator_limit.ts";
 import {
   claudeLimitEvent,
   coordinatorAlert,
   limitEvent,
+  showPhoneAlert,
   watchCoordinatorLimit,
 } from "../src/director/limit_watch.ts";
 import { startOrResumeRun, startRun } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
-import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  type DirectorFixture,
+  EPIC_SCOPE,
+  SESSION_A,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
 
 Deno.test("independent watcher saves a verified local coordinator limit and alerts once", () =>
   withDirectorFixture(async (fx) => {
@@ -182,73 +189,144 @@ Deno.test("only the limit that ended a Claude Code session's newest reply counts
     assertEquals(await event(true), undefined);
   }));
 
+const AT = "2026-12-18T17:00:00.000Z";
+
+/** A run whose coordinator reached its limit, and a watcher whose laptop and phone are simulated. */
+async function interrupted(fx: DirectorFixture, tool: "codex" | "claude-code") {
+  const claude = new ClaudeSession(fx, SESSION_A);
+  const now = () => new Date("2026-12-18T12:00:00.000Z");
+  if (tool === "codex") await fx.session(SESSION_A);
+  else await claude.start("epic 2352");
+  const options = tool === "codex" ? fx.options(SESSION_A, { now }) : claude.options({ now });
+  const run = await startRun(EPIC_SCOPE, options);
+  if (tool === "claude-code") await limited(claude, AT);
+  const primary = { used_percent: 100, resets_at: Date.parse("2026-12-18T20:00:00Z") / 1000 };
+  const codexLimit = JSON.stringify({
+    type: "event_msg",
+    timestamp: AT,
+    payload: { type: "token_count", rate_limits: { limit_id: "codex", primary, secondary: null } },
+  });
+  const works = { laptop: false, phone: false };
+  const sent: string[] = [], ids = new Set<string>();
+  const channels = coordinatorAlert(run.runId, tool, {
+    local: (message) => {
+      const name = tool === "codex" ? "the Codex coordinator" : "the Claude Code coordinator";
+      assertEquals(message.includes(name), true, message);
+      sent.push(message.includes("phone could not be notified") ? "laptop: no phone" : "laptop");
+      return works.laptop ? Promise.resolve() : Promise.reject(new Error("no terminal"));
+    },
+    phone: (name, id) => {
+      assertEquals(name, tool);
+      ids.add(id);
+      sent.push("phone");
+      return works.phone ? Promise.resolve() : Promise.reject(new Error("no network"));
+    },
+  });
+  /** Start a new watcher, stop it after `polls` tries, and return its result and what it sent. */
+  const watch = async (polls: number) => {
+    let waits = 0;
+    const result = await watchCoordinatorLimit(run.runId, {
+      stateDir: options.stateDir,
+      env: options.env,
+      now: () => new Date(AT),
+      intervalMs: 1000,
+      ...(tool === "codex" ? { readSession: () => Promise.resolve(codexLimit) } : {}),
+      sleep: () => ++waits < polls ? Promise.resolve() : Promise.reject(new Error("still trying")),
+      ...channels,
+    }).catch((error) => error.message);
+    return [result, ...sent.splice(0)];
+  };
+  const saved = async () => {
+    const read = await readRun(run.runId, options);
+    if (!("record" in read)) throw new Error("missing run");
+    return read.record;
+  };
+  return { run, options, works, ids, watch, saved };
+}
+
 for (const tool of ["codex", "claude-code"] as const) {
-  Deno.test(`a failed laptop alert does not hold back or repeat the phone alert (${tool})`, () =>
+  Deno.test(`the laptop and phone alerts are retried separately across restarts (${tool})`, () =>
     withDirectorFixture(async (fx) => {
-      const claude = new ClaudeSession(fx, SESSION_A);
-      const started = new Date("2026-12-18T12:00:00.000Z");
-      const at = "2026-12-18T17:00:00.000Z";
-      if (tool === "codex") await fx.session(SESSION_A);
-      else await claude.start("epic 2352");
-      const options = tool === "codex"
-        ? fx.options(SESSION_A, { now: () => started })
-        : claude.options({ now: () => started });
-      const run = await startRun(EPIC_SCOPE, options);
-      if (tool === "claude-code") await limited(claude, at);
-      const codexLimit = JSON.stringify({
-        type: "event_msg",
-        timestamp: at,
-        payload: {
-          type: "token_count",
-          rate_limits: {
-            limit_id: "codex",
-            primary: { used_percent: 100, resets_at: Date.parse("2026-12-18T20:00:00Z") / 1000 },
-            secondary: null,
-          },
-        },
-      });
-      const sent: string[] = [];
-      let laptop = false, phone = false;
-      const channels = coordinatorAlert(run.runId, tool, {
-        local: (message) => {
-          sent.push(/Claude Code|Codex/.exec(message)![0]);
-          return laptop ? Promise.resolve() : Promise.reject(new Error("no terminal"));
-        },
-        phone: (name) => {
-          sent.push(name);
-          return phone ? Promise.resolve() : Promise.reject(new Error("no network"));
-        },
-      });
-      // Each call is a new watcher. It stops at its second wait, so it tries the alert twice.
-      const watch = () => {
-        let waits = 0;
-        return watchCoordinatorLimit(run.runId, {
-          stateDir: options.stateDir,
-          env: options.env,
-          now: () => new Date(at),
-          intervalMs: 1000,
-          ...(tool === "codex" ? { readSession: () => Promise.resolve(codexLimit) } : {}),
-          sleep: () => ++waits < 2 ? Promise.resolve() : Promise.reject(new Error("stopped")),
-          ...channels,
-        }).catch((error) => error.message);
+      const { works, ids, watch, saved } = await interrupted(fx, tool);
+      const alert = async () => {
+        const { status, coordinatorAlerts } = await saved();
+        assertEquals([status, coordinatorAlerts?.length], ["paused", 1]);
+        const { phoneAttempts, phonedAt, phoneFailedAt, displayedAt } = coordinatorAlerts![0];
+        return [phoneAttempts, !!phonedAt, !!phoneFailedAt, !!displayedAt];
       };
-      const saved = async () => {
-        const read = await readRun(run.runId, options);
-        if (!("record" in read)) throw new Error("missing run");
-        assertEquals([read.record.status, read.record.coordinatorAlerts?.length], ["paused", 1]);
-        const { phonedAt, displayedAt } = read.record.coordinatorAlerts![0];
-        return [typeof phonedAt, typeof displayedAt];
-      };
-      const name = tool === "codex" ? "Codex" : "Claude Code";
-      // A phone that could not be reached is tried again with the laptop.
-      assertEquals([await watch(), sent.splice(0)], ["stopped", [tool, name, tool, name]]);
-      assertEquals(await saved(), ["undefined", "undefined"]);
-      phone = true;
-      assertEquals([await watch(), sent.splice(0)], ["stopped", [tool, name, name]]);
-      assertEquals(await saved(), ["string", "undefined"]);
-      laptop = true;
-      assertEquals([await watch(), sent.splice(0)], ["recorded", [name]]);
-      assertEquals(await saved(), ["string", "string"]);
-      assertEquals([await watch(), sent], ["stopped", []]);
+      assertEquals(await watch(2), ["still trying", "phone", "laptop", "phone", "laptop"]);
+      assertEquals(await alert(), [2, false, false, false]);
+      // The laptop's success does not end the phone's retries.
+      works.laptop = true;
+      assertEquals(await watch(2), ["still trying", "phone", "laptop", "phone"]);
+      assertEquals(await alert(), [4, false, false, true]);
+      works.phone = true;
+      assertEquals(await watch(1), ["recorded", "phone"]);
+      assertEquals(await alert(), [5, true, false, true]);
+      assertEquals(await watch(1), ["stopped"]);
+      assertEquals(ids.size, 1);
+    }));
+
+  Deno.test(`a phone that works first is not notified again for the laptop (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const { works, watch } = await interrupted(fx, tool);
+      works.phone = true;
+      assertEquals(await watch(2), ["still trying", "phone", "laptop", "laptop"]);
+      works.laptop = true;
+      assertEquals(await watch(1), ["recorded", "laptop"]);
+      assertEquals(await watch(1), ["stopped"]);
+    }));
+
+  Deno.test(`a phone that stays out of reach is given up, and the laptop says so (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const { works, watch, saved } = await interrupted(fx, tool);
+      works.laptop = true;
+      const phones = Array(PHONE_ATTEMPTS - 1).fill("phone");
+      assertEquals(await watch(9), ["recorded", "phone", "laptop", ...phones, "laptop: no phone"]);
+      const [alert] = (await saved()).coordinatorAlerts!;
+      assertEquals([alert.phoneAttempts, alert.phonedAt], [PHONE_ATTEMPTS, undefined]);
+      assertEquals([typeof alert.phoneFailedAt, typeof alert.displayedAt], ["string", "string"]);
+      works.phone = true;
+      assertEquals(await watch(1), ["stopped"]);
     }));
 }
+
+Deno.test("an unfinished alert from before a resume does not hold up the next one", () =>
+  withDirectorFixture(async (fx) => {
+    const { options, works, watch, saved } = await interrupted(fx, "codex");
+    const record = await saved();
+    const old = { id: "old", sessionId: SESSION_A, observedAt: "2026-12-18T11:00:00.000Z" };
+    await saveRecord({ ...record, coordinatorAlerts: [{ ...old, phoneAttempts: 1 }] }, options);
+    works.laptop = works.phone = true;
+    assertEquals(await watch(1), ["recorded", "phone", "laptop"]);
+    assertEquals((await saved()).coordinatorAlerts?.map((item) => item.observedAt), [
+      old.observedAt,
+      AT,
+    ]);
+  }));
+
+Deno.test("a replacement phone without a replacement display never reaches the real channels", () =>
+  withDirectorFixture(async (fx) => {
+    const { run, options } = await interrupted(fx, "codex");
+    const phone = () => Promise.reject(new Error("the phone was used"));
+    await assertRejects(
+      () => watchCoordinatorLimit(run.runId, { stateDir: options.stateDir, phone }),
+      Error,
+      "needs a replacement display",
+    );
+  }));
+
+Deno.test("the phone alert reports a failed launch, a skipped send and a failed send", () =>
+  withDirectorFixture(async (fx) => {
+    const script = `${fx.root}/alert.sh`, log = `${fx.root}/alert.log`;
+    const alert = async (code: number, shell?: string) => {
+      const line = `echo "$1 $2 $AGENT_ALERT_ID" >> '${log}'; exit ${code}`;
+      await Deno.writeTextFile(script, line);
+      return await showPhoneAlert("claude-code", "limit-1", script, shell)
+        .then(() => "sent", (error) => error.message);
+    };
+    const failed = "The phone alert could not be sent";
+    assertEquals(await alert(0, `${fx.root}/no-shell`), failed);
+    assertEquals([await alert(3), await alert(1), await alert(0)], [failed, failed, "sent"]);
+    assertEquals(await Deno.readTextFile(log), "claude prompt limit-1\n".repeat(3));
+  }));

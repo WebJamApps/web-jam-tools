@@ -576,7 +576,11 @@ export interface RunRecord {
       sessionId: string;
       observedAt: string;
       resetAt?: string;
+      /** Counted before each attempt. Absent on records from before phone results were saved. */
+      phoneAttempts?: number;
       phonedAt?: string;
+      /** When Director stopped trying to reach the phone. */
+      phoneFailedAt?: string;
       displayedAt?: string;
     }
   >;
@@ -1595,7 +1599,11 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       text(item.sessionId, `coordinatorAlerts[${index}].sessionId`);
       text(item.observedAt, `coordinatorAlerts[${index}].observedAt`);
       optionalText(item.resetAt, `coordinatorAlerts[${index}].resetAt`);
+      if (item.phoneAttempts !== undefined && item.phoneAttempts !== 0) {
+        positiveInt(item.phoneAttempts, `coordinatorAlerts[${index}].phoneAttempts`);
+      }
       optionalText(item.phonedAt, `coordinatorAlerts[${index}].phonedAt`);
+      optionalText(item.phoneFailedAt, `coordinatorAlerts[${index}].phoneFailedAt`);
       optionalText(item.displayedAt, `coordinatorAlerts[${index}].displayedAt`);
     });
   }
