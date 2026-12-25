@@ -72,16 +72,31 @@ export class TmuxTerminal implements Terminal {
       "-p",
       "-t",
       id,
-      "#{pid} #{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode} #{window_active} #{session_attached}",
+      "#{pid} #{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode} #{window_active} #{session_attached} #{pane_tty} #{pane_current_command} #{window_name}",
     ];
     const before = await this.tmux(args);
     const pane = await this.tmux(["capture-pane", "-p", "-t", id]);
     const after = await this.tmux(args);
-    const [server, paneId, width, height, x, y, cursor, mode, active, attached] = after.stdout
+    const [
+      server,
+      paneId,
+      width,
+      height,
+      x,
+      y,
+      cursor,
+      mode,
+      active,
+      attached,
+      tty,
+      command,
+      name,
+    ] = after.stdout
       .trim().split(" ");
     if (
       before.code || pane.code || after.code || before.stdout !== after.stdout ||
-      Number(server) !== owner.server ||
+      Number(server) !== owner.server || tty !== owner.tty || command !== owner.tool ||
+      name !== owner.tool ||
       paneId !== id || mode !== "0" || !/^[01]$/.test(active) || !/^\d+$/.test(attached)
     ) throw new Error("Pane changed");
     const lines = pane.stdout.replace(/\n$/, "").split("\n");

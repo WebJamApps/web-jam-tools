@@ -144,6 +144,7 @@ export class Messenger {
       if (state === "prompt") throw new Error("An approval prompt or menu is open");
       if (state === "draft") throw new Error("Someone is typing there");
       if (state === "unknown") throw new Error("No input box found");
+      if (t.now() > deadline) throw new Error("The tab is busy");
       if (state === "empty" && !(await t.read(to)).active) break;
       if (t.now() >= deadline) throw new Error("The tab is busy");
       await t.sleep(5000);
@@ -203,7 +204,12 @@ export class Messenger {
       const now = await t.read(to);
       if (now.active || (await boundary(now)).digest !== position.digest) return false;
       const s = await t.screen(to);
-      return s.width === initial.width && s.height === initial.height &&
+      // A cursor at the expected column can still hide a second line of
+      // unsent text below it. Do not submit if the surrounding rows changed.
+      const footer = s.lines.slice(s.y + 1).filter((line) => line.length);
+      const prior = initial.lines.slice(initial.y + 1).filter((line) => line.length);
+      return JSON.stringify(footer) === JSON.stringify(prior) &&
+        s.width === initial.width && s.height === initial.height &&
         s.viewers === initial.viewers &&
         inspect(s, to.tool, draft) === (draft ? "exact" : "empty");
     };

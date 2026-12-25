@@ -6,7 +6,13 @@
 // no test touches the live `agents` session or ~/.config/agent-alerts.
 
 import { inputLock } from "../src/agent-message/input.ts";
-import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import {
   claimServer,
   createHandler,
@@ -687,6 +693,7 @@ Deno.test("phone and agents exclude each other until Enter and check the origina
       tmux: (args) => {
         if (args[0] === "list-windows") return Promise.resolve(ok("agy\t42\t%" + pane + "\t88\n"));
         assertEquals(args[2], "%3");
+        assertThrows(() => inputLock(inputDir, recipient), Error, "busy");
         sent.push(args.at(-1)!);
         if (change) pane++;
         return Promise.resolve(ok(""));

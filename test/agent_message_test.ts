@@ -289,7 +289,16 @@ Deno.test("prompt after reservation before first key proves no input", () =>
   }));
 
 for (
-  const change of ["prompt", "viewer", "resize", "changed text", "paste", "identity", "sender tab"]
+  const change of [
+    "prompt",
+    "viewer",
+    "resize",
+    "changed text",
+    "paste",
+    "extra line",
+    "identity",
+    "sender tab",
+  ]
 ) {
   Deno.test(
     change + " before Enter withholds it and keeps the evidence",
@@ -303,6 +312,7 @@ for (
             if (change === "viewer") s.viewers = "1";
             if (change === "resize") s.width++;
             if (change === "changed text") s.lines[0] += " ";
+            if (change === "extra line") s.lines[s.y + 1] = "unsent addition";
             if (change === "paste") s.lines[0] = "› [Pasted text]";
           };
         };
@@ -471,3 +481,78 @@ Deno.test("a second sender holding neither lock cannot claim an unresolved deliv
     assertEquals(f.keys.length, 2);
     assertEquals((await m.records.read()).deliveries.length, 1);
   }));
+
+Deno.test("a cancelled Enter needs fresh evidence of clearance, even with an empty box", () =>
+  exercise(async (f, m) => {
+    f.raw += json(row("codex", "earlier", 900));
+    f.afterText = () => {
+      f.draft += " changed";
+    };
+    await assertRejects(() => m.send(2, "Hi"), Error, "withheld");
+    f.draft = "";
+    await assertRejects(() => m.send(2, "next"), Error, "uncertain");
+    f.time += 100;
+    f.raw += json({
+      type: "event_msg",
+      timestamp: iso(f.time),
+      payload: { type: "task_complete" },
+    });
+    f.afterText = () => {};
+    f.afterEnter = () => {
+      f.raw += json(row("codex", f.draft, f.time, 2));
+    };
+    await m.send(2, "next");
+    const [original, next] = (await m.records.read()).deliveries;
+    assertEquals(original.released, "cleared");
+    assertEquals(next.outcome, "sent");
+    assertEquals(f.keys.length, 3);
+  }));
+
+Deno.test("a verified new owner releases the pane but keeps uncertain history", () =>
+  exercise(async (f, m) => {
+    f.afterEnter = () => {};
+    await assertRejects(() => m.send(2, "old"), Error, "Uncertain");
+    f.dest = { ...f.dest, session: "replacement", pid: 456, start: "77" };
+    f.raw = setup("codex").replace("dest", "replacement");
+    f.afterEnter = () => {
+      f.raw += json(row("codex", f.draft, f.time));
+    };
+    await m.send(2, "new");
+    const [first, second] = (await m.records.read()).deliveries;
+    assertEquals(first.released, "closed");
+    assertEquals(first.outcome, "pending");
+    assertEquals(second.to.session, "replacement");
+    assertEquals(second.outcome, "sent");
+  }));
+
+Deno.test("the command rejects invalid UTF-8 before looking for a terminal", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const path = root + "/body";
+    await Deno.writeFile(path, new Uint8Array([0xc3, 0x28]));
+    const command = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-read=" + root,
+        "src/agent-message/cli.ts",
+        "--to",
+        "2",
+        "--body-file",
+        path,
+      ],
+      clearEnv: true,
+      env: {
+        HOME: root,
+        DENO_DIR: Deno.env.get("DENO_DIR") ?? Deno.env.get("HOME") + "/.cache/deno",
+      },
+      stdin: "null",
+    }).output();
+    assertEquals(command.code, 1);
+    assertEquals(
+      new TextDecoder().decode(command.stderr).trim(),
+      "Cannot read a valid UTF-8 message",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});

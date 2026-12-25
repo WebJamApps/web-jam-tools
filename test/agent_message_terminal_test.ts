@@ -42,6 +42,9 @@ Deno.test("each tool gets a private pane with literal input, exact cursor and no
           return fields.join("\t");
         }).join("\n");
       }
+      if (args[0] === "display-message") {
+        out.stdout = out.stdout.replace(/ cat (claude|codex|agy)\n$/, " $1 $1\n");
+      }
       return out;
     }, {
       identify: (p) =>
