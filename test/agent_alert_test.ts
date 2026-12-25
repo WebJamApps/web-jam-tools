@@ -95,6 +95,11 @@ while [ $# -gt 0 ]; do
   elif [ "$1" = "-H" ]; then
     shift
     HEADERS="\${HEADERS} -H $1"
+  elif [ "$1" = "-w" ]; then
+    shift
+    printf "%s" "\${FAKE_CURL_STATUS:-200}"
+  elif [ "$1" = "-L" ] || [ "$1" = "--location" ]; then
+    exit 99
   fi
   shift
 done
@@ -683,10 +688,17 @@ Deno.test("with an alert ID, a skipped or failed notification is reported and th
     const sent = await Deno.readTextFile(curlArgs);
     assertEquals(sent, `-H Priority: high -H X-Sequence-ID: ${"a".repeat(64)}`);
     assertEquals(await alert("limit-1", failing), 1);
+    // curl exits 0 for a redirect, although nothing reached the phone.
+    for (
+      const [status, code] of [["302", 1], ["307", 1], ["000", 1], ["", 0], ["204", 0]] as const
+    ) {
+      assertEquals(await alert("limit-1", { FAKE_CURL_STATUS: status }), code, status);
+    }
     assertEquals(await alert("limit-1", elsewhere), 3);
     assertEquals(await alert("limit-1", {}, "finished"), 3);
     // Without an ID, the hooks still never see a failure.
     assertEquals([await alert("", failing), await alert("", elsewhere)], [0, 0]);
+    assertEquals(await alert("", { FAKE_CURL_STATUS: "302" }), 0);
     assertEquals(await alert(""), 0);
     assertEquals(await Deno.readTextFile(curlArgs), "-H Priority: high");
   });
