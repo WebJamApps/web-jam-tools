@@ -898,7 +898,8 @@ Deno.test(
       const author = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
       await git(...author, "commit", "-q", "--allow-empty", "-m", "Work");
       await git("branch", "agy/2355-second");
-      await git("remote", "add", "origin", `https://github.com/${REPO}.git`);
+      // A build machine may rewrite HTTPS origins to a form that the check refuses, so this is SSH.
+      await git("remote", "add", "origin", `git@github.com:${REPO}.git`);
       const { handoffs } = await assignment();
       await recordAssignmentProgress(runId, KEY, handoffs[0].id, {
         worktree: path,
@@ -908,7 +909,7 @@ Deno.test(
       for (
         const change of [
           ["checkout", "-q", "agy/2355-second"],
-          ["remote", "set-url", "--push", "origin", `git@github.com:${REPO}.git`],
+          ["remote", "set-url", "--push", "origin", `https://github.com/${REPO}.git`],
         ]
       ) {
         let prints = 0;
