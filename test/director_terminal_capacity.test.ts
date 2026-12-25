@@ -5,7 +5,7 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "@std/assert";
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import {
   activeAllowanceReservations,
   agyCheckoutIdle,
@@ -16,6 +16,7 @@ import {
   readAgyProcesses,
   readCoordinatorNativeListing,
   resolveTerminalOrigin,
+  resolveTerminalOriginDetail,
   verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
 import {
@@ -653,4 +654,647 @@ Deno.test("pending reservation verification reproduces 54% vs 42% math and fails
 
     // Ensure saving modified record was never needed for the real stored run.
     await saveRecord(savedA.record, optsA);
+  }));
+
+Deno.test("shared Codex background server verifies live tmux panes on Linux and fails closed on mismatches", async () => {
+  const root = await Deno.makeTempDir({ prefix: "codex-shared-tmux-" });
+  const sockDir = await Deno.makeTempDir({ prefix: "codex-sock-" });
+  const home = join(root, "home");
+  const serverBin = join(home, ".codex/packages/app-server-daemon/current/bin/codex");
+  const clientBin = join(home, ".codex/packages/standalone/current/bin/codex");
+  const otherBin = join(home, "other/codex");
+  const controlDir = join(home, ".codex/app-server-control");
+  const controlLink = join(controlDir, "app-server-control.sock");
+  const controlTarget = join(sockDir, "control.sock");
+  const tmuxSocket = join(sockDir, "tmux.sock");
+  const repoRoot = fromFileUrl(new URL("../", import.meta.url));
+  const terminalCapacityUrl = new URL("../src/director/terminal_capacity.ts", import.meta.url)
+    .href;
+  const basePath = Deno.env.get("PATH") ?? "/usr/local/bin:/usr/bin:/bin";
+  const cleanEnv = {
+    HOME: home,
+    PATH: basePath,
+    USER: Deno.env.get("USER") ?? "joshua",
+    TMPDIR: Deno.env.get("TMPDIR") ?? "/tmp",
+    DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+  };
+
+  for (const executable of [serverBin, clientBin, otherBin]) {
+    await Deno.mkdir(join(executable, ".."), { recursive: true });
+    await Deno.copyFile(Deno.execPath(), executable);
+    await Deno.chmod(executable, 0o755);
+  }
+  await Deno.mkdir(controlDir, { recursive: true });
+
+  const probeScript = join(root, "probe.ts");
+  await Deno.writeTextFile(
+    probeScript,
+    `import { resolveTerminalOriginDetail } from ${JSON.stringify(terminalCapacityUrl)};
+const result = await resolveTerminalOriginDetail();
+console.log(JSON.stringify(result));
+`,
+  );
+
+  const clientScript = join(root, "client.ts");
+  await Deno.writeTextFile(
+    clientScript,
+    `const [mode, socketPath, readyFile, stopFile] = Deno.args;
+let conn: Deno.UnixConn | undefined;
+if (mode === "connect") {
+  for (let i = 0; i < 100 && !conn; i++) {
+    try {
+      conn = await Deno.connect({ transport: "unix", path: socketPath });
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  if (!conn) Deno.exit(1);
+}
+await Deno.writeTextFile(readyFile, String(Deno.pid));
+for (;;) {
+  try {
+    await Deno.stat(stopFile);
+    break;
+  } catch { /* stay alive */ }
+  await new Promise((resolve) => setTimeout(resolve, 25));
+}
+conn?.close();
+`,
+  );
+
+  const serverScript = join(root, "server.ts");
+  await Deno.writeTextFile(
+    serverScript,
+    `const [socketTarget, socketLink, reqDir, denoBin, probePath, repoDir] = Deno.args;
+const listener = Deno.listen({ transport: "unix", path: socketTarget });
+await Deno.symlink(socketTarget, socketLink);
+const conns: Deno.Conn[] = [];
+(async () => {
+  for await (const conn of listener) {
+    conns.push(conn);
+  }
+})().catch(() => {});
+await Deno.writeTextFile(reqDir + "/server-ready", String(Deno.pid));
+for (let index = 0;;) {
+  try {
+    await Deno.stat(reqDir + "/stop-server");
+    break;
+  } catch { /* continue */ }
+  const reqPath = reqDir + "/req-" + index + ".json";
+  try {
+    const req = JSON.parse(await Deno.readTextFile(reqPath));
+    const child = await new Deno.Command(denoBin, {
+      args: ["run", "--config", repoDir + "/deno.json", "-A", probePath, ...(req.extraArgs ?? [])],
+      cwd: repoDir,
+      clearEnv: true,
+      env: req.env,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    await Deno.writeTextFile(
+      reqDir + "/res-" + index + ".json",
+      JSON.stringify({
+        code: child.code,
+        stdout: new TextDecoder().decode(child.stdout),
+        stderr: new TextDecoder().decode(child.stderr),
+      }),
+    );
+    index++;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) throw error;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+for (const conn of conns) {
+  try { conn.close(); } catch { /* ignore */ }
+}
+try { listener.close(); } catch { /* ignore */ }
+`,
+  );
+
+  const waitForFile = async (path: string) => {
+    for (let i = 0; i < 150; i++) {
+      try {
+        return await Deno.readTextFile(path);
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+    }
+    throw new Error(`Timed out waiting for ${path}`);
+  };
+
+  const runTmux = async (args: string[]) => {
+    const out = await new Deno.Command("tmux", {
+      args: ["-S", tmuxSocket, ...args],
+      clearEnv: true,
+      env: cleanEnv,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+    return new TextDecoder().decode(out.stdout).trim();
+  };
+
+  try {
+    // Start detached shared app-server OUTSIDE tmux.
+    const started = await new Deno.Command("setsid", {
+      args: [
+        "-f",
+        serverBin,
+        "run",
+        "-A",
+        serverScript,
+        controlTarget,
+        controlLink,
+        root,
+        Deno.execPath(),
+        probeScript,
+        repoRoot,
+      ],
+      cwd: repoRoot,
+      clearEnv: true,
+      env: cleanEnv,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    assertEquals(started.code, 0);
+    await waitForFile(join(root, "server-ready"));
+
+    const parsePane = (line: string) => {
+      const [socketPath, serverPid, paneId, paneTty, panePid] = line.split("|");
+      return {
+        socketPath,
+        serverPid: Number(serverPid),
+        paneId,
+        paneTty,
+        panePid: Number(panePid),
+      };
+    };
+    const paneFmt = "#{socket_path}|#{pid}|#{pane_id}|#{pane_tty}|#{pane_pid}";
+
+    // Start real isolated tmux server with 5 panes:
+    // pane1: live standalone Codex client directly as pane_pid, connected to the shared server
+    // pane2: live standalone Codex client as a child of bash (matching real tmux shell -> codex), connected to the shared server
+    // pane3: mismatched executable connected to the shared server
+    // pane4: standalone Codex client NOT connected to the shared server
+    // pane5: non-Codex shell pane
+    const p1 = parsePane(
+      await runTmux([
+        "new-session",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-s",
+        "shared",
+        clientBin,
+        "run",
+        "-A",
+        clientScript,
+        "connect",
+        controlLink,
+        join(root, "ready-1"),
+        join(root, "stop-1"),
+      ]),
+    );
+    const p2 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        "bash",
+        "-c",
+        '"$@"; sleep 120',
+        "pane2-shell",
+        clientBin,
+        "run",
+        "-A",
+        clientScript,
+        "connect",
+        controlLink,
+        join(root, "ready-2"),
+        join(root, "stop-2"),
+      ]),
+    );
+    const p3 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        otherBin,
+        "run",
+        "-A",
+        clientScript,
+        "connect",
+        controlLink,
+        join(root, "ready-3"),
+        join(root, "stop-3"),
+      ]),
+    );
+    const p4 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        clientBin,
+        "run",
+        "-A",
+        clientScript,
+        "idle",
+        controlLink,
+        join(root, "ready-4"),
+        join(root, "stop-4"),
+      ]),
+    );
+    const p5 = parsePane(
+      await runTmux([
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        paneFmt,
+        "-t",
+        "shared",
+        "sleep",
+        "120",
+      ]),
+    );
+
+    for (const n of [1, 2, 3, 4]) {
+      await waitForFile(join(root, `ready-${n}`));
+    }
+
+    let reqIndex = 0;
+    const canarySession = "99999999-aaaa-4bbb-8ccc-deadbeefcafe";
+    const canarySecretArg = "--secret-arg=PRIVATE_CANARY_ARG_VALUE";
+    const canaryEnvSecret = "PRIVATE_CANARY_ENV_VALUE";
+
+    const probeFromServer = async (
+      extraEnv: Record<string, string | undefined>,
+    ): Promise<{ origin?: { id: string; tmuxPane?: string }; failureReason?: string }> => {
+      const id = reqIndex++;
+      const env: Record<string, string> = {
+        ...cleanEnv,
+        CODEX_THREAD_ID: canarySession,
+        PRIVATE_TEST_SECRET: canaryEnvSecret,
+      };
+      for (const [k, v] of Object.entries(extraEnv)) {
+        if (v === undefined) delete env[k];
+        else env[k] = v;
+      }
+      await Deno.writeTextFile(
+        join(root, `req-${id}.json`),
+        JSON.stringify({ env, extraArgs: [canarySecretArg] }),
+      );
+      const raw = JSON.parse(await waitForFile(join(root, `res-${id}.json`))) as {
+        code: number;
+        stdout: string;
+        stderr: string;
+      };
+      assertEquals(raw.code, 0, raw.stderr);
+      return JSON.parse(raw.stdout);
+    };
+
+    const assertNoPrivateLeak = (text: string | undefined) => {
+      for (const secret of [canarySession, canarySecretArg, canaryEnvSecret, tmuxSocket]) {
+        assert(!(text ?? "").includes(secret), `Diagnostic leaked private token: ${text}`);
+      }
+    };
+
+    // 1. Both connected tmux panes resolve to their respective verified origins!
+    const res1 = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(res1.origin?.id, `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`);
+    assertEquals(res1.failureReason, undefined);
+
+    const res2 = await probeFromServer({
+      TMUX: `${p2.socketPath},${p2.serverPid},0`,
+      TMUX_PANE: p2.paneId,
+    });
+    assertEquals(res2.origin?.id, `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`);
+    assertEquals(res2.failureReason, undefined);
+
+    // 2. Mismatched client executable (p3), unconnected client (p4), non-Codex pane (p5) all fail closed!
+    for (const badPane of [p3, p4, p5]) {
+      const res = await probeFromServer({
+        TMUX: `${badPane.socketPath},${badPane.serverPid},0`,
+        TMUX_PANE: badPane.paneId,
+      });
+      assertEquals(res.origin, undefined);
+      assertStringIncludes(res.failureReason ?? "", "no live interactive Codex client");
+      assertNoPrivateLeak(res.failureReason);
+    }
+
+    // 3. Shared server identity alone (no TMUX/TMUX_PANE) or malformed TMUX fails closed!
+    const noTmux = await probeFromServer({});
+    assertEquals(noTmux.origin, undefined);
+    assertStringIncludes(noTmux.failureReason ?? "", "terminal environment is missing");
+    assertNoPrivateLeak(noTmux.failureReason);
+
+    // 4. Competing tool marker or missing CODEX_THREAD_ID refuses shared-server fallback!
+    for (
+      const extra of [
+        { CODEX_THREAD_ID: undefined },
+        { CLAUDE_CODE_SESSION_ID: "claude-sess-1" },
+        { AGY_CONVERSATION_ID: "agy-conv-1" },
+      ]
+    ) {
+      const res = await probeFromServer({
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+        ...extra,
+      });
+      assertEquals(res.origin, undefined);
+      assertStringIncludes(res.failureReason ?? "", "outside the claimed tmux pane");
+      assertNoPrivateLeak(res.failureReason);
+    }
+
+    // 5. Unreadable socket lookup (`ss` failing on PATH) fails closed cleanly!
+    const failingSsDir = join(root, "fail-ss");
+    await Deno.mkdir(failingSsDir);
+    await Deno.writeTextFile(join(failingSsDir, "ss"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const badSs = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${failingSsDir}:${basePath}`,
+    });
+    assertEquals(badSs.origin, undefined);
+    assertStringIncludes(badSs.failureReason ?? "", "Unix socket state could not be read");
+    assertNoPrivateLeak(badSs.failureReason);
+
+    // 6. Unreadable tmux lookup (`tmux` failing on PATH) fails closed cleanly!
+    const failingTmuxDir = join(root, "fail-tmux");
+    await Deno.mkdir(failingTmuxDir);
+    await Deno.writeTextFile(join(failingTmuxDir, "tmux"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const badTmux = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+      PATH: `${failingTmuxDir}:${basePath}`,
+    });
+    assertEquals(badTmux.origin, undefined);
+    assertStringIncludes(badTmux.failureReason ?? "", "tmux pane lookup failed");
+    assertNoPrivateLeak(badTmux.failureReason);
+
+    // 7. When pane 2's client exits, pane 2 fails closed while pane 1 continues to resolve!
+    await Deno.writeTextFile(join(root, "stop-2"), "1");
+    let stoppedRes: { origin?: { id: string }; failureReason?: string } | undefined;
+    for (let i = 0; i < 40; i++) {
+      stoppedRes = await probeFromServer({
+        TMUX: `${p2.socketPath},${p2.serverPid},0`,
+        TMUX_PANE: p2.paneId,
+      });
+      if (!stoppedRes.origin) break;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    assertEquals(stoppedRes?.origin, undefined);
+    assertStringIncludes(stoppedRes?.failureReason ?? "", "no live interactive Codex client");
+    assertNoPrivateLeak(stoppedRes?.failureReason);
+
+    const stillP1 = await probeFromServer({
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(stillP1.origin?.id, `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`);
+
+    // 8. Distinct-executable invariant: replacing clientBin with a hard link to serverBin fails closed!
+    const backupClient = join(root, "client-backup");
+    await Deno.rename(clientBin, backupClient);
+    try {
+      await Deno.link(serverBin, clientBin);
+      const linked = await probeFromServer({
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertEquals(linked.origin, undefined);
+      assertStringIncludes(linked.failureReason ?? "", "missing or not distinct");
+      assertNoPrivateLeak(linked.failureReason);
+    } finally {
+      await Deno.remove(clientBin).catch(() => {});
+      await Deno.rename(backupClient, clientBin);
+    }
+  } finally {
+    for (const name of ["stop-1", "stop-2", "stop-3", "stop-4", "stop-server"]) {
+      await Deno.writeTextFile(join(root, name), "1").catch(() => {});
+    }
+    await new Deno.Command("tmux", {
+      args: ["-S", tmuxSocket, "kill-server"],
+      clearEnv: true,
+      env: cleanEnv,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await Deno.remove(root, { recursive: true }).catch(() => {});
+    await Deno.remove(sockDir, { recursive: true }).catch(() => {});
+  }
+});
+
+Deno.test("shared-server mid-check exit and unreadable verification fail closed without discounting jobs or leaking session data", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const otherOrigin = {
+      kind: "tmux" as const,
+      id: "tmux:/tmp/tmux-1000/other:8888:%0",
+      tmuxSocket: "/tmp/tmux-1000/other",
+      tmuxServerPid: 8888,
+      tmuxPane: "%0",
+      tty: "/dev/pts/1",
+    };
+    const pane = {
+      socketPath: "/tmp/tmux-1000/default",
+      serverPid: 10630,
+      paneId: "%3",
+      paneTty: "/dev/pts/4",
+      panePid: 661646,
+    };
+    const seedOrigin = (paneId: string) => ({
+      kind: "tmux" as const,
+      id: `tmux:/tmp/tmux-1000/other:8888:${paneId}`,
+      tmuxSocket: "/tmp/tmux-1000/other",
+      tmuxServerPid: 8888,
+      tmuxPane: paneId,
+      tty: "/dev/pts/1",
+    });
+    const optsForSeed = (paneId: string) =>
+      fixture.options(SESSION_A, {
+        readTerminalOrigin: () => Promise.resolve(seedOrigin(paneId)),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9, 0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+      });
+    const otherOpts = optsForSeed("%0");
+    const run = await startRun(EPIC_SCOPE, otherOpts);
+    // Reproduce the 6-record case: 5 records on another tmux server/pane (4 pending + 1 uncertain)
+    // plus 1 uncertain record lacking an origin.
+    for (
+      const [number, seedPane] of [[9101, "%0"], [9102, "%0"], [9103, "%0"], [9104, "%1"]] as const
+    ) {
+      await claimAssignment(run.runId, {
+        repository: EPIC_SCOPE.repository,
+        number,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+      }, optsForSeed(seedPane));
+    }
+    const uncOther = await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9105,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsForSeed("%1"));
+    await recordOutcome(
+      run.runId,
+      uncOther.key,
+      uncOther.handoffId,
+      { exitCode: 1 },
+      optsForSeed("%1"),
+    );
+
+    const uncOriginless = await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9106,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    }, optsForSeed("%1"));
+    await recordOutcome(
+      run.runId,
+      uncOriginless.key,
+      uncOriginless.handoffId,
+      { exitCode: 1 },
+      optsForSeed("%1"),
+    );
+    const saved = await readRun(run.runId, otherOpts);
+    assert("record" in saved);
+    const sixRecordRun = structuredClone(saved.record);
+    for (const assignment of sixRecordRun.assignments) {
+      if (assignment.number === 9106) delete assignment.handoffs[0].terminalOrigin;
+      else assignment.handoffs[0].terminalOrigin = otherOrigin;
+    }
+    await saveRecord(sixRecordRun, otherOpts);
+
+    const sharedEnv: Record<string, string | undefined> = {
+      ...fixture.env(SESSION_A),
+      TMUX: `${pane.socketPath},${pane.serverPid},0`,
+      TMUX_PANE: pane.paneId,
+    };
+
+    // 1. Verified shared-server session counts only the 1 originless record (2 places free).
+    const verified = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () =>
+        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646" }),
+    });
+    assertEquals(verified.origin?.id, `tmux:${pane.socketPath}:${pane.serverPid}:${pane.paneId}`);
+    assertEquals(verified.failureReason, undefined);
+    const okReport = await countTerminalLiveJobs({
+      currentTerminal: verified.origin,
+      terminalOriginFailure: verified.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(okReport.occupied, 1);
+    assertEquals(okReport.remaining, 2);
+    assertEquals(okReport.elsewhereCount, 5);
+
+    // 2. Client exits mid-check (pass 1 succeeds, pass 2 fails) -> fails closed, counts all 6!
+    let pass = 0;
+    const midExit = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => {
+        pass++;
+        return Promise.resolve(
+          pass === 1 ? { ok: true, pairingKey: "667199:4517:1231596:661646" } : {
+            ok: false,
+            failureReason: "interactive Codex client verification changed during check",
+          },
+        );
+      },
+    });
+    assertEquals(midExit.origin, undefined);
+    assertStringIncludes(midExit.failureReason ?? "", "changed during check");
+    assert(!(midExit.failureReason ?? "").includes(SESSION_A));
+
+    const midExitReport = await countTerminalLiveJobs({
+      currentTerminal: midExit.origin,
+      terminalOriginFailure: midExit.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(midExitReport.occupied, 6);
+    assertEquals(midExitReport.remaining, 0);
+    assertEquals(midExitReport.elsewhereCount, 0);
+    assertStringIncludes(midExitReport.originFailure ?? "", "changed during check");
+    assertStringIncludes(
+      midExitReport.waitReason ?? "",
+      "4 pending launches, 2 uncertain launches",
+    );
+    assertStringIncludes(midExitReport.waitReason ?? "", "changed during check");
+    assert(!(midExitReport.waitReason ?? "").includes(SESSION_A));
+
+    // 3. Pane state changes between tmux check 1 and tmux check 2 -> fails closed!
+    let paneReads = 0;
+    const paneChanged = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => {
+        paneReads++;
+        return Promise.resolve(paneReads === 1 ? pane : { ...pane, panePid: pane.panePid + 1 });
+      },
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () =>
+        Promise.resolve({ ok: true, pairingKey: "667199:4517:1231596:661646" }),
+    });
+    assertEquals(paneChanged.origin, undefined);
+    assertStringIncludes(paneChanged.failureReason ?? "", "tmux pane state changed");
+
+    // 4. Unreadable lookup (verifier throws) -> fails closed, counts all 6!
+    const unreadable = await resolveTerminalOriginDetail({
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: () => Promise.reject(new Error(`leak:${SESSION_A}`)),
+    });
+    assertEquals(unreadable.origin, undefined);
+    assertStringIncludes(unreadable.failureReason ?? "", "could not be read");
+    assert(!(unreadable.failureReason ?? "").includes(SESSION_A));
+
+    const unreadableReport = await countTerminalLiveJobs({
+      currentTerminal: unreadable.origin,
+      terminalOriginFailure: unreadable.failureReason,
+      coordinatorSessionId: SESSION_A,
+      runs: [sixRecordRun],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(unreadableReport.occupied, 6);
+    assertEquals(unreadableReport.remaining, 0);
+    assertStringIncludes(unreadableReport.waitReason ?? "", "could not be read");
+    assert(!(unreadableReport.waitReason ?? "").includes(SESSION_A));
+
+    // All 6 records remain intact with their original owner.
+    const reloaded = await readRun(run.runId, otherOpts);
+    assert("record" in reloaded);
+    assertEquals(reloaded.record.assignments.length, 6);
+    assertEquals(reloaded.record.coordinator.sessionId, SESSION_A);
   }));

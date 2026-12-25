@@ -8,6 +8,7 @@ import { CLAUDE_WINDOWS_REQUIRED } from "./claude_capacity.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { DirectorRefusal } from "./identity.ts";
+import { isAgySession } from "../shared/codex_running_model.ts";
 import {
   type AllowanceReservation,
   type Assignment,
@@ -35,6 +36,20 @@ export interface TmuxPaneInfo {
   paneId: string;
   paneTty: string;
   panePid?: number;
+}
+
+export interface SharedCodexTerminalCheck {
+  ok: boolean;
+  /** Safe, static failure reason when verification fails; never contains process args, env, or session IDs. */
+  failureReason?: string;
+  /** In-memory process pairing key for two-pass verification; never logged or persisted. */
+  pairingKey?: string;
+}
+
+export interface TerminalOriginResolution {
+  origin?: TerminalOrigin;
+  /** Safe, static explanation of which verification failed (never contains process args, env, or session IDs). */
+  failureReason?: string;
 }
 
 export interface AgyProcessInfo {
@@ -125,6 +140,7 @@ export interface CountedLiveJob {
 export interface TerminalCapacityReport {
   limit: number;
   origin?: TerminalOrigin;
+  originFailure?: string;
   occupied: number;
   remaining: number;
   jobs: CountedLiveJob[];
@@ -136,6 +152,25 @@ export interface TerminalCapacityReport {
 const TTY_PATH_RE = /^\/dev\/(?:pts\/[0-9]+|tty[A-Za-z0-9_.-]+)$/;
 const TMUX_PANE_RE = /^%[0-9]+$/;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+$/;
+
+const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
+  caller_not_codex_server: "caller process does not descend from the installed Codex app server",
+  nested_tool_caller: "caller ancestry contains another tool above the Codex app server",
+  installation_layout:
+    "installed Codex client and app-server executables are missing or not distinct",
+  server_binary_mismatch: "caller Codex process does not match the installed app-server executable",
+  control_socket_missing: "Codex app-server control socket is missing or not owned by this user",
+  socket_lookup_unreadable:
+    "Unix socket state could not be read to verify the Codex app-server connection",
+  server_fd_unreadable: "Codex app-server file descriptors could not be read",
+  server_not_listening: "caller Codex app server is not listening on the installed control socket",
+  pane_process_missing: "claimed tmux pane process is not running",
+  no_connected_pane_client:
+    "no live interactive Codex client connected to the shared server was found in the claimed tmux pane",
+  ambiguous_pane_clients: "multiple live interactive Codex clients matched the claimed tmux pane",
+  verification_changed: "interactive Codex client verification changed during check",
+};
 
 function parseTmuxEnv(raw: string): { socketPath: string; serverPid: number } | undefined {
   const parts = raw.split(",");
@@ -148,11 +183,11 @@ function parseTmuxEnv(raw: string): { socketPath: string; serverPid: number } | 
   return { socketPath, serverPid };
 }
 
-async function defaultReadTmuxPane(
+async function defaultReadTmuxPaneDetailed(
   tmux: string,
   pane: string,
   env: (name: string) => string | undefined,
-): Promise<TmuxPaneInfo | undefined> {
+): Promise<{ ok: true; info: TmuxPaneInfo } | { ok: false; failureReason: string }> {
   const safeEnv: Record<string, string> = { TMUX: tmux, TMUX_PANE: pane };
   for (const name of ["HOME", "PATH", "USER", "TMPDIR"]) {
     const value = env(name);
@@ -173,9 +208,11 @@ async function defaultReadTmuxPane(
       stdout: "piped",
       stderr: "null",
     }).output();
-    if (!result.success) return undefined;
+    if (!result.success) return { ok: false, failureReason: "tmux pane lookup failed" };
     const fields = new TextDecoder().decode(result.stdout).trim().split("\t");
-    if (fields.length < 4) return undefined;
+    if (fields.length < 4) {
+      return { ok: false, failureReason: "tmux pane lookup returned malformed data" };
+    }
     const serverPid = Number(fields[1]);
     const panePid = fields[4] !== undefined && /^\d+$/.test(fields[4])
       ? Number(fields[4])
@@ -184,17 +221,314 @@ async function defaultReadTmuxPane(
       !fields[0].startsWith("/") || !Number.isSafeInteger(serverPid) || serverPid <= 0 ||
       !TMUX_PANE_RE.test(fields[2]) || !TTY_PATH_RE.test(fields[3])
     ) {
-      return undefined;
+      return { ok: false, failureReason: "tmux pane lookup returned malformed data" };
     }
     return {
-      socketPath: fields[0],
-      serverPid,
-      paneId: fields[2],
-      paneTty: fields[3],
-      ...(panePid !== undefined && Number.isSafeInteger(panePid) && panePid > 0 ? { panePid } : {}),
+      ok: true,
+      info: {
+        socketPath: fields[0],
+        serverPid,
+        paneId: fields[2],
+        paneTty: fields[3],
+        ...(panePid !== undefined && Number.isSafeInteger(panePid) && panePid > 0
+          ? { panePid }
+          : {}),
+      },
     };
   } catch {
-    return undefined;
+    return { ok: false, failureReason: "tmux pane lookup failed" };
+  }
+}
+
+/**
+ * Verify on Linux that this command descends from the installed Codex shared app-server daemon,
+ * that the daemon is listening on the installed control socket, and that a unique live standalone
+ * Codex client inside the claimed tmux pane (attached to the pane tty) holds an established
+ * Unix domain socket connection to that daemon.
+ *
+ * Reads only `/proc/<pid>/status` (`Name`, `PPid`), `/proc/<pid>/exe`, `/proc/<pid>/fd/*`, and
+ * kernel Unix socket pairs from `ss -xnH`. Never reads process arguments, environment contents,
+ * or session identifiers.
+ */
+async function defaultVerifySharedCodexTerminal(
+  home: string,
+  pane: TmuxPaneInfo,
+  env: (name: string) => string | undefined,
+  expectedPairingKey?: string,
+): Promise<SharedCodexTerminalCheck> {
+  if (
+    !pane.panePid || !Number.isSafeInteger(pane.panePid) || pane.panePid <= 0 ||
+    !TTY_PATH_RE.test(pane.paneTty)
+  ) {
+    return { ok: false, failureReason: "tmux pane process ID is missing" };
+  }
+  if (expectedPairingKey !== undefined && !PAIRING_KEY_RE.test(expectedPairingKey)) {
+    return { ok: false, failureReason: SHARED_TERMINAL_FAILURE_REASONS.verification_changed };
+  }
+  const safeEnv: Record<string, string> = {};
+  for (const name of ["HOME", "PATH", "USER", "TMPDIR"]) {
+    const value = env(name);
+    if (value !== undefined) safeEnv[name] = value;
+  }
+  const script = `shopt -s nullglob
+home=$1
+pane_pid=$2
+pane_tty=$3
+expected=$4
+server_bin="$home/.codex/packages/app-server-daemon/current/bin/codex"
+client_bin="$home/.codex/packages/standalone/current/bin/codex"
+control_link="$home/.codex/app-server-control/app-server-control.sock"
+
+read_status() {
+  local snapshot line
+  st_name=; st_ppid=
+  snapshot=$(<"/proc/$1/status") 2>/dev/null || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      Name:*) st_name=\${line#Name:};;
+      PPid:*) st_ppid=\${line#PPid:};;
+    esac
+  done <<< "$snapshot"
+  st_name=\${st_name#"\${st_name%%[![:space:]]*}"}
+  st_name=\${st_name%"\${st_name##*[![:space:]]}"}
+  [[ -n "$st_name" && "$st_ppid" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || return 1
+  st_ppid=$((st_ppid))
+}
+
+pid=$PPID; hops=0; intermediaries=0; server_pid=; server_ppid=
+while (( pid > 1 )); do
+  (( hops += 1 )); (( hops <= 65 )) || { printf 'FAIL:caller_not_codex_server\\n'; exit 0; }
+  read_status "$pid" || { printf 'FAIL:caller_not_codex_server\\n'; exit 0; }
+  if [[ -z "$server_pid" ]]; then
+    if [[ "$st_name" == codex ]]; then
+      server_pid=$pid
+      server_ppid=$st_ppid
+    else
+      case "$st_name" in
+        deno|bash|sh)
+          (( intermediaries += 1 ))
+          if (( intermediaries > 5 )); then
+            printf 'FAIL:caller_not_codex_server\\n'
+            exit 0
+          fi
+          ;;
+        *)
+          printf 'FAIL:caller_not_codex_server\\n'
+          exit 0
+          ;;
+      esac
+    fi
+  else
+    case "$st_name" in
+      codex|claude|agy)
+        printf 'FAIL:nested_tool_caller\\n'
+        exit 0
+        ;;
+    esac
+  fi
+  pid=$st_ppid
+done
+if [[ -z "$server_pid" ]]; then
+  printf 'FAIL:caller_not_codex_server\\n'
+  exit 0
+fi
+
+if [[ ! -e "$server_bin" || ! -e "$client_bin" || "$server_bin" -ef "$client_bin" ]]; then
+  printf 'FAIL:installation_layout\\n'
+  exit 0
+fi
+if [[ ! "/proc/$server_pid/exe" -ef "$server_bin" ]]; then
+  printf 'FAIL:server_binary_mismatch\\n'
+  exit 0
+fi
+
+control_sock=$(readlink -f "$control_link" 2>/dev/null || true)
+if [[ -z "$control_sock" || ! -S "$control_sock" || ! -O "$control_sock" ]]; then
+  printf 'FAIL:control_socket_missing\\n'
+  exit 0
+fi
+
+if [[ ! -r "/proc/$server_pid/fd" ]]; then
+  printf 'FAIL:server_fd_unreadable\\n'
+  exit 0
+fi
+declare -A srv_inodes=()
+for fd in "/proc/$server_pid/fd/"*; do
+  target=$(readlink "$fd" 2>/dev/null || true)
+  if [[ "$target" =~ ^socket:\\[([0-9]+)\\]$ ]]; then
+    srv_inodes["\${BASH_REMATCH[1]}"]=1
+  fi
+done
+
+ss_bin=$(command -v ss 2>/dev/null || true)
+if [[ -z "$ss_bin" ]]; then
+  printf 'FAIL:socket_lookup_unreadable\\n'
+  exit 0
+fi
+listening=$("$ss_bin" -xnH state listening 2>/dev/null) || {
+  printf 'FAIL:socket_lookup_unreadable\\n'
+  exit 0
+}
+server_listening=0
+while IFS= read -r line; do
+  [[ -n "$line" ]] || continue
+  read -r netid _recvq _sendq laddr lport _paddr _pport _rest <<< "$line"
+  [[ "$netid" == u_str && "$lport" =~ ^[0-9]+$ ]] || continue
+  if [[ -n "\${srv_inodes[$lport]:-}" ]] &&
+     { [[ "$laddr" == "$control_sock" ]] || [[ "$laddr" == /* && "$laddr" -ef "$control_sock" ]]; }; then
+    server_listening=1
+    break
+  fi
+done <<< "$listening"
+if (( server_listening == 0 )); then
+  printf 'FAIL:server_not_listening\\n'
+  exit 0
+fi
+
+established=$("$ss_bin" -xnH state established 2>/dev/null) || {
+  printf 'FAIL:socket_lookup_unreadable\\n'
+  exit 0
+}
+declare -A srv_peer_inodes=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] || continue
+  read -r netid _recvq _sendq laddr lport _paddr pport _rest <<< "$line"
+  [[ "$netid" == u_str && "$lport" =~ ^[0-9]+$ && "$pport" =~ ^[0-9]+$ ]] || continue
+  if [[ -n "\${srv_inodes[$lport]:-}" ]] &&
+     { [[ "$laddr" == "$control_sock" ]] || [[ "$laddr" == /* && "$laddr" -ef "$control_sock" ]]; }; then
+    srv_peer_inodes["$pport"]="$lport"
+  fi
+done <<< "$established"
+declare -A reciprocal_ok=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] || continue
+  read -r netid _recvq _sendq _laddr lport _paddr pport _rest <<< "$line"
+  [[ "$netid" == u_str && "$lport" =~ ^[0-9]+$ && "$pport" =~ ^[0-9]+$ ]] || continue
+  if [[ "\${srv_peer_inodes[$lport]:-}" == "$pport" ]]; then
+    reciprocal_ok["$lport"]=1
+  fi
+done <<< "$established"
+
+read_status "$pane_pid" || { printf 'FAIL:pane_process_missing\\n'; exit 0; }
+pane_tty_real=$(readlink -f "$pane_tty" 2>/dev/null || printf '%s' "$pane_tty")
+
+matched_count=0
+verified_client=
+verified_client_ppid=
+for dir in /proc/[0-9]*; do
+  cand=\${dir##*/}
+  (( cand == server_pid )) && continue
+  read_status "$cand" || continue
+  [[ "$st_name" == codex ]] || continue
+  cand_ppid=$st_ppid
+  [[ "/proc/$cand/exe" -ef "$client_bin" ]] || continue
+  in_pane=0
+  if (( cand == pane_pid )); then
+    in_pane=1
+  else
+    cur=$cand_ppid; depth=0
+    while (( cur > 1 && depth < 65 )); do
+      (( depth += 1 ))
+      if (( cur == pane_pid )); then
+        in_pane=1
+        break
+      fi
+      read_status "$cur" || break
+      case "$st_name" in
+        codex|claude|agy) break ;;
+      esac
+      cur=$st_ppid
+    done
+  fi
+  (( in_pane == 1 )) || continue
+  cand_tty=$(readlink -f "/proc/$cand/fd/0" 2>/dev/null || true)
+  [[ "$cand_tty" == "$pane_tty_real" ]] || continue
+  connected=0
+  for fd in "/proc/$cand/fd/"*; do
+    target=$(readlink "$fd" 2>/dev/null || true)
+    if [[ "$target" =~ ^socket:\\[([0-9]+)\\]$ ]]; then
+      if [[ -n "\${reciprocal_ok[\${BASH_REMATCH[1]}]:-}" ]]; then
+        connected=1
+        break
+      fi
+    fi
+  done
+  (( connected == 1 )) || continue
+  (( matched_count += 1 ))
+  verified_client=$cand
+  verified_client_ppid=$cand_ppid
+done
+
+if (( matched_count == 0 )); then
+  printf 'FAIL:no_connected_pane_client\\n'
+  exit 0
+fi
+if (( matched_count > 1 )); then
+  printf 'FAIL:ambiguous_pane_clients\\n'
+  exit 0
+fi
+
+read_status "$server_pid" && [[ "$st_name" == codex && "$st_ppid" == "$server_ppid" && "/proc/$server_pid/exe" -ef "$server_bin" ]] || {
+  printf 'FAIL:verification_changed\\n'
+  exit 0
+}
+read_status "$verified_client" && [[ "$st_name" == codex && "$st_ppid" == "$verified_client_ppid" && "/proc/$verified_client/exe" -ef "$client_bin" ]] || {
+  printf 'FAIL:verification_changed\\n'
+  exit 0
+}
+pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid"
+if [[ -n "$expected" && "$pair" != "$expected" ]]; then
+  printf 'FAIL:verification_changed\\n'
+  exit 0
+fi
+printf 'OK:%s\\n' "$pair"`;
+  try {
+    const result = await new Deno.Command("/bin/bash", {
+      args: [
+        "-c",
+        script,
+        "verify-shared-codex-terminal",
+        home,
+        String(pane.panePid),
+        pane.paneTty,
+        expectedPairingKey ?? "",
+      ],
+      clearEnv: true,
+      env: safeEnv,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!result.success) {
+      return {
+        ok: false,
+        failureReason: "shared Codex server terminal verification could not be read",
+      };
+    }
+    const output = new TextDecoder().decode(result.stdout).trim();
+    if (output.startsWith("OK:")) {
+      const pairingKey = output.slice(3);
+      if (PAIRING_KEY_RE.test(pairingKey)) {
+        return { ok: true, pairingKey };
+      }
+    }
+    if (output.startsWith("FAIL:")) {
+      const code = output.slice(5);
+      return {
+        ok: false,
+        failureReason: SHARED_TERMINAL_FAILURE_REASONS[code] ??
+          "shared Codex server terminal verification failed",
+      };
+    }
+    return {
+      ok: false,
+      failureReason: "shared Codex server terminal verification could not be read",
+    };
+  } catch {
+    return {
+      ok: false,
+      failureReason: "shared Codex server terminal verification could not be read",
+    };
   }
 }
 
@@ -284,30 +618,57 @@ function validOrigin(origin: TerminalOrigin | undefined): TerminalOrigin | undef
 }
 
 /**
- * Identify and verify the originating terminal for the current coordinator invocation.
- * In tmux, verifies server socket, server pid, and pane against the live tmux server (and
- * caller ancestry in production). Outside tmux, uses the verified local tty or terminal session.
- * A tab title, tab number, or run ID alone never identifies a terminal.
+ * Identify and verify the originating terminal for the current coordinator invocation, returning
+ * either the verified origin or a safe static reason explaining which verification failed.
+ *
+ * In tmux, verifies server socket, server pid, and pane against the live tmux server, and proves
+ * ownership either via direct caller ancestry (`panePid`) or, for Codex's shared background app
+ * server on Linux, via a two-pass check linking the caller's installed app-server daemon over the
+ * installed control socket to a unique live standalone Codex client inside the claimed pane.
+ * Outside tmux, uses the verified local tty or terminal session.
+ * A tab title, tab number, inherited `TMUX_PANE`, shared server identity, or run ID alone never
+ * identifies a terminal.
  */
-export async function resolveTerminalOrigin(
+export async function resolveTerminalOriginDetail(
   options: DirectorOptions = {},
-): Promise<TerminalOrigin | undefined> {
+): Promise<TerminalOriginResolution> {
   if (options.readTerminalOrigin) {
-    return validOrigin(await options.readTerminalOrigin());
+    const origin = validOrigin(await options.readTerminalOrigin());
+    return origin
+      ? { origin }
+      : { failureReason: "supplied terminal origin is missing or invalid" };
   }
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const tmux = env("TMUX");
   const pane = env("TMUX_PANE");
   if (tmux || pane) {
-    if (!tmux || !pane || !TMUX_PANE_RE.test(pane)) return undefined;
-    const parsed = parseTmuxEnv(tmux);
-    if (!parsed) return undefined;
-    const info = await (options.readTmuxPane
-      ? options.readTmuxPane(tmux, pane)
-      : defaultReadTmuxPane(tmux, pane, env));
-    if (!info) {
-      return undefined;
+    if (!tmux || !pane || !TMUX_PANE_RE.test(pane)) {
+      return { failureReason: "tmux environment is incomplete or malformed" };
     }
+    const parsed = parseTmuxEnv(tmux);
+    if (!parsed) {
+      return { failureReason: "tmux server environment is malformed" };
+    }
+    const readPane = async (): Promise<
+      { ok: true; info: TmuxPaneInfo } | { ok: false; failureReason: string }
+    > => {
+      if (options.readTmuxPane) {
+        try {
+          const info = await options.readTmuxPane(tmux, pane);
+          return info
+            ? { ok: true, info }
+            : { ok: false, failureReason: "tmux pane lookup failed" };
+        } catch {
+          return { ok: false, failureReason: "tmux pane lookup failed" };
+        }
+      }
+      return await defaultReadTmuxPaneDetailed(tmux, pane, env);
+    };
+    const firstPane = await readPane();
+    if (!firstPane.ok) {
+      return { failureReason: firstPane.failureReason };
+    }
+    const info = firstPane.info;
     const [expectedSocket, observedSocket] = await Promise.all([
       canonicalPath(parsed.socketPath),
       canonicalPath(info.socketPath),
@@ -316,26 +677,9 @@ export async function resolveTerminalOrigin(
       expectedSocket !== observedSocket || info.serverPid !== parsed.serverPid ||
       info.paneId !== pane || !TTY_PATH_RE.test(info.paneTty)
     ) {
-      return undefined;
+      return { failureReason: "tmux pane does not match the claimed tmux server or tty" };
     }
-    if (options.readCallerPids) {
-      const pids = await options.readCallerPids();
-      if (
-        !pids ||
-        !info.panePid || !pids.includes(info.panePid)
-      ) {
-        return undefined;
-      }
-    } else if (!options.readCallerAncestry && !options.readTmuxPane) {
-      const pids = await defaultReadCallerPids();
-      if (
-        !pids ||
-        !info.panePid || !pids.includes(info.panePid)
-      ) {
-        return undefined;
-      }
-    }
-    return {
+    const origin: TerminalOrigin = {
       kind: "tmux",
       id: `tmux:${observedSocket}:${info.serverPid}:${info.paneId}`,
       tmuxSocket: observedSocket,
@@ -343,22 +687,129 @@ export async function resolveTerminalOrigin(
       tmuxPane: info.paneId,
       tty: info.paneTty,
     };
+    const requireOwnershipCheck = Boolean(
+      options.readCallerPids || options.verifySharedCodexTerminal ||
+        (!options.readCallerAncestry && !options.readTmuxPane),
+    );
+    if (requireOwnershipCheck) {
+      let pids: number[] | undefined;
+      try {
+        pids = options.readCallerPids
+          ? await options.readCallerPids()
+          : await defaultReadCallerPids();
+      } catch {
+        pids = undefined;
+      }
+      if (!pids) {
+        return { failureReason: "caller process ancestry could not be read" };
+      }
+      if (!info.panePid || !Number.isSafeInteger(info.panePid) || info.panePid <= 0) {
+        return { failureReason: "tmux pane process ID is missing" };
+      }
+      if (pids.includes(info.panePid)) {
+        return { origin };
+      }
+      const isCodexOnlyCaller = Boolean(env("CODEX_THREAD_ID")) &&
+        !env("CLAUDECODE") &&
+        !env("CLAUDE_CODE_SESSION_ID") &&
+        !isAgySession({ ...options, env });
+      if (!isCodexOnlyCaller) {
+        return { failureReason: "caller process is outside the claimed tmux pane" };
+      }
+      const canUseProductionSharedVerifier = !options.readCallerAncestry &&
+        !options.readTmuxPane && !options.readCallerPids;
+      if (!options.verifySharedCodexTerminal && !canUseProductionSharedVerifier) {
+        return { failureReason: "caller process is outside the claimed tmux pane" };
+      }
+      const home = env("HOME");
+      if (
+        !options.verifySharedCodexTerminal &&
+        (!home || !home.startsWith("/") || /[\r\n\0]/.test(home))
+      ) {
+        return { failureReason: "Codex installation directory cannot be determined" };
+      }
+      const verifyShared = (
+        targetPane: TmuxPaneInfo,
+        expectedPairingKey?: string,
+      ): Promise<SharedCodexTerminalCheck> =>
+        options.verifySharedCodexTerminal
+          ? options.verifySharedCodexTerminal(targetPane, expectedPairingKey)
+          : defaultVerifySharedCodexTerminal(home!, targetPane, env, expectedPairingKey);
+      let firstCheck: SharedCodexTerminalCheck;
+      try {
+        firstCheck = await verifyShared(info);
+      } catch {
+        return { failureReason: "shared Codex server terminal verification could not be read" };
+      }
+      if (!firstCheck.ok) {
+        return {
+          failureReason: firstCheck.failureReason ??
+            "shared Codex server terminal verification failed",
+        };
+      }
+      const secondPane = await readPane();
+      if (!secondPane.ok) {
+        return { failureReason: "tmux pane state changed during verification" };
+      }
+      const secondSocket = await canonicalPath(secondPane.info.socketPath);
+      if (
+        secondSocket !== observedSocket ||
+        secondPane.info.serverPid !== info.serverPid ||
+        secondPane.info.paneId !== info.paneId ||
+        secondPane.info.paneTty !== info.paneTty ||
+        secondPane.info.panePid !== info.panePid
+      ) {
+        return { failureReason: "tmux pane state changed during verification" };
+      }
+      let secondCheck: SharedCodexTerminalCheck;
+      try {
+        secondCheck = await verifyShared(secondPane.info, firstCheck.pairingKey);
+      } catch {
+        return { failureReason: "shared Codex server terminal verification could not be read" };
+      }
+      if (
+        !secondCheck.ok ||
+        (firstCheck.pairingKey !== undefined && secondCheck.pairingKey !== firstCheck.pairingKey)
+      ) {
+        return {
+          failureReason: secondCheck.failureReason ??
+            SHARED_TERMINAL_FAILURE_REASONS.verification_changed,
+        };
+      }
+    }
+    return { origin };
   }
   const tty = env("TTY");
   if (tty && TTY_PATH_RE.test(tty.trim())) {
     const clean = tty.trim();
-    return { kind: "tty", id: `tty:${clean}`, tty: clean };
+    return { origin: { kind: "tty", id: `tty:${clean}`, tty: clean } };
   }
   const termSession = env("TERM_SESSION_ID");
-  if (termSession && termSession.trim() && !/[\r\n\0]/.test(termSession)) {
-    const clean = termSession.trim();
-    return { kind: "session", id: `session:${clean}` };
+  if (termSession !== undefined) {
+    if (termSession.trim() && !/[\r\n\0]/.test(termSession)) {
+      const clean = termSession.trim();
+      return { origin: { kind: "session", id: `session:${clean}` } };
+    }
+    return { failureReason: "terminal session identifier is malformed" };
   }
   if (!options.env && !options.readCallerAncestry) {
     const detected = await readCodexAncestorTty();
-    if (detected) return { kind: "tty", id: `tty:${detected}`, tty: detected };
+    if (detected) return { origin: { kind: "tty", id: `tty:${detected}`, tty: detected } };
   }
-  return undefined;
+  return { failureReason: "terminal environment is missing" };
+}
+
+/**
+ * Identify and verify the originating terminal for the current coordinator invocation.
+ * In tmux, verifies server socket, server pid, and pane against the live tmux server (and
+ * caller ancestry or Codex shared-server ownership in production). Outside tmux, uses the
+ * verified local tty or terminal session.
+ * A tab title, tab number, or run ID alone never identifies a terminal.
+ */
+export async function resolveTerminalOrigin(
+  options: DirectorOptions = {},
+): Promise<TerminalOrigin | undefined> {
+  return (await resolveTerminalOriginDetail(options)).origin;
 }
 
 export function sameTerminalOrigin(
@@ -559,8 +1010,10 @@ export function nativeWorkersToListing(workers: readonly string[]): NativeListin
   return listing;
 }
 
-function summarizeWaitReason(jobs: CountedLiveJob[]): string | undefined {
-  if (!jobs.length) return undefined;
+function summarizeWaitReason(
+  jobs: CountedLiveJob[],
+  originFailure?: string,
+): string | undefined {
   const counts = {
     running: 0,
     pending: 0,
@@ -590,11 +1043,17 @@ function summarizeWaitReason(jobs: CountedLiveJob[]): string | undefined {
       } without origin`,
     );
   }
-  return parts.length ? `Blocked by ${parts.join(", ")} in this terminal` : undefined;
+  if (!parts.length) {
+    return originFailure ? `Terminal origin could not be verified (${originFailure})` : undefined;
+  }
+  const base = `Blocked by ${parts.join(", ")} in this terminal`;
+  return originFailure ? `${base}; terminal origin could not be verified (${originFailure})` : base;
 }
 
 export interface CountTerminalJobsInput {
   currentTerminal?: TerminalOrigin;
+  /** Safe static reason explaining why `currentTerminal` could not be verified. */
+  terminalOriginFailure?: string;
   coordinatorSessionId: string;
   runs: RunRecord[];
   nativeListing: NativeListing;
@@ -867,15 +1326,18 @@ export async function countTerminalLiveJobs(
   const jobs = [...counted.values()];
   const occupied = jobs.length;
   const remaining = Math.max(0, limit - occupied);
+  const originFailure = !input.currentTerminal ? input.terminalOriginFailure : undefined;
+  const waitReason = remaining === 0 ? summarizeWaitReason(jobs, originFailure) : undefined;
   return {
     limit,
     ...(input.currentTerminal ? { origin: input.currentTerminal } : {}),
+    ...(originFailure ? { originFailure } : {}),
     occupied,
     remaining,
     jobs,
     elsewhereCount,
     finishedClaimCount,
-    ...(remaining === 0 ? { waitReason: summarizeWaitReason(jobs) } : {}),
+    ...(waitReason ? { waitReason } : {}),
   };
 }
 

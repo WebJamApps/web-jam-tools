@@ -97,7 +97,8 @@ import {
   type ExternalLocalJob,
   readCoordinatorNativeListing,
   readExternalLocalJobs,
-  resolveTerminalOrigin,
+  resolveTerminalOriginDetail,
+  type SharedCodexTerminalCheck,
   type TmuxPaneInfo,
   verifyPendingReservation,
 } from "./terminal_capacity.ts";
@@ -174,6 +175,11 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   readTmuxPane?: (tmux: string, pane: string) => Promise<TmuxPaneInfo | undefined>;
   /** Test or adapter seam for caller ancestor PID verification. */
   readCallerPids?: () => Promise<number[] | undefined>;
+  /** Test or adapter seam for shared Codex app-server tmux terminal verification. */
+  verifySharedCodexTerminal?: (
+    pane: TmuxPaneInfo,
+    expectedPairingKey?: string,
+  ) => Promise<SharedCodexTerminalCheck>;
   /** Test or adapter seam for live local external jobs/helpers outside Director records. */
   readExternalJobs?: (origin?: TerminalOrigin) => Promise<ExternalLocalJob[]>;
   /** Test or adapter seam for the coordinator's unfiltered native worker listing. */
@@ -437,7 +443,8 @@ async function reserveTerminalAndAllowance(input: {
     (worker.tool === "agy" && worker.effort !== "high") ||
     (reviewer !== undefined && !availableReviewer(reviewer))
   ) throw new DirectorRefusal("conflict", "The worker or reviewer is unavailable for launch");
-  const currentTerminal = await resolveTerminalOrigin(input.options);
+  const terminalResolution = await resolveTerminalOriginDetail(input.options);
+  const currentTerminal = terminalResolution.origin;
   let externalJobs: ExternalLocalJob[];
   try {
     externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
@@ -459,6 +466,7 @@ async function reserveTerminalAndAllowance(input: {
     const budget = input.usePlanBudget ? savedPlanBudget(input.record) : DIRECTOR_TERMINAL_LIMIT;
     const report = await countTerminalLiveJobs({
       currentTerminal,
+      terminalOriginFailure: terminalResolution.failureReason,
       coordinatorSessionId: input.identity.sessionId,
       runs: input.runs,
       nativeListing,

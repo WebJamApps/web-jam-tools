@@ -20,7 +20,7 @@ import {
   evaluateAllowanceFit,
   nativeWorkersToListing,
   readExternalLocalJobs,
-  resolveTerminalOrigin,
+  resolveTerminalOriginDetail,
 } from "./terminal_capacity.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { inspectToolCapacity } from "./tool_capacity.ts";
@@ -285,10 +285,12 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     } else {
       nativeListing = await readNativeListing(sessionId, options);
     }
-    const currentTerminal = await resolveTerminalOrigin(options);
+    const terminalResolution = await resolveTerminalOriginDetail(options);
+    const currentTerminal = terminalResolution.origin;
     const externalJobs = await readExternalLocalJobs(currentTerminal, options);
     const terminalReport = await countTerminalLiveJobs({
       currentTerminal,
+      terminalOriginFailure: terminalResolution.failureReason,
       coordinatorSessionId: sessionId,
       runs,
       nativeListing,
