@@ -153,7 +153,7 @@ const TTY_PATH_RE = /^\/dev\/(?:pts\/[0-9]+|tty[A-Za-z0-9_.-]+)$/;
 const TMUX_PANE_RE = /^%[0-9]+$/;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*$/;
+const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*:\d+-\d+-\d+:\d+-\d+-\d+$/;
 const DEFAULT_TERMINAL_PROBE_TIMEOUT_MS = 5_000;
 
 const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
@@ -163,12 +163,17 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
     "installed Codex client and app-server executables are missing or not distinct",
   server_binary_mismatch: "caller Codex process does not match the installed app-server executable",
   thread_lock_missing: "Codex thread writer lock is missing or not owned by this user",
+  thread_lock_unreadable:
+    "file lock table could not be read to verify the Codex thread writer lock",
+  thread_lock_competing: "another process holds a competing lock on the Codex thread writer lock",
   thread_lock_not_held:
-    "caller Codex app server does not hold the active writer lock for this thread",
+    "caller Codex app server does not hold the exclusive writer lock for this thread",
   thread_binding_missing: "Codex thread has no verified terminal snapshot binding",
   thread_binding_ambiguous: "Codex thread terminal snapshot binding is ambiguous",
   thread_binding_mismatch:
     "Codex thread terminal snapshot binding does not match the claimed tmux pane",
+  thread_binding_stale:
+    "Codex thread terminal snapshot predates the live interactive client in the claimed tmux pane",
   control_socket_missing: "Codex app-server control socket is missing or not owned by this user",
   socket_lookup_unreadable:
     "Unix socket state could not be read to verify the Codex app-server connection",
@@ -180,6 +185,59 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   ambiguous_pane_clients: "multiple live interactive Codex clients matched the claimed tmux pane",
   verification_changed: "interactive Codex client verification changed during check",
 };
+
+async function killProcessTree(rootPid: number): Promise<void> {
+  if (!Number.isSafeInteger(rootPid) || rootPid <= 1) return;
+  const script = `root=$1
+collect_descendants() {
+  local -A children=()
+  local dir pid snapshot line ppid
+  for dir in /proc/[0-9]*; do
+    pid=\${dir##*/}
+    snapshot=$(<"$dir/status") 2>/dev/null || continue
+    ppid=
+    while IFS= read -r line; do
+      case "$line" in PPid:*) ppid=\${line#PPid:}; break;; esac
+    done <<< "$snapshot"
+    [[ "$ppid" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || continue
+    ppid=$((ppid))
+    children[$ppid]+=" $pid"
+  done
+  local queue=("$root")
+  local idx=0
+  local cur child
+  descendants=()
+  while (( idx < \${#queue[@]} )); do
+    cur=\${queue[$idx]}
+    (( idx += 1 ))
+    for child in \${children[$cur]:-}; do
+      queue+=("$child")
+      descendants+=("$child")
+    done
+  done
+}
+collect_descendants
+for (( i=\${#descendants[@]}-1; i>=0; i-- )); do
+  kill -TERM "\${descendants[$i]}" 2>/dev/null || true
+done
+kill -TERM "$root" 2>/dev/null || true
+sleep 0.05
+prev=("\${descendants[@]}")
+collect_descendants
+for p in "\${prev[@]}" "\${descendants[@]}"; do
+  kill -KILL "$p" 2>/dev/null || true
+done
+kill -KILL "$root" 2>/dev/null || true
+`;
+  try {
+    await new Deno.Command("/bin/bash", {
+      args: ["-c", script, "kill-probe-tree", String(rootPid)],
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output();
+  } catch { /* best-effort cleanup */ }
+}
 
 async function runBoundedCommand(
   command: string,
@@ -216,10 +274,6 @@ async function runBoundedCommand(
 
   const timeoutPromise = new Promise<"timeout">((resolve) => {
     timerId = setTimeout(() => {
-      try {
-        child.kill("SIGTERM");
-      } catch { /* already exited */ }
-      reader.cancel().catch(() => {});
       resolve("timeout");
     }, boundMs);
   });
@@ -230,23 +284,13 @@ async function runBoundedCommand(
       timeoutPromise,
     ]);
     if (outcome === "timeout") {
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      // Collect and terminate the entire descendant tree BEFORE the parent exits and orphans them.
+      await killProcessTree(child.pid);
       try {
-        const exited = await Promise.race([
-          child.status.then(() => true).catch(() => true),
-          new Promise<false>((resolve) => {
-            killTimer = setTimeout(() => resolve(false), 100);
-          }),
-        ]);
-        if (!exited) {
-          try {
-            child.kill("SIGKILL");
-          } catch { /* already exited */ }
-          await child.status.catch(() => {});
-        }
-      } finally {
-        if (killTimer !== undefined) clearTimeout(killTimer);
-      }
+        child.kill("SIGKILL");
+      } catch { /* already exited */ }
+      await reader.cancel().catch(() => {});
+      await child.status.catch(() => {});
       await readAll.catch(() => {});
       return { success: false, stdout: "", timedOut: true };
     }
@@ -417,6 +461,93 @@ compare_num_str() {
   return 1
 }
 
+normalize_ts_ns() {
+  local raw=$1
+  if [[ ! "$raw" =~ ^[0-9]+$ ]]; then return 1; fi
+  case \${#raw} in
+    19) norm_ns=$(( 10#$raw )) ;;
+    16) norm_ns=$(( 10#$raw * 1000 )) ;;
+    13) norm_ns=$(( 10#$raw * 1000000 )) ;;
+    10) norm_ns=$(( 10#$raw * 1000000000 )) ;;
+    *) return 1 ;;
+  esac
+}
+
+parse_snapshot_tmux() {
+  local file=$1 line val
+  parsed_tmux=; parsed_tmux_count=0
+  parsed_pane=; parsed_pane_count=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^(declare[[:space:]]+-x|export)[[:space:]]+TMUX=(.*)$ ]]; then
+      val=\${BASH_REMATCH[2]}
+      if [[ "$val" =~ ^\\"([^\\"]*)\\"$ ]]; then val=\${BASH_REMATCH[1]}
+      elif [[ "$val" =~ ^\\'([^\\']*)\\'$ ]]; then val=\${BASH_REMATCH[1]}
+      fi
+      if (( parsed_tmux_count > 0 )) && [[ "$val" != "$parsed_tmux" ]]; then
+        return 2
+      fi
+      parsed_tmux=$val
+      (( parsed_tmux_count += 1 ))
+    elif [[ "$line" =~ ^(declare[[:space:]]+-x|export)[[:space:]]+TMUX_PANE=(.*)$ ]]; then
+      val=\${BASH_REMATCH[2]}
+      if [[ "$val" =~ ^\\"([^\\"]*)\\"$ ]]; then val=\${BASH_REMATCH[1]}
+      elif [[ "$val" =~ ^\\'([^\\']*)\\'$ ]]; then val=\${BASH_REMATCH[1]}
+      fi
+      if (( parsed_pane_count > 0 )) && [[ "$val" != "$parsed_pane" ]]; then
+        return 2
+      fi
+      parsed_pane=$val
+      (( parsed_pane_count += 1 ))
+    fi
+  done < "$file" || return 1
+  (( parsed_tmux_count > 0 && parsed_pane_count > 0 )) || return 1
+  return 0
+}
+
+verify_exclusive_lock() {
+  local fail_not_held=$1 fail_competing=$2
+  local lstat lmaj lmin lino locks_snap line _idx ltype _lcls lmode lpid ldevino _start _end
+  local dmaj dmin dino
+  if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
+    printf 'FAIL:%s\\n' "$fail_not_held"
+    exit 0
+  fi
+  lstat=$(stat -c '%Hd:%Ld:%i' "$thread_lock" 2>/dev/null || true)
+  IFS=: read -r lmaj lmin lino <<< "$lstat"
+  if [[ ! "$lmaj" =~ ^[0-9]+$ || ! "$lmin" =~ ^[0-9]+$ || ! "$lino" =~ ^[0-9]+$ ]]; then
+    printf 'FAIL:thread_lock_unreadable\\n'
+    exit 0
+  fi
+  lock_devino_key="$lmaj-$lmin-$lino"
+  locks_snap=$(<"/proc/locks") 2>/dev/null || {
+    printf 'FAIL:thread_lock_unreadable\\n'
+    exit 0
+  }
+  local server_ex=0 competing=0
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    read -r _idx ltype _lcls lmode lpid ldevino _start _end <<< "$line"
+    [[ "$ltype" == "->" ]] && continue
+    IFS=: read -r dmaj dmin dino <<< "$ldevino"
+    [[ "$dmaj" =~ ^[0-9a-fA-F]+$ && "$dmin" =~ ^[0-9a-fA-F]+$ && "$dino" =~ ^[0-9]+$ ]] || continue
+    if (( 16#$dmaj == lmaj && 16#$dmin == lmin )) && [[ "$dino" == "$lino" ]]; then
+      if [[ "$lpid" == "$server_pid" && "$ltype" == FLOCK && "$lmode" == WRITE ]]; then
+        server_ex=1
+      else
+        competing=1
+      fi
+    fi
+  done <<< "$locks_snap"
+  if (( competing == 1 )); then
+    printf 'FAIL:%s\\n' "$fail_competing"
+    exit 0
+  fi
+  if (( server_ex == 0 )); then
+    printf 'FAIL:%s\\n' "$fail_not_held"
+    exit 0
+  fi
+}
+
 pid=$PPID; hops=0; intermediaries=0; server_pid=; server_ppid=
 while (( pid > 1 )); do
   (( hops += 1 )); (( hops <= 65 )) || { printf 'FAIL:caller_not_codex_server\\n'; exit 0; }
@@ -468,6 +599,8 @@ if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
   printf 'FAIL:thread_lock_missing\\n'
   exit 0
 fi
+verify_exclusive_lock thread_lock_not_held thread_lock_competing
+first_lock_key=$lock_devino_key
 
 newest_snap=; newest_ts=; snap_tie=0
 for cand_snap in "$snap_dir/$thread_id."*.sh; do
@@ -504,45 +637,37 @@ if (( snap_tie == 1 )); then
   printf 'FAIL:thread_binding_ambiguous\\n'
   exit 0
 fi
-
-snap_tmux=; snap_tmux_count=0
-snap_pane=; snap_pane_count=0
-while IFS= read -r line || [[ -n "$line" ]]; do
-  if [[ "$line" =~ ^(declare[[:space:]]+-x|export)[[:space:]]+TMUX=(.*)$ ]]; then
-    val=\${BASH_REMATCH[2]}
-    if [[ "$val" =~ ^\\"([^\\"]*)\\"$ ]]; then val=\${BASH_REMATCH[1]}
-    elif [[ "$val" =~ ^\\'([^\\']*)\\'$ ]]; then val=\${BASH_REMATCH[1]}
-    fi
-    if (( snap_tmux_count > 0 )) && [[ "$val" != "$snap_tmux" ]]; then
-      printf 'FAIL:thread_binding_ambiguous\\n'
-      exit 0
-    fi
-    snap_tmux=$val
-    (( snap_tmux_count += 1 ))
-  elif [[ "$line" =~ ^(declare[[:space:]]+-x|export)[[:space:]]+TMUX_PANE=(.*)$ ]]; then
-    val=\${BASH_REMATCH[2]}
-    if [[ "$val" =~ ^\\"([^\\"]*)\\"$ ]]; then val=\${BASH_REMATCH[1]}
-    elif [[ "$val" =~ ^\\'([^\\']*)\\'$ ]]; then val=\${BASH_REMATCH[1]}
-    fi
-    if (( snap_pane_count > 0 )) && [[ "$val" != "$snap_pane" ]]; then
-      printf 'FAIL:thread_binding_ambiguous\\n'
-      exit 0
-    fi
-    snap_pane=$val
-    (( snap_pane_count += 1 ))
-  fi
-done < "$newest_snap" || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
-if (( snap_tmux_count == 0 || snap_pane_count == 0 )); then
+normalize_ts_ns "$newest_ts" || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
+snap_ts_ns=$norm_ns
+snap_mtime_ns=$(date -r "$newest_snap" +%s%N 2>/dev/null || true)
+if [[ ! "$snap_mtime_ns" =~ ^[0-9]{19}$ ]]; then
   printf 'FAIL:thread_binding_missing\\n'
   exit 0
 fi
-IFS=, read -r snap_sock snap_srv_pid snap_rest <<< "$snap_tmux"
+snap_stat=$(stat -c '%Hd:%Ld:%i' "$newest_snap" 2>/dev/null || true)
+IFS=: read -r snap_maj snap_min snap_ino <<< "$snap_stat"
+if [[ ! "$snap_maj" =~ ^[0-9]+$ || ! "$snap_min" =~ ^[0-9]+$ || ! "$snap_ino" =~ ^[0-9]+$ ]]; then
+  printf 'FAIL:thread_binding_missing\\n'
+  exit 0
+fi
+snap_devino_key="$snap_maj-$snap_min-$snap_ino"
+
+parse_snapshot_tmux "$newest_snap"
+parse_rc=$?
+if (( parse_rc == 2 )); then
+  printf 'FAIL:thread_binding_ambiguous\\n'
+  exit 0
+elif (( parse_rc != 0 )); then
+  printf 'FAIL:thread_binding_missing\\n'
+  exit 0
+fi
+IFS=, read -r snap_sock snap_srv_pid snap_rest <<< "$parsed_tmux"
 if [[ -z "$snap_sock" || "$snap_sock" != /* || ! "$snap_srv_pid" =~ ^[0-9]+$ || -z "$snap_rest" ]]; then
   printf 'FAIL:thread_binding_mismatch\\n'
   exit 0
 fi
 snap_sock_real=$(readlink -f "$snap_sock" 2>/dev/null || printf '%s' "$snap_sock")
-if [[ "$snap_sock_real" != "$expected_tmux_sock" || "$snap_srv_pid" != "$expected_tmux_srv_pid" || "$snap_pane" != "$expected_tmux_pane" ]]; then
+if [[ "$snap_sock_real" != "$expected_tmux_sock" || "$snap_srv_pid" != "$expected_tmux_srv_pid" || "$parsed_pane" != "$expected_tmux_pane" ]]; then
   printf 'FAIL:thread_binding_mismatch\\n'
   exit 0
 fi
@@ -692,6 +817,59 @@ if (( matched_count > 1 )); then
   exit 0
 fi
 
+# Verify the thread's snapshot was created for this live client session (not left by an earlier client in the same pane).
+now_ns=$(date +%s%N 2>/dev/null || true)
+uptime_snap=$(<"/proc/uptime") 2>/dev/null || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
+uptime_raw=\${uptime_snap%%[[:space:]]*}
+IFS=. read -r up_s up_frac <<< "$uptime_raw"
+if [[ ! "$now_ns" =~ ^[0-9]{19}$ || ! "$up_s" =~ ^[0-9]+$ || ! "$up_frac" =~ ^[0-9]+$ ]]; then
+  printf 'FAIL:thread_binding_missing\\n'
+  exit 0
+fi
+up_cs=\${up_frac:0:2}
+while (( \${#up_cs} < 2 )); do up_cs="\${up_cs}0"; done
+up_ns=$(( 10#$up_s * 1000000000 + 10#$up_cs * 10000000 ))
+clk_tck=$(getconf CLK_TCK 2>/dev/null || printf '100')
+[[ "$clk_tck" =~ ^[0-9]+$ && "$clk_tck" -gt 0 ]] || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
+cstat=$(<"/proc/$verified_client/stat") 2>/dev/null || { printf 'FAIL:verification_changed\\n'; exit 0; }
+crest=\${cstat##*)}
+read -ra cfields <<< "$crest"
+start_ticks=\${cfields[19]:-}
+[[ "$start_ticks" =~ ^[0-9]+$ ]] || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
+boot_wall_ns=$(( 10#$now_ns - up_ns ))
+client_start_ns=$(( boot_wall_ns + 10#$start_ticks * (1000000000 / clk_tck) ))
+if (( snap_ts_ns + 20000000 < client_start_ns || 10#$snap_mtime_ns + 20000000 < client_start_ns )); then
+  printf 'FAIL:thread_binding_stale\\n'
+  exit 0
+fi
+
+# Reject if another thread also has a snapshot for this exact pane created at or after this client started (or newer than this thread's snapshot).
+for other_snap in "$snap_dir/"*.sh; do
+  obase=\${other_snap##*/}
+  if [[ ! "$obase" =~ ^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.([0-9]+)\\.sh$ ]]; then
+    continue
+  fi
+  other_thread=\${BASH_REMATCH[1]}
+  other_ts=\${BASH_REMATCH[2]}
+  [[ "$other_thread" == "$thread_id" ]] && continue
+  [[ -f "$other_snap" && ! -L "$other_snap" && -O "$other_snap" && -r "$other_snap" ]] || continue
+  normalize_ts_ns "$other_ts" || continue
+  other_ts_ns=$norm_ns
+  if (( other_ts_ns + 20000000 < client_start_ns && other_ts_ns < snap_ts_ns )); then
+    continue
+  fi
+  if parse_snapshot_tmux "$other_snap"; then
+    IFS=, read -r osock osrv _orest <<< "$parsed_tmux"
+    if [[ -n "$osock" && "$osock" == /* && "$osrv" =~ ^[0-9]+$ ]]; then
+      osock_real=$(readlink -f "$osock" 2>/dev/null || printf '%s' "$osock")
+      if [[ "$osock_real" == "$expected_tmux_sock" && "$osrv" == "$expected_tmux_srv_pid" && "$parsed_pane" == "$expected_tmux_pane" ]]; then
+        printf 'FAIL:thread_binding_ambiguous\\n'
+        exit 0
+      fi
+    fi
+  fi
+done
+
 read_status "$server_pid" && [[ "$st_name" == codex && "$st_ppid" == "$server_ppid" && "/proc/$server_pid/exe" -ef "$server_bin" ]] || {
   printf 'FAIL:verification_changed\\n'
   exit 0
@@ -711,7 +889,12 @@ if (( still_holds_lock == 0 )); then
   printf 'FAIL:verification_changed\\n'
   exit 0
 fi
-pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid:$verified_conn_sig"
+verify_exclusive_lock verification_changed verification_changed
+if [[ "$lock_devino_key" != "$first_lock_key" ]]; then
+  printf 'FAIL:verification_changed\\n'
+  exit 0
+fi
+pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid:$verified_conn_sig:$first_lock_key:$snap_devino_key"
 if [[ -n "$expected" && "$pair" != "$expected" ]]; then
   printf 'FAIL:verification_changed\\n'
   exit 0
@@ -775,27 +958,25 @@ printf 'OK:%s\\n' "$pair"`;
   }
 }
 
-async function defaultReadCallerPids(): Promise<number[] | undefined> {
+async function defaultReadCallerPids(
+  timeoutMs = DEFAULT_TERMINAL_PROBE_TIMEOUT_MS,
+): Promise<number[] | undefined> {
   const script = `pid=$PPID; count=0
 while (( pid > 1 )); do
   (( count += 1 )); (( count <= 65 )) || exit 1
   parent=
+  snapshot=$(<"/proc/$pid/status") 2>/dev/null || exit 1
   while IFS= read -r line; do
-    case "$line" in PPid:*) parent=\${line#PPid:};; esac
-  done < "/proc/$pid/status" || exit 1
+    case "$line" in PPid:*) parent=\${line#PPid:}; break;; esac
+  done <<< "$snapshot"
   [[ "$parent" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || exit 1
   printf '%s\\n' "$pid"
   pid=$((parent))
 done`;
   try {
-    const result = await new Deno.Command("/bin/bash", {
-      args: ["-c", script],
-      stdin: "null",
-      stdout: "piped",
-      stderr: "null",
-    }).output();
-    if (!result.success) return undefined;
-    return new TextDecoder().decode(result.stdout).trim().split("\n").filter(Boolean).map(Number)
+    const result = await runBoundedCommand("/bin/bash", ["-c", script], {}, timeoutMs);
+    if (!result.success || result.timedOut) return undefined;
+    return result.stdout.trim().split("\n").filter(Boolean).map(Number)
       .filter((pid) => Number.isSafeInteger(pid) && pid > 0);
   } catch {
     return undefined;
@@ -940,7 +1121,7 @@ export async function resolveTerminalOriginDetail(
       try {
         pids = options.readCallerPids
           ? await options.readCallerPids()
-          : await defaultReadCallerPids();
+          : await defaultReadCallerPids(probeTimeoutMs);
       } catch {
         pids = undefined;
       }
