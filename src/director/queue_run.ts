@@ -397,8 +397,13 @@ export async function refreshReviewQueue(
       } else evidence.push(read.value);
     } else {
       retain();
-      // Reads that contradict each other say that the refs moved. A failed read says nothing.
-      if (read && (read.status === "fulfilled" || evidenceChanged(read.reason))) {
+      // Reads that contradict each other, or the checkout of a repair, say that the refs moved. A
+      // failed read says nothing.
+      if (
+        read && (read.status === "fulfilled" || evidenceChanged(read.reason) ||
+          (read.reason instanceof BranchCheckError &&
+            read.reason.code === "repairCheckoutBaseChanged"))
+      ) {
         conflicting.add(key);
       }
       unreadable.push({

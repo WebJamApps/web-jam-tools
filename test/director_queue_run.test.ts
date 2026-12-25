@@ -290,13 +290,16 @@ Deno.test("a failed queue read keeps the last verified state of a pull request a
       turnStatus: "finished",
     }, options);
     await recordAssignmentProgress(runId, key, handoffId, { pullRequest: { number: 71 } }, options);
-    let state: "open" | "closed" | "unreadable" | "moving" = "open", baseTip = sha;
+    let state: "open" | "closed" | "unreadable" | "moving" | "retargeted" = "open";
+    let baseTip = sha;
     const source = {
       inspect: (_repository: string, number: number) =>
         state === "unreadable"
           ? Promise.reject(new Error("offline"))
           : state === "moving"
           ? Promise.reject(new BranchCheckError("prRefsChanged"))
+          : state === "retargeted"
+          ? Promise.reject(new BranchCheckError("repairCheckoutBaseChanged"))
           : Promise.resolve({
             pullRequest: { ...pr(number), state },
             currentBaseTip: baseTip,
@@ -306,8 +309,12 @@ Deno.test("a failed queue read keeps the last verified state of a pull request a
           }),
     };
     /** What the finished work still holds after a refresh, next to what another run has saved. */
-    const held = async (to: typeof state, hour: number, others: Partial<RunRecord> = {}) => {
-      [state, at] = [to, `2026-12-24T${hour}:00:00.000Z`];
+    const held = async (
+      to: typeof state,
+      hour: number | string,
+      others: Partial<RunRecord> = {},
+    ) => {
+      [state, at] = [to, `2026-12-24T${`${hour}`.padEnd(5, ":00")}:00.000Z`];
       await refreshReviewQueue(runId, source, undefined, options);
       const saved = await readRun(runId, options);
       assert("record" in saved);
@@ -338,9 +345,72 @@ Deno.test("a failed queue read keeps the last verified state of a pull request a
     assertEquals(await held("open", 18), 0.2);
     assertEquals(await held("open", 19, { reviewReceipts }), 0);
     assertEquals(await held("unreadable", 20, { reviewReceipts }), 0);
+    // So does the checkout of a repair, when its target moved after the list was read.
+    assertEquals(await held("retargeted", "20:20", { reviewReceipts }), 0.2);
+    assertEquals(await held("open", "20:40", { reviewReceipts }), 0);
     // Reads that contradict each other show that the refs moved, so the last ones no longer count.
     assertEquals(await held("moving", 21, { reviewReceipts }), 0.2);
     assertEquals(await held("unreadable", 22, { reviewReceipts }), 0.2);
     baseTip = "c".repeat(40);
     assertEquals(await held("open", 23, { reviewReceipts }), 0.2);
+  }));
+
+Deno.test("a queue saved before readings were kept never stops a refresh or proves a closure", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const options = fixture.options(SESSION_A);
+    const { runId } = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, options);
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve([pr(71), pr(72), pr(73)]),
+        read: (_repository: string, number: number) => Promise.resolve(pr(number)),
+        baseTip: () => Promise.resolve(sha),
+      },
+      inspect: (_repository: string, number: number) =>
+        number !== 72 ? Promise.reject(new Error("offline")) : Promise.resolve({
+          pullRequest: pr(number),
+          currentBaseTip: sha,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+        }),
+    };
+    await refreshReviewQueue(runId, source, undefined, options);
+    const before = await readRun(runId, options);
+    assert("record" in before);
+    // That release saved the end of its refresh and what it found, and nothing else.
+    const refreshedAt = before.record.updatedAt;
+    const item = (number: number, action: string, reason: string) => ({
+      repository: repo,
+      number,
+      url: `https://github.com/${repo}/pull/${number}`,
+      action,
+      reason,
+    });
+    const items = [
+      item(71, "closed", "closed"),
+      item(72, "review", "ready"),
+      item(73, "blocked", ""),
+    ];
+    const { readings: _readings, readAt: _readAt, ...queue } = before.record
+      .reviewQueue as SavedQueue;
+    before.record.reviewQueue = { ...queue, items, refreshedAt };
+    await saveRecord(before.record, options);
+    await refreshReviewQueue(runId, source, undefined, options);
+    const after = await readRun(runId, options);
+    assert("record" in after);
+    const { readings } = after.record.reviewQueue as SavedQueue;
+    const kept = readings!.map(({ number, state, head, readAt, refreshedAt }) => [
+      number,
+      state,
+      head,
+      !!readAt,
+      refreshedAt,
+    ]);
+    assertEquals(kept.filter(([number]) => number !== 72), [
+      [71, "open", undefined, false, refreshedAt],
+      [73, "open", undefined, false, refreshedAt],
+    ]);
+    assertEquals(kept.find(([number]) => number === 72)?.slice(0, 4), [72, "open", head, true]);
   }));

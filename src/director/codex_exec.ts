@@ -19,6 +19,8 @@ export interface CodexExecTurn {
   effort: string;
   /** Continue this saved session. Without it the command starts a new one. */
   sessionRef?: string;
+  /** The turns that the saved session had when it was checked. Another one stops this turn. */
+  priorTurns?: string[];
   /** Called once the session shows the new turn with exactly this instruction, model and folder. */
   onStart?: (event: { sessionRef: string; model: string }) => Promise<void>;
 }
@@ -282,6 +284,7 @@ export async function runCodexExecTurn(
       const session = await readCodexExecSession(turn.sessionRef, env);
       lastEndedTurn(session);
       prior = session.turns.map(({ id }) => id);
+      if (turn.priorTurns && turn.priorTurns.join() !== prior.join()) return refused;
     }
     const home = env("CODEX_HOME"), path = env("PATH");
     child = new Deno.Command("codex", {

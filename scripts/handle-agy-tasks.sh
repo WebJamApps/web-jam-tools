@@ -229,7 +229,7 @@ if [ "${1:-}" = "--director-transfer" ]; then
   director_run="$2" director_key="$3" director_transfer="$4" director_model="$5" director_prompt="$6"
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
     "$director_run" "$director_key" "$director_transfer" "$director_model"; then
     echo "ERROR: Director transfer evidence could not be verified." >&2
     exit 1

@@ -4,8 +4,10 @@ import type { Capacity } from "./quota.ts";
 export interface ClaudeCapacity {
   status: Capacity;
   remaining: number[];
-  /** The first window reset. Missing when the display does not show it in the known form. */
+  /** The first window reset that the display shows in the known form. */
   resetAt?: string;
+  /** Another window may reset sooner, because its line could not be understood. */
+  resetUnknown?: true;
 }
 
 const unavailable = (): ClaudeCapacity => ({ status: "unknown", remaining: [] });
@@ -63,7 +65,7 @@ function resetTime(line: string, hours: number, now: Date): number | undefined {
   if (!match) return;
   const [, month, day, hour, minute, half, timeZone] = match;
   const monthIndex = "JanFebMarAprMayJunJulAugSepOctNovDec".indexOf(month ?? "") / 3;
-  if (monthIndex < 0) return;
+  if (monthIndex < 0 || !(Number(hour) >= 1 && Number(hour) <= 12)) return;
   let format: Intl.DateTimeFormat;
   try {
     format = new Intl.DateTimeFormat("en-US", {
@@ -86,6 +88,7 @@ function resetTime(line: string, hours: number, now: Date): number | undefined {
     return Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute);
   };
   const today = new Date(clock(now.getTime()));
+  /** That time in `year`, or NaN when the calendar or the clock of that zone does not have it. */
   const at = (year: number, later: number) => {
     const shown = Date.UTC(
       year,
@@ -95,8 +98,10 @@ function resetTime(line: string, hours: number, now: Date): number | undefined {
       Number(minute ?? 0),
     );
     // The offset can change between the first guess and the time that it leads to.
-    const guess = shown - (clock(shown) - shown);
-    return shown - (clock(guess) - guess);
+    const guess = shown - (clock(shown) - shown), time = shown - (clock(guess) - guess);
+    const real = clock(time) === shown && Number(minute ?? 0) < 60 &&
+      (!day || new Date(shown).getUTCDate() === Number(day));
+    return real ? time : NaN;
   };
   const year = today.getUTCFullYear();
   // The display rounds to the minute, so the window may already reset in the minute before.
@@ -131,9 +136,8 @@ export function parseClaudeUsage(screen: string, now = new Date()): ClaudeCapaci
   return {
     status: remaining.includes(0) ? "exhausted" : "available",
     remaining,
-    ...(known.length === headings.length
-      ? { resetAt: new Date(Math.min(...known) - MINUTE_MS).toISOString() }
-      : {}),
+    ...(known.length ? { resetAt: new Date(Math.min(...known) - MINUTE_MS).toISOString() } : {}),
+    ...(known.length < headings.length ? { resetUnknown: true as const } : {}),
   };
 }
 

@@ -281,13 +281,19 @@ export async function resumeCodex(
   const { director } = options, env = environment(director);
   const fingerprint = options.fingerprint ?? worktreeFingerprint;
   const idle = options.isIdle ?? codexExecIdle;
-  /** The session's turns, read once no process names the worker, so that none can be missed. */
-  const settledTurns = async (handoffId: string | undefined): Promise<string> => {
+  const readTurns = async () =>
+    (await verifyCodexExecSession(sessionRef, model, effort, env)).turns.map(({ id }) => id);
+  /** Require that no process names the worker, and that no turn was added while that was checked. */
+  const requireSettled = async (turns: string[], handoffId: string | undefined) => {
     if (!await idle(sessionRef, handoffId)) {
       throw new DirectorRefusal("conflict", "The saved Codex session is still running");
     }
-    const { turns } = await verifyCodexExecSession(sessionRef, model, effort, env);
-    return turns.map(({ id }) => id).join();
+    if ((await readTurns()).join() !== turns.join()) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The saved Codex session changed before continuation",
+      );
+    }
   };
   const held = await readRun(runId, director);
   const worker = "record" in held ? activeAssignment(held.record, key)?.worker : undefined;
@@ -346,7 +352,8 @@ export async function resumeCodex(
     };
     const checkout = await verifyCheckout();
     const handoffId = assignment.handoffs.at(-1)?.id;
-    const turns = await settledTurns(handoffId);
+    const turns = await readTurns();
+    await requireSettled(turns, handoffId);
     before = await fingerprint(worktree);
     const expected = (options.repairTarget ? prAction?.worktreeDigest : undefined) ??
       assignment.worktreeDigest ??
@@ -369,6 +376,7 @@ export async function resumeCodex(
       model,
       effort,
       sessionRef,
+      priorTurns: turns,
     };
     receipt = await prepareExternalReceipt("codex", sessionRef, turn.prompt, env);
     if (repair) {
@@ -408,14 +416,7 @@ export async function resumeCodex(
           throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
         }
       },
-      worker: async () => {
-        if (await settledTurns(handoffId) !== turns) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The saved Codex session changed before continuation",
-          );
-        }
-      },
+      worker: () => requireSettled(turns, handoffId),
     }, director);
   } catch (error) {
     const end = undefined;

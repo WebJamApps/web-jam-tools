@@ -5,36 +5,29 @@ import {
   activeAssignment,
   assignmentAllowances,
   hasBlockingQuestion,
+  type RunRecord,
   sameCoordinator,
 } from "./record.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import type { DirectorOptions } from "./run.ts";
-import { readRun } from "./store.ts";
+import { readRun, runPaths, withFileLock } from "./store.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
 
-export async function verifyAgyTransfer(
-  runId: string,
+/** The saved transfer and its two assignments, while this launch may still use them. */
+function pendingTransfer(
+  record: RunRecord,
   key: string,
   transferId: string,
   model: string,
-  cwd: string,
-  options: DirectorOptions = {},
-): Promise<boolean> {
-  if (!supportedNewLaunch("agy", model)) return false;
-  const coordinator = await verifyCoordinator(options);
-  const saved = await readRun(runId, options);
-  if (
-    !("record" in saved) || saved.record.status !== "active" ||
-    !sameCoordinator(saved.record.coordinator, coordinator)
-  ) return false;
-  const intent = saved.record.transferIntents?.find((item) => item.id === transferId);
-  const current = activeAssignment(saved.record, key);
-  const handoff = current?.handoffs.at(-1);
-  const previous = saved.record.assignments.find((item) =>
+  options: DirectorOptions,
+) {
+  const intent = record.transferIntents?.find((item) => item.id === transferId);
+  const current = activeAssignment(record, key), handoff = current?.handoffs.at(-1);
+  const previous = record.assignments.find((item) =>
     item.key.toLowerCase() === key.toLowerCase() &&
     item.handoffs.at(-1)?.id === intent?.previousHandoffId
   );
@@ -46,18 +39,40 @@ export async function verifyAgyTransfer(
     current.worker.model !== model || model !== "gemini-4-neon-high" ||
     handoff.id !== intent.nextHandoffId ||
     (handoff.coordinatorGeneration !== undefined &&
-      handoff.coordinatorGeneration !== saved.record.coordinator.generation) ||
+      handoff.coordinatorGeneration !== record.coordinator.generation) ||
     !previous ||
     previous.status !== "released" ||
     previous.worker.sessionRef !== intent.previousSession || !current.worktree ||
     current.worktree !== intent.worktree ||
     current.pullRequest?.number !== intent.pullRequest ||
-    !Number.isFinite(Date.parse(intent.capacityValidUntil)) ||
-    Date.parse(intent.capacityValidUntil) <= Date.now() ||
+    !((options.now?.() ?? new Date()).getTime() < Date.parse(intent.capacityValidUntil)) ||
     (intent.assessment !== undefined &&
-      JSON.stringify(saved.record.transferAssessment) !== intent.assessment) ||
-    hasBlockingQuestion(saved.record, key, assignmentAllowances(current, intent.reviewer))
-  ) return false;
+      JSON.stringify(record.transferAssessment) !== intent.assessment) ||
+    hasBlockingQuestion(record, key, assignmentAllowances(current, intent.reviewer))
+  ) return;
+  return { intent, current, handoff, previous };
+}
+
+export async function verifyAgyTransfer(
+  runId: string,
+  key: string,
+  transferId: string,
+  model: string,
+  cwd: string,
+  options: DirectorOptions = {},
+): Promise<boolean> {
+  if (!supportedNewLaunch("agy", model)) return false;
+  const readPending = async () => {
+    const coordinator = await verifyCoordinator(options), saved = await readRun(runId, options);
+    if (
+      !("record" in saved) || saved.record.status !== "active" ||
+      !sameCoordinator(saved.record.coordinator, coordinator)
+    ) return;
+    return pendingTransfer(saved.record, key, transferId, model, options);
+  };
+  const pending = await readPending();
+  if (!pending) return false;
+  const { intent, current, handoff, previous } = pending;
   if (handoff.terminalOrigin) {
     const originMatch = sameTerminalOrigin(
       handoff.terminalOrigin,
@@ -162,7 +177,12 @@ export async function verifyAgyTransfer(
         ])) !== intent.metadataDigest
     ) return false;
   }
-  return true;
+  // Everything above took a while, so what the run says is read again once nothing can change it.
+  return await withFileLock(
+    runPaths(runId, options).lock,
+    async () => JSON.stringify(await readPending()) === JSON.stringify(pending),
+    options,
+  );
 }
 
 if (import.meta.main) {

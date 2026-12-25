@@ -241,28 +241,29 @@ for (const outcome of ["finished", "failed"] as const) {
       await Deno.remove(runPaths(other, options).dir, { recursive: true });
       // Whichever read first shows too little stops it, up to the last one before the work is sent.
       let prepared: Awaited<ReturnType<typeof prepareNativeContinuation>> | undefined;
-      let enough = 0, reads = 0;
-      for (; !prepared; enough++) {
+      let reads = 0;
+      for (const enough of [0, 1, 2]) {
         reads = 0;
         const falling = {
           ...options,
           readAllowanceBalances: () =>
             Promise.resolve({ ...balances, codex: [reads++ < enough ? 0.9 : 0.02] }),
         };
-        try {
-          prepared = await prepareNativeContinuation(
+        const prepare = () =>
+          prepareNativeContinuation(
             run.runId,
             claim.key,
             "Continue the saved work.",
             falling,
             deps,
           );
-        } catch (error) {
-          assertStringIncludes(String(error), "Insufficient codex");
-        }
+        if (enough < 2) {
+          await assertRejects(prepare, Error, "Insufficient codex");
+          assertEquals(reads, enough + 1);
+        } else prepared = await prepare();
       }
-      assertEquals([reads, enough - 1], [2, 2]);
-      assertEquals(prepared.target, path);
+      assert(prepared);
+      assertEquals([reads, prepared.target], [2, path]);
       await assertRejects(() =>
         prepareNativeContinuation(run.runId, claim.key, "duplicate", options, deps)
       );

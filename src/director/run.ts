@@ -493,7 +493,7 @@ async function readAllowances(
       ...(agy ? { "agy-gemini": ["weekly", "5h"], "agy-claude-gpt": ["weekly", "5h"] } : {}),
     },
     validUntil: Math.min(latest, ...ends),
-    resetUnknown: !!claude && !claude.resetAt,
+    resetUnknown: !!claude && (claude.resetUnknown || !claude.resetAt),
   };
 }
 
@@ -1351,18 +1351,14 @@ function requireSameHands(record: RunRecord, since: ReadUnder | undefined): void
   }
 }
 
-/**
- * Save a change. `since` is the owner that its evidence was read under. One that `restores` can bring
- * back what finished work holds, for example by selecting its issue again.
- */
+/** Save a change. `since` is the owner that its evidence was read under. */
 export function updateRun(
   runId: string,
   change: (record: RunRecord) => RunRecord,
   options: DirectorOptions = {},
   since?: ReadUnder,
-  restores = false,
 ): Promise<RunRecord> {
-  return (restores ? changeCommitments : changeRun)(
+  return changeRun(
     runId,
     (record) => {
       requireSameHands(record, since);
@@ -1371,6 +1367,15 @@ export function updateRun(
     false,
     options,
   );
+}
+
+/** Save which issues the run selects. Selecting one again restores what its finished work holds. */
+export function updateSelection(
+  runId: string,
+  change: (record: RunRecord) => RunRecord,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeCommitments(runId, change, false, options);
 }
 
 export function requireRecovered(record: RunRecord, key?: string): void {
@@ -2753,7 +2758,10 @@ function consumeLaunch(
             exclude: { runId, key, handoffId, onlyIntended: true },
             options,
           });
-          if (transfer) requireTransferEvidence(record, transfer, options);
+          if (transfer) {
+            requireTransferEvidence(record, transfer, options);
+            requireUnexpired(reserved.approval, options);
+          }
           return reserved;
         };
         const reserved = await reserve().catch(async (error) => {
@@ -3391,6 +3399,8 @@ async function judgeContinuation(
         ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
         const hold = continuationHold(record, assignment);
         if (hold) throw new DirectorRefusal("conflict", hold);
+        // Neither the checkout nor other live work waits for these locks, and checking either one takes
+        // time. So the capacity is judged after the checkout was checked, and then it is checked again.
         await delivery?.checkout();
         const reading = delivery?.approval.reading;
         const runs = (await listRuns(options)).map((entry) => {
@@ -3410,8 +3420,7 @@ async function judgeContinuation(
           reading: reading?.resetUnknown ? undefined : reading,
           options,
         }));
-        // Reading balances again takes seconds, so the checkout is looked at once more after it.
-        if (reading?.resetUnknown) await delivery?.checkout();
+        await delivery?.checkout();
         await delivery?.worker();
         requireUnexpired(approval, options);
         return attach?.(record);
@@ -3905,6 +3914,13 @@ function bindTransfer(
   else delete intent.assessment;
 }
 
+/** The balances that a transfer's reservation was judged by can expire before its other evidence. */
+function limitTransfer(intent: TransferIntent, { validUntil }: CapacityApproval): void {
+  if (validUntil < Date.parse(intent.capacityValidUntil)) {
+    intent.capacityValidUntil = new Date(validUntil).toISOString();
+  }
+}
+
 /**
  * Refuse a transfer whose evidence expired, or whose assessment was replaced since it was read. A
  * reassignment that Josh ordered is verified by its own checks instead.
@@ -3916,7 +3932,7 @@ export function requireTransferEvidence(
 ): void {
   if (intent.repairReassignment) return;
   if (
-    !(Date.parse(nowIso(options)) <= Date.parse(intent.capacityValidUntil)) ||
+    !(Date.parse(nowIso(options)) < Date.parse(intent.capacityValidUntil)) ||
     (intent.assessment !== undefined &&
       JSON.stringify(record.transferAssessment) !== intent.assessment)
   ) {
@@ -3971,6 +3987,7 @@ export function recordTransferIntent(
           exclude: { runId, key: intent.assignment, handoffId: intent.previousHandoffId },
           options,
         });
+        limitTransfer(intent, reserved.approval);
         requireTransferEvidence(record, intent, options);
         const next = addTransferIntent(
           record,
@@ -4081,6 +4098,12 @@ export function advanceTransferIntent(
           },
           options,
         });
+        limitTransfer(intent, reserved.approval);
+        // Nothing is saved for evidence that already ended. The slow reads below come before the edit.
+        const current = () => {
+          requireTransferEvidence(record, intent, options);
+          requireUnexpired(reserved.approval, options);
+        };
         const reserve = (target: RunRecord) => {
           const handoff = activeAssignment(target, intent.assignment)!.handoffs.at(-1)!;
           handoff.coordinatorGeneration = target.coordinator.generation;
@@ -4095,14 +4118,19 @@ export function advanceTransferIntent(
           handoff.launchId = crypto.randomUUID();
         }
         const apply = await edit?.prepare();
+        current();
         if (apply) {
-          // An interrupted edit may still have been made, so its share is held before it starts.
+          // An interrupted edit may still have been made, so its share is held before it starts, with
+          // the evidence for that share.
           const pending = structuredClone(record);
           reserve(pending);
+          Object.assign(pending.transferIntents!.find((item) => item.id === id)!, intent, {
+            status: from,
+          });
           await save(pending, options);
+          current();
+          await apply();
         }
-        requireTransferEvidence(record, intent, options);
-        await apply?.();
         return await save(next, options);
       }, options);
     }, options);
@@ -4395,7 +4423,8 @@ export function finishVerifiedPrAssignment(
   verified?: { head: string; readAt: string },
   confirmTerminal?: () => Promise<boolean>,
 ): Promise<RunRecord> {
-  return changeRun(
+  // The refs that a repair verified can need another review, whose share comes back with them.
+  return changeCommitments(
     runId,
     async (record) => {
       const current = activeAssignment(record, assignment.key);

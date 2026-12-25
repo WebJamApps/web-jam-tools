@@ -26,6 +26,7 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
+import { parseRunRecord } from "../src/director/record.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -926,6 +927,87 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     const early = other("closed", "2026-12-24T12:15:00.000Z");
     assertEquals(gemini(verified(old), undefined, [early]), 0.3);
     assertEquals(gemini(verified(old), undefined, [closed]), 0.15);
+    // A later read replaces an earlier one even while a third one overlaps both. Nothing else goes.
+    const seen = (tip: string, from: string, to: string) => {
+      const next = during();
+      Object.assign(next, { runId: from });
+      Object.assign(next.reviewQueue as object, {
+        readings: [{
+          ...reading,
+          baseTip: tip,
+          readAt: `2026-12-24T${from}:00.000Z`,
+          refreshedAt: `2026-12-24T${to}:00.000Z`,
+        }],
+      });
+      return next;
+    };
+    const wide = seen(old, "12:12", "12:17"), last = seen(old, "12:15", "12:16");
+    const obsolete = seen(head, "12:13", "12:14"), overlaps = seen(head, "12:13", "12:15");
+    for (const [middle, expected] of [[obsolete, 0.15], [overlaps, 0.3]] as const) {
+      for (const order of [[wide, middle, last], [last, middle, wide], [middle, last, wide]]) {
+        assertEquals(gemini(reviewed(old), undefined, order), expected);
+        assertEquals(gemini(reviewed(head), undefined, order), 0.3);
+      }
+    }
+    // A read that claims to have ended after its run was saved proves nothing, not even once a later
+    // save makes that time look possible.
+    for (
+      const impossible of [
+        (next: typeof record) => {
+          tracked("closed", "2026-12-24T13:00:00.000Z")(next);
+          // Only a run about pull requests tracks them.
+          next.scope = { kind: "prs", repository, goal: "PRs" };
+        },
+        (next: typeof record) => {
+          queue("closed", "2026-12-24T13:00:00.000Z")(next);
+        },
+        (next: typeof record) => {
+          queue("closed", "2026-12-24T13:00:00.000Z")(next);
+          Object.assign(next.reviewQueue as object, {
+            readings: [{
+              ...reading,
+              state: "closed",
+              readAt: "2026-12-24T13:00:00.000Z",
+              refreshedAt: "2026-12-24T13:00:00.000Z",
+            }],
+          });
+        },
+        // The worker's own refs were read at an unknown moment, so an earlier review of other refs
+        // does not settle them.
+        (next: typeof record) => {
+          reviewed(old)(next);
+          Object.assign(next.assignments[0].pullRequest!, {
+            readAt: "2026-12-24T12:50:00.000Z",
+            refreshedAt: "2026-12-24T12:50:00.000Z",
+          });
+          Object.assign(next, { reviewQueue: seen(old, "12:10", "12:20").reviewQueue });
+        },
+      ]
+    ) {
+      const early = structuredClone(record);
+      for (const { worker, handoffs } of early.assignments) {
+        worker.sessionRef = "terra";
+        handoffs[0].outcome = {
+          status: "dispatched",
+          reportedModel: worker.model,
+          sessionRef: "terra",
+          observedEffort: worker.effort,
+          turnStatus: "finished",
+          reason: "Started",
+          recordedAt: ended,
+        };
+      }
+      impossible(early);
+      early.updatedAt = "2026-12-24T12:30:00.000Z";
+      const read = parseRunRecord(early, early.runId);
+      assertEquals(gemini((next) => Object.assign(next, read)), 0.3);
+      read.updatedAt = "2026-12-24T18:00:00.000Z";
+      const again = parseRunRecord(read, read.runId);
+      assertEquals(gemini((next) => Object.assign(next, again)), 0.3);
+      // A genuine later read settles it.
+      const later = other("closed", "2026-12-24T19:00:00.000Z");
+      assertEquals(gemini((next) => Object.assign(next, again), undefined, [later]), 0.15);
+    }
     // A target that could not be read settles nothing.
     Object.assign(moved.reviewQueue as object, { readings: [{ ...reading, baseTip: undefined }] });
     assertEquals(gemini(reviewed(head), undefined, [moved]), 0.3);

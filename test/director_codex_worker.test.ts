@@ -20,6 +20,7 @@ import {
   consumeCodexLaunch,
   type DirectorOptions,
   finishAssignment,
+  finishVerifiedPrAssignment,
   recordAssignmentProgress,
   recordOutcome,
   recordQuestion,
@@ -718,6 +719,24 @@ Deno.test(
     );
     assertEquals([changes, (await cli.calls()).length], [2, calls]);
     change("a");
+    // It changes while the last step looks for other live work, after the checkout was checked.
+    let looks = 0;
+    await assertRejects(
+      () =>
+        resume({
+          director: {
+            ...director,
+            readExternalJobs: () => {
+              if (++looks === 3) change("d");
+              return Promise.resolve([]);
+            },
+          },
+        }),
+      Error,
+      "changed before delivery",
+    );
+    assertEquals([looks, (await cli.calls()).length], [3, calls]);
+    change("a");
     // A question about other work holds nothing. One about this work does.
     const ask = (id: string, assignment: string) =>
       recordQuestion(runId, {
@@ -755,7 +774,11 @@ Deno.test(
 );
 
 /** Another run whose finished work still holds `share` of Gemini for its review. */
-async function otherRun(runId: string, share: number, options: DirectorOptions): Promise<void> {
+async function otherRun(
+  runId: string,
+  share: number,
+  options: DirectorOptions,
+): Promise<RunRecord> {
   const saved = await readRun(runId, options);
   assert("record" in saved);
   const other = structuredClone(saved.record);
@@ -764,6 +787,7 @@ async function otherRun(runId: string, share: number, options: DirectorOptions):
   Object.assign(other.assignments[0], { key: `${REPO}#2360`, number: 2360 });
   handoffs[0].allowanceReservation!.minimums = { codex: 0.1, "agy-gemini": share };
   await publishRecord(other, options);
+  return other;
 }
 
 Deno.test(
@@ -853,14 +877,27 @@ Deno.test(
     const calls = (await cli.calls()).length;
     const { sessionRef } = (await at.assignment()).worker;
     const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    const other = await otherRun(runId, 0.1, director), [repair] = other.assignments;
     let probes = 0, held = 0;
     const isIdle = async () => {
       if (++probes < 2) return true;
-      // A refresh can show a closed pull request open again, or select its issue. It has to wait.
+      // A refresh can show a closed pull request open again, or select its issue. A repair can finish
+      // with refs that need another review, also in another run. All of them have to wait.
       for (
         const refresh of [
           () => refreshReviewQueue(runId, { inspect: () => Promise.reject() }, undefined, director),
           () => refreshDirectorDiscovery(runId, discoverFixture, director),
+          () =>
+            finishVerifiedPrAssignment(
+              other.runId,
+              repair,
+              repair.handoffs.at(-1)!.id,
+              "completed",
+              "Repaired",
+              director,
+              undefined,
+              { head: "b".repeat(40), readAt: new Date().toISOString() },
+            ),
         ]
       ) {
         await assertRejects(refresh, Error, "ownership.lock is held by another Director process");
@@ -877,9 +914,42 @@ Deno.test(
       return true;
     };
     await assertRejects(() => resume({ isIdle }), Error, "session changed before continuation");
-    assertEquals([probes, held], [2, 2]);
+    assertEquals([probes, held], [2, 3]);
     // Only the extra turn ran.
     assertEquals((await cli.calls()).length, calls + 1);
+  }),
+);
+
+Deno.test(
+  "a turn that runs before the first look at a Codex session, or after the last, stops a continuation",
+  world(async (at) => {
+    const { cli } = at, { resume } = await finished(at);
+    const { sessionRef } = (await at.assignment()).worker;
+    const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    const extra = () =>
+      runCodexExecTurn({
+        cwd: at.fx.root,
+        prompt: "Another turn",
+        model: WORKER.model,
+        effort: WORKER.effort,
+        sessionRef,
+      }, at.options.env);
+    const calls = (await cli.calls()).length;
+    let probes = 0;
+    const isIdle = async () => {
+      if (++probes === 1) await extra();
+      return true;
+    };
+    await assertRejects(() => resume({ isIdle }), Error, "session changed before continuation");
+    assertEquals([probes, (await cli.calls()).length], [1, calls + 1]);
+    // The last look has passed, and the command reads the session once more before it starts.
+    const { evidence } = await resume({
+      launch: async (turn) => {
+        await extra();
+        return await runCodexExecTurn(turn, at.options.env);
+      },
+    });
+    assertEquals([evidence, (await cli.calls()).length], [{ notStarted: true }, calls + 2]);
   }),
 );
 
@@ -1169,8 +1239,8 @@ Deno.test(
       Error,
       "changed before continuation",
     );
-    // Only the two foreign turns ran, one in each reading of the worktree.
-    calls += 2;
+    // Only the three foreign turns ran, one in each reading of the worktree.
+    calls += 3;
     assertEquals((await cli.calls()).length, calls);
     // Another turn that ends during the last reading alone is noticed too.
     let last = 0;
@@ -1178,7 +1248,7 @@ Deno.test(
       () =>
         resume({
           fingerprint: async () => {
-            if (++last === 2) {
+            if (++last === 3) {
               await runCodexExecTurn({
                 cwd: at.fx.root,
                 prompt: "Someone else's turn",
@@ -1193,7 +1263,7 @@ Deno.test(
       Error,
       "changed before continuation",
     );
-    assertEquals([last, (await cli.calls()).length], [2, ++calls]);
+    assertEquals([last, (await cli.calls()).length], [3, ++calls]);
     // Another process still names the session or its handoff.
     const named = `/bin/sleep 20 # /codex exec -- ${worker.sessionRef} ${handoffs[0].id}`;
     const busy = new Deno.Command("/bin/bash", {
@@ -1213,7 +1283,7 @@ Deno.test(
     let prints = 0;
     const joined = await resume({
       fingerprint: async () => {
-        if (++prints < 3) return digest;
+        if (++prints < 4) return digest;
         await runCodexExecTurn({
           cwd: at.fx.root,
           prompt: "Someone else's turn",

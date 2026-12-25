@@ -1,7 +1,7 @@
 /** Typed boundary for the independently owned Director discovery producer. */
 import { sameCoordinator } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
-import { type DirectorOptions, updateRun } from "./run.ts";
+import { type DirectorOptions, updateSelection } from "./run.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
 import { readRun } from "./store.ts";
 import { discoveryScopeFor, matchesSelection } from "./urgent_selection.ts";
@@ -223,7 +223,7 @@ export async function refreshDirectorDiscovery(
       if (!issues.has(key(issue.ref))) throw new Error("invalid completion evidence");
     }
     const open = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
-    await updateRun(
+    await updateSelection(
       runId,
       (record) => {
         const old = new Map(record.issues.map((issue) => [issue.key.toLowerCase(), issue]));
@@ -257,8 +257,6 @@ export async function refreshDirectorDiscovery(
         };
       },
       { readUnder: current.record.coordinator, ...options },
-      undefined,
-      true,
     );
     return snapshot;
   } catch (error) {

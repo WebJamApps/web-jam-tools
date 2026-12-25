@@ -13,6 +13,7 @@ import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { modelIdentity } from "./model_identity.ts";
+import type { PullRequestReading, SavedQueue } from "./review_queue.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 
@@ -1561,7 +1562,7 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
   }
 }
 
-/** A read has a beginning and an end. Whoever relies on it also compares it with the saved time. */
+/** A read has a beginning and an end. */
 function validateReadInterval(
   { readAt, refreshedAt }: Record<string, unknown>,
   where: string,
@@ -1587,7 +1588,40 @@ function validateReadings(value: unknown): void {
         fail(`${where}.${ref}`, "must be a commit");
       }
     }
-    validateReadInterval(reading, where);
+    for (const time of ["readAt", "refreshedAt"]) optionalText(reading[time], `${where}.${time}`);
+    // Only a closed answer depends on both times. Without them an open one may still be true.
+    if (
+      reading.state === "closed" ||
+      (reading.readAt !== undefined && reading.refreshedAt !== undefined)
+    ) validateReadInterval(reading, where);
+  }
+}
+
+/**
+ * No read can end after its run was saved. The real time of one that says so is unknown, so it may have
+ * been made at any moment before that save. A later save would make its own times look possible.
+ */
+function boundReads(record: RunRecord): void {
+  const refreshedAt = record.updatedAt, readAt = new Date(0).toISOString();
+  const possible = (read: Pick<PullRequestReading, "readAt" | "refreshedAt"> | null | undefined) =>
+    ![read?.readAt, read?.refreshedAt].some((time) =>
+      Date.parse(time ?? "") > Date.parse(refreshedAt)
+    );
+  const queue = record.reviewQueue as SavedQueue | null | undefined;
+  const reads = [
+    queue,
+    ...queue?.readings ?? [],
+    ...record.assignments.map((item) => item.pullRequest),
+  ];
+  for (const read of reads) {
+    if (read && !possible(read)) Object.assign(read, { readAt, refreshedAt });
+  }
+  const tracked = {
+    readAt: record.pullRequestsReadAt,
+    refreshedAt: record.pullRequestsRefreshedAt,
+  };
+  if (!possible(tracked)) {
+    Object.assign(record, { pullRequestsReadAt: readAt, pullRequestsRefreshedAt: refreshedAt });
   }
 }
 
@@ -2094,6 +2128,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       oneOf(item.status, ["intended", "verified", "launching"], `${where}.status`);
     });
   }
+  boundReads(value as RunRecord);
   return value as RunRecord;
 }
 

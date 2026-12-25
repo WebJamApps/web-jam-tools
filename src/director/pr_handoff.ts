@@ -18,7 +18,7 @@ import {
   recordPrLaunchRefusal,
   refreshPullRequestRun,
 } from "./run.ts";
-import { ownershipLockPath, readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
+import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
   assignmentAllowances,
@@ -217,23 +217,18 @@ export async function finishPrHandoff(
           ) === "same";
     };
     if (!await unchanged()) throw new DirectorRefusal("conflict", "The closed handoff changed");
-    await withFileLock(
-      ownershipLockPath(options),
-      () =>
-        finishVerifiedPrAssignment(
-          runId,
-          assignment,
-          handoffId,
-          "failed",
-          `${
-            assignment.skill === "fix-pr" ? "Repair" : "Review"
-          } stopped after the linked pull request closed`,
-          options,
-          undefined,
-          undefined,
-          unchanged,
-        ),
+    await finishVerifiedPrAssignment(
+      runId,
+      assignment,
+      handoffId,
+      "failed",
+      `${
+        assignment.skill === "fix-pr" ? "Repair" : "Review"
+      } stopped after the linked pull request closed`,
       options,
+      undefined,
+      undefined,
+      unchanged,
     );
     return { status: "failed" };
   }

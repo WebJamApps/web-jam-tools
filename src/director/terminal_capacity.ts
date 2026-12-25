@@ -933,11 +933,10 @@ interface TimedReading extends PullRequestReading {
 }
 
 /**
- * The newest verified readings of the pull request `pr` across all runs, or one that saw it merged. A
- * read takes time, and a closed pull request can reopen. So a closed answer counts from when its read
- * began and an open one from when it ended, and an overlap of the two keeps it open.
+ * The verified readings of the pull request `pr` that no later one replaced, across all runs, or one
+ * that saw it merged. A read takes time, so only one that began after another ended replaces it.
  */
-function newestReadings(runs: RunRecord[], pr: string): { at: number; seen: TimedReading[] } {
+function currentReadings(runs: RunRecord[], pr: string): TimedReading[] {
   const all: TimedReading[] = [];
   const add = (run: RunRecord, reading: PullRequestReading | undefined) => {
     if (!reading) return;
@@ -969,15 +968,8 @@ function newestReadings(runs: RunRecord[], pr: string): { at: number; seen: Time
     }
   }
   const merged = all.find(({ state }) => state === "merged");
-  if (merged) return { at: Infinity, seen: [merged] };
-  const counts = (item: TimedReading) => item.state === "open" ? item.to : item.from;
-  const at = Math.max(...all.map(counts));
-  const began = Math.min(...all.flatMap((item) => counts(item) === at ? [item.from] : []));
-  // An open read that ended after the newest one began may have seen the later refs, so both count.
-  const seen = all.filter((item) =>
-    counts(item) === at || (item.state === "open" && item.to >= began)
-  );
-  return { at, seen };
+  if (merged) return [merged];
+  return all.filter((item) => !all.some((other) => other.from > item.to));
 }
 
 /** Whether an assignment's worker is running, or about to, and so holds its own reservation. */
@@ -992,22 +984,24 @@ function holdsTurn(assignment: Assignment): boolean {
 function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number): boolean {
   const { pullRequest, prAction } = assignment, pr = pullRequestKey(assignment);
   if (pullRequest?.merge === "merged") return true;
-  const { at, seen } = pr ? newestReadings(runs, pr) : { at: -Infinity, seen: [] };
-  // Director may read the worker's own refs after the work ended. Only a read that began after that
-  // one replaces them, and one that ended before it began shows nothing newer.
+  const readings = pr ? currentReadings(runs, pr) : [];
+  if (readings.some(({ state }) => state === "merged")) return true;
+  // Director may read the worker's own refs after the work ended. That read replaces one that ended
+  // before it began, and is replaced by one that began after it ended.
   const [began, confirmed] = [pullRequest?.readAt, pullRequest?.refreshedAt].map((time) =>
     Math.max(since, Date.parse(time ?? "") || since)
   );
-  if (at >= confirmed && seen.every(({ state }) => state !== "open")) return true;
   const worked: Partial<PullRequestReading> = {
     head: pullRequest?.verifiedHead,
     baseBranch: pullRequest?.baseBranch ?? prAction?.baseBranch,
     baseTip: pullRequest?.baseTip ?? prAction?.baseTip,
   };
-  // The queue asks for a review of what it read last, so a review of older refs settles nothing. A
-  // read that began too early may have missed the worker's result, so that needs a review too.
-  const missed = seen.some(({ from }) => from < confirmed);
-  const targets = at < began ? [worked] : missed ? [...seen, worked] : seen;
+  // Everything that may still be true of an open pull request needs its review.
+  const targets = [
+    ...readings.filter(({ state, to }) => state === "open" && to >= began),
+    ...(readings.some(({ from }) => from >= confirmed) ? [] : [worked]),
+  ];
+  if (!targets.length) return true;
   const covers = (review: { head: string; baseBranch?: string; baseTip: string }) =>
     targets.every(({ head, baseBranch, baseTip }) =>
       !!head && !!baseBranch && !!baseTip && review.head === head &&

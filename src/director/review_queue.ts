@@ -68,15 +68,19 @@ export function savedReading(
     entry.repository.toLowerCase() === target.repository.toLowerCase();
   if (queue?.readings) return queue.readings.find(same);
   const item = queue?.items?.find(same);
-  return item && {
-    repository: item.repository,
-    number: item.number,
-    // Only a queue that names the ending shows one.
-    state: item.action === "closed" && (item.reason === "merged" || item.reason === "closed")
-      ? item.reason
-      : "open",
-    ...(queue?.readAt ? { readAt: queue.readAt } : {}),
-    ...(queue?.refreshedAt ? { refreshedAt: queue.refreshedAt } : {}),
+  if (!item) return;
+  const { repository, number } = item, { readAt, refreshedAt } = queue!;
+  const dated = Date.parse(readAt ?? "") <= Date.parse(refreshedAt ?? "");
+  // Only a queue that names the ending shows one. A closed pull request can reopen, so without the
+  // time of its read it stays unresolved.
+  const ended = item.action === "closed" &&
+    (item.reason === "merged" || (item.reason === "closed" && dated));
+  return {
+    repository,
+    number,
+    state: ended ? item.reason as "merged" | "closed" : "open",
+    ...(dated ? { readAt } : {}),
+    ...(refreshedAt ? { refreshedAt } : {}),
   };
 }
 
