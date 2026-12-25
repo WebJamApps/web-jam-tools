@@ -9,7 +9,6 @@ import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { DirectorRefusal } from "./identity.ts";
 import {
-  allowanceForWorker,
   type AllowanceReservation,
   type Assignment,
   assignmentAllowances,
@@ -909,7 +908,6 @@ export function activeAllowanceReservations(
     "agy-claude-gpt": 0,
   };
   const unsized = { ...minimums };
-  const codexLabels = new Set(["astra", "terra", "sol", "luna"]);
   for (const run of runs) {
     for (const assignment of run.assignments.filter(isActive)) {
       const handoff = assignment.handoffs.at(-1);
@@ -950,20 +948,9 @@ export function activeAllowanceReservations(
         continue;
       }
       // Fallback for older records without an explicit allowanceReservation.
-      const workerAllowance = assignment.allowance ?? allowanceForWorker(assignment.worker);
-      if (workerAllowance) {
-        counts[workerAllowance]++;
-        unsized[workerAllowance]++;
-      }
-      const reviewerToken = assignment.prAction?.reviewer?.trim().toLowerCase() ?? "";
-      if (
-        workerAllowance !== "codex" &&
-        (reviewerToken
-          ? [...codexLabels].some((label) => reviewerToken.includes(label))
-          : assignment.skill === "work-issue")
-      ) {
-        counts.codex++;
-        unsized.codex++;
+      for (const allowance of assignmentAllowances(assignment) ?? ["codex" as const]) {
+        counts[allowance]++;
+        unsized[allowance]++;
       }
     }
   }

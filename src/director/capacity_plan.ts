@@ -1,13 +1,20 @@
 /** Apply live tool allowances and reconcile missing-capacity questions without premature prompts. */
-import { pairAvailable, type PlanChoice, type PlanEvidence, type PlannedIssue } from "./plan.ts";
+import {
+  pairAvailable,
+  type PlanChoice,
+  type PlanEvidence,
+  type PlannedIssue,
+  SHARED_ALLOWANCE_WAIT,
+} from "./plan.ts";
 import { type Capacity, readAgyClaudeUsage } from "./quota.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { availableReviewer, CODEX_LABELS, launchLabel } from "./launch_models.ts";
+import { availableReviewer } from "./launch_models.ts";
 import {
   type Allowance,
   recordCapacityQuestion,
   retireCapacityQuestions,
 } from "./operator_capacity.ts";
+import { reviewerAllowances } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 
 const ALLOWANCES: readonly Allowance[] = [
@@ -17,13 +24,11 @@ const ALLOWANCES: readonly Allowance[] = [
   "agy-claude-gpt",
 ];
 
+/** The one allowance a review by this model draws on, as its reservation will record it. */
 export function reviewerAllowanceFor(name: string): Allowance | undefined {
   if (!availableReviewer(name)) return undefined;
-  const reviewer = modelIdentity(name);
-  if (Object.values(CODEX_LABELS).some((label) => label.toLowerCase() === reviewer)) return "codex";
-  if (reviewer === "opus") return "claude-code";
-  if (launchLabel("agy", name) === "Sonnet") return "agy-claude-gpt";
-  return undefined;
+  const found = reviewerAllowances(name);
+  return found.length === 1 ? found[0] : undefined;
 }
 
 function isCodexReviewer(name: string): boolean {
@@ -98,7 +103,9 @@ export async function withToolCapacity(
           ...choice,
           workerAvailable: choice.workerAvailable && status.get(choice.allowance) === "available",
           reviewerAvailable: choice.reviewerAvailable &&
-            (!reviewer || status.get(reviewer) === "available"),
+            (reviewer
+              ? status.get(reviewer) === "available"
+              : modelIdentity(choice.reviewer) === "josh"),
         };
       }),
     ]),
@@ -232,6 +239,7 @@ export function neededCapacityQuestions(
       item.reason === "Waiting for prerequisites" ||
       item.reason === "Waiting for an available place" ||
       item.reason === "Waiting for an independent reviewer" ||
+      item.reason === SHARED_ALLOWANCE_WAIT ||
       item.reason.startsWith("PR history")
     ) continue;
     const choice = item.choice;
