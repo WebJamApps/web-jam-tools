@@ -8,6 +8,7 @@ import {
   assignmentAllowances,
   type HandoffRequest,
   hasBlockingQuestion,
+  reportedTurn,
   type RunRecord,
   sameCoordinator,
   type TransferIntent,
@@ -704,26 +705,16 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   const evidence = {
     ...outcome.evidence,
     ...(matches ? { reportedModel: expected.model } : {}),
-    ...(outcome.turn !== "unknown" ? { turnStatus: outcome.turn } : {}),
+    ...reportedTurn(outcome),
   };
   if (outcome.worktree !== intent.worktree) delete evidence.reportedModel;
-  const question = outcome.turn === "blocked"
-    ? {
-      id: crypto.randomUUID(),
-      text:
-        `Antigravity reported a blocked action for ${intent.assignment}; inspect the saved session and existing permission controls.`,
-      from: `agy ${outcome.evidence.sessionRef ?? "unknown session"}`,
-      assignment: intent.assignment,
-      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
-    }
-    : undefined;
   await recordTransferOutcome(
     runId,
     transferId,
     intent.assignment,
     intent.nextHandoffId,
     evidence,
-    question,
+    undefined,
     options.director,
   );
   return outcome;

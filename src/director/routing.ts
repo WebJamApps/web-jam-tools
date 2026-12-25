@@ -1,7 +1,7 @@
 /** Guarded pickup for Josh's standing Opus quota fallback. */
 import { requireMatchingLabels, verifyAgyWorktree, verifyRunCandidate } from "./dispatch.ts";
 import { requireOwnedRun } from "./authority.ts";
-import { activeAssignment } from "./record.ts";
+import { activeAssignment, reportedTurn } from "./record.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -211,24 +211,14 @@ export async function launchOpusFallback(
     ...(outcome.evidence.reportedModel === "Gemini 4 Neon (High)"
       ? { reportedModel: expected.model }
       : {}),
-    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+    ...reportedTurn(outcome),
   };
-  const question = outcome.turn === "blocked"
-    ? {
-      id: crypto.randomUUID(),
-      text:
-        `Antigravity reported a denied tool for ${intent.assignment}; inspect its saved conversation and use existing permission controls before resuming.`,
-      from: `agy ${evidence.sessionRef ?? "unknown session"}`,
-      assignment: intent.assignment,
-      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
-    }
-    : undefined;
   const recorded = await recordOutcomeAndQuestion(
     runId,
     intent.assignment,
     intent.handoffId,
     evidence,
-    question,
+    undefined,
     undefined,
     options.director,
   );

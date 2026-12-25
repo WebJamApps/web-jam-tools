@@ -1,6 +1,11 @@
 /** A guarded review post is recorded only by its verified assigned worker session. */
 import type { Assignment, RunRecord } from "./record.ts";
-import { activeAssignment, assignmentAllowances, hasBlockingQuestion } from "./record.ts";
+import {
+  activeAssignment,
+  assignmentAllowances,
+  hasBlockingQuestion,
+  workerRestriction,
+} from "./record.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
 import { ConfirmedSource, listedSourceFor } from "./confirmed_source.ts";
 import { invocationDigest } from "./invocation.ts";
@@ -134,6 +139,7 @@ export async function captureReviewPost(
   );
   if (matches.length !== 1) throw new Error("A unique dispatched review handoff is required");
   const assignment = matches[0], action = assignment.prAction;
+  if (workerRestriction(assignment)) throw new Error("The stopped reviewer cannot retry the post");
   if (
     !action || head !== action.head ||
     hasBlockingQuestion(saved.record, assignment.key, assignmentAllowances(assignment))

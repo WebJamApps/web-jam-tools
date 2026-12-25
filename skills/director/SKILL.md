@@ -438,6 +438,22 @@ on stdin to `attest-availability <run-id> <allowance>`. Active exhaustion or an 
 window wins. Availability entries stay scoped to the current session and expire after five minutes
 without hiding later provider checks.
 
+In both Codex and Claude Code, run `observe-workers <run-id>` after a worker stops, on resume
+and before accepting an unchanged active entry in the plan or queue. Use `status <run-id>` for
+a read-only preview. Follow each next check under “Worker notices and human decisions” and
+“Continuing after a worker stops”, even without a recovery hold. Use the worker's own Codex,
+Claude Code or Antigravity evidence. Keep agy on the worker path. Reconnect to live work.
+Verify the original request, permission result, checkout and possible writes. Keep uncertain
+actions protected, honor human refusals across tools and leave interactive prompts with their
+original guards. A tool refusal alone grants no retry. Recheck on new evidence or the next
+observation and continue independent work. Never turn a notice into a question, alert or approval.
+
+Show only the outstanding decisions from this run on the laptop and phone. Preserve a separate
+decision on the same turn. Save it with `ask <run-id> <assignment> <question>` and alert Josh
+once for the specific action and target when the command returns `created: true`. Use
+`answer <run-id> <assignment> <question-id> <reply-id>` for his verified reply to that question.
+An answer grants no authority to bypass the performing tool's checks.
+
 Show pending questions as they arise, one at a time. Save each as one yes or no question, or one
 numbered list, with the explanation Josh needs in its wording. Send that wording, unchanged, as the
 only text before he replies. A plain yes, no or listed number is then his answer. After any other

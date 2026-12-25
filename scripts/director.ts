@@ -43,9 +43,13 @@ import {
   completePrRun,
   type DirectorOptions,
   prepareMonitorWait,
+  reconcileWorkerNotices,
+  recordAnswer,
   recordObstacleReview,
   refreshPullRequestRun,
+  requestWorkerDecision,
   startOrResumeRun,
+  workerStatus,
 } from "../src/director/run.ts";
 import {
   reconcileHeldAssignment,
@@ -61,6 +65,7 @@ import {
 } from "../src/director/coordinator_limit.ts";
 import { githubPullRequests } from "../src/director/pull_requests.ts";
 import { runLocalMonitor } from "../src/director/monitor_run.ts";
+import { workerChecks } from "../src/director/worker_notices.ts";
 import type { MonitorClock } from "../src/director/monitor.ts";
 import type { PullRequestSource } from "../src/director/pull_request_refresh.ts";
 import { replanRun } from "../src/director/plan_run.ts";
@@ -313,6 +318,21 @@ export async function directorCommand(
   options: CommandOptions = {},
 ): Promise<unknown> {
   const [command, ...rest] = args;
+  if ((command === "status" || command === "observe-workers") && rest.length === 1) {
+    if (command === "observe-workers") await reconcileWorkerNotices(rest[0], options.director);
+    const inspect = command === "observe-workers"
+      ? options.recoveryInspect ?? localRecoverySource(options.director)
+      : undefined;
+    return await workerStatus(rest[0], options.director, inspect);
+  }
+  if (command === "ask" && rest.length === 3) {
+    return await requestWorkerDecision(rest[0], rest[1], rest[2], options.director);
+  }
+  if (command === "answer" && rest.length === 4) {
+    const [id, assignment, question, reply] = rest;
+    const saved = await recordAnswer(id, question, reply, options.director, assignment);
+    return saved.pendingQuestions.find((entry) => entry.id === question);
+  }
   const nativeReceipt = {
     verifyWorktree: options.verifyAgyWorktree,
     fingerprint: options.fingerprint,
@@ -1222,6 +1242,15 @@ export async function directorCommand(
     );
   }
   if (command === "monitor" && rest.length === 1) {
+    // An active worker precludes a merge-only wait. Return its evidence to the owner now.
+    const saved = await readRun(rest[0], options.director);
+    if ("record" in saved && !saved.record.monitorWait && workerChecks(saved.record).length) {
+      return await workerStatus(
+        rest[0],
+        options.director,
+        options.recoveryInspect ?? localRecoverySource(options.director),
+      );
+    }
     return await runLocalMonitor(rest[0], options.pullRequests ?? githubPullRequests(), {
       ...options.director,
       clock: options.monitorClock,
@@ -1959,6 +1988,7 @@ export async function directorCommand(
   const usage = [
     "Usage: director resume [run-id] | resume-claude|resume-agy|resume-codex <run-id> <assignment> <instructions> [--minimums JSON]",
     "prepare-wait|monitor <run-id>",
+    "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | answer <run-id> <assignment> <question-id> <reply-id>",
     "watch-limit <run-id>",
     "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
     "find-epics | discover <run-id>",

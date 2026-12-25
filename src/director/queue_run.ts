@@ -17,6 +17,7 @@ import {
   needsWork,
   orderedQueueDigest,
   queueLimitAuthorized,
+  reconcileWorkerNotices,
   recordQueueSnapshot,
   refreshPullRequestRun,
   unheldQueueItems,
@@ -32,6 +33,7 @@ import type { PrHistoryReader } from "./pr_history.ts";
 import { readRun } from "./store.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { hasBlockingQuestion, isActive, type RunRecord, sameCoordinator } from "./record.ts";
+import { workerChecks } from "./worker_notices.ts";
 
 export interface QueueSource {
   pullRequests?: PullRequestSource;
@@ -244,6 +246,7 @@ export async function refreshReviewQueue(
 > {
   const readAt = (options.now?.() ?? new Date()).toISOString();
   const identity = await verifyCoordinator(options);
+  await reconcileWorkerNotices(runId, options);
   let saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
@@ -438,6 +441,13 @@ export async function refreshReviewQueue(
       refreshedAt,
     }];
   });
+  const checks = workerChecks(saved.record);
+  for (const item of [...evaluated.items, ...unreadable]) {
+    const key = `pr:${item.repository}#${item.number}`.toLowerCase();
+    const check = checks.find((entry) => entry.key.toLowerCase() === key) ??
+      checks.find((entry) => entry.pullRequest?.toLowerCase() === key);
+    if (check && item.action === "active") item.reason = check.nextCheck;
+  }
   const uncertain = evaluated.uncertain +
     unreadable.filter((item) => item.action === "blocked").length;
   const result = {
@@ -499,6 +509,7 @@ export async function refreshReviewQueue(
         recoveryHolds: saved.record.recoveryHolds,
       }
       : {}),
+    ...(checks.length ? { checks } : {}),
     assignments: saved.record.assignments.map((item) => ({
       key: item.key,
       status: item.status,

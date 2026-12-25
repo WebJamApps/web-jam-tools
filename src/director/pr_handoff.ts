@@ -9,6 +9,7 @@ import {
   consumePrLaunch,
   type DirectorOptions,
   finishVerifiedPrAssignment,
+  reconcileWorkerNotices,
   recordAgyPrStart,
   recordClaudePrStart,
   recordCodexWorkerStart,
@@ -23,6 +24,7 @@ import {
   assignmentAllowances,
   hasBlockingQuestion,
   observedRepairWorkerSession,
+  reportedTurn,
   type RunRecord,
   sameCoordinator,
   setVerifiedRepairTarget,
@@ -124,6 +126,7 @@ export async function finishPrHandoff(
   source: PrHandoffSource,
   options: DirectorOptions = {},
 ): Promise<{ status: "completed" | "failed" }> {
+  await reconcileWorkerNotices(runId, options);
   const saved = await readRun(runId, options);
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
   const action = assignment?.prAction;
@@ -866,23 +869,14 @@ export async function launchPrHandoff(
   }
   const evidence = {
     ...outcome.evidence,
-    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+    ...reportedTurn(outcome),
   };
-  const question = outcome.turn === "blocked"
-    ? {
-      id: crypto.randomUUID(),
-      text: `The ${skill} worker for ${key} needs attention.`,
-      from: `${worker.tool} ${evidence.sessionRef ?? "unknown session"}`,
-      assignment: key,
-      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
-    }
-    : undefined;
   await recordOutcomeAndQuestion(
     runId,
     key,
     handoffId,
     evidence,
-    question,
+    undefined,
     undefined,
     options.director,
     true,

@@ -11,7 +11,7 @@ import {
   activeAssignment,
   type Assignment,
   type HandoffRequest,
-  type PendingQuestion,
+  reportedTurn,
   sameCoordinator,
   type UsageLimit,
   type VerifiedRepairTarget,
@@ -186,21 +186,6 @@ export async function verifyReservedRepairCheckout(
   ) {
     throw new DirectorRefusal("conflict", "The reserved repair checkout changed before delivery");
   }
-}
-
-function blockedQuestion(
-  key: string,
-  session: string | undefined,
-  options?: DirectorOptions,
-): Omit<PendingQuestion, "answer"> {
-  return {
-    id: crypto.randomUUID(),
-    text:
-      `Claude reported a denied or deferred tool for ${key}; inspect its saved session and use the existing permission controls before resuming.`,
-    from: `claude-code ${session ?? "unknown session"}`,
-    assignment: key,
-    askedAt: (options?.now?.() ?? new Date()).toISOString(),
-  };
 }
 
 export function claudeLimit(
@@ -431,16 +416,14 @@ export async function dispatchClaude(
   }
   const evidence = {
     ...outcome.evidence,
-    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+    ...reportedTurn(outcome),
   };
   await recordOutcomeAndQuestion(
     runId,
     claim.key,
     claim.handoffId,
     evidence,
-    outcome.turn === "blocked" && (!outcome.quota || outcome.permissionBlocked)
-      ? blockedQuestion(claim.key, outcome.evidence.sessionRef, options.director)
-      : undefined,
+    undefined,
     claudeLimit(claim.key, request.worker.model, outcome, options.director),
     options.director,
   );
@@ -756,7 +739,7 @@ export async function resumeClaude(
   }
   let evidence = {
     ...outcome.evidence,
-    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+    ...reportedTurn(outcome),
   };
   let observableChange: boolean | undefined;
   let after: string | undefined;
@@ -812,9 +795,7 @@ export async function resumeClaude(
     evidence,
     outcome.turn !== "unknown",
     observableChange,
-    outcome.turn === "blocked" && (!outcome.quota || outcome.permissionBlocked)
-      ? blockedQuestion(key, turn.sessionRef, options.director)
-      : undefined,
+    undefined,
     claudeLimit(key, turn.model, outcome, options.director),
     options.director,
     after ? { path: turn.cwd, digest: after } : undefined,
@@ -1113,24 +1094,14 @@ export async function dispatchAgy(
   const evidence = {
     ...outcome.evidence,
     ...(model === display ? { reportedModel: request.worker.model } : {}),
-    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+    ...reportedTurn(outcome),
   };
-  const question = outcome.turn === "blocked"
-    ? {
-      id: crypto.randomUUID(),
-      text:
-        `Antigravity reported a denied tool for ${claim.key}; inspect the saved conversation and use the existing permission controls before resuming.`,
-      from: `agy ${evidence.sessionRef ?? "unknown session"}`,
-      assignment: claim.key,
-      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
-    }
-    : undefined;
   const recorded = await recordOutcomeAndQuestion(
     runId,
     claim.key,
     claim.handoffId,
     evidence,
-    question,
+    undefined,
     undefined,
     options.director,
   );
@@ -1502,7 +1473,7 @@ export async function resumeAgy(
   let evidence = {
     ...outcome.evidence,
     ...(outcome.evidence.reportedModel === spec?.displayName ? { reportedModel: input.model } : {}),
-    ...(outcome.turn === "unknown" ? {} : { turnStatus: outcome.turn }),
+    ...reportedTurn(outcome),
   };
   try {
     if (
@@ -1510,21 +1481,19 @@ export async function resumeAgy(
       await (options.realPath ?? Deno.realPath)(outcome.worktree) !==
         await (options.realPath ?? Deno.realPath)(input.cwd)
     ) {
-      evidence = { sessionRef: evidence.sessionRef, exitCode: evidence.exitCode };
+      evidence = {
+        sessionRef: evidence.sessionRef,
+        exitCode: evidence.exitCode,
+        noticeReason: evidence.noticeReason,
+      };
     }
   } catch {
-    evidence = { sessionRef: evidence.sessionRef, exitCode: evidence.exitCode };
+    evidence = {
+      sessionRef: evidence.sessionRef,
+      exitCode: evidence.exitCode,
+      noticeReason: evidence.noticeReason,
+    };
   }
-  const question = outcome.turn === "blocked"
-    ? {
-      id: crypto.randomUUID(),
-      text:
-        `Antigravity reported a denied tool for ${key}; inspect the saved conversation and use existing permission controls before resuming.`,
-      from: `agy ${input.session}`,
-      assignment: key,
-      askedAt: (options.director?.now?.() ?? new Date()).toISOString(),
-    }
-    : undefined;
   let observableChange: boolean | undefined;
   let after: string | undefined;
   try {
@@ -1581,7 +1550,7 @@ export async function resumeAgy(
     evidence,
     outcome.turn !== "unknown",
     observableChange,
-    question,
+    undefined,
     undefined,
     options.director,
     after ? { path: input.cwd, digest: after } : undefined,

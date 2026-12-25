@@ -63,6 +63,7 @@ import {
   type NativeContinuationRead,
   type NativeDelivery,
   newRunRecord,
+  NOTICE_SCHEMA,
   observeContinuation,
   type PendingQuestion,
   recordHandoffOutcome,
@@ -129,6 +130,7 @@ import { matchesLink, savedLink, stillSelected } from "./issue_pr_links.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
+import { classifyWorkerNotices, workerChecks } from "./worker_notices.ts";
 import {
   type DirectorInvocation,
   epicRepositoryProblem,
@@ -887,8 +889,9 @@ async function takeControl(
         record.coordinator.invocation.timestamp === call.timestamp &&
         record.coordinator.invocation.digest === call.digest;
       if (same) {
+        const moved = await classifyWorkerNotices(record, options.env);
         if (
-          record.status === "active" && record.monitorWait === undefined &&
+          !moved && record.status === "active" && record.monitorWait === undefined &&
           (!options.markRecovery || record.recoveryPending !== undefined)
         ) {
           return { kind: "resumed", record };
@@ -960,6 +963,7 @@ async function takeControl(
         requested?.kind === "prs" && requested.order === "oldest-first"
       ) next.scope = { ...next.scope, order: requested.order };
       if (options.markRecovery) next.recoveryPending = crypto.randomUUID();
+      await classifyWorkerNotices(next, options.env);
       return {
         kind: "resumed",
         record: await save(next, options),
@@ -1006,7 +1010,8 @@ function changeRun(
       const next = await change(structuredClone(record));
       if (next === undefined) return record;
       if (
-        next.runId !== record.runId || next.schema !== record.schema ||
+        next.runId !== record.runId ||
+        (next.schema !== record.schema && !(protectedChange && next.schema === NOTICE_SCHEMA)) ||
         next.createdAt !== record.createdAt || next.updatedAt !== record.updatedAt ||
         JSON.stringify(next.coordinator) !== JSON.stringify(record.coordinator) ||
         JSON.stringify(next.previousCoordinators) !== JSON.stringify(record.previousCoordinators)
@@ -1088,6 +1093,53 @@ function changeRun(
       return await save(next, options, preserveMonitor);
     }, options);
   });
+}
+
+/** Only an authenticated owner may publish a legacy conversion. A repeat is read-only. */
+export async function reconcileWorkerNotices(runId: string, options: DirectorOptions = {}) {
+  const saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || !saved.record.pendingQuestions.some((q) => !q.answer && q.assignment)
+  ) return;
+  await changeRun(
+    runId,
+    async (record) => await classifyWorkerNotices(record, options.env) ? record : undefined,
+    true,
+    options,
+  );
+}
+
+/** Status is a private preview. It never updates the run, dispatches or sends a notification. */
+export async function workerStatus(
+  runId: string,
+  options: DirectorOptions = {},
+  inspect?: import("./recovery.ts").RecoverySources["inspect"],
+) {
+  const identity = await verifyCoordinator(options);
+  const record = await readOwned(runId, identity, options);
+  const snapshot = JSON.stringify(record);
+  await classifyWorkerNotices(record, options.env);
+  const checks = await Promise.all(
+    workerChecks(record).map(async (check) => {
+      if (!inspect) return check;
+      const assignment = activeAssignment(record, check.key)!;
+      const observation = await inspect(structuredClone(assignment)).catch(() => ({
+        worker: "unknown",
+        worktree: "unknown",
+      }));
+      return { ...check, observation };
+    }),
+  );
+  if (snapshot !== JSON.stringify(await readOwned(runId, identity, options))) {
+    throw new DirectorRefusal("conflict", "The worker or owner changed during observation");
+  }
+  return {
+    runId,
+    status: record.status,
+    generation: record.coordinator.generation,
+    pendingQuestions: record.pendingQuestions.filter((q) => !q.answer),
+    checks,
+  };
 }
 
 /** The owner of the run as this command starts to read. */
@@ -1364,6 +1416,7 @@ export async function prepareMonitorWait(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   if (!idle) throw new DirectorRefusal("unreadable", "Fresh idle evidence is required");
+  await reconcileWorkerNotices(runId, options);
   const identity = await verifyCoordinator(options);
   const prior = await readOwned(runId, identity, options);
   const queue = prior.reviewQueue as { items?: unknown; uncertain?: unknown } | undefined;
@@ -1442,6 +1495,7 @@ export function recordQueueSnapshot(
     runId,
     (record) => {
       requireSameHands(record, expected.readUnder);
+      const checks = workerChecks(record);
       const current = JSON.stringify({
         selectedIssueRefs: record.selectedIssueRefs,
         pullRequests: record.pullRequests,
@@ -1453,6 +1507,7 @@ export function recordQueueSnapshot(
             recoveryHolds: record.recoveryHolds,
           }
           : {}),
+        ...(checks.length ? { checks } : {}),
         assignments: record.assignments.map((item) => ({
           key: item.key,
           status: item.status,
@@ -1546,6 +1601,43 @@ export function recordQuestion(
   return changeRun(runId, (record) => addPendingQuestion(record, question), true, options);
 }
 
+/** A coordinator must name the actual decision separately, even on a blocked turn. */
+export async function requestWorkerDecision(
+  runId: string,
+  key: string,
+  text: string,
+  options: DirectorOptions = {},
+) {
+  const id = crypto.randomUUID();
+  const matches = (question: PendingQuestion) =>
+    question.assignment === key &&
+    question.from === "coordinator" && question.text === text && !question.answer;
+  const record = await changeRun(
+    runId,
+    (record) => {
+      const assignment = activeAssignment(record, key);
+      if (
+        !assignment || assignment.key !== key || !text.trim() ||
+        (!text.includes("?") && !/^\s*1[.)]\s/m.test(text))
+      ) {
+        throw new DirectorRefusal("conflict", "Name an active assignment and a specific decision");
+      }
+      if (record.pendingQuestions.some(matches)) return;
+      return addPendingQuestion(record, {
+        id,
+        assignment: key,
+        from: "coordinator",
+        text,
+        askedAt: nowIso(options),
+      });
+    },
+    true,
+    options,
+  );
+  const question = record.pendingQuestions.find(matches)!;
+  return { question, created: question.id === id };
+}
+
 /** Record at most one shared unanswered capacity question per allowance in the run. */
 export async function recordAllowanceQuestion(
   runId: string,
@@ -1626,6 +1718,7 @@ export function recordAnswer(
   id: string,
   messageId: string,
   options: DirectorOptions = {},
+  assignment?: string,
 ): Promise<RunRecord> {
   const unverified = () =>
     new DirectorRefusal(
@@ -1635,7 +1728,12 @@ export function recordAnswer(
   return changeRun(
     runId,
     async (record) => {
-      const saved = record.pendingQuestions.find((question) => question.id === id)?.answer;
+      await classifyWorkerNotices(record, options.env);
+      const matches = record.pendingQuestions.filter((question) => question.id === id);
+      if (
+        matches.length !== 1 || (assignment !== undefined && matches[0].assignment !== assignment)
+      ) throw unverified();
+      const saved = matches[0].answer;
       if (saved?.reply?.messageId === messageId) {
         const { reply } = saved;
         const [original, ...copies] = (await readHumanMessages(reply, options).catch(() => []))
@@ -3509,7 +3607,7 @@ export function recordContinuation(
         if (
           receiptHold &&
           activeAssignment(withQuestion, key)?.continuation?.outcome?.status === "observed" &&
-          !question && !limit
+          !question && !limit && !evidence.noticeReason
         ) {
           withQuestion.recoveryHolds = withQuestion.recoveryHolds?.filter((item) =>
             item.toLowerCase() !== key.toLowerCase()

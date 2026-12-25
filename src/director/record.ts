@@ -17,6 +17,8 @@ import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgen
 import { consumedCheckouts } from "./consumed_checkout.ts";
 
 export const RECORD_SCHEMA = 1;
+/** Old readers must refuse runs whose permission checks are separate from human questions. */
+export const NOTICE_SCHEMA = 2;
 
 export type RunStatus = "active" | "paused" | "complete";
 export type RunScope =
@@ -140,6 +142,8 @@ export interface VerifiedRepairTarget {
 
 export interface Handoff {
   id: string;
+  /** Kept on the attempt even when a later continuation replaces the current turn. */
+  notices?: WorkerNotice[];
   intendedAt: string;
   coordinatorGeneration?: number;
   terminalOrigin?: TerminalOrigin;
@@ -401,6 +405,18 @@ export interface PendingQuestion {
   answer?: { text: string; answeredAt: string; reply?: ReplyRef };
 }
 
+export interface WorkerNotice {
+  id: string;
+  turn: string;
+  reason: "permission" | "blocked";
+  recordedAt: string;
+  worker: WorkerRef;
+  evidence: HandoffEvidence;
+  /** Earlier writers saved this entry among the human questions. Never manufacture a reply. */
+  original?: PendingQuestion;
+  transcriptTurn?: string;
+}
+
 /**
  * `run`: a decision Josh made for this run (such as the queue limit). `session`: authority given to
  * one coordinator session; it never passes to another. `force-push`: a reference only — the
@@ -493,7 +509,7 @@ export interface StaleIntent {
 }
 
 export interface RunRecord {
-  schema: typeof RECORD_SCHEMA;
+  schema: typeof RECORD_SCHEMA | typeof NOTICE_SCHEMA;
   runId: string;
   createdAt: string;
   updatedAt: string;
@@ -1540,7 +1556,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
 /** Validate a parsed record for `runId`, or throw naming the first field that is wrong. */
 export function parseRunRecord(value: unknown, runId: string): RunRecord {
   if (!isObj(value)) fail("record", "must be an object");
-  if (value.schema !== RECORD_SCHEMA) fail("schema", `must be ${RECORD_SCHEMA}`);
+  if (value.schema !== RECORD_SCHEMA && value.schema !== NOTICE_SCHEMA) {
+    fail("schema", "unknown version");
+  }
   if (value.runId !== runId) fail("runId", `must be ${runId}`);
   text(value.createdAt, "createdAt");
   text(value.updatedAt, "updatedAt");
@@ -1830,9 +1848,37 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.blockedBy, `dependencies[${index}].blockedBy`);
   });
   const assignments = objects(value.assignments, "assignments");
+  const notices = new Set<string>();
   const active = new Set<string>();
   assignments.forEach((item, index) => {
     checkAssignment(item, `assignments[${index}]`, runId);
+    for (const attempt of objects(item.handoffs, "handoffs")) {
+      if (attempt.notices === undefined) continue;
+      for (const notice of objects(attempt.notices, "notices")) {
+        const id = text(notice.id, "notice.id");
+        const turn = text(notice.turn, "notice.turn");
+        checkWorker(notice.worker, "notice.worker");
+        text(notice.recordedAt, "notice.recordedAt");
+        oneOf(notice.reason, ["permission", "blocked"], "notice.reason");
+        if (
+          notices.has(id) || !isObj(notice.evidence) ||
+          notice.evidence.turnStatus !== "blocked" ||
+          (turn !== `handoff:${attempt.id}` && !/^continuation:.+/.test(turn))
+        ) fail("notice", "invalid worker evidence");
+        if (notice.original !== undefined) {
+          const entry = notice.original;
+          if (
+            !isObj(entry) || entry.id !== id || entry.assignment !== item.key ||
+            entry.answer !== undefined || entry.allowance !== undefined
+          ) {
+            fail("notice.original", "invalid prior entry");
+          }
+          for (const field of ["askedAt", "savedAt", "text", "from"]) text(entry[field], field);
+          text(notice.transcriptTurn, "notice.transcriptTurn");
+        }
+        notices.add(id);
+      }
+    }
     if (!ACTIVE_STATUSES.includes(item.status as AssignmentStatus)) return;
     const canonicalKey = (item.key as string).toLowerCase();
     if (active.has(canonicalKey)) {
@@ -1840,10 +1886,14 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     }
     active.add(canonicalKey);
   });
+  if ((notices.size > 0) !== (value.schema === NOTICE_SCHEMA)) {
+    fail("schema", "worker notices require the notice-aware reader");
+  }
   if (value.status === "complete" && active.size > 0) {
     fail("status", "a complete run cannot own active assignments");
   }
   objects(value.pendingQuestions, "pendingQuestions").forEach((item, index) => {
+    if (notices.has(String(item.id))) fail("pendingQuestions", "duplicate notice id");
     text(item.id, `pendingQuestions[${index}].id`);
     text(item.text, `pendingQuestions[${index}].text`);
     text(item.from, `pendingQuestions[${index}].from`);
@@ -2214,6 +2264,8 @@ export function addHandoffIntent(
 
 /** What the worker's own structured output showed. The exit status alone decides nothing. */
 export interface HandoffEvidence {
+  /** Set by the launcher for a reported stop, excluding quota-only interruptions. */
+  noticeReason?: WorkerNotice["reason"];
   reportedModel?: string;
   observedEffort?: string | "unknown";
   observedUltracode?: "on" | "off" | "unknown";
@@ -2222,6 +2274,55 @@ export interface HandoffEvidence {
   /** Verified that the worker never started (for example the CLI could not be launched). */
   notStarted?: boolean;
   turnStatus?: "finished" | "blocked" | "failed";
+}
+
+/** Keep a quota-only stop with its allowance. A simultaneous tool refusal has its own notice. */
+export function reportedTurn(outcome: {
+  turn: NonNullable<HandoffEvidence["turnStatus"]> | "unknown";
+  quota?: unknown;
+  permissionBlocked?: boolean;
+}): Pick<HandoffEvidence, "turnStatus" | "noticeReason"> {
+  if (outcome.turn === "unknown") return {};
+  if (outcome.turn !== "blocked" || (outcome.quota && !outcome.permissionBlocked)) {
+    return { turnStatus: outcome.turn };
+  }
+  return {
+    turnStatus: "blocked",
+    noticeReason: outcome.permissionBlocked ? "permission" : "blocked",
+  };
+}
+
+function saveWorkerNotice(
+  record: RunRecord,
+  { worker }: Assignment,
+  handoff: Handoff,
+  turn: string,
+  evidence: HandoffEvidence,
+  recordedAt: string,
+) {
+  if (!evidence.noticeReason) return;
+  const { sessionRef, reportedModel, observedEffort, observedUltracode, exitCode } = evidence;
+  (handoff.notices ??= []).push({
+    id: crypto.randomUUID(),
+    turn,
+    reason: evidence.noticeReason,
+    recordedAt,
+    worker: { ...worker },
+    evidence: {
+      ...(sessionRef ? { sessionRef } : {}),
+      ...(reportedModel ? { reportedModel } : {}),
+      ...(observedEffort ? { observedEffort } : {}),
+      ...(observedUltracode ? { observedUltracode } : {}),
+      ...(exitCode !== undefined ? { exitCode } : {}),
+      turnStatus: "blocked",
+    },
+  });
+  record.schema = NOTICE_SCHEMA;
+}
+
+/** A tool refusal never supplies permission to repeat an action, even on a different worker. */
+export function workerRestriction(assignment: Assignment): WorkerNotice | undefined {
+  return assignment.handoffs.at(-1)?.notices?.at(-1);
 }
 
 function decideOutcome(
@@ -2331,6 +2432,7 @@ export function recordHandoffOutcome(
   if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
+  saveWorkerNotice(next, assignment, handoff, `handoff:${handoffId}`, evidence, now);
   if (decided.status === "failed") assignment.endedReason = decided.reason;
   if (
     handoff.allowanceReservation && !handoff.allowanceReservation.releasedAt &&
@@ -2577,12 +2679,14 @@ export function setVerifiedRepairTarget(
   return parseRunRecord(next, next.runId);
 }
 
-/** Record a continuation intent before resuming the already verified session. */
 /** Why a worker may not be continued now, whether its continuation is being claimed or delivered. */
 export function continuationHold(record: RunRecord, assignment: Assignment): string | undefined {
   const { key, worker } = assignment;
   const allowances = assignmentAllowances(assignment, routedReviewer(record, assignment));
   if (hasBlockingQuestion(record, key, allowances)) return `${key} has a pending question`;
+  if (workerRestriction(assignment)) {
+    return `${key} requires inspection of the blocked tool and its permissions`;
+  }
   const limited = record.usageLimits?.some((limit) =>
     limit.assignment.toLowerCase() === key.toLowerCase() && !limit.resolvedAt &&
     limit.tool === worker.tool && limit.model === worker.model &&
@@ -2591,6 +2695,7 @@ export function continuationHold(record: RunRecord, assignment: Assignment): str
   return limited ? `${key} has an unresolved usage limit` : undefined;
 }
 
+/** Record a continuation intent before resuming the already verified session. */
 export function beginContinuation(
   record: RunRecord,
   key: string,
@@ -2759,6 +2864,8 @@ export function observeContinuation(
       : "Continuation outcome needs verification",
   };
   continuation.outcome.observedEffort = evidence.observedEffort ?? "unknown";
+  const handoff = assignment.handoffs.at(-1)!;
+  saveWorkerNotice(next, assignment, handoff, `continuation:${id}`, evidence, now);
   continuation.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (verified && !evidence.notStarted && observableChange !== undefined) {
     continuation.outcome.observableChange = observableChange;
@@ -3002,7 +3109,12 @@ export function addPendingQuestion(
   record: RunRecord,
   question: Omit<PendingQuestion, "answer">,
 ): RunRecord {
-  if (record.pendingQuestions.some((item) => item.id === question.id)) {
+  if (
+    record.pendingQuestions.some((item) => item.id === question.id) ||
+    record.assignments.some((item) =>
+      item.handoffs.some((attempt) => attempt.notices?.some((notice) => notice.id === question.id))
+    )
+  ) {
     throw new RecordRuleError(`Question ${question.id} is already recorded`);
   }
   const next = copy(record);
@@ -3090,6 +3202,9 @@ export function addTransferIntent(
   now: string,
 ): RunRecord {
   const previous = activeAssignment(record, intent.assignment);
+  if (previous && workerRestriction(previous)) {
+    throw new RecordRuleError("Inspect the worker's blocked action before changing tools");
+  }
   if (
     !previous || previous.status !== "dispatched" ||
     previous.handoffs.at(-1)?.id !== intent.previousHandoffId ||
