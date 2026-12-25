@@ -1,4 +1,5 @@
 /** Bind the coordinator's contributor judgments to current PR commits and signed sources. */
+import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { verifyDraftAuthor } from "./draft_author.ts";
 import { DraftHold } from "./draft_publication.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
@@ -14,7 +15,7 @@ import {
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
-import { modelIdentity, signedSonnet } from "./model_identity.ts";
+import { modelIdentity } from "./model_identity.ts";
 import { compareReadings, readDetails, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
 import { matchesLink, savedLink, tracksPullRequest, verifyIssueLink } from "./issue_pr_links.ts";
@@ -35,6 +36,7 @@ export interface PrAttributionSource {
   read(ref: IssueRef): Promise<PrAttributionFacts>;
   label(author: string): Promise<string>;
 }
+export const JUDGE_AGAIN = "its contributors have to be judged again";
 /** The coordinator has not yet judged who wrote the pull request as it stands now. */
 export class ContributorJudgmentError extends Error {}
 
@@ -50,6 +52,57 @@ interface PrAssessment {
   contributors: ContributorJudgment[];
   /** Commits whose author cannot be verified; the pull request stays held while they are listed. */
   unknownCommits?: string[];
+}
+
+/**
+ * Names that left the author roster and still identify past work (tier-order design, "Author
+ * roster" and "Replacing the Hydrogen label"). Nothing new can be signed with them.
+ */
+const PAST_SIGNATURES: Readonly<Record<string, string>> = {
+  "agy — Gemini Hydrogen": "Hydrogen",
+  "Codex — GPT-6.1 Sol": "Sol",
+  "Codex — GPT-6 Astra": "Astra",
+  "Codex — GPT-6.2 Astra": "Astra",
+  "Claude Code — Haiku 4.5": "Haiku",
+  "Claude Code — Claude Haiku 4.5": "Haiku",
+};
+
+/**
+ * The roster entry a signature names in full. The roster's own lookup finds a name anywhere in the
+ * text, so this compares the whole name, leaving out only the effort and the word "Claude". Opus
+ * is listed without a version, so a version may follow it. The tool must be one that runs the model.
+ */
+function signedEntry(author: string, roster: readonly string[]): string | undefined {
+  const [, tool, signed] = /^(Codex|Claude Code|agy) — (.+?)(?:\s*\(High\))?\s*$/i.exec(author) ??
+    [];
+  if (!signed) return undefined;
+  for (const entry of roster) {
+    const claude = entry.startsWith("Claude ");
+    const name = claude && !signed.startsWith("Claude ") ? `Claude ${signed}` : signed;
+    const versioned = claude && !/\d$/.test(entry) && name.startsWith(`${entry} `) &&
+      /^\d+\.\d+$/.test(name.slice(entry.length + 1));
+    if (name !== entry && !versioned) continue;
+    const onAgy = entry.startsWith("Gemini ") ||
+      AGY_MODEL_FAMILIES.some(({ displayStem }) => `${displayStem} `.startsWith(`${name} `));
+    const runs = tool === "agy" ? onAgy : tool === "Codex" ? entry.startsWith("GPT-") : claude;
+    return runs ? entry : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * The exact Claude model a signature states, when its rank depends on that version. The roster
+ * accepts more spellings than this reads, so a caller treats undefined as an unknown version.
+ */
+export function signedClaudeModel(author: string): string | undefined {
+  const match = /^(Claude Code|agy) — (?:Claude )?(Sonnet|Opus) (\d+)\.(\d+)(?:\s*\(High\))?\s*$/i
+    .exec(author);
+  if (!match) return undefined;
+  const [, tool, family, major, minor] = match;
+  const model = `claude-${family.toLowerCase()}-${major}-${minor}${
+    tool.toLowerCase() === "agy" ? "-high" : ""
+  }`;
+  return modelIdentity(model) ? model : undefined;
 }
 
 export function githubPrAttributionSource(): PrAttributionSource {
@@ -183,17 +236,29 @@ export function githubPrAttributionSource(): PrAttributionSource {
       if (!/^(?:Codex|Claude Code|agy) — [^\r\n\0]+$/.test(author)) {
         throw new Error("Invalid signed author");
       }
+      const past = author.replace(/\s*\(High\)\s*$/i, "");
+      if (Object.hasOwn(PAST_SIGNATURES, past)) return PAST_SIGNATURES[past];
       const script = new URL("../../scripts/create-draft-pr.sh", import.meta.url).pathname;
-      const result = await new Deno.Command("bash", {
-        args: [script, "--author-label", author],
-        stdin: "null",
-        stdout: "piped",
-        stderr: "null",
-      }).output();
-      if (!result.success || result.stdout.length > 1024) {
-        throw new Error("The signed author is not on the roster");
+      const ask = async (...args: string[]) => {
+        const result = await new Deno.Command("bash", {
+          args: [script, ...args],
+          stdin: "null",
+          stdout: "piped",
+          stderr: "null",
+        }).output();
+        if (!result.success || result.stdout.length > 4096) {
+          throw new Error("The signed author is not on the roster");
+        }
+        return new TextDecoder().decode(result.stdout).trim();
+      };
+      const entry = signedEntry(author, (await ask("--list-roster")).split("\n"));
+      if (!entry) {
+        throw new Error(
+          "The signed author is not on the roster: it must name one model, in full, and its own tool",
+        );
       }
-      const label = new TextDecoder().decode(result.stdout).trim();
+      // The roster labels the entry itself, so no other text in the signature can decide it.
+      const label = await ask("--author-label", `${author.split(" — ")[0]} — ${entry}`);
       if (!modelIdentity(label)) throw new Error("The signed author label is unknown");
       return label;
     },
@@ -289,22 +354,30 @@ function verifyJudgments(
     throw new Error("Contributor judgments are incomplete");
   }
   const seen = new Set<string>();
-  for (const raw of value) {
+  return value.map((raw) => {
     if (
       !raw || typeof raw !== "object" || Array.isArray(raw) ||
       Object.keys(raw).sort().join(",") !== "commit,model,source"
     ) throw new Error("A contributor judgment is malformed");
     const item = raw as ContributorJudgment;
+    const source = challenge.signed.find((entry) => entry.source === item.source);
     if (
-      !challenge.facts.commits.includes(item.commit) || seen.has(item.commit) ||
+      !source || !challenge.facts.commits.includes(item.commit) || seen.has(item.commit) ||
       typeof item.model !== "string" || !modelIdentity(item.model) ||
-      !challenge.signed.some((entry) =>
-        entry.source === item.source && modelIdentity(entry.label) === modelIdentity(item.model)
-      )
+      modelIdentity(source.label) !== modelIdentity(item.model)
     ) throw new Error("A contributor judgment lacks a matching signed source");
     seen.add(item.commit);
-  }
-  return value as ContributorJudgment[];
+    // Sonnet and Opus versions rank differently, so only the signature can state one, with its tool.
+    // Without a readable version the family name stays, which ranks as its highest version.
+    if (!["Sonnet", "Opus"].includes(source.label)) return item;
+    const signed = signedClaudeModel(source.author);
+    if (item.model.startsWith("claude-") && item.model !== signed) {
+      throw new ContributorJudgmentError(
+        `A contributor judgment must name ${signed ?? source.label}, as its signed source does`,
+      );
+    }
+    return { ...item, model: signed ?? source.label };
+  });
 }
 
 export async function attestPrAttribution(
@@ -363,10 +436,6 @@ export async function assessedPrContributors(
   return (await assessedPrDetails(runId, ref, options, source)).contributors;
 }
 
-/** The judged model at the version its signature shows, where versions differ in rank. */
-const exactModel = ({ author }: { author: string }, model: string): string =>
-  modelIdentity(model) === "sonnet" ? signedSonnet(author) ?? model : model;
-
 export async function assessedPrDetails(
   runId: string,
   ref: IssueRef,
@@ -402,15 +471,15 @@ export async function assessedPrDetails(
   }
   const contributors = [
     ...new Set(
-      verifyJudgments(entries[0].contributors, current).map((item) =>
-        exactModel(current.signed.find(({ source }) => source === item.source)!, item.model)
-      ),
+      verifyJudgments(entries[0].contributors, current).map((item) => item.model),
     ),
   ];
   const original = current.signed.filter((item) => item.source === "body");
   return {
     contributors,
-    ...(original.length === 1 ? { implementer: exactModel(original[0], original[0].label) } : {}),
+    ...(original.length === 1
+      ? { implementer: signedClaudeModel(original[0].author) ?? original[0].label }
+      : {}),
     head: current.facts.head,
     ...(current.facts.baseBranch !== undefined ? { baseBranch: current.facts.baseBranch } : {}),
     baseTip: current.facts.baseTip,
@@ -437,7 +506,7 @@ export async function releasedDraftCheckout(
     saved.sessionId !== current.provenance.sessionId || saved.digest !== current.digest ||
     current.facts.baseTip !== baseTip || current.facts.head !== pr.head ||
     current.facts.baseBranch !== pr.baseBranch
-  ) throw new DraftHold("its contributors have to be judged again");
+  ) throw new DraftHold(JUDGE_AGAIN);
   if (saved.unknownCommits?.length) throw new DraftHold("the author of a commit is unknown");
   // Its latest commit can be a fix, signed in a comment by a different author.
   const latest = verifyJudgments(saved.contributors, current)
@@ -445,9 +514,7 @@ export async function releasedDraftCheckout(
   const author = current.signed.find((entry) => entry.source === latest?.source);
   if (!author) throw new DraftHold("its latest commit has no signed author");
   if (author.author !== headAuthor(current.facts)) {
-    throw new DraftHold(
-      "its contributors have to be judged again: another author signed its latest commit",
-    );
+    throw new DraftHold(JUDGE_AGAIN);
   }
   return await verifyDraftAuthor(pr, author.author, options);
 }

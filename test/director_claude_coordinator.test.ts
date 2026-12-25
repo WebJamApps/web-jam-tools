@@ -121,11 +121,11 @@ for (
   const [args, scope] of [
     ["urgent issues web-jam-back", URGENT_SCOPE],
     ["work Epic 2352", EPIC_SCOPE],
-    ["prs web-jam-tools", {
+    ...["prs web-jam-tools", "review all PRs in web-jam-tools"].map((args) => [args, {
       kind: "prs",
       repository: "WebJamApps/web-jam-tools",
       goal: "Pull requests",
-    }],
+    }]),
   ] as [string, RunScope][]
 ) {
   opus(`permitted: /director ${args} starts one run and resumes it`, async (claude, fx) => {

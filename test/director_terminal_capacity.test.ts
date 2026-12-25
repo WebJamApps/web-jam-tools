@@ -359,6 +359,30 @@ Deno.test("terminal count refuses two native paths claiming the same handoff", (
     );
   }));
 
+Deno.test("a record without a saved reservation still counts its reviewer's own allowance", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A), run = await startRun(EPIC_SCOPE, options);
+    await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "claude-code", model: "claude-opus-5-6", effort: "high", ultracode: false },
+    }, options);
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const [assignment] = saved.record.assignments;
+    delete assignment.handoffs[0].allowanceReservation;
+    const counted = (reviewer?: string) => {
+      assignment.issueReviewer = reviewer;
+      const { counts } = activeAllowanceReservations([saved.record]);
+      return Object.entries(counts).filter(([, count]) => count).map(([name]) => name);
+    };
+    assertEquals(counted("gemini-4-neon-high"), ["claude-code", "agy-gemini"]);
+    assertEquals(counted("claude-sonnet-5-5-high"), ["claude-code", "agy-claude-gpt"]);
+    assertEquals(counted(), ["codex", "claude-code"]);
+  }));
+
 Deno.test("pending reservation verification reproduces 54% vs 42% math and fails closed on every mismatch", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);

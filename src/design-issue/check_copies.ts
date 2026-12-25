@@ -11,6 +11,17 @@ import {
 } from "../../scripts/consume_memory_rules.ts";
 import { expandHome, isDesignDocFilename, resolveDesignDocsRoot } from "./gate1.ts";
 import type { LintViolation } from "./lint_doc.ts";
+import {
+  checkedSkillDraft,
+  checkMoveHistory,
+  livePath,
+  masterPath,
+  physicalRoot,
+  readRegular,
+  type SkillMove,
+  skillMoves,
+  toolsClone,
+} from "./skill_design.ts";
 
 export const EXCLUDED_COPIED_TEXT_FOLDERS = new Set([
   "resume-records",
@@ -411,8 +422,13 @@ export function extractDesignBodyWords(content: string): BodyWord[] {
 }
 
 /** Lists design document files under the given design-documents root. */
-export function listDesignDocsUnderRoot(rootDir: string, label = "design:lint-doc"): string[] {
-  const absRoot = path.resolve(expandHome(rootDir.trim()));
+export function listDesignDocsUnderRoot(
+  rootDir: string,
+  label = "design:lint-doc",
+  stateDir?: string,
+  inventory?: Map<string, string>,
+): string[] {
+  const absRoot = physicalRoot(path.resolve(expandHome(rootDir.trim())));
   let rootEntries: Deno.DirEntry[];
   try {
     rootEntries = [...Deno.readDirSync(absRoot)];
@@ -454,7 +470,12 @@ export function listDesignDocsUnderRoot(rootDir: string, label = "design:lint-do
     }
   }
 
-  return found.sort();
+  const masters = new Set(found);
+  for (const move of skillMoves(absRoot, stateDir)) {
+    masters.delete(move.source);
+    masters.add(masterPath([move], move.source, inventory));
+  }
+  return [...masters].sort();
 }
 
 function buildWordGramIndex(words: BodyWord[]): Map<string, number[]> {
@@ -532,10 +553,11 @@ function resolveRealPathOrSelf(absPath: string): string {
 /** Loads and indexes every design document under `rootDir` (refusing if any cannot be read). */
 export function loadDesignDocsIndex(
   rootDir: string,
-  options: { excludeDocPath?: string; label?: string } = {},
+  options: { excludeDocPath?: string; label?: string; stateDir?: string } = {},
 ): DesignDocIndexEntry[] {
   const label = options.label ?? "design:lint-doc";
-  const otherPaths = listDesignDocsUnderRoot(rootDir, label);
+  const inventory = new Map<string, string>();
+  const otherPaths = listDesignDocsUnderRoot(rootDir, label, options.stateDir, inventory);
   if (otherPaths.length === 0) return [];
 
   const absDocPath = options.excludeDocPath
@@ -549,7 +571,7 @@ export function loadDesignDocsIndex(
     if (absDocPath && resolvedOther === absDocPath) {
       continue;
     }
-    if (realDocPath !== null) {
+    if (realDocPath !== null && !inventory.has(resolvedOther)) {
       let realOther: string | null = null;
       try {
         realOther = Deno.realPathSync(resolvedOther);
@@ -563,7 +585,7 @@ export function loadDesignDocsIndex(
 
     let otherContent: string;
     try {
-      otherContent = Deno.readTextFileSync(resolvedOther);
+      otherContent = inventory.get(resolvedOther) ?? Deno.readTextFileSync(resolvedOther);
     } catch (err) {
       const noun = label === "design:lint-doc" ? "another design document" : "design document";
       throw new Error(
@@ -592,8 +614,10 @@ export function checkCopiedTextAcrossDesignDocs(
   content: string,
   docPath: string,
   rootDir: string,
+  stateDir?: string,
 ): LintViolation[] {
   const index = loadDesignDocsIndex(rootDir, {
+    stateDir,
     excludeDocPath: docPath,
     label: "design:lint-doc",
   });
@@ -810,6 +834,7 @@ function collectEffectiveTipSlices(
   repoDir: string,
   targetCommits: Set<string>,
   tipSha: string,
+  moves: SkillMove[],
 ): CheckedFileSlice[] {
   if (targetCommits.size === 0) return [];
 
@@ -836,7 +861,13 @@ function collectEffectiveTipSlices(
         `Refusing design:check-copies: failed to inspect commits at ${tipSha}: ${changedRes.stderr.trim()}`,
       );
     }
-    for (const line of changedRes.stdout.split(/\r?\n/)) {
+    const changed = changedRes.stdout.split(/\r?\n/);
+    checkMoveHistory(
+      repoDir,
+      moves.filter((m) => changed.includes(path.relative(toolsClone(), m.destination))),
+      chunk,
+    );
+    for (const line of changed) {
       const filePath = line.trim();
       if (filePath !== "" && isTargetCopyCheckFile(filePath)) {
         candidateSet.add(filePath);
@@ -880,7 +911,11 @@ function collectEffectiveTipSlices(
   return slices;
 }
 
-function collectAddedSlicesForRange(repoDir: string, range: string): CheckedFileSlice[] {
+function collectAddedSlicesForRange(
+  repoDir: string,
+  range: string,
+  moves: SkillMove[],
+): CheckedFileSlice[] {
   const tokens = range.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) {
     throw new Error("Refusing design:check-copies: --range must not be empty.");
@@ -914,7 +949,7 @@ function collectAddedSlicesForRange(repoDir: string, range: string): CheckedFile
       );
     }
     const targetCommits = new Set(revList.stdout.trim().split(/\r?\n/).filter(Boolean));
-    return collectEffectiveTipSlices(repoDir, targetCommits, tipSha);
+    return collectEffectiveTipSlices(repoDir, targetCommits, tipSha, moves);
   }
 
   // `<sha> --not --remotes` or general rev-list range expression
@@ -947,10 +982,10 @@ function collectAddedSlicesForRange(repoDir: string, range: string): CheckedFile
     );
   }
   const targetCommits = new Set(revList.stdout.trim().split(/\r?\n/).filter(Boolean));
-  return collectEffectiveTipSlices(repoDir, targetCommits, tipSha);
+  return collectEffectiveTipSlices(repoDir, targetCommits, tipSha, moves);
 }
 
-function collectDefaultBranchSlices(repoDir: string): CheckedFileSlice[] {
+function collectDefaultBranchSlices(repoDir: string, moves: SkillMove[]): CheckedFileSlice[] {
   const head = runGit(repoDir, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   if (head.code !== 0) {
     return [];
@@ -977,7 +1012,16 @@ function collectDefaultBranchSlices(repoDir: string): CheckedFileSlice[] {
     );
   }
 
-  return collectDiffSlicesForCommitPair(repoDir, mergeBase.stdout.trim(), null);
+  const base = mergeBase.stdout.trim();
+  if (moves.length) {
+    const history = runGit(repoDir, ["rev-list", base + ".." + head.stdout.trim()]);
+    if (history.code !== 0) throw new Error("Cannot check skill publication history");
+    const commits = history.stdout.trim().split(/\r?\n/).filter(Boolean);
+    for (let i = 0; i < commits.length; i += 100) {
+      checkMoveHistory(repoDir, moves, commits.slice(i, i + 100));
+    }
+  }
+  return collectDiffSlicesForCommitPair(repoDir, base, null);
 }
 
 function collectWholeFileSlices(repoDir: string, wholeFiles: string[]): CheckedFileSlice[] {
@@ -1048,25 +1092,32 @@ export function checkCopies(options: CheckCopiesOptions = {}): CheckCopiesResult
     throw new Error("Refusing design:check-copies: --whole-file and --range cannot be combined.");
   }
 
+  const rootDir = resolveDesignDocsRoot(options.dropboxDir ?? options.designDocsRoot);
+  const moves = skillMoves(rootDir);
   const slices = wholeFiles.length > 0
     ? collectWholeFileSlices(repoDir, wholeFiles)
     : options.range !== undefined
-    ? collectAddedSlicesForRange(repoDir, options.range)
-    : collectDefaultBranchSlices(repoDir);
+    ? collectAddedSlicesForRange(repoDir, options.range, moves)
+    : collectDefaultBranchSlices(repoDir, moves);
 
   if (slices.length === 0) {
     return { ok: true, violations: [] };
   }
 
-  const rootDir = resolveDesignDocsRoot(options.dropboxDir ?? options.designDocsRoot);
   const index = loadDesignDocsIndex(rootDir, { label: "design:check-copies" });
-  if (index.length === 0) {
-    return { ok: true, violations: [] };
-  }
-
   const violations: CheckCopyViolation[] = [];
   for (const slice of slices) {
-    violations.push(...checkSliceAgainstIndex(slice, index));
+    const file = path.resolve(repoDir, slice.displayPath);
+    const move = checkedSkillDraft(moves, repoDir, file, slice.content);
+    if (
+      move && !options.range &&
+      readRegular(path.join(Deno.realPathSync(repoDir), path.relative(repoDir, file))) !==
+        slice.content
+    ) {
+      throw new Error("Skill design changed during check: " + file);
+    }
+    const others = move ? index.filter((doc) => doc.docPath !== livePath(move)) : index;
+    violations.push(...checkSliceAgainstIndex(slice, others));
   }
 
   return {

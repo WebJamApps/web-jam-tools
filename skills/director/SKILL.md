@@ -19,9 +19,10 @@ answer Josh's prompts, or manufacture approval evidence.
 
 Use `deno task --config ~/WebJamApps/web-jam-tools/deno.json director` followed by the command
 below. The repository argument is the full `WebJamApps/<repository>` name. The command checks the
-current human invocation and keeps a private run record; preserve its returned run ID. Josh can give
-the short repository name in any mode, spelled with any capitalization, spaces or hyphens. If the
-name matches no supported repository, ask only which repository he means.
+current human invocation and keeps a private run record; preserve its returned run ID. Start it
+directly: with another program such as `timeout` in front, the caller check refuses it. Josh can
+give the short repository name in any mode, spelled with any capitalization, spaces or hyphens. If
+the name matches no supported repository, ask only which repository he means.
 
 - `$director urgent issues <repository>`: use `start-urgent <repo> <goal>`, then
   `discover <run-id>`.
@@ -39,18 +40,19 @@ name matches no supported repository, ask only which repository he means.
   `approve-urgent-epic <run-id> <repo> <number>` and discover again. The approval covers only that
   Epic in this run; its design still needs the usual assessment.
 - `$director prs <repository>`: use `start-prs <repo> <goal>`, then `refresh-prs <run-id>`.
-  `$director` followed by `https://github.com/WebJamApps/<repository>/pulls` asks for the same run,
-  and Josh can add an order such as “start from oldest to newest please”. Follow “Working a
-  repository’s pull requests” and “Starting with the oldest pull request” in the design. The command
-  reads the repository and order from his original message, so never ask him to retype it. At start
-  and on resume, show the repository and order and say in one line that the run covers publishing
-  necessary rebases. If the command refuses, tell Josh the part it names and leave the queue
-  untouched. Never start another mode from that message.
+  `$director` followed by `https://github.com/WebJamApps/<repository>/pulls`, or by “review all PRs
+  in <repository>”, asks for the same run, and Josh can add an order such as “start from oldest to
+  newest please”. Follow “Working a repository’s pull requests” and “Starting with the oldest pull
+  request” in the design. The command reads the repository and order from his original message, so
+  never ask him to retype it. At start and on resume, show the repository and order and say in one
+  line that the run covers publishing necessary rebases. If the command refuses, tell Josh the part
+  it names and leave the queue untouched. Never start another mode from that message.
 - For an Epic, identify the intended issue first. `find-epics` reads the open candidates; compare
   their descriptions and designs. Ask Josh to choose when the intended Epic is ambiguous. Use
   `start-epic <repo> <number> <goal>` and assess each Epic and its design before discovery.
 - `$director resume [run-id]`: use `resume [run-id]`; if several runs match, show their repository
-  and goal and ask Josh which one. Reconcile existing work rather than starting a second worker.
+  and goal and ask Josh which one. Follow “Recovery after interruptions” in the design. Reconcile
+  existing work rather than starting a second worker.
 - When Josh asks for the same work again, use the same start command. Follow “Repeating a Director
   request” in the design. The command finds the unfinished run for that target, moves it to this
   session and reconciles it, so never ask him for a run ID or a second command. A result with
@@ -148,7 +150,9 @@ launch after consumption or missing evidence remains held while independent work
 
 The challenge shows validated remaining fractions for the separate provider windows. Assess the
 whole plan through independent review; set `fitsCapacity` only when it fits, and put the estimated
-minimum remaining fraction for each measured allowance in `minimums`. The command holds a choice if
+minimum remaining fraction for each measured allowance in `minimums`. A review counts against its
+own model's allowance, beside any planned work that uses the same one. Name a Sonnet reviewer by its
+exact model, because the version decides the tool and the allowance. The command holds a choice if
 any current window falls below its minimum. A positive balance alone does not prove the work fits.
 
 Director applies one Codex capacity check across planning, fallback, review, dispatch, recovery and
@@ -252,7 +256,17 @@ clear this hold. A handoff supplies no review or approval. After a verified repa
 the original author at the published commit kept in the repair claim and the repair worker
 at the new head. Leave both checkouts intact for the next review.
 
-When Director verifies that the coordinator is eligible to review directly in this session, use
+When the queue returns `notices`, pass each one on to Josh once and keep the rest of the queue
+moving. Josh can hand over any standalone draft in his own words, and only he can for one from
+Antigravity. Run `challenge-draft-handover <run-id>`, compare his message with every listed draft
+and send `{"digest":"<challenge digest>","messageId":"<his message>","fits":[<PR number>]}` on
+stdin to `attest-draft-handover <run-id>`. List every draft that fits. If several or none do, ask
+him which one he means. Never choose for him, and never count your own words or another agent's as
+his. Tell him what the command reports about unpublished work. If it stops, tell him what it found,
+leave the checkout and session alone and keep the draft held. A later commit needs his word again.
+
+A Claude Code coordinator can review directly only while Ultracode is off. When Director verifies
+that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>
 <repo-dir> <instructions>`. Perform the review against
 the returned captured head, then post it through `deno task post-pr-review` with the returned
@@ -437,5 +451,7 @@ text or reply, send only the saved wording, a blank line and
 ask again. Continue unrelated work, and keep guarded confirmation and merge decisions with Josh. Use
 `prepare-wait` and `monitor` for a verified merge-only wait; recheck the queue and plan after
 changes. Preserve the recorded worker, tool, allowance and effort on resume. Starting a run also
-starts a local observer of the coordinator's usage; if it cannot attach to the session and a local
-alert channel, the command reports failure and the saved run needs attention.
+starts a local observer of the coordinator's own usage on Codex or Claude Code. When a limit stops
+the coordinator, the observer pauses the run, shows a laptop alert and notifies the phone once. If
+the phone cannot be reached after five tries, the laptop says so. If it cannot attach to the session and a local alert channel, the command reports failure and the saved
+run needs attention.

@@ -370,7 +370,7 @@ export interface Assignment {
     /** The tool the reviewer was selected on, which decides the allowance it draws on. */
     reviewerTool?: WorkerRef["tool"];
     launchConsumed?: boolean;
-    /** True when Astra performs the review directly inside the coordinator session (0 background places). */
+    /** True when the coordinator performs the review inside its own session (0 background places). */
     directReview?: true;
   };
   endedReason?: string;
@@ -527,6 +527,10 @@ export interface RunRecord {
     observedAt: string;
     expiresAt: string;
   };
+  /** Standalone drafts that Josh handed over, by reference to his message and never its text. */
+  draftHandovers?: import("./draft_handover.ts").DraftHandover[];
+  /** Held standalone drafts that Josh has been told about, as `owner/repo#number`. */
+  draftNotices?: string[];
   routingIntents?: RoutingIntent[];
   transferIntents?: TransferIntent[];
   staleIntents?: StaleIntent[];
@@ -587,7 +591,18 @@ export interface RunRecord {
   >;
   prRecoveryDecisions?: PrRecoveryDecision[];
   coordinatorAlerts?: Array<
-    { id: string; sessionId: string; observedAt: string; resetAt?: string; displayedAt?: string }
+    {
+      id: string;
+      sessionId: string;
+      observedAt: string;
+      resetAt?: string;
+      /** Counted before each attempt. Absent on records from before phone results were saved. */
+      phoneAttempts?: number;
+      phonedAt?: string;
+      /** When Director stopped trying to reach the phone. */
+      phoneFailedAt?: string;
+      displayedAt?: string;
+    }
   >;
   /** Fields owned by later steps (wait deadline, alerts, usage limits) are kept on rewrite. */
   [key: string]: unknown;
@@ -710,6 +725,20 @@ function optionalSessionRef(value: unknown, where: string): void {
   if (value !== undefined && text(value, where).trim().length === 0) {
     fail(where, "must not be blank");
   }
+}
+
+/** Check one saved handover and give the draft that it names. */
+function checkHandover(value: unknown, where: string): string {
+  if (!isObj(value)) fail(where, "must be an object");
+  for (const field of ["headBranch", "author", "sessionId", "messageId"]) {
+    text(value[field], `${where}.${field}`);
+  }
+  if (!/^[0-9a-f]{40}$/.test(text(value.head, `${where}.head`))) fail(where, "names no commit");
+  if (!Number.isFinite(Date.parse(text(value.timestamp, `${where}.timestamp`)))) {
+    fail(where, "has no time");
+  }
+  const number = positiveInt(value.number, `${where}.number`);
+  return `${text(value.repository, `${where}.repository`).toLowerCase()}#${number}`;
 }
 
 function positiveInt(value: unknown, where: string): number {
@@ -1600,12 +1629,29 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       handoffs.add(handoffId);
     }
   }
+  if (value.draftHandovers !== undefined) {
+    const drafts = new Set<string>();
+    for (const item of objects(value.draftHandovers, "draftHandovers")) {
+      drafts.add(checkHandover(item, "draftHandovers"));
+    }
+    if (drafts.size !== (value.draftHandovers as unknown[]).length) {
+      fail("draftHandovers", "repeats a draft");
+    }
+  }
+  if (value.draftNotices !== undefined) {
+    for (const item of list(value.draftNotices, "draftNotices")) text(item, "draftNotices");
+  }
   if (value.coordinatorAlerts !== undefined) {
     objects(value.coordinatorAlerts, "coordinatorAlerts").forEach((item, index) => {
       text(item.id, `coordinatorAlerts[${index}].id`);
       text(item.sessionId, `coordinatorAlerts[${index}].sessionId`);
       text(item.observedAt, `coordinatorAlerts[${index}].observedAt`);
       optionalText(item.resetAt, `coordinatorAlerts[${index}].resetAt`);
+      if (item.phoneAttempts !== undefined && item.phoneAttempts !== 0) {
+        positiveInt(item.phoneAttempts, `coordinatorAlerts[${index}].phoneAttempts`);
+      }
+      optionalText(item.phonedAt, `coordinatorAlerts[${index}].phonedAt`);
+      optionalText(item.phoneFailedAt, `coordinatorAlerts[${index}].phoneFailedAt`);
       optionalText(item.displayedAt, `coordinatorAlerts[${index}].displayedAt`);
     });
   }
@@ -1656,10 +1702,19 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         author !== undefined && (claim.draft !== true || !claim.headBranch ||
           !isObj(author) || !/^[0-9a-f]{40}$/.test(text(author.head, "draftAuthor.head")) ||
           !/^[0-9a-f]{64}$/.test(text(author.digest, "draftAuthor.digest")) ||
-          !/^(?:Codex|Claude Code) — /.test(text(author.author, "draftAuthor.author")) ||
-          !text(author.checkout, "draftAuthor.checkout").startsWith("/"))
+          (author.handover === undefined
+            ? !/^(?:Codex|Claude Code) — /.test(text(author.author, "draftAuthor.author")) ||
+              !text(author.checkout, "draftAuthor.checkout").startsWith("/")
+            : author.checkout !== undefined))
       ) {
         fail("repairCheckouts", "invalid standalone author proof");
+      }
+      if (isObj(author) && author.handover !== undefined) {
+        const { handover } = author, draft = checkHandover(handover, "draftAuthor.handover");
+        if (
+          !isObj(handover) || draft !== `${repository.toLowerCase()}#${number}` ||
+          handover.head !== author.head || handover.author !== author.author
+        ) fail("repairCheckouts", "the handover names another draft");
       }
       if (
         !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || ids.has(id) ||
@@ -2910,8 +2965,11 @@ export function endAssignment(
   return next;
 }
 
-/** A saved reviewer is a short name or an exact model ID; both resolve to the same allowance. */
-function reviewerAllowances(
+/**
+ * What a reviewer draws on, for planning and for reservations alike. The name can be short or an
+ * exact model ID. Two allowances mean that the name leaves its tool open; none, that it needs none.
+ */
+export function reviewerAllowances(
   reviewer: string | undefined,
   tool?: WorkerRef["tool"],
 ): NonNullable<Assignment["allowance"]>[] {

@@ -45,7 +45,7 @@ import type { PullRequestSource } from "./pull_request_refresh.ts";
 import { githubQueueSource } from "./queue_source.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import { readReviewRanks, reviewerEligible, reviewRank } from "./reviewer_eligibility.ts";
-import { DirectorRefusal } from "./identity.ts";
+import { type CoordinatorIdentity, DirectorRefusal } from "./identity.ts";
 import {
   checkPrLaunch,
   type DirectorOptions,
@@ -389,7 +389,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         !smallWorkers.some((candidate) => modelIdentity(candidate) === identity)
       ) return [];
     }
-    if (action === "repair-base" && !["luna", "haiku"].includes(identity)) return [];
+    if (action === "repair-base" && !["luna", "haiku", "helium"].includes(identity)) return [];
     const independent = (reviewer: WorkerRef) =>
       reviewerEligible(
         contributors[0],
@@ -532,7 +532,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   const launchableWorkers = async (
     { action }: Facts,
     skill: PrSelection["skill"],
-    sessionId: string,
+    coordinator: CoordinatorIdentity,
   ): Promise<Array<{ worker: WorkerRef; directReview: boolean }>> => {
     const env = options.env ?? ((name: string) => Deno.env.get(name));
     const codexHome = env("CODEX_HOME") ?? (env("HOME") ? `${env("HOME")}/.codex` : "");
@@ -561,7 +561,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     const launches = workers.map((worker) => ({ worker, directReview: false }));
     if (skill === "pr-review") {
       try {
-        const worker = await directReviewWorker(sessionId, options);
+        const worker = await directReviewWorker(coordinator, options);
         if (await supportsSettings(worker)) launches.push({ worker, directReview: true });
       } catch { /* This coordinator cannot review directly. */ }
     }
@@ -664,7 +664,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           const { worker, directReview } of await launchableWorkers(
             facts,
             skill,
-            identity.sessionId,
+            identity,
           )
         ) {
           for (const plan of await startPlans(facts, worker, skill, directReview)) {
@@ -903,7 +903,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       if (dependencies.stopped) return await dependencies.stopped(assignment);
       const { identity, record } = await requireOwnedRun(runId, options);
       if (
-        assignment.worker.tool === "codex" && assignment.worker.sessionRef === identity.sessionId
+        assignment.worker.tool === identity.tool &&
+        assignment.worker.sessionRef === identity.sessionId
       ) {
         // A direct reviewer has no separate worker to stop. The coordinator can
         // finish an abandoned review only before any guarded post has begun.

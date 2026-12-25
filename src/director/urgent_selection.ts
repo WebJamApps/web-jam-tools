@@ -41,6 +41,7 @@ export const WORKER_LABELS = [
   "Terra",
   "Sol",
   "Astra",
+  "Helium",
   "Hydrogen",
   "Neon",
   "Carbon",

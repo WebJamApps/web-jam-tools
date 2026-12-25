@@ -153,7 +153,7 @@ Deno.test("Director hands an Opus issue to Astra with separately reserved Claude
     assert("record" in saved);
     const assignment = activeAssignment(saved.record, key)!;
     assertEquals(assignment.worker.model, worker);
-    assertEquals(assignment.issueReviewer, "opus");
+    assertEquals(assignment.issueReviewer, "claude-opus-5-6");
     const reservation = assignment.handoffs[0].allowanceReservation!;
     assertEquals(reservation.allowances, ["codex", "claude-code"]);
     assertEquals(reservation.minimums, minimums);
@@ -331,6 +331,67 @@ Deno.test("an agy Sonnet review reserves both agy Claude windows independently o
       "claude-code",
       "agy-claude-gpt",
     ]);
+  }));
+
+Deno.test("an Opus handoff reserves Gemini for its Neon review and rechecks that balance", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    let gemini = [0.9, 0.05], shown = "exhausted" as "exhausted" | "available";
+    const director = fx.options(SESSION_A, {
+      allowanceMinimums: { codex: 0.1, "claude-code": 0.1, "agy-gemini": 0.1 },
+      readAllowanceBalances: () =>
+        Promise.resolve({ "claude-code": [0.5, 0.5], codex: [0.5], "agy-gemini": gemini }),
+    });
+    const { runId } = await startRun(EPIC_SCOPE, director);
+    const reviewer = "gemini-4-neon-high", checks: string[] = [];
+    const reviewerCapacity = (allowance: string) => {
+      checks.push(allowance);
+      return Promise.resolve(shown);
+    };
+    const common = { director, readiness: ready, discover: discoverFixture, reviewerCapacity };
+    const dispatch = () =>
+      dispatchClaude(runId, request, turn, {
+        ...common,
+        fableChosen: false,
+        beforeLaunch: () => Promise.resolve(reviewer),
+        launch: () =>
+          Promise.resolve({
+            evidence: {
+              reportedModel: "claude-opus-5-6",
+              observedEffort: "xhigh",
+              observedUltracode: "off",
+              sessionRef: "worker",
+              exitCode: 0,
+            },
+            turn: "finished",
+          }),
+      });
+    // A Codex worker's own check says nothing about Gemini, so its reviewer is checked too.
+    const codex = () =>
+      prepareCodexHandoff(
+        runId,
+        { ...request, worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" } },
+        "Fixture",
+        { ...common, beforeLaunch: () => Promise.resolve(reviewer) },
+      );
+    for (const launch of [dispatch, codex]) {
+      await assertRejects(launch, Error, "Review capacity is unavailable");
+    }
+    shown = "available";
+    await assertRejects(dispatch, Error, "Insufficient agy-gemini capacity");
+    const held = await readRun(runId, director);
+    assert("record" in held);
+    assertEquals(held.record.assignments, []);
+    gemini = [0.9, 0.1];
+    await dispatch();
+    assertEquals(new Set(checks), new Set(["agy-gemini"]));
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const [assignment] = saved.record.assignments;
+    assertEquals(assignment.issueReviewer, reviewer);
+    const reservation = assignment.handoffs[0].allowanceReservation!;
+    assertEquals(reservation.allowances, ["claude-code", "agy-gemini"]);
+    assertEquals(reservation.minimums, { "claude-code": 0.1, "agy-gemini": 0.1 });
   }));
 
 Deno.test("Claude handoff claims ownership before launch and records observed session", () =>

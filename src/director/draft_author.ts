@@ -28,13 +28,16 @@ import { listRuns } from "./store.ts";
 export interface DraftAuthorProof {
   author: string;
   head: string;
-  checkout: string;
+  /** Missing when Josh handed the draft over, which needs no checkout. */
+  checkout?: string;
   digest: string;
+  handover?: import("./draft_handover.ts").DraftHandover;
 }
 
-const readEnv = (options: DirectorOptions) => options.env ?? ((name: string) => Deno.env.get(name));
+export const readEnv = (options: DirectorOptions) =>
+  options.env ?? ((name: string) => Deno.env.get(name));
 
-async function git(cwd: string, ...args: string[]): Promise<string> {
+export async function git(cwd: string, ...args: string[]): Promise<string> {
   const result = await new Deno.Command("git", {
     cwd,
     args,
@@ -54,6 +57,17 @@ export function isOwnDraft(pr: PullRequest): boolean {
     Boolean(pr.headBranch) && pr.headRepository?.toLowerCase() === pr.repository.toLowerCase();
 }
 
+/** Refuse a checkout whose origin is not this pull request's repository. */
+export async function checkOrigin(path: string, pr: PullRequest): Promise<void> {
+  // Git can push to another address than the one it fetches from.
+  const origins = (await Promise.all(
+    [[], ["--push", "--all"]].map((kind) => git(path, "remote", "get-url", ...kind, "origin")),
+  )).join("").trimEnd().split("\n");
+  if (!origins.every((url) => isGithubRemote(url, pr.repository))) {
+    throw new DraftHold("its checkout belongs to another repository");
+  }
+}
+
 /** The draft's one registered checkout, which must hold exactly the published commit. */
 export async function cleanCheckout(pr: PullRequest, home: string): Promise<string> {
   const root = join(home, "WebJamApps", pr.repository.split("/")[1]);
@@ -68,13 +82,7 @@ export async function cleanCheckout(pr: PullRequest, home: string): Promise<stri
     throw new DraftHold("it needs one registered checkout at the published commit");
   }
   const path = matches[0][0].slice("worktree ".length);
-  // Git can push to another address than the one it fetches from.
-  const origins = (await Promise.all(
-    [[], ["--push", "--all"]].map((kind) => git(path, "remote", "get-url", ...kind, "origin")),
-  )).join("").trimEnd().split("\n");
-  if (!origins.every((url) => isGithubRemote(url, pr.repository))) {
-    throw new DraftHold("its checkout belongs to another repository");
-  }
+  await checkOrigin(path, pr);
   if (
     path === root || await Deno.realPath(path) !== path ||
     (await git(path, "rev-parse", "--show-toplevel")).trimEnd() !== path ||

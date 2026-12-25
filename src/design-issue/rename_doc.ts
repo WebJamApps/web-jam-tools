@@ -2,6 +2,8 @@ import * as path from "@std/path";
 import { parseArgs } from "@std/cli/parse-args";
 import { checkAuthorOnRoster } from "../../hooks/lib/authored_by_footer.ts";
 import { ACTIVE_REPOS, type CommandResult, REPO_OWNER } from "../shared/repos.ts";
+import { findMove, type SkillMove, skillMoves } from "./skill_design.ts";
+import { getDesignRunsDir } from "./design_run.ts";
 import { expandHome, isDesignDocFilename } from "./gate1.ts";
 import {
   carryGate1Record,
@@ -9,6 +11,7 @@ import {
   getGate1ApprovedCopyPath,
   getGate1RecordPath,
   loadGate1Record,
+  withGate1RecordLock,
 } from "./gate1_record.ts";
 
 type Runner = (command: string[]) => Promise<CommandResult>;
@@ -138,6 +141,19 @@ async function checkedCommand(runner: Runner, args: string[]): Promise<string> {
   return result.stdout;
 }
 
+function publication(moves: SkillMove[], file: string) {
+  return findMove(moves, file.replace(/\.html$/i, ".md"));
+}
+
+function requireUnpublished(moves: SkillMove[], file: string) {
+  const move = publication(moves, file);
+  if (move) {
+    throw new Error(
+      "Cannot rename or rewrite a skill publication: " + move.source + " → " + move.destination,
+    );
+  }
+}
+
 /** Complete every read and destination check before returning an executable plan. */
 export async function planDocRename(
   doc: string,
@@ -158,6 +174,9 @@ export async function planDocRename(
   if (!isDesignDocFilename(path.basename(source))) {
     throw new Error(`Not a design document: ${source}`);
   }
+  const moves = skillMoves(undefined, options.stateDir);
+  requireUnpublished(moves, source);
+  requireUnpublished(moves, target);
   const plan: RenamePlan = {
     changes: [],
     closedIssues: [],
@@ -295,11 +314,15 @@ export async function planDocRename(
   }
   for (const file of [...candidates].sort()) {
     if (file === source || file === htmlSource) continue;
+    // Retired originals and their rendered pages are frozen evidence, not live pointers.
+    const move = publication(moves, file);
+    if (move?.mergeCommit && file !== move.destination) continue;
     if (path.basename(file) === oldName && isDesignDocFilename(path.basename(file))) {
       throw new Error(`Ambiguous old filename: both ${source} and ${file} exist`);
     }
     const previous = await remember(file);
     const next = replace(previous);
+    if (move && next !== previous) requireUnpublished(moves, file);
     addWrite(file, previous, next);
     if (next !== previous && isDesignDocFilename(path.basename(file))) {
       await carryRecord(file, previous, next);
@@ -383,6 +406,24 @@ export async function applyDocRename(
   }
   for (const file of plan.absent) await requireAbsent(file);
   for (const change of issueChanges) await checkIssue(change.issue!, runner);
+  // A publication can be registered after the dry run without changing any file in the plan.
+  const lock = path.join(getDesignRunsDir(plan.options.stateDir), "records");
+  await withGate1RecordLock(lock, async () => {
+    const moves = skillMoves(undefined, plan.options.stateDir);
+    for (const change of plan.changes) {
+      if (change.issue) continue;
+      if (change.source) requireUnpublished(moves, change.source);
+      requireUnpublished(moves, change.target);
+    }
+    await applyChanges(plan, writeText, runner);
+  });
+}
+
+async function applyChanges(
+  plan: RenamePlan,
+  writeText: (file: string, content: string) => Promise<void>,
+  runner: Runner,
+) {
   const completed: string[] = [];
   for (const [index, change] of plan.changes.entries()) {
     try {

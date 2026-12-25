@@ -9,12 +9,12 @@ import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { DirectorRefusal } from "./identity.ts";
 import {
-  allowanceForWorker,
   type AllowanceReservation,
   type Assignment,
   assignmentAllowances,
   isActive,
   type RunRecord,
+  sameCoordinator,
   type TerminalOrigin,
   type WorkerRef,
   type WorkerTool,
@@ -369,12 +369,14 @@ export function sameTerminalOrigin(
   return a.id === b.id;
 }
 
-/** Direct coordinator reviews happen inside Astra's own session and take 0 background places. */
+/** Direct reviews happen inside a coordinator's own session and take 0 background places. */
 export function isDirectCoordinatorReview(run: RunRecord, assignment: Assignment): boolean {
-  if (assignment.skill !== "pr-review" || assignment.worker.tool !== "codex") return false;
+  if (assignment.skill !== "pr-review") return false;
   if (assignment.prAction?.directReview === true) return true;
   const session = assignment.worker.sessionRef ?? assignment.handoffs.at(-1)?.outcome?.sessionRef;
-  return !!session && session === run.coordinator.sessionId;
+  const { tool } = assignment.worker;
+  return !!session && tool !== "agy" &&
+    sameCoordinator(run.coordinator, { tool, sessionId: session });
 }
 
 /** Return the verified terminal turn status of a dispatched assignment, or undefined if still live/uncertain. */
@@ -909,7 +911,6 @@ export function activeAllowanceReservations(
     "agy-claude-gpt": 0,
   };
   const unsized = { ...minimums };
-  const codexLabels = new Set(["astra", "terra", "sol", "luna"]);
   for (const run of runs) {
     for (const assignment of run.assignments.filter(isActive)) {
       const handoff = assignment.handoffs.at(-1);
@@ -950,20 +951,9 @@ export function activeAllowanceReservations(
         continue;
       }
       // Fallback for older records without an explicit allowanceReservation.
-      const workerAllowance = assignment.allowance ?? allowanceForWorker(assignment.worker);
-      if (workerAllowance) {
-        counts[workerAllowance]++;
-        unsized[workerAllowance]++;
-      }
-      const reviewerToken = assignment.prAction?.reviewer?.trim().toLowerCase() ?? "";
-      if (
-        workerAllowance !== "codex" &&
-        (reviewerToken
-          ? [...codexLabels].some((label) => reviewerToken.includes(label))
-          : assignment.skill === "work-issue")
-      ) {
-        counts.codex++;
-        unsized.codex++;
+      for (const allowance of assignmentAllowances(assignment) ?? ["codex" as const]) {
+        counts[allowance]++;
+        unsized[allowance]++;
       }
     }
   }
