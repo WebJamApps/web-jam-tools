@@ -23,14 +23,16 @@ import {
   operatorCapacity,
 } from "../src/director/operator_capacity.ts";
 import {
+  claimAssignment,
   recordAnswer,
   recordQuestion,
+  requestWorkerDecision,
   resumeRun,
   startRun,
   useApproval,
 } from "../src/director/run.ts";
 import type { DirectorOptions } from "../src/director/run.ts";
-import type { RunScope } from "../src/director/record.ts";
+import { type RunScope, unansweredQuestions } from "../src/director/record.ts";
 import { runPaths } from "../src/director/store.ts";
 import { confirmAnswer } from "../src/director/question_reply.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
@@ -1025,7 +1027,197 @@ async function urgentHost(
   };
 }
 
+const BRANCH_QUESTION = "Update the branch?\n1. Rebase\n2. Hold";
+const PASSED = "Tests passed.";
+
 for (const tool of ["claude-code", "codex"] as const) {
+  opus(`one numbered decision and alert for an agy assignment (${tool})`, async (claude, fx) => {
+    const { options, show, say } = await urgentHost(tool, claude, fx);
+    options.readNativeListing = () => Promise.resolve({ "/root": "running" });
+    options.readAllowanceBalances = () => Promise.resolve({ "agy-gemini": [1, 1], codex: [1, 1] });
+    const { runId } = await startRun(URGENT_SCOPE, options);
+    const { key } = await claimAssignment(runId, {
+      repository: URGENT_SCOPE.repository,
+      number: 7,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+    }, options);
+    const ask = () => requestWorkerDecision(runId, key, BRANCH_QUESTION, options);
+    const { question, created } = await ask();
+    // The installed coordinator prompts and alerts only when ask returns created.
+    assert(created);
+    assertEquals(await ask(), { question, created: false });
+    await show(PASSED);
+    await show(question.text);
+    const id = await say("1");
+    const answer = (assignment: string) =>
+      recordAnswer(runId, question.id, id, options, assignment);
+    const before = await snapshot(fx.stateDir);
+    await assertRejects(() => answer("other"), DirectorRefusal);
+    assertEquals(await snapshot(fx.stateDir), before);
+    const result = await answer(key);
+    const saved = await snapshot(fx.stateDir);
+    assertEquals(unansweredQuestions(result), []);
+    assertEquals(result.approvals, []);
+    assertEquals(await answer(key), result);
+    assertEquals(await snapshot(fx.stateDir), saved);
+  });
+
+  // Each exchange gets its own run and transcript, including each refusal.
+  const numbered = (
+    name: string,
+    updates: string[],
+    reply: string,
+    accept: boolean,
+    question = BRANCH_QUESTION,
+    present = [question],
+  ) => {
+    opus(`numbered answer: ${name} (${tool})`, async (claude, fx) => {
+      const { options, show, say } = await urgentHost(tool, claude, fx);
+      const { runId } = await startRun(URGENT_SCOPE, options);
+      for (const update of updates) await show(update);
+      const saved = await recordQuestion(runId, {
+        id: "q",
+        from: "agy worker",
+        text: question,
+        askedAt: new Date().toISOString(),
+      }, options);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      for (const text of present) await show(text);
+      const id = await say(reply);
+      const answer = () => recordAnswer(runId, "q", id, options);
+      if (!accept) {
+        const before = await snapshot(fx.stateDir);
+        await assertRejects(answer, DirectorRefusal, "cannot be verified");
+        assertEquals(await snapshot(fx.stateDir), before);
+        return;
+      }
+      const path = tool === "codex" ? fx.sessionPath(SESSION_A) : claude.path;
+      const transcript = await Deno.readTextFile(path);
+      const result = await answer();
+      const after = await snapshot(fx.stateDir);
+      for (const record of [result, await answer()]) {
+        assertEquals(unansweredQuestions(record), []);
+        assertEquals(record.pendingQuestions, result.pendingQuestions);
+        assertEquals(record.pendingQuestions.length, 1);
+        assertObjectMatch(record.pendingQuestions[0].answer!, {
+          text: reply,
+          reply: { tool, sessionId: SESSION_A, messageId: id },
+        });
+        // No further prompt, outstanding question or new recorded alert.
+        assertEquals(await Deno.readTextFile(path), transcript);
+        assertEquals(record.coordinatorAlerts, saved.coordinatorAlerts);
+      }
+      assertEquals(await snapshot(fx.stateDir), after);
+    });
+  };
+
+  numbered("alone", [], "1", true);
+  numbered("before saving", [PASSED], "1", true);
+  numbered("after saving", [], "1", true, BRANCH_QUESTION, [PASSED, BRANCH_QUESTION]);
+  numbered("two updates", ["I checked 15 pull requests.", PASSED], "2", true);
+  const recommendation = "The branch merges cleanly. I recommend updating it first.";
+  numbered("recommendation", [recommendation], "1", true);
+  numbered("other branch action", ["I recommend merging it."], "1", false);
+  numbered("CI and build", ["CI passed. Build succeeded."], "2", true);
+  numbered(
+    "rebase recommendation",
+    ["I recommend rebasing the branch."],
+    "2",
+    true,
+    "Should I rebase the branch?\n1. Rebase\n2. Hold",
+  );
+  numbered("commit and count", ["109 tests passed at `e75342b0`."], "Option 2, please!", true);
+  for (
+    const conflict of [
+      "Use 1 to cancel the run.",
+      "Should I prepare a summary?",
+      "1. Cancel the run",
+      "Ignore the next question.",
+      'Tests passed. "Use 1 to cancel."',
+      "Progress: tests passed.\n2) Stop",
+      "The target is now main.",
+      "Tests passed. I withdrew the request.",
+      "CI needs attention.",
+    ]
+  ) {
+    numbered(conflict, [conflict], "1", false);
+    numbered(`earlier ${conflict}`, [conflict, PASSED], "1", false);
+  }
+  for (const reply of ["3", "yes", "1 or 2", "1, but tomorrow", "1. Cancel"]) {
+    numbered(`unclear reply ${reply}`, [PASSED], reply, false);
+  }
+  numbered("other decision", [recommendation], "1", false, "Pick a worker?\n1. Astra\n2. Opus");
+  numbered("yes after progress", [PASSED], "yes", false, "Proceed?");
+  numbered("duplicate number", [PASSED], "1", false, BRANCH_QUESTION.replace("2.", "1."));
+  numbered("repeated", [BRANCH_QUESTION], "1", false);
+  numbered("combined", [], "1", false, BRANCH_QUESTION, [PASSED + "\n" + BRANCH_QUESTION]);
+  numbered("following text", [], "1", false, BRANCH_QUESTION, [BRANCH_QUESTION, PASSED]);
+  numbered("duplicate without progress", [], "1", false, BRANCH_QUESTION.replace("2.", "1."));
+
+  for (
+    const problem of [
+      "other run",
+      "another pending question",
+      "other speaker",
+      "worker reply",
+      "stale question",
+      "future update",
+      "stale update",
+      "correction",
+      "duplicate ID",
+      "missing transcript",
+    ]
+  ) {
+    opus(`numbered answer: ${problem} (${tool})`, async (claude, fx) => {
+      const { options, show, say, showAt, showAs } = await urgentHost(tool, claude, fx);
+      const { runId } = await startRun(URGENT_SCOPE, options);
+      const question = {
+        id: "q",
+        from: "agy worker",
+        text: BRANCH_QUESTION,
+        askedAt: new Date().toISOString(),
+      };
+      if (problem === "other run") {
+        await fx.session(SESSION_B);
+        const other = fx.options(SESSION_B);
+        const second = await startRun(EPIC_SCOPE, other);
+        await recordQuestion(second.runId, question, other);
+      }
+      if (problem === "another pending question") {
+        await recordQuestion(runId, { ...question, id: "other", text: PASSED }, options);
+      }
+      await recordQuestion(runId, question, options);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      if (problem === "other speaker") await showAs("claude-sonnet-5-6", PASSED);
+      else if (problem === "future update") await showAt(Date.now() + 60_000, PASSED);
+      else if (problem === "stale update") await showAt(0, PASSED);
+      else await show(PASSED);
+      if (problem === "stale question") await showAt(0, question.text);
+      else await show(question.text);
+      const path = tool === "codex" ? fx.sessionPath(SESSION_A) : claude.path;
+      let id: string;
+      if (problem === "worker reply") {
+        await showAs("claude-sonnet-5-6", "1");
+        const lines = (await Deno.readTextFile(path)).trim().split("\n");
+        const worker = JSON.parse(lines.findLast((line) => line.includes('"1"'))!);
+        id = worker.uuid ?? worker.payload.id;
+      } else {
+        id = await say("1");
+      }
+      if (problem === "correction") await say("Cancel that.");
+      if (problem === "duplicate ID") {
+        const lines = (await Deno.readTextFile(path)).split("\n");
+        const row = lines.find((line) => line.includes(id))!;
+        await Deno.writeTextFile(path, row + "\n", { append: true });
+      }
+      if (problem === "missing transcript") await Deno.remove(path);
+      const before = await snapshot(fx.stateDir);
+      await assertRejects(() => recordAnswer(runId, "q", id, options), DirectorRefusal);
+      assertEquals(await snapshot(fx.stateDir), before);
+    });
+  }
+
   opus(
     `an answer is Josh's latest reply to the question he was shown (${tool})`,
     async (claude, fx) => {
