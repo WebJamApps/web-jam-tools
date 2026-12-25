@@ -1991,6 +1991,9 @@ async function startLimitWatcher(runId: string): Promise<void> {
       "WAYLAND_DISPLAY",
       "XDG_RUNTIME_DIR",
       "DBUS_SESSION_BUS_ADDRESS",
+      // The phone alert is sent for the coordinator's own terminal tab.
+      "TMUX",
+      "TMUX_PANE",
     ]
   ) {
     const value = Deno.env.get(name);
