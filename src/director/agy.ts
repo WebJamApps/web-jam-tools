@@ -9,6 +9,8 @@ export interface AgyOutcome {
   worktree?: string;
   followUp?: "ask-obstacle";
   progressUnavailable?: boolean;
+  /** Why the wrapper refused to start anything, as one short word. */
+  refusal?: string;
 }
 
 export class AgyEvidence {
@@ -18,6 +20,7 @@ export class AgyEvidence {
   private invalid = false;
   private result?: string;
   private denied = false;
+  private refusal?: string;
 
   accept(line: string): void {
     let value: Record<string, unknown>;
@@ -68,6 +71,8 @@ export class AgyEvidence {
         text,
       )
     ) this.denied = true;
+    // The wrapper names only the kind of evidence that it could not verify.
+    this.refusal ??= /evidence could not be verified \(([a-z-]{1,40})\)/.exec(text)?.[1];
   }
 
   started(): { sessionRef: string; model: string; cwd: string } | undefined {
@@ -85,7 +90,11 @@ export class AgyEvidence {
       this.invalid || !this.session || !this.model || !this.result ||
       (expectedSession && expectedSession !== this.session)
     ) {
-      return { evidence: partial, turn: this.denied ? "blocked" : "unknown" };
+      return {
+        evidence: partial,
+        turn: this.denied ? "blocked" : "unknown",
+        ...(this.refusal && !this.session ? { refusal: this.refusal } : {}),
+      };
     }
     return {
       evidence: {

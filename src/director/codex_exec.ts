@@ -382,3 +382,36 @@ export async function runCodexExecTurn(
     ...(ended.error ? { error: ended.error } : {}),
   };
 }
+
+/**
+ * Run a new worker's first turn, whose one launch `consume` uses up. It calls `start` while it still
+ * holds what its answer relies on. A refusal is thrown, and then nothing was started or used up.
+ */
+export async function runConsumedTurn(
+  turn: Omit<CodexExecTurn, "authorize">,
+  launch: (turn: CodexExecTurn) => Promise<CodexExecOutcome>,
+  consume: (start: () => void) => Promise<unknown>,
+): Promise<CodexExecOutcome> {
+  let used = false, refusal: { error: unknown } | undefined;
+  const authorize = (start: () => void) =>
+    consume(() => {
+      used = true;
+      try {
+        start();
+      } catch {
+        // The outcome says that the command never started, and is saved as such.
+      }
+    }).catch((error) => {
+      refusal = { error };
+      throw error;
+    });
+  let outcome: CodexExecOutcome;
+  try {
+    outcome = await launch({ ...turn, authorize });
+  } catch {
+    // It may have started before the failure: retain ownership until checked.
+    outcome = { evidence: {}, turn: "unknown" };
+  }
+  if (used) return outcome;
+  throw refusal?.error ?? new Error("The prepared Codex launch was not used");
+}

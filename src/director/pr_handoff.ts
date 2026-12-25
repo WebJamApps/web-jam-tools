@@ -1,4 +1,10 @@
-import { type CodexExecOutcome, runCodexExecTurn, startedByCodexExec } from "./codex_exec.ts";
+import {
+  type CodexExecOutcome,
+  runCodexExecTurn,
+  runConsumedTurn,
+  startedByCodexExec,
+  verifyCodexExecSession,
+} from "./codex_exec.ts";
 import { type LaunchCodex, resumeCodex, type ResumeCodexOptions } from "./codex_worker.ts";
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
@@ -738,29 +744,54 @@ export async function launchPrHandoff(
   }
   let outcome: ClaudeOutcome | AgyOutcome | CodexExecOutcome;
   if (worker.tool === "codex") {
-    await consumePrLaunch(runId, key, handoffId, "codex", worker.model, action, options.director);
-    try {
-      outcome = await (options.launchCodex ??
-        ((turn) => runCodexExecTurn(turn, options.director?.env)))({
-          cwd: action.worktree,
-          prompt,
-          model: worker.model,
-          effort: worker.effort ?? "",
-          onStart: async ({ sessionRef }) => {
-            await recordCodexWorkerStart(
-              runId,
-              key,
-              handoffId,
-              sessionRef,
-              worker.model,
-              true,
-              options.director,
-            );
+    outcome = await runConsumedTurn(
+      {
+        cwd: action.worktree,
+        prompt,
+        model: worker.model,
+        effort: worker.effort ?? "",
+        onStart: async ({ sessionRef }) => {
+          await recordCodexWorkerStart(
+            runId,
+            key,
+            handoffId,
+            sessionRef,
+            worker.model,
+            true,
+            options.director,
+          );
+        },
+      },
+      options.launchCodex ?? ((turn) => runCodexExecTurn(turn, options.director?.env)),
+      (start) =>
+        consumePrLaunch(
+          runId,
+          key,
+          handoffId,
+          "codex",
+          worker.model,
+          action,
+          options.director,
+          {
+            confirm: async () => {
+              const digest = await source.checkout(
+                assignment.repository,
+                action.worktree,
+                action.head,
+                skill,
+              ).catch(() => undefined);
+              if (digest !== action.worktreeDigest) {
+                throw new DirectorRefusal(
+                  "conflict",
+                  "The PR checkout changed before the launch",
+                  "checkout-changed",
+                );
+              }
+            },
+            start,
           },
-        });
-    } catch {
-      outcome = { evidence: {}, turn: "unknown" };
-    }
+        ),
+    );
   } else if (worker.tool === "claude-code") {
     if (options.claudeBusy) {
       let busy = true;
@@ -1139,7 +1170,10 @@ export async function verifyPrRepairTarget(
 export interface DeliverRepairTargetOptions extends VerifyRepairTargetOptions {
   claude?: Omit<Parameters<typeof resumeClaude>[3], "director">;
   agy?: Omit<Parameters<typeof resumeAgy>[3], "director">;
-  codex?: Omit<ResumeCodexOptions, "director" | "repairTarget" | "recheckTarget" | "repair">;
+  codex?: Omit<
+    ResumeCodexOptions,
+    "director" | "repairTarget" | "recheckTarget" | "repair" | "prior"
+  >;
 }
 
 /**
@@ -1164,8 +1198,15 @@ export async function deliverPrRepairTarget(
   const run = "record" in saved ? saved.record : undefined;
   const assignment = run && activeAssignment(run, key);
   const session = observedRepairWorkerSession(assignment, run?.coordinator);
-  const cli = assignment?.worker.tool === "codex" && session !== undefined &&
+  const { tool, model, effort = "" } = assignment?.worker ?? { tool: undefined, model: "" };
+  const cli = tool === "codex" && session !== undefined &&
     await startedByCodexExec(session, director?.env).catch(() => false);
+  // The target is resolved for the session as it is here, and only that session may receive it.
+  const prior = cli
+    ? await verifyCodexExecSession(session, model, effort, director?.env).catch((error) => {
+      throw new DirectorRefusal("conflict", (error as Error).message);
+    })
+    : undefined;
   if (
     assignment?.worker.tool === "codex" && !cli &&
     (await verifyCoordinator(director)).tool === "claude-code"
@@ -1180,6 +1221,7 @@ export async function deliverPrRepairTarget(
     const outcome = await resumeCodex(runId, key, verified.deliveryPrompt, {
       ...options.codex,
       director,
+      prior,
       repairTarget: verified.verifiedTarget,
       recheckTarget: (target) => recheckRepairTarget(target, options.resolveDeps),
     });

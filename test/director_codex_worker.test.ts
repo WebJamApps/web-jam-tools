@@ -41,6 +41,7 @@ import { CodexCli } from "./support/codex_exec_fixture.ts";
 import {
   type DirectorFixture,
   EPIC_SCOPE,
+  locksHeld,
   SESSION_A,
   SESSION_B,
   SESSION_C,
@@ -138,13 +139,19 @@ Deno.test(
   "Claude Code runs a prepared Codex handoff, and records its session before its result",
   world(async ({ fx, cli, runId, options, prepare, assignment }) => {
     const prepared = await prepare();
-    let during: unknown;
+    let during: unknown, held: boolean[] = [];
     const result = await startCodexHandoff(runId, prepared, fx.root, {
       director: options,
       launch: async (turn) => {
         const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
         return await runCodexExecTurn({
           ...turn,
+          // Nobody else can change the run between the last check and the start.
+          authorize: (start) =>
+            turn.authorize!(() => {
+              held = locksHeld(runId, options);
+              start();
+            }),
           onStart: async (event) => {
             await turn.onStart!(event);
             during = (await assignment()).handoffs[0].started;
@@ -155,6 +162,7 @@ Deno.test(
     assert("outcome" in result);
     const { sessionRef } = result.outcome.evidence;
     assertEquals(during, { sessionRef, reportedModel: WORKER.model });
+    assertEquals(held, [true, true]);
     const saved = await assignment();
     assertEquals([saved.status, saved.worker.sessionRef], ["dispatched", sessionRef]);
     assertEquals(outcome(saved), ["dispatched", "finished"]);
@@ -662,6 +670,14 @@ Deno.test(
       assertEquals((await cli.calls()).length, calls);
       assertEquals(await held(runId, director), [0, 0.1]);
     };
+    // The checkout changes at that moment, before anything was sent.
+    await refused(() => {
+      change("d");
+      return Promise.resolve();
+    }, "changed before delivery");
+    const { outcome: unsent } = (await at.assignment()).continuation!;
+    assertEquals([unsent?.attempted, unsent?.observableChange], [false, undefined]);
+    change("a");
     // The report that Gemini is usable ends at that moment.
     delete balances["agy-gemini"];
     await claude.say("Gemini currently has usable capacity for this run.");
@@ -770,6 +786,28 @@ Deno.test(
       "has a pending question",
     );
     assertEquals((await cli.calls()).length, calls + 1);
+  }),
+);
+
+Deno.test(
+  "a new Director request during the last checks sends no continuation, and saves that",
+  world(async (at) => {
+    const { cli, claude, assignment } = at, { resume } = await finished(at);
+    let idles = 0;
+    await assertRejects(
+      () =>
+        resume({
+          isIdle: async () => {
+            if (++idles === 2) await claude.command("resume");
+            return true;
+          },
+        }),
+      Error,
+      "Director invocation cannot be verified",
+    );
+    assertEquals([idles, (await cli.calls()).length], [2, 1]);
+    const { outcome: unsent } = (await assignment()).continuation!;
+    assertEquals([unsent?.status, unsent?.attempted], ["observed", false]);
   }),
 );
 
@@ -1388,7 +1426,7 @@ Deno.test(
     let prints = 0;
     const joined = await resume({
       fingerprint: async () => {
-        if (++prints < 4) return digest;
+        if (++prints < 5) return digest;
         await runCodexExecTurn({
           cwd: at.fx.root,
           prompt: "Someone else's turn",

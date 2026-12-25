@@ -229,9 +229,11 @@ if [ "${1:-}" = "--director-transfer" ]; then
   director_run="$2" director_key="$3" director_transfer="$4" director_launch="$5" director_model="$6" director_prompt="$7"
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux,agy,codex "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
-    "$director_run" "$director_key" "$director_transfer" "$director_launch" "$director_model" "$director_prompt"; then
-    echo "ERROR: Director transfer evidence could not be verified." >&2
+  if ! director_reason="$(deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux,agy,codex "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
+    "$director_run" "$director_key" "$director_transfer" "$director_launch" "$director_model" "$director_prompt")"; then
+    # The guard prints one short word. Anything else is not repeated.
+    [[ "$director_reason" =~ ^[a-z-]{1,40}$ ]] || director_reason="not-verified"
+    echo "ERROR: Director transfer evidence could not be verified ($director_reason)." >&2
     exit 1
   fi
   agy_env_args

@@ -17,7 +17,13 @@ import { activeAssignment, takeOver } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { CodexCli } from "./support/codex_exec_fixture.ts";
-import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  locksHeld,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import { type CodexExecTurn, runCodexExecTurn } from "../src/director/codex_exec.ts";
 import { directorCommand } from "../scripts/director.ts";
 import {
   type DirectorBoundRepairTarget,
@@ -1265,6 +1271,7 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       baseBranch: "dev",
     };
     const refs = { head: headSha, baseTip: baseSha };
+    let found = digest;
     const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
     const source = {
       pullRequests: {
@@ -1303,36 +1310,50 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
           reviewer: "Astra",
           reason: "Behind dev",
         }),
-      checkout: () => Promise.resolve(digest),
+      checkout: () => Promise.resolve(found),
       stopped: () => Promise.resolve(true),
     };
     const { runId } = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
-    const { key, handoffId, prompt } = await preparePrHandoff(
-      runId,
-      {
-        repository: repo,
-        number,
-        skill: "fix-pr",
-        worker,
-        worktree,
-        instructions: "Rebase onto dev.",
-      },
-      source,
-      director,
-    );
+    const prepare = () =>
+      preparePrHandoff(
+        runId,
+        {
+          repository: repo,
+          number,
+          skill: "fix-pr",
+          worker,
+          worktree,
+          instructions: "Rebase onto dev.",
+        },
+        source,
+        director,
+      );
+    let { key, handoffId, prompt } = await prepare();
     /** The pull request that GitHub and the remote show, from the given read on. */
-    let views = 0, movedFrom = Infinity;
+    let views = 0, movedFrom = Infinity, held: boolean[] = [];
+    let atView = () => Promise.resolve(), atLaunch = () => Promise.resolve();
     const liveHead = () => views >= movedFrom ? "9".repeat(40) : headSha;
     const options = {
       director,
       prHandoffSource: source,
       toolCapacity: () => Promise.resolve("available" as const),
+      launchCodex: async (turn: CodexExecTurn) => {
+        await atLaunch();
+        return await runCodexExecTurn({
+          ...turn,
+          authorize: (start) =>
+            turn.authorize!(() => {
+              held = locksHeld(runId, director);
+              start();
+            }),
+        }, director.env);
+      },
       resolveRepairDeps: {
         remoteRef: (_path: string, ref: string) =>
           Promise.resolve(ref === "refs/heads/dev" ? baseSha : liveHead()),
-        runGh: () => {
-          views++;
-          return Promise.resolve({
+        runGh: async () => {
+          if (++views === 1) await atView();
+          return await Promise.resolve({
             code: 0,
             stdout: JSON.stringify({
               number,
@@ -1352,22 +1373,41 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       directorCommand(["deliver-repair-target", runId, key, handoffId], options);
     const launch = () => directorCommand(["launch-pr", runId, key, handoffId, prompt], options);
     await assertRejects(deliver);
+    // The checkout changes after the pull request was compared, so this preparation ends unused.
+    atLaunch = () => {
+      found = "9".repeat(64);
+      return Promise.resolve();
+    };
+    await assertRejects(launch, Error, "PR checkout changed");
     assertEquals(await cli.calls(), []);
+    [found, atLaunch] = [digest, () => Promise.resolve()];
+    ({ key, handoffId, prompt } = await prepare());
     const launched = await launch() as { turn: string; evidence: { sessionRef: string } };
-    assertEquals(launched.turn, "finished");
+    assertEquals([launched.turn, held], ["finished", [true, true]]);
     const { sessionRef } = launched.evidence;
     await assertRejects(launch, Error, "unavailable");
     // Someone pushes after the target was verified, while the continuation is being prepared.
     [views, movedFrom] = [0, 3];
     await assertRejects(deliver, Error, "moved before delivery");
     assertEquals([views, (await cli.calls()).length], [3, 1]);
-    movedFrom = Infinity;
+    // Another turn runs in the worker's session while the target is still being resolved.
+    [views, movedFrom] = [0, Infinity];
+    atView = async () => {
+      const other = { cwd: worktree, prompt: "Someone else's turn", sessionRef };
+      await runCodexExecTurn(
+        { ...other, model: worker.model, effort: worker.effort },
+        director.env,
+      );
+    };
+    await assertRejects(deliver, Error, "session changed before continuation");
+    assertEquals((await cli.calls()).length, 2);
+    atView = () => Promise.resolve();
     const delivered = await deliver() as Record<string, unknown>;
     assertEquals(
       [delivered.mode, delivered.delivered, delivered.workerSession],
       ["codex-exec", true, sessionRef],
     );
-    const calls = await cli.calls();
+    const calls = (await cli.calls()).filter(({ args }) => args.at(-1) !== "Someone else's turn");
     assertEquals(calls.map(({ cwd }) => cwd), [worktree, worktree]);
     assertEquals(calls[0].args.at(-1), prompt);
     assertEquals(calls[1].args.at(-2), sessionRef);

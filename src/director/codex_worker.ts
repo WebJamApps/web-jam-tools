@@ -9,10 +9,12 @@
 import {
   codexExecIdle,
   type CodexExecOutcome,
+  type CodexExecSession,
   type CodexExecTurn,
   readCodexExecSession,
   type RecordedTurn,
   runCodexExecTurn,
+  runConsumedTurn,
   sameFolder,
   sameSession,
   startedByCodexExec,
@@ -62,6 +64,11 @@ import {
   recordTransferOutcome,
 } from "./run.ts";
 import { readRun } from "./store.ts";
+import {
+  requireTransferCheckout,
+  type TransferCheckoutReaders,
+  transferredFrom,
+} from "./transfer.ts";
 
 export type LaunchCodex = (turn: CodexExecTurn) => Promise<CodexExecOutcome>;
 
@@ -110,14 +117,16 @@ async function saveResult(
 
 /**
  * Hand a prepared handoff back to a Codex coordinator, whose own agent tool starts it. For a Claude
- * Code coordinator use up its one launch, run it through the Codex CLI, and record its start and its
- * result.
+ * Code coordinator run it through the Codex CLI, and record its start and its result. Its one launch
+ * is used up, and its command started, in the same step under the locks.
  */
 export async function startCodexHandoff<T extends PreparedCodexHandoff>(
   runId: string,
   prepared: T,
   cwd: string,
-  options: { director?: DirectorOptions; launch?: LaunchCodex; isIdle?: typeof codexExecIdle } = {},
+  options:
+    & { launch?: LaunchCodex; isIdle?: typeof codexExecIdle }
+    & TransferCheckoutReaders = {},
 ): Promise<
   T | { kind: "codex-turn"; key: string; handoffId: string; outcome: CodexExecOutcome }
 > {
@@ -130,17 +139,14 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
   const folder = await Deno.realPath(transfer?.worktree ?? cwd).catch(() => {
     throw new DirectorRefusal("unreadable", "The Codex worker's folder cannot be read");
   });
-  const record = await consumeCodexLaunch(
-    runId,
-    key,
-    handoffId,
-    { model, effort, launchId },
-    { promptDigest: await invocationDigest(prompt), cwd: folder },
-    director,
-  );
-  let outcome: CodexExecOutcome;
-  try {
-    outcome = await launch({
+  const previous = transfer && transferredFrom(saved.record, transfer);
+  if (transfer && !previous) {
+    throw new DirectorRefusal("conflict", "The transfer's earlier worker is no longer saved");
+  }
+  const promptDigest = await invocationDigest(prompt);
+  let record = saved.record;
+  let outcome = await runConsumedTurn(
+    {
       cwd: folder,
       prompt,
       model,
@@ -148,11 +154,27 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
       onStart: async ({ sessionRef }) => {
         await recordCodexWorkerStart(runId, key, handoffId, sessionRef, model, false, director);
       },
-    });
-  } catch {
-    // It may have started before the failure: retain ownership until checked.
-    outcome = { evidence: {}, turn: "unknown" };
-  }
+    },
+    launch,
+    (start) =>
+      consumeCodexLaunch(
+        runId,
+        key,
+        handoffId,
+        { model, effort, launchId },
+        { promptDigest, cwd: folder },
+        director,
+        {
+          ...(previous
+            ? { confirm: () => requireTransferCheckout(transfer!, previous, folder, options) }
+            : {}),
+          start: (used) => {
+            record = used;
+            start();
+          },
+        },
+      ),
+  );
   if (outcome.turn !== "unknown" && !outcome.evidence.notStarted) {
     const { sessionRef } = outcome.evidence;
     /** Nothing uses the session any more, and it holds the launched turn alone. */
@@ -265,6 +287,8 @@ export interface ResumeCodexOptions {
   repairTarget?: VerifiedRepairTarget;
   recheckTarget?: (target: VerifiedRepairTarget) => Promise<void>;
   repair?: RepairResumeDependencies;
+  /** The worker's session as the caller verified it, before it judged anything for this turn. */
+  prior?: CodexExecSession;
 }
 
 /** Continue one verified `codex exec` session in its saved worktree. */
@@ -282,17 +306,20 @@ export async function resumeCodex(
   const { director } = options, env = environment(director);
   const fingerprint = options.fingerprint ?? worktreeFingerprint;
   const idle = options.isIdle ?? codexExecIdle;
-  /** Require that no process names the worker, and that its session is still the one first read. */
-  const requireSettled = async (handoffId: string | undefined) => {
-    if (!await idle(sessionRef, handoffId)) {
-      throw new DirectorRefusal("conflict", "The saved Codex session is still running");
-    }
+  const requireSameSession = async () => {
     if (!sameSession(await readCodexExecSession(sessionRef, env), prior)) {
       throw new DirectorRefusal(
         "conflict",
         "The saved Codex session changed before continuation",
       );
     }
+  };
+  /** Require that no process names the worker, and that its session is still the one first read. */
+  const requireSettled = async (handoffId: string | undefined) => {
+    if (!await idle(sessionRef, handoffId)) {
+      throw new DirectorRefusal("conflict", "The saved Codex session is still running");
+    }
+    await requireSameSession();
   };
   const held = await readRun(runId, director);
   const worker = "record" in held ? activeAssignment(held.record, key)?.worker : undefined;
@@ -303,8 +330,8 @@ export async function resumeCodex(
   if (!supportedNewLaunch("codex", model)) {
     throw new DirectorRefusal("conflict", "The saved Codex model is unavailable for continuation");
   }
-  // Everything below is judged for the session as it is here, so any later change to it is noticed.
-  const prior = await verifyCodexExecSession(sessionRef, model, effort, env).catch(
+  // Everything is judged for the session as it was first read, so any later change to it is noticed.
+  const prior = options.prior ?? await verifyCodexExecSession(sessionRef, model, effort, env).catch(
     async (error) => {
       throw new DirectorRefusal(
         "conflict",
@@ -446,6 +473,13 @@ export async function resumeCodex(
           }
         },
         worker: () => requireSettled(handoffId),
+        // Looking for its processes took time. The session is read last, because a turn can hide there.
+        settled: async () => {
+          if (await verifyCheckout() !== checkout || await fingerprint(worktree) !== before) {
+            throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
+          }
+          await requireSameSession();
+        },
         start,
       }, director).catch((error) => {
         refusal = { error };
@@ -462,7 +496,10 @@ export async function resumeCodex(
     outcome = { evidence: {}, turn: "unknown" };
   }
   if (refusal && outcome.evidence.notStarted) {
-    await recordUnsent();
+    // The refusal saved this itself, unless it came before the locks.
+    const left = await readRun(runId, director);
+    const pending = "record" in left ? activeAssignment(left.record, key)?.continuation : undefined;
+    if (pending?.id === continuationId && !pending.outcome) await recordUnsent();
     throw refusal.error;
   }
   let after: string | undefined;

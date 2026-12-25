@@ -542,6 +542,23 @@ export async function prepareNativeContinuation(
         : instructions
     }`;
     const notice = nativeContinuationNotice(runId, assignment.key, claimed.continuationId);
+    const requireCheckout = async () => {
+      if (
+        await verifyCheckout() !== checkout ||
+        await (dependencies.fingerprint ?? worktreeFingerprint)(worktree) !== before
+      ) {
+        throw new Error("The native worker or checkout changed during preparation");
+      }
+    };
+    const requireWorker = async () => {
+      const again = await workerEvidence(assignment, identity.sessionId, options);
+      if (
+        again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
+        again.turnId !== evidence.turnId
+      ) {
+        throw new Error("The native worker or checkout changed during preparation");
+      }
+    };
     await recordNativeContinuation(
       runId,
       key,
@@ -568,21 +585,12 @@ export async function prepareNativeContinuation(
               throw new Error("The repair target changed before continuation");
             }
           }
-          if (
-            await (dependencies.fingerprint ?? worktreeFingerprint)(worktree) !== before ||
-            await verifyCheckout() !== checkout
-          ) {
-            throw new Error("The native worker or checkout changed during preparation");
-          }
+          await requireCheckout();
         },
-        worker: async () => {
-          const again = await workerEvidence(assignment, identity.sessionId, options);
-          if (
-            again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
-            again.turnId !== evidence.turnId
-          ) {
-            throw new Error("The native worker or checkout changed during preparation");
-          }
+        worker: requireWorker,
+        settled: async () => {
+          await requireCheckout();
+          await requireWorker();
         },
       },
       options,

@@ -10,6 +10,7 @@ import {
 } from "./native_continue.ts";
 import {
   ACTIVE_STATUSES,
+  activeAssignment,
   allowanceForWorker,
   type Assignment,
   assignmentAllowances,
@@ -100,9 +101,12 @@ export async function reconcileHeldAssignment(
     item.assignment.toLowerCase() === key.toLowerCase() && item.status === "launching"
   );
   if (launching) {
+    // Only the launch and the hold that were read here may end. Another recovery can come between.
+    const launchId = activeAssignment(saved.record, key)?.handoffs.at(-1)?.launchId;
+    const { generation } = saved.record.coordinator;
     saved = {
       ...saved,
-      record: await refuseAgyTransfer(runId, launching.id, undefined, options),
+      record: await refuseAgyTransfer(runId, launching.id, launchId, options, { key, generation }),
     };
   }
   const current = saved.record.assignments.find((item) =>

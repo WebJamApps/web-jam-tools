@@ -966,10 +966,14 @@ export async function directorCommand(
       pickup,
       director: dir,
       recheckReassignment: recheck,
+      stopped: sources.workerStopped,
+      fingerprint: sources.fingerprint,
     });
     return await startReturnedHandoff(runId, launched, "", {
       director: options.director,
       launch: options.launchCodex,
+      stopped: sources.workerStopped,
+      fingerprint: sources.fingerprint,
     });
   }
   if (
@@ -1335,7 +1339,12 @@ export async function directorCommand(
     verifyWorktree: options.verifyAgyWorktree,
     fingerprint: options.fingerprint,
   };
-  const codexStart = { director: options.director, launch: options.launchCodex };
+  const codexStart = {
+    director: options.director,
+    launch: options.launchCodex,
+    stopped: options.transferStopped,
+    fingerprint: options.fingerprint,
+  };
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], {
       ...options,

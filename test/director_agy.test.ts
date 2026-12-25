@@ -38,6 +38,20 @@ Deno.test("agy stream ties every event to one conversation with normal permissio
   assertEquals(stream.outcome(0).turn, "blocked");
 });
 
+Deno.test("a launch that the wrapper refused keeps only the short reason that it gave", () => {
+  const refused = (text: string) => {
+    const stream = new AgyEvidence();
+    stream.noteDiagnostic(text);
+    return stream.outcome(1);
+  };
+  const outcome = { evidence: { exitCode: 1 }, turn: "unknown" as const };
+  assertEquals(
+    refused("ERROR: Director transfer evidence could not be verified (terminal-busy).\n"),
+    { ...outcome, refusal: "terminal-busy" },
+  );
+  assertEquals(refused("ERROR: evidence could not be verified (/home/me SECRET=1).\n"), outcome);
+});
+
 Deno.test("agy rejects mismatched conversations, missing result and automatic mode", () => {
   for (
     const event of [

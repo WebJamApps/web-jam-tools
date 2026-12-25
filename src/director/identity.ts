@@ -48,8 +48,22 @@ const WORKER_AGENT_PATH_RE = /^\/root\/director_[a-f0-9]{32}$/;
 export type RefusalKind = "missing" | "ambiguous" | "ineligible" | "conflict" | "unreadable";
 
 /** A refused Director action. Nothing was written when one is thrown. */
+/** Why a launch was refused, in words that are safe to print outside the Director. */
+export type RefusalReason =
+  | "allowance"
+  | "allowance-reported-out"
+  | "base-changed"
+  | "checkout-changed"
+  | "evidence-expired"
+  | "issue-changed"
+  | "launch-stale"
+  | "outage-report-unverified"
+  | "pull-request-changed"
+  | "request-changed"
+  | "terminal-busy";
+
 export class DirectorRefusal extends Error {
-  constructor(readonly kind: RefusalKind, message: string) {
+  constructor(readonly kind: RefusalKind, message: string, readonly reason?: RefusalReason) {
     super(message);
     this.name = "DirectorRefusal";
   }

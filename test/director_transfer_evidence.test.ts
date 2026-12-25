@@ -20,6 +20,11 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
+import { runCodexExecTurn } from "../src/director/codex_exec.ts";
+import { startReturnedHandoff } from "../src/director/codex_worker.ts";
+import type { ExternalLocalJob } from "../src/director/terminal_capacity.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { CodexCli } from "./support/codex_exec_fixture.ts";
 import {
   launchOpusTransfer,
   prepareOpusTransfer,
@@ -28,6 +33,7 @@ import {
 import {
   type DirectorFixture,
   EPIC_SCOPE,
+  locksHeld,
   SESSION_A,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
@@ -43,17 +49,20 @@ async function stoppedOpus(
     minutes: number;
     extra?: Partial<DirectorOptions>;
     evidence?: Partial<TransferSnapshot>;
+    /** The Claude Code session that coordinates in place of a Codex one. Its work moves to Terra. */
+    claude?: ClaudeSession;
   },
 ) {
   await fx.session(SESSION_A);
   const clock = { start: Date.now(), late: 0 };
   const now = () => new Date(clock.start + clock.late);
-  const director = fx.options(SESSION_A, {
+  const extra: Partial<DirectorOptions> = {
     now,
     readAllowanceBalances: () =>
       Promise.resolve({ codex: [0.9], "agy-gemini": [0.9, 0.9], "claude-code": [0.9, 0.9] }),
     ...given.extra,
-  });
+  };
+  const director = given.claude ? given.claude.options(extra) : fx.options(SESSION_A, extra);
   const { runId } = await startRun(EPIC_SCOPE, director);
   const { key, handoffId } = await claimAssignment(runId, {
     repository: REPO,
@@ -104,7 +113,7 @@ async function stoppedOpus(
       Promise.resolve({
         evidence: {
           opus: "exhausted",
-          neon: "available",
+          neon: given.claude ? "exhausted" : "available",
           codex: "available",
           reviewer: { model: "Astra", capacity: "available", eligible: true },
           contributors: ["Opus"],
@@ -113,7 +122,7 @@ async function stoppedOpus(
         sourceRef: `report-${++reports}`,
         observedAt: now().toISOString(),
         validUntil: new Date(now().getTime() + given.minutes * MINUTE).toISOString(),
-        minimums: { "agy-gemini": reports === 1 ? 0.2 : 0.05 },
+        minimums: { "agy-gemini": reports === 1 ? 0.2 : 0.05, codex: 0.05 },
       }),
     readIssue: () => {
       steps.beforeRead();
@@ -235,7 +244,11 @@ Deno.test("a transfer whose evidence ends while its launch is saved starts nothi
   }));
 
 /** A verified transfer to Neon in a real checkout, with the wrapper's remote reads answered locally. */
-async function verifiedTransfer(fx: DirectorFixture, extra: Partial<DirectorOptions> = {}) {
+async function verifiedTransfer(
+  fx: DirectorFixture,
+  extra: Partial<DirectorOptions> = {},
+  claude?: ClaudeSession,
+) {
   const checkout = `${fx.root}/checkout`, bin = `${fx.root}/bin`, asked = `${fx.root}/asked`;
   const path = Deno.env.get("PATH") ?? "";
   const git = async (...args: string[]) => {
@@ -272,6 +285,7 @@ async function verifiedTransfer(fx: DirectorFixture, extra: Partial<DirectorOpti
       branchHead: await git("rev-parse", "HEAD"),
       worktreeDigest: await worktreeFingerprint(checkout),
     },
+    claude,
   });
   await Deno.mkdir(bin);
   const scripts = {
@@ -312,7 +326,7 @@ else PATH='${path}' exec git "$@"; fi`,
     await Deno.remove(asked).catch(() => {});
     let changed = false;
     try {
-      return await verifyAndConsumeAgyTransfer(launch, {
+      await verifyAndConsumeAgyTransfer(launch, {
         ...options,
         readInvocation: async (...given) => {
           if (issueRead() && !changed) {
@@ -322,6 +336,7 @@ else PATH='${path}' exec git "$@"; fi`,
           return await readDirectorInvocation(...given);
         },
       });
+      return true;
     } catch (error) {
       return String(error);
     }
@@ -341,23 +356,42 @@ else PATH='${path}' exec git "$@"; fi`,
         } finally {
           Deno.env.set("PATH", path);
         }
-        return { evidence: { exitCode: 1 }, turn: "unknown" };
+        return { evidence: { exitCode: 1 }, turn: "unknown", refusal: "launch-stale" };
       },
     });
     return { found, outcome };
   };
-  return { ...at, bin, checkout, env, launch, transferId, verify };
+  return { ...at, bin, checkout, env, git, launch, transferId, verify };
 }
 
 const KEY = `${REPO}#2355`;
-const NOT_STARTED = { evidence: { notStarted: true }, turn: "failed" };
+const NOT_STARTED = {
+  evidence: { notStarted: true },
+  turn: "failed",
+  refusal: "launch-stale",
+};
 
 Deno.test("a launch of a transfer to Antigravity is refused for anything that changes up to its start", () =>
   withDirectorFixture(async (fx) => {
     const balances = { codex: [0.9], "agy-gemini": [0.9, 0.9], "claude-code": [0.9, 0.9] };
-    const { checkout, clock, director, launch, runId, saved, verify } = await verifiedTransfer(fx, {
+    const jobs: ExternalLocalJob[] = [];
+    /** What happens at the next look for processes, and at the next save. */
+    const next: { look?: () => unknown; save?: () => unknown } = {};
+    const once = async (step: keyof typeof next) => {
+      const run = next[step];
+      delete next[step];
+      await run?.();
+    };
+    const at = await verifiedTransfer(fx, {
       readAllowanceBalances: () => Promise.resolve(balances),
+      readExternalJobs: () => Promise.resolve(jobs),
+      readAgyProcesses: async () => {
+        await once("look");
+        return [];
+      },
+      beforeRename: () => once("save"),
     });
+    const { checkout, clock, director, git, launch, runId, saved, verify } = at;
     // The report is valid for longer than the balances that were read for the reservation.
     assertEquals((await saved()).minutes, 5);
     const paths = runPaths(runId, director);
@@ -366,8 +400,52 @@ Deno.test("a launch of a transfer to Antigravity is refused for anything that ch
       edit(record);
       await saveRecord(record, director);
     };
-    const changes: Record<string, [() => unknown, () => unknown]> = {
+    /** Report an outage of `allowance` whose message can no longer be found afterwards. */
+    const lostReport = async (allowance: "agy-gemini" | "codex", words: string) => {
+      const messages = await Deno.readTextFile(fx.sessionPath(SESSION_A));
+      await fx.human(SESSION_A, words, new Date(clock.start));
+      const { digest } = await challengeOperatorLimit(runId, allowance, director);
+      await attestOperatorLimit(runId, allowance, digest, true, director);
+      await Deno.writeTextFile(fx.sessionPath(SESSION_A), messages);
+    };
+    const noReports = () =>
+      change((record) => {
+        delete record.operatorLimits;
+        delete record.operatorLimitWatermarks;
+      });
+    const changes: Record<string, [() => unknown, () => unknown, string?]> = {
       "the balances end": [() => clock.late = 5 * MINUTE, () => clock.late = 0],
+      "the report about its worker is lost": [
+        () => lostReport("agy-gemini", "The Gemini allowance is exhausted."),
+        noReports,
+        "agy-gemini allowance cannot be verified",
+      ],
+      "the report about its reviewer is lost": [
+        () => lostReport("codex", "The Codex allowance is exhausted."),
+        noReports,
+        "codex allowance cannot be verified",
+      ],
+      "a helper takes the only planned place": [
+        async () => {
+          await change((record) => record.planJudgments = { places: 1 });
+          jobs.push({ id: "pid:1", tool: "codex" });
+        },
+        async () => {
+          jobs.length = 0;
+          await change((record) => delete record.planJudgments);
+        },
+        "No workstream place is available",
+      ],
+      "its origin changes while processes are read": [
+        () => next.look = () => git("remote", "set-url", "origin", "git@github.com:other/repo.git"),
+        () => git("remote", "set-url", "origin", `git@github.com:${REPO}.git`),
+        "checkout",
+      ],
+      "a file appears while its launch is saved": [
+        () => next.save = () => Deno.writeTextFile(`${checkout}/new`, "new"),
+        () => Deno.remove(`${checkout}/new`),
+        "checkout",
+      ],
       "a question is asked": [
         () =>
           recordQuestion(runId, {
@@ -392,9 +470,10 @@ Deno.test("a launch of a transfer to Antigravity is refused for anything that ch
         () => balances["agy-gemini"] = [0.9, 0.9],
       ],
     };
-    for (const [name, [make, undo]] of Object.entries(changes)) {
+    for (const [name, [make, undo, reason = ""]] of Object.entries(changes)) {
       const { found, outcome } = await launch((input) => verify(input, make));
       assert(found !== true, name);
+      assertStringIncludes(`${found}`, reason, name);
       await undo();
       // The refusal is saved: nothing is held, the work stays owned, and it can be launched again.
       const { amount, released, status, record } = await saved();
@@ -464,26 +543,168 @@ Deno.test("a new Director request ends a launch that its earlier request prepare
     assertEquals((await launch((input) => verify(input))).found, true);
   }));
 
+Deno.test("a new Director request during the last checks of a launch ends it for good", () =>
+  withDirectorFixture(async (fx) => {
+    let during = () => Promise.resolve();
+    const { clock, launch, saved, verify } = await verifiedTransfer(fx, {
+      readAllowanceBalances: async () => {
+        await during();
+        return { codex: [0.9], "agy-gemini": [0.9, 0.9], "claude-code": [0.9, 0.9] };
+      },
+    });
+    let found: unknown;
+    await assertRejects(() =>
+      launch(async (input) => {
+        during = async () => {
+          during = () => Promise.resolve();
+          clock.late = 1000;
+          await fx.invocation(SESSION_A, "resume", new Date(clock.start + clock.late));
+        };
+        found = await verify(input);
+      })
+    );
+    assertStringIncludes(`${found}`, "invocation changed");
+    // The run was still owned when the checks began, so the unused launch is freed at once.
+    const { record, released, status } = await saved();
+    assertEquals([released, status], [true, "verified"]);
+    assertEquals(activeAssignment(record, KEY)?.handoffs.at(-1)?.cliLaunch, undefined);
+  }));
+
+for (const heldAgain of [false, true]) {
+  const name = heldAgain ? "that is held again" : "whose hold is gone";
+  Deno.test(`a recovery that was overtaken leaves a newer launch ${name} alone`, () =>
+    withDirectorFixture(async (fx) => {
+      const { director, launch, runId, saved } = await verifiedTransfer(fx);
+      const hold = async () => {
+        const { record } = await saved();
+        record.recoveryHolds = [KEY];
+        await saveRecord(record, director);
+      };
+      const recover = (options: DirectorOptions) =>
+        reconcileHeldAssignment(runId, KEY, {
+          inspect: () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+          checkPlan: () => Promise.resolve(true),
+        }, options);
+      const read = Promise.withResolvers<void>(), overtaken = Promise.withResolvers<void>();
+      let late: Promise<unknown> | undefined, first = "";
+      await launch(async ({ launchId }) => {
+        first = launchId;
+        await hold();
+        // This recovery has read the first launch when another one ends that launch and the hold.
+        late = recover({
+          ...director,
+          readInvocation: async (...given) => {
+            read.resolve();
+            await overtaken.promise;
+            return await readDirectorInvocation(...given);
+          },
+        }).catch(String);
+        await read.promise;
+        await recover(director);
+      });
+      const { found } = await launch(async ({ launchId }) => {
+        assert(launchId !== first);
+        if (heldAgain) await hold();
+        const before = (await saved()).record;
+        overtaken.resolve();
+        const reason = await late;
+        return [reason, JSON.stringify((await saved()).record) === JSON.stringify(before)];
+      });
+      const [reason, untouched] = found as [string, boolean];
+      assertStringIncludes(reason, "hold or its launch changed");
+      assertEquals(untouched, true);
+    }));
+}
+
+Deno.test("a transfer to Terra starts only in the checkout that it was given, under both locks", () =>
+  withDirectorFixture(async (fx) => {
+    const cli = await CodexCli.install(fx), claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start("epic 2352");
+    const env = cli.env(SESSION_A, claude.env());
+    const at = await verifiedTransfer(fx, { env }, claude);
+    const { checkout, director, git, runId, saved, settings, steps, transferId } = at;
+    const { source, pickup } = settings, file = `${checkout}/new`;
+    const appear = () => Deno.writeTextFileSync(file, "new");
+    const prepare = () => launchOpusTransfer(runId, transferId, { source, pickup, director });
+    const state = async () => {
+      const { released, status } = await saved();
+      return [released, status];
+    };
+    // The issue is read last, after the evidence of the checkout was compared.
+    steps.beforeRead = appear;
+    await assertRejects(prepare, Error, "checkout or its earlier worker changed");
+    steps.beforeRead = () => {};
+    // Nothing was prepared, so its share is still held.
+    assertEquals(await state(), [false, "verified"]);
+    await Deno.remove(file);
+    const start = async (before: () => unknown, inside: () => void = () => {}) => {
+      const native = await prepare();
+      return await startReturnedHandoff(runId, native, "", {
+        director,
+        launch: async (turn) => {
+          await before();
+          return await runCodexExecTurn({
+            ...turn,
+            authorize: (go) =>
+              turn.authorize!(() => {
+                inside();
+                go();
+              }),
+          }, env);
+        },
+      });
+    };
+    const origin = (repository: string) =>
+      git("remote", "set-url", "origin", `git@github.com:${repository}.git`);
+    const changes: [() => unknown, () => unknown][] = [
+      [appear, () => Deno.remove(file)],
+      [() => git("checkout", "-q", "-b", "other"), () => git("checkout", "-q", "agy/2355-test")],
+      [() => origin("other/repo"), () => origin(REPO)],
+    ];
+    for (const [make, undo] of changes) {
+      await assertRejects(() => start(make), Error, "checkout or its earlier worker changed");
+      assertEquals(await state(), [true, "verified"]);
+      await undo();
+    }
+    assertEquals(await cli.calls(), []);
+    let held: boolean[] = [];
+    await start(() => {}, () => {
+      held = locksHeld(runId, director);
+    });
+    assertEquals(held, [true, true]);
+    assertEquals([(await cli.calls()).length, (await saved()).status], [1, "completed"]);
+  }));
+
 Deno.test("a transfer to Antigravity starts once, with exactly its own instruction", () =>
   withDirectorFixture(async (fx) => {
     const { launch, saved, verify } = await verifiedTransfer(fx);
     const other = await launch((input) => verify({ ...input, prompt: `${input.prompt} Push.` }));
-    assertEquals([other.found, (await saved()).status], [false, "verified"]);
+    assertStringIncludes(`${other.found}`, "stale or consumed");
+    assertEquals((await saved()).status, "verified");
     let earlier = "";
     const refused = await launch(async (input) => {
       earlier = input.launchId;
       return await verify({ ...input, launchId: crypto.randomUUID() });
     });
     // A launch that was never prepared ends nothing, but the wrapper ended without a start.
-    assertEquals([refused.found, (await saved()).status], [false, "verified"]);
+    assertStringIncludes(`${refused.found}`, "stale or consumed");
+    assertEquals((await saved()).status, "verified");
     const { found, outcome } = await launch(async (input) => {
       const both = await Promise.all([verify(input), verify(input)]);
       const kept = await saved();
       const late = [await verify({ ...input, launchId: earlier }), await verify(input)];
-      return { both: both.filter((result) => result === true).length, late, kept: kept.status };
+      return {
+        both: both.filter((result) => result === true).length,
+        late: late.filter((result) => result === true).length,
+        kept: kept.status,
+      };
     });
-    assertEquals(found, { both: 1, late: [false, false], kept: "launching" });
-    assertEquals(outcome as unknown, { evidence: { exitCode: 1 }, turn: "unknown" });
+    assertEquals(found, { both: 1, late: 0, kept: "launching" });
+    assertEquals(outcome as unknown, {
+      evidence: { exitCode: 1 },
+      turn: "unknown",
+      refusal: "launch-stale",
+    });
     // It may have worked, so its place and allowance are kept until its session is read.
     const { record, released } = await saved();
     assertEquals([activeAssignment(record, KEY)?.status, released], ["uncertain", false]);
@@ -504,26 +725,26 @@ Deno.test("the wrapper starts Antigravity once for a valid transfer, and never f
     for (const name of ["codex", "tmux", "claude"]) {
       await Deno.writeTextFile(`${bin}/${name}`, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     }
-    // The wrapper is the real one. Its guard ignores the workers that run elsewhere on this machine.
-    const tree = `${fx.root}/tree`, guard = "agy_transfer_guard.ts";
-    await Deno.mkdir(`${tree}/src/director`, { recursive: true });
-    await Deno.mkdir(`${tree}/scripts`);
-    for (const name of ["deno.json", "deno.lock", "hooks", "skills", "src/shared"]) {
+    // The wrapper and its guard are the real ones. Only the configuration that both read differs: it
+    // replaces the module that would count the workers that run elsewhere on this machine.
+    const tree = `${fx.root}/tree`, real = "./src/director/terminal_capacity.ts";
+    await Deno.mkdir(`${tree}/scripts`, { recursive: true });
+    for (const name of ["hooks", "skills", "src"]) {
       await Deno.symlink(repo + name, `${tree}/${name}`);
     }
+    await Deno.writeTextFile(
+      `${tree}/no_local_jobs.ts`,
+      `export * from "${real}?real";\nexport const readExternalLocalJobs = () => Promise.resolve([]);\n`,
+    );
+    const config = JSON.parse(await Deno.readTextFile(`${repo}deno.json`));
+    config.imports[real] = "./no_local_jobs.ts";
+    await Deno.writeTextFile(`${tree}/deno.json`, JSON.stringify(config));
+    await Deno.copyFile(`${repo}deno.lock`, `${tree}/deno.lock`);
     for await (const { name } of Deno.readDir(`${repo}scripts`)) {
       const [from, to] = [`${repo}scripts/${name}`, `${tree}/scripts/${name}`];
       if (name === "handle-agy-tasks.sh") await Deno.copyFile(from, to);
       else await Deno.symlink(from, to);
     }
-    const source = await Deno.readTextFile(`${repo}src/director/${guard}`);
-    const call = "        cwd: Deno.cwd(),\n      })";
-    assert(source.includes(call));
-    await Deno.writeTextFile(
-      `${tree}/src/director/${guard}`,
-      source.replaceAll('from "./', `from "${repo}src/director/`)
-        .replace(call, call.replace("})", "}, { readExternalJobs: () => Promise.resolve([]) })")),
-    );
     // The coordinator's session shows its native workers, and its process is a Codex one.
     const timestamp = new Date(clock.start).toISOString();
     await Deno.writeTextFile(
@@ -607,12 +828,12 @@ await Deno.rename(ended + ".new", ended);
     };
     await Deno.writeTextFile(`${checkout}/new`, "new");
     const refused = await launch(wrapper);
-    assertStringIncludes(`${refused.found}`, "transfer evidence could not be verified");
+    assertStringIncludes(`${refused.found}`, "could not be verified (checkout-changed).");
     assertEquals([await starts(), (await saved()).status], [0, "verified"]);
     await Deno.remove(`${checkout}/new`);
     const { found } = await launch(async (input) => [await wrapper(input), await wrapper(input)]);
     const [first, second] = found as string[];
     assertEquals(first, "0 ");
-    assertStringIncludes(second, "transfer evidence could not be verified");
+    assertStringIncludes(second, "could not be verified (launch-stale).");
     assertEquals(await starts(), 1);
   }));

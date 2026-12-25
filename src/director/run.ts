@@ -239,6 +239,22 @@ async function recheckIdentity(
   }
 }
 
+/** Require the coordinator and the human request that this step began with. No lock holds either. */
+async function requireSameOwner(
+  identity: CoordinatorIdentity,
+  call: DirectorInvocation,
+  options: DirectorOptions,
+): Promise<void> {
+  await recheckIdentity(identity, options);
+  if (!sameInvocation(call, await invocation(identity, options))) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The Director invocation changed while waiting for the lock or the last checks",
+      "request-changed",
+    );
+  }
+}
+
 /** Report record-rule and storage failures as refusals; nothing was saved when one is thrown. */
 async function refusing<T>(fn: () => Promise<T>): Promise<T> {
   try {
@@ -441,7 +457,11 @@ const APPROVAL_MS = 5 * 60_000;
 
 function requireUnexpired({ validUntil }: CapacityApproval, options: DirectorOptions): void {
   if (!(Date.parse(nowIso(options)) < validUntil)) {
-    throw new DirectorRefusal("unreadable", "The capacity evidence expired; check it again");
+    throw new DirectorRefusal(
+      "unreadable",
+      "The capacity evidence expired; check it again",
+      "evidence-expired",
+    );
   }
 }
 
@@ -583,6 +603,7 @@ async function reserveTerminalAndAllowance(input: {
         report.waitReason
           ? `No workstream place is available in this terminal: ${report.waitReason}`
           : "No workstream place is available in this terminal",
+        "terminal-busy",
       );
     }
   }
@@ -646,7 +667,19 @@ async function reserveTerminalAndAllowance(input: {
         approval.validUntil = Math.min(approval.validUntil, Date.parse(operator.validUntil));
       }
       if (status === "exhausted") {
-        throw new DirectorRefusal("conflict", `The ${allowance} allowance is reported unavailable`);
+        throw new DirectorRefusal(
+          "conflict",
+          `The ${allowance} allowance is reported unavailable`,
+          "allowance-reported-out",
+        );
+      }
+      // A report that can no longer be verified may still be true, whatever the balance says.
+      if (operator.invalid) {
+        throw new DirectorRefusal(
+          "unreadable",
+          `The saved report about the ${allowance} allowance cannot be verified`,
+          "outage-report-unverified",
+        );
       }
       if (status !== "available" && input.currentCapacity) {
         throw new DirectorRefusal(
@@ -787,13 +820,7 @@ function withRequest<T>(
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
-      await recheckIdentity(identity, options);
-      if (!sameInvocation(call, await invocation(identity, options))) {
-        throw new DirectorRefusal(
-          "conflict",
-          "The Director invocation changed while waiting for the lock",
-        );
-      }
+      await requireSameOwner(identity, call, options);
       return await change(identity, call, await listRuns(options));
     }, options);
   });
@@ -905,13 +932,7 @@ async function takeControl(
   return await withFileLock(
     paths.lock,
     async (): Promise<Extract<ResumeResult, { kind: "resumed" }>> => {
-      await recheckIdentity(identity, options);
-      if (!sameInvocation(call, await invocation(identity, options))) {
-        throw new DirectorRefusal(
-          "conflict",
-          "The Director invocation changed while waiting for the lock",
-        );
-      }
+      await requireSameOwner(identity, call, options);
       const read = await readRun(resumeId, options);
       if ("missing" in read) {
         throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
@@ -1038,13 +1059,7 @@ function changeRun(
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     return await withFileLock(runPaths(runId, options).lock, async () => {
-      await recheckIdentity(identity, options);
-      if (!sameInvocation(call, await invocation(identity, options))) {
-        throw new DirectorRefusal(
-          "conflict",
-          "The Director invocation changed while waiting for the lock",
-        );
-      }
+      await requireSameOwner(identity, call, options);
       const record = await readOwned(runId, identity, options, call);
       const next = await change(structuredClone(record));
       if (next === undefined) return record;
@@ -1905,13 +1920,7 @@ export function claimAssignment(
         }
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
         const held = activeAssignment(record, key);
@@ -2339,13 +2348,7 @@ export function releaseUnusedRepairCheckout(
         }
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         if (
           JSON.stringify(record) !== JSON.stringify(expected) ||
@@ -2711,6 +2714,14 @@ function releaseUnusedLaunch(
   return recordHandoffOutcome(next, key, handoffId, { notStarted: true }, now);
 }
 
+/** What a launch needs besides its record. The locks are held, so neither may take one. */
+export interface LaunchGate {
+  /** Check again what the launch relies on outside the record, which can be slow. */
+  confirm?: () => Promise<void>;
+  /** Start the worker at once, before the locks are given up. */
+  start?: (saved: RunRecord) => void;
+}
+
 /** Use up a prepared launch once, under the locks that also decide who owns the run. */
 function consumeLaunch(
   runId: string,
@@ -2720,8 +2731,7 @@ function consumeLaunch(
   isCurrent: (item: LaunchedAssignment, handoff: LaunchedHandoff, record: RunRecord) => boolean,
   consume: (item: LaunchedAssignment, handoff: LaunchedHandoff) => void,
   options: DirectorOptions = {},
-  /** Check once more what the launch relies on outside the record. It may take no lock. */
-  confirm?: () => Promise<void>,
+  { confirm, start }: LaunchGate = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -2733,13 +2743,7 @@ function consumeLaunch(
       }
       const runs = entries.flatMap((entry) => "record" in entry ? [entry.record] : []);
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
         const item = activeAssignment(record, key);
@@ -2748,24 +2752,36 @@ function consumeLaunch(
           !item || item.status !== "intended" || !handoff || handoff.id !== handoffId ||
           handoff.launchRefusal || handoff.cliLaunch || !isCurrent(item, handoff, record)
         ) {
-          throw new DirectorRefusal("conflict", `The prepared ${name} is stale or consumed`);
+          throw new DirectorRefusal(
+            "conflict",
+            `The prepared ${name} is stale or consumed`,
+            "launch-stale",
+          );
         }
         const transfer = record.transferIntents?.find((intent) =>
           intent.nextHandoffId === handoffId
         );
         if (transfer && transfer.status !== "launching") {
-          throw new DirectorRefusal("conflict", "The transfer must be checked and launched again");
+          throw new DirectorRefusal(
+            "conflict",
+            "The transfer must be checked and launched again",
+            "launch-stale",
+          );
         }
         const unused = structuredClone(record),
           releasable = !!transfer || item.worker.tool === "codex";
-        /** Nothing was started, so the launch can be prepared again. */
+        let used = false;
+        /** Nothing was started, so the launch can be prepared or made again. */
         const refuse = async (error: unknown): Promise<never> => {
           if (releasable) {
             await save(releaseUnusedLaunch(unused, item, handoffId, nowIso(options)), options);
-          }
+          } else if (used) await save(unused, options);
           throw error;
         };
-        const requireCurrent = (approval: CapacityApproval) => {
+        /** The last word on a launch. What it reads quickly comes after what it reads slowly. */
+        const requireCurrent = async (approval: CapacityApproval) => {
+          await confirm?.();
+          await requireSameOwner(identity, call, options);
           if (transfer) requireTransferEvidence(record, transfer, options);
           if (releasable) requireUnexpired(approval, options);
         };
@@ -2779,6 +2795,7 @@ function consumeLaunch(
             record,
             runs: runs.map((run) => run.runId === runId ? record : run),
             assignment: item,
+            usePlanBudget: record.scope.kind !== "prs",
             reviewerOverride,
             requestMinimums: handoff.allowanceReservation?.minimums,
             currentCapacity: item.worker.tool === "codex" || transfer?.repairReassignment
@@ -2787,8 +2804,7 @@ function consumeLaunch(
             exclude: { runId, key, handoffId, onlyIntended: true },
             options,
           });
-          await confirm?.();
-          requireCurrent(reserved.approval);
+          await requireCurrent(reserved.approval);
           return reserved;
         };
         const reserved = await reserve().catch(refuse);
@@ -2796,12 +2812,10 @@ function consumeLaunch(
         handoff.allowanceReservation = reserved.allowanceReservation;
         consume(item, handoff);
         const saved = await save(record, options);
-        try {
-          // Saving takes time as well.
-          requireCurrent(reserved.approval);
-        } catch (error) {
-          await refuse(error);
-        }
+        used = true;
+        // Saving takes time as well.
+        await requireCurrent(reserved.approval).catch(refuse);
+        start?.(saved);
         return saved;
       }, options);
     }, options);
@@ -2816,6 +2830,7 @@ export function consumePrLaunch(
   model: string,
   expected: NonNullable<LaunchedAssignment["prAction"]>,
   options: DirectorOptions = {},
+  gate?: LaunchGate,
 ): Promise<RunRecord> {
   return consumeLaunch(
     runId,
@@ -2827,6 +2842,7 @@ export function consumePrLaunch(
       !item.prAction.launchConsumed && JSON.stringify(item.prAction) === JSON.stringify(expected),
     (item) => item.prAction!.launchConsumed = true,
     options,
+    gate,
   );
 }
 
@@ -2841,6 +2857,7 @@ export function consumeCodexLaunch(
   worker: { model: string; effort?: string; launchId?: string },
   launch: NonNullable<LaunchedHandoff["cliLaunch"]>,
   options: DirectorOptions = {},
+  gate?: LaunchGate,
 ): Promise<RunRecord> {
   return consumeLaunch(
     runId,
@@ -2856,6 +2873,7 @@ export function consumeCodexLaunch(
         (!item.prAction.launchConsumed && item.prAction.promptDigest === launch.promptDigest)),
     (_item, handoff) => handoff.cliLaunch = launch,
     options,
+    gate,
   );
 }
 
@@ -2878,7 +2896,7 @@ export function consumeAgyTransfer(
       checks.isCurrent(record),
     (_item, handoff) => handoff.cliLaunch = launch,
     options,
-    checks.confirm,
+    { confirm: checks.confirm },
   );
 }
 
@@ -2889,13 +2907,13 @@ export function consumeAgyTransfer(
 function unusedAgyTransfer(
   record: RunRecord,
   id: string,
-  launchId?: string,
+  launchId: string | undefined,
 ): { item: LaunchedAssignment; handoffId: string } | undefined {
   const intent = record.transferIntents?.find((entry) => entry.id === id);
   const item = intent && activeAssignment(record, intent.assignment), last = item?.handoffs.at(-1);
   return intent?.status === "launching" && item?.worker.tool === "agy" &&
-      item.status === "intended" && last?.id === intent.nextHandoffId && !!last.launchId &&
-      (launchId ?? last.launchId) === last.launchId && !last.cliLaunch && !last.started &&
+      item.status === "intended" && last?.id === intent.nextHandoffId && !!launchId &&
+      last.launchId === launchId && !last.cliLaunch && !last.started &&
       !last.outcome
     ? { item, handoffId: last.id }
     : undefined;
@@ -2904,16 +2922,30 @@ function unusedAgyTransfer(
 /**
  * Save that a launch of a transfer to Antigravity was refused before it started. Its work stays
  * owned, and only a newly checked launch may start it. A launch that was used is left as it is.
+ * Recovery gives the hold that it saw, and ends nothing once that hold or its coordinator is gone.
  */
 export function refuseAgyTransfer(
   runId: string,
   id: string,
-  launchId?: string,
+  launchId: string | undefined,
   options: DirectorOptions = {},
+  held?: { key: string; generation: number },
 ): Promise<RunRecord> {
   return changeRun(
     runId,
     (record) => {
+      const key = held?.key.toLowerCase();
+      const last = held && activeAssignment(record, held.key)?.handoffs.at(-1);
+      if (
+        held &&
+        (record.coordinator.generation !== held.generation || last?.launchId !== launchId ||
+          !record.recoveryHolds?.some((item) => item.toLowerCase() === key))
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The recovery hold or its launch changed; read it again",
+        );
+      }
       const unused = unusedAgyTransfer(record, id, launchId);
       return unused && releaseUnusedLaunch(record, unused.item, unused.handoffId, nowIso(options));
     },
@@ -2984,13 +3016,7 @@ export function recoverFailedPrLaunch(
         throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         if (record.recoveryPending !== undefined || JSON.stringify(record) !== expected) {
           throw new DirectorRefusal("conflict", "The recovery hold changed before release");
@@ -3334,13 +3360,7 @@ export function claimContinuation(
         runRecords.push(entry.record);
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
         const assignment = activeAssignment(record, key);
@@ -3461,8 +3481,10 @@ export interface ContinuationDelivery {
   approval: CapacityApproval;
   /** Check the checkout and the pull request again, which can be slow. */
   checkout: () => Promise<void>;
-  /** Check that the worker is still idle after the turn that was verified. It runs last. */
+  /** Check that the worker is still idle after the turn that was verified. */
   worker: () => Promise<void>;
+  /** Compare the checkout and the session once more, after every slower check. It runs last. */
+  settled?: () => Promise<void>;
   /** Start the turn at once, before the locks are given up. */
   start?: () => void;
 }
@@ -3479,51 +3501,73 @@ async function judgeContinuation(
   delivery?: ContinuationDelivery,
   attach?: (record: RunRecord) => RunRecord,
 ): Promise<{ record: RunRecord; approval: CapacityApproval }> {
-  let approval: CapacityApproval | undefined;
+  let approval: CapacityApproval | undefined, refusal: { error: unknown } | undefined;
   const record = await withFileLock(ownershipLockPath(options), async () => {
-    const identity = await verifyCoordinator(options);
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    const judge = async (record: RunRecord) => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), pending = assignment?.continuation;
+      if (
+        !assignment || assignment.status !== "dispatched" || pending?.id !== continuationId ||
+        pending.outcome || pending.coordinatorGeneration !== record.coordinator.generation
+      ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
+      const hold = continuationHold(record, assignment);
+      if (hold) throw new DirectorRefusal("conflict", hold);
+      // Neither the checkout nor other live work waits for these locks, and checking either one takes
+      // time. So the capacity is judged after the checkout was checked, and then it is checked again.
+      await delivery?.checkout();
+      const reading = delivery?.approval.reading;
+      const runs = (await listRuns(options)).map((entry) => {
+        if ("record" in entry) return entry.runId === runId ? record : entry.record;
+        throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+      });
+      ({ approval } = await reserveTerminalAndAllowance({
+        identity,
+        record,
+        runs,
+        assignment,
+        usePlanBudget: record.scope.kind !== "prs",
+        reviewerOverride: routedReviewer(record, assignment),
+        requestMinimums: pending.allowanceReservation?.minimums,
+        currentCapacity: "all",
+        exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
+        reading: reading?.resetUnknown ? undefined : reading,
+        options,
+      }));
+      await delivery?.checkout();
+      await delivery?.worker();
+      await delivery?.settled?.();
+      await requireSameOwner(identity, call, options);
+      requireUnexpired(approval, options);
+      delivery?.start?.();
+      return attach?.(record);
+    };
     return await changeRun(
       runId,
       async (record) => {
-        requireRecovered(record, key);
-        const assignment = activeAssignment(record, key), pending = assignment?.continuation;
-        if (
-          !assignment || assignment.status !== "dispatched" || pending?.id !== continuationId ||
-          pending.outcome || pending.coordinatorGeneration !== record.coordinator.generation
-        ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
-        const hold = continuationHold(record, assignment);
-        if (hold) throw new DirectorRefusal("conflict", hold);
-        // Neither the checkout nor other live work waits for these locks, and checking either one takes
-        // time. So the capacity is judged after the checkout was checked, and then it is checked again.
-        await delivery?.checkout();
-        const reading = delivery?.approval.reading;
-        const runs = (await listRuns(options)).map((entry) => {
-          if ("record" in entry) return entry.runId === runId ? record : entry.record;
-          throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
-        });
-        ({ approval } = await reserveTerminalAndAllowance({
-          identity,
-          record,
-          runs,
-          assignment,
-          usePlanBudget: record.scope.kind !== "prs",
-          reviewerOverride: routedReviewer(record, assignment),
-          requestMinimums: pending.allowanceReservation?.minimums,
-          currentCapacity: "all",
-          exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
-          reading: reading?.resetUnknown ? undefined : reading,
-          options,
-        }));
-        await delivery?.checkout();
-        await delivery?.worker();
-        requireUnexpired(approval, options);
-        delivery?.start?.();
-        return attach?.(record);
+        try {
+          return await judge(record);
+        } catch (error) {
+          // Whoever asked for the start may own the run no more, so its end is saved here.
+          const pending = activeAssignment(record, key)?.continuation;
+          if (!delivery?.start || pending?.id !== continuationId || pending.outcome) throw error;
+          refusal = { error };
+          return observeContinuation(
+            record,
+            key,
+            continuationId,
+            { notStarted: true },
+            true,
+            undefined,
+            nowIso(options),
+          );
+        }
       },
       true,
       options,
     );
   }, options);
+  if (refusal) throw refusal.error;
   return { record, approval: approval! };
 }
 
@@ -3542,7 +3586,7 @@ export async function recheckContinuation(
 
 /**
  * The last step before a continuation is sent. One that is not sent by `start` has to be sent without
- * reading or awaiting anything after this.
+ * reading or awaiting anything after this. When a `start` is refused, that it was never sent is saved.
  */
 export async function confirmContinuation(
   runId: string,
@@ -4126,6 +4170,8 @@ export function advanceTransferIntent(
   recheckReassignment?: () => Promise<void>,
   sizing?: TransferSizing,
   edit?: TransferEdit,
+  /** Check the checkout and the earlier worker again before a launch. It may take no lock. */
+  confirm?: () => Promise<void>,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -4140,13 +4186,7 @@ export function advanceTransferIntent(
         runRecords.push(entry.record);
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         const next = advanceTransfer(record, id, from, to);
         const intent = next.transferIntents!.find((item) => item.id === id)!;
@@ -4198,7 +4238,9 @@ export function advanceTransferIntent(
         });
         limitTransfer(intent, reserved.approval);
         // Nothing is saved for evidence that already ended. The slow reads below come before the edit.
-        const current = () => {
+        const current = async () => {
+          await confirm?.();
+          await requireSameOwner(identity, call, options);
           requireTransferEvidence(record, intent, options);
           requireUnexpired(reserved.approval, options);
         };
@@ -4214,7 +4256,7 @@ export function advanceTransferIntent(
         const handoff = reserve(next);
         if (to === "launching") handoff.launchId = crypto.randomUUID();
         const apply = await edit?.prepare();
-        current();
+        await current();
         if (apply) {
           // An interrupted edit may still have been made, so its share is held before it starts, with
           // the evidence for that share.
@@ -4225,7 +4267,7 @@ export function advanceTransferIntent(
           });
           await save(pending, options);
           try {
-            current();
+            await current();
           } catch (error) {
             // The edit certainly did not start, so the earlier claim stands.
             await save(record, options);
@@ -4236,7 +4278,7 @@ export function advanceTransferIntent(
         const saved = await save(next, options);
         try {
           // Saving takes time as well, and nothing may start on evidence that ended meanwhile.
-          if (to === "launching") current();
+          if (to === "launching") await current();
         } catch (error) {
           await save(
             releaseUnusedLaunch(next, assignment, intent.nextHandoffId, nowIso(options)),
@@ -4303,7 +4345,7 @@ export function recordTransferOutcome(
       if (item && last && last.id === handoffId && !evidence.sessionRef) {
         if (launchId && (intent?.status === "verified" || last.launchId !== launchId)) return;
         const unstarted = item.worker.tool === "agy"
-          ? !!unusedAgyTransfer(record, id)
+          ? !!unusedAgyTransfer(record, id, launchId ?? last.launchId)
           : evidence.notStarted && intent?.status === "launching" && item.status === "intended" &&
             !last.started;
         if (unstarted) return releaseUnusedLaunch(record, item, handoffId, nowIso(options));

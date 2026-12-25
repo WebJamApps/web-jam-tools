@@ -29,6 +29,7 @@ import { verifyStoppedWorker } from "./dispatch.ts";
 import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { githubOriginMatches } from "./origin.ts";
+import { agyCheckoutIdle } from "./terminal_capacity.ts";
 
 /** Recover the original version from this chain, never from an unrelated older assignment. */
 export function opusOrigin(record: RunRecord, previous: Assignment): string | undefined {
@@ -551,6 +552,65 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
   return { transferId, handoffId, model: label };
 }
 
+/** Stand-ins for the slow reads of a transfer. A fingerprint stands in for its whole folder. */
+export interface TransferCheckoutReaders {
+  director?: DirectorOptions;
+  stopped?: (assignment: Assignment) => Promise<boolean>;
+  fingerprint?: (path: string) => Promise<string>;
+}
+
+/**
+ * Require that the folder of a transfer is still what its replacement was given, and that nobody is
+ * at work in it. The processes are read first, so whatever an ended worker left there is noticed.
+ * `folder` is where the replacement will really run. This takes no lock.
+ */
+export async function requireTransferCheckout(
+  intent: TransferIntent,
+  previous: Assignment,
+  folder: string,
+  { director, stopped, fingerprint }: TransferCheckoutReaders = {},
+): Promise<void> {
+  const cwd = intent.worktree;
+  const git = async (...args: string[]) => {
+    const { success, stdout } = await new Deno.Command("git", {
+      args,
+      cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!success) throw new Error("The transfer checkout cannot be read");
+    return gitLine(gitText(stdout));
+  };
+  const unchanged = async () =>
+    (stopped ? await stopped(previous) : await verifyStoppedWorker(previous, director, true) &&
+      await agyCheckoutIdle(cwd, undefined, director)) &&
+    (fingerprint
+      ? await fingerprint(cwd) === intent.worktreeDigest
+      : await Deno.realPath(cwd) === folder &&
+        await git("rev-parse", "HEAD") === intent.branchHead &&
+        await git("branch", "--show-current") === intent.localBranch &&
+        githubOriginMatches(await git("remote", "get-url", "origin"), previous.repository) &&
+        await (await import("./progress.ts")).worktreeFingerprint(cwd) === intent.worktreeDigest);
+  if (!await unchanged().catch(() => false)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The transfer's checkout or its earlier worker changed before the launch",
+      "checkout-changed",
+    );
+  }
+}
+
+/** The assignment that a transfer took its work and its checkout from. */
+export const transferredFrom = (
+  record: RunRecord,
+  intent: TransferIntent,
+): Assignment | undefined =>
+  record.assignments.find((item) =>
+    item.key.toLowerCase() === intent.assignment.toLowerCase() &&
+    item.handoffs.at(-1)?.id === intent.previousHandoffId
+  );
+
 /** Reconcile the saved evidence again, then launch exactly the reserved replacement. */
 export async function launchOpusTransfer(runId: string, transferId: string, options: {
   source: TransferSource;
@@ -655,6 +715,17 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   if (current.prAction && await digest(prompt) !== current.prAction.promptDigest) {
     throw new DirectorRefusal("conflict", "The transfer prompt changed");
   }
+  // Everything that takes time comes before the last decision, which a native worker follows at once.
+  const taskName = await (await import("./native_handoff.ts")).nativeTaskName(
+    intent.nextHandoffId,
+    current.repository,
+    target,
+    current.skill,
+    expected.model,
+    expected.effort,
+    current.prAction?.promptDigest,
+  );
+  const folder = options.fingerprint ? intent.worktree : await Deno.realPath(intent.worktree);
   const launched = await advanceTransferIntent(
     runId,
     transferId,
@@ -663,6 +734,8 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     options.director,
     intent.repairReassignment ? () => options.recheckReassignment!(transferId) : undefined,
     sizing,
+    undefined,
+    () => requireTransferCheckout(intent, previous, folder, options),
   );
   const launchId = activeAssignment(launched, intent.assignment)?.handoffs.at(-1)?.launchId;
   if (intent.workerLabel === "Terra") {
@@ -673,15 +746,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
       launchId,
       model: expected.model,
       effort: expected.effort,
-      taskName: await (await import("./native_handoff.ts")).nativeTaskName(
-        intent.nextHandoffId,
-        current.repository,
-        target,
-        current.skill,
-        expected.model,
-        expected.effort,
-        current.prAction?.promptDigest,
-      ),
+      taskName,
       prompt,
     };
   }
@@ -742,7 +807,11 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   );
   // A launch that was refused before it started leaves the transfer ready for a new one.
   return after.transferIntents?.find((item) => item.id === transferId)?.status === "verified"
-    ? { evidence: { notStarted: true }, turn: "failed" }
+    ? {
+      evidence: { notStarted: true },
+      turn: "failed",
+      ...(outcome.refusal ? { refusal: outcome.refusal } : {}),
+    }
     : outcome;
 }
 
