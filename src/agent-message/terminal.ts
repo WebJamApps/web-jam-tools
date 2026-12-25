@@ -1,6 +1,6 @@
-import { type Tmux } from "../agents-web/server.ts";
+import type { Tmux } from "../agents-web/server.ts";
 import type { Terminal } from "./deliver.ts";
-import { type Owners, type Pane } from "./owner.ts";
+import type { Owners, Pane } from "./owner.ts";
 import { type Endpoint, sameOwner, type Tool } from "./record.ts";
 
 export class TmuxTerminal implements Terminal {

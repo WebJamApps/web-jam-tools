@@ -3,7 +3,7 @@ import {
   hasValidHumanSessionMeta,
   humanMessages,
 } from "../director/human_messages.ts";
-import { type TranscriptEntry } from "../../hooks/lib/select_transcript_entry.ts";
+import type { TranscriptEntry } from "../../hooks/lib/select_transcript_entry.ts";
 import type { Delivery, Endpoint, Link } from "./record.ts";
 
 export interface Turn extends Link {

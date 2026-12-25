@@ -56,7 +56,7 @@ function single(ids: string[]) {
   return ids[0];
 }
 
-async function claudeId(home: string, pid: number, start: string) {
+export async function claudeId(home: string, pid: number, start: string) {
   const ids: string[] = [];
   const root = home + "/.claude/sessions";
   for await (const file of Deno.readDir(root)) {
@@ -70,21 +70,27 @@ async function claudeId(home: string, pid: number, start: string) {
   return single(ids);
 }
 
-function assignment(snapshot: string, key: string) {
-  const prefix = new RegExp("^(?:declare -x|export) " + key + "=(.+)$", "gm");
-  const values = [...snapshot.matchAll(prefix)].map((m) => m[1].replace(/^['"]|['"]$/g, ""));
+function assignment(snapshot: string, key: "TMUX" | "TMUX_PANE") {
+  const prefix = /^(?:declare\s+-x|export)\s+(TMUX|TMUX_PANE)=(.+)$/gm;
+  const values = [...snapshot.matchAll(prefix)].filter((match) => match[1] === key)
+    .map((match) => match[2].replace(/^['"]|['"]$/g, ""));
   if (new Set(values).size > 1) throw new Error("Ambiguous snapshot");
   return values[0];
 }
 
 /** The latest shell snapshot of a live thread must name this server and pane
  * and must have been taken after the foreground client started. */
-async function codexId(home: string, tmux: string, pane: number, start: string) {
+export async function codexId(home: string, tmux: string, pane: number, start: string) {
   const root = home + "/.codex";
   const latest = new Map<string, string>();
   for await (const file of Deno.readDir(root + "/shell_snapshots")) {
     const m = /^([a-f0-9-]{36})\.(\d+)\.sh$/.exec(file.name);
-    if (m && file.isFile && BigInt(m[2]) > BigInt(latest.get(m[1]) ?? 0)) latest.set(m[1], m[2]);
+    if (!m) continue;
+    if (!file.isFile || ![10, 13, 16, 19].includes(m[2].length)) {
+      throw new Error("Unreadable snapshot");
+    }
+    const prior = latest.get(m[1]);
+    if (!prior || m[2].padEnd(19, "0") > prior.padEnd(19, "0")) latest.set(m[1], m[2]);
   }
   const uptime = await new Deno.Command("/bin/bash", {
     args: ["-c", 'read -r secs rest < /proc/uptime && echo "$secs"'],
@@ -95,7 +101,10 @@ async function codexId(home: string, tmux: string, pane: number, start: string) 
   const ids: string[] = [];
   for (const [id, stamp] of latest) {
     const path = root + "/shell_snapshots/" + id + "." + stamp + ".sh";
-    if (((await Deno.stat(path)).mtime?.getTime() ?? 0) <= launched) continue;
+    if (
+      Number(stamp.padEnd(13, "0").slice(0, 13)) <= launched ||
+      ((await Deno.stat(path)).mtime?.getTime() ?? 0) <= launched
+    ) continue;
     const snapshot = await Deno.readTextFile(path);
     if (assignment(snapshot, "TMUX") !== tmux || assignment(snapshot, "TMUX_PANE") !== "%" + pane) {
       continue;

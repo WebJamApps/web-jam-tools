@@ -4,7 +4,7 @@ import { TmuxTerminal } from "../src/agent-message/terminal.ts";
 import { inspect } from "../src/agent-message/screen.ts";
 import { type Endpoint, labelled, type Tool } from "../src/agent-message/record.ts";
 import { tmuxRunner } from "../src/agents-web/server.ts";
-import { Owners } from "../src/agent-message/owner.ts";
+import { claudeId, codexId, Owners } from "../src/agent-message/owner.ts";
 
 Deno.test("each tool gets a private pane with literal input, exact cursor and no fallback by name", async () => {
   const root = await Deno.makeTempDir();
@@ -155,6 +155,56 @@ Deno.test("owner records use the original paths and reject unknown or duplicate 
       await Deno.writeTextFile(home + path, "{");
       await assertRejects(() => owners.read(owner));
     }
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("a live Codex thread needs a unique, current pane binding and a writer lock", async () => {
+  const home = await Deno.makeTempDir();
+  const dir = home + "/.codex/";
+  const snapshot = dir + "shell_snapshots/";
+  const locks = dir + "thread-writer-locks/";
+  try {
+    await Deno.mkdir(snapshot, { recursive: true });
+    await Deno.mkdir(locks);
+    const lookup = () => codexId(home, "/test.sock,19,0", 2, "1");
+    const id = crypto.randomUUID();
+    const content = 'declare -x TMUX="/test.sock,19,0"\nexport TMUX_PANE="%2"\n';
+    const file = snapshot + id + "." + Date.now() + ".sh";
+    await Deno.writeTextFile(file, content);
+    const path = locks + id + ".lock";
+    using lock = await Deno.open(path, { create: true, write: true });
+    await assertRejects(lookup);
+    lock.lockSync(true);
+    assertEquals(await lookup(), id);
+    await assertRejects(() => codexId(home, "/test.sock,19,0", 3, "1"));
+    await assertRejects(() => codexId(home, "/test.sock,20,0", 2, "1"));
+    await assertRejects(() => codexId(home, "/test.sock,19,0", 2, "9999999999999"));
+    await Deno.writeTextFile(file, content + 'export TMUX_PANE="%8"\n');
+    await assertRejects(lookup);
+    await Deno.writeTextFile(file, content);
+    const other = crypto.randomUUID();
+    await Deno.writeTextFile(snapshot + other + "." + Date.now() + ".sh", content);
+    using second = await Deno.open(locks + other + ".lock", { create: true, write: true });
+    second.lockSync(true);
+    await assertRejects(lookup);
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("Claude Code session records reject a reused PID or multiple active conversations", async () => {
+  const home = await Deno.makeTempDir();
+  try {
+    const dir = home + "/.claude/sessions";
+    await Deno.mkdir(dir, { recursive: true });
+    const record = (sessionId: string) => JSON.stringify({ pid: 28, procStart: 123, sessionId });
+    await Deno.writeTextFile(dir + "/source.json", record("first"));
+    assertEquals(await claudeId(home, 28, "123"), "first");
+    await assertRejects(() => claudeId(home, 28, "456"));
+    await Deno.writeTextFile(dir + "/other.json", record("second"));
+    await assertRejects(() => claudeId(home, 28, "123"));
   } finally {
     await Deno.remove(home, { recursive: true });
   }
