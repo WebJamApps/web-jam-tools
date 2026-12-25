@@ -125,6 +125,11 @@ function check(info: Deno.FileInfo, dir = false) {
 }
 
 export function privateLock(path: string) {
+  try {
+    check(Deno.lstatSync(path));
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
   const file = Deno.openSync(path, { create: true, write: true, mode: 0o600 });
   try {
     const entry = Deno.lstatSync(path);

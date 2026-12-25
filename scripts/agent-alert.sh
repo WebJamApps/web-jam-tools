@@ -102,6 +102,9 @@ case "$AGENT" in
   *) DISPLAY_NAME="$AGENT" ;;
 esac
 MESSAGE="${DISPLAY_NAME} is waiting for you"
+if [ "${3:-}" = "possible-answer" ]; then
+  MESSAGE="Check ${DISPLAY_NAME} now. An agent may have entered an answer."
+fi
 
 # Resolve ntfy topic.
 TOPIC="${NTFY_TOPIC:-}"
