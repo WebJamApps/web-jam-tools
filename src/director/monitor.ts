@@ -1,6 +1,7 @@
 /** Local, model-free observation of the pull requests belonging to a saved Director run. */
 import { savedLink } from "./issue_pr_links.ts";
 import type { RunRecord } from "./record.ts";
+import { workerChecks } from "./worker_notices.ts";
 import { isCommitSha } from "./branch_target.ts";
 import {
   type PullRequestSource,
@@ -34,6 +35,8 @@ function signature(items: readonly TrackedPullRequest[]): string {
 export async function observeWait(record: RunRecord, source: PullRequestSource): Promise<
   { changed: boolean; snapshot: string }
 > {
+  const checks = workerChecks(record);
+  if (checks.length) return { changed: true, snapshot: JSON.stringify(checks) };
   if (record.scope.kind === "prs") {
     if (!record.pullRequests) throw new Error("A saved PR queue is required");
     const fresh = await refreshPullRequests(

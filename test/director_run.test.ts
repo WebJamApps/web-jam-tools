@@ -1,4 +1,10 @@
 import { assertCallerLoss } from "./support/director_caller_loss.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { directorCommand } from "../scripts/director.ts";
+import { observeWait } from "../src/director/monitor.ts";
+import { githubPullRequests } from "../src/director/pull_requests.ts";
+import { classifyWorkerNotices } from "../src/director/worker_notices.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import {
   assert,
   assertEquals,
@@ -10,8 +16,10 @@ import { join } from "@std/path";
 import { DirectorRefusal, type RefusalKind } from "../src/director/identity.ts";
 import {
   activeAssignment,
+  addHandoffIntent,
   approvalApplies,
   type HandoffRequest,
+  recordHandoffOutcome,
   type RunRecord,
   type RunScope,
 } from "../src/director/record.ts";
@@ -109,6 +117,302 @@ async function recordOf(fx: DirectorFixture, runId: string): Promise<RunRecord> 
   assert("record" in read, JSON.stringify(read));
   return read.record;
 }
+
+async function oldWorker(fx: DirectorFixture, skill: HandoffRequest["skill"] = "work-issue") {
+  const run = await started(fx);
+  const worker = new ClaudeSession(fx, SESSION_B);
+  const pr = skill !== "work-issue";
+  const key = pr ? `pr:${KEY}` : KEY;
+  const handoffId = crypto.randomUUID();
+  const prompt = pr
+    ? `/${skill} ${KEY}\n\nDirector run ${run.runId}, assignment ${key}, handoff ${handoffId}.`
+    : "/work-issue web-jam-tools#2353\n\nImplement the assigned change.";
+  const request: HandoffRequest = pr
+    ? {
+      ...OPUS,
+      skill,
+      targetKind: "pr",
+      pullRequest: { number: OPUS.number },
+      prAction: {
+        head: "a".repeat(40),
+        baseBranch: "dev",
+        baseTip: "b".repeat(40),
+        promptDigest: await invocationDigest(prompt),
+        worktreeDigest: "d".repeat(64),
+        action: skill === "pr-review" ? "review" : "fix-implementer",
+        reviewer: "Astra",
+        worktree: fx.root,
+      },
+    }
+    : OPUS;
+  const intended = addHandoffIntent(run, request, handoffId, run.createdAt);
+  const evidence = { sessionRef: worker.id, reportedModel: worker.model };
+  if (pr) intended.assignments[0].handoffs[0].started = evidence;
+  await worker.row({ type: "user", message: { role: "user", content: prompt } });
+  await worker.reply([{
+    type: "tool_use",
+    name: "Bash",
+    id: "call",
+    input: { command: "git status" },
+  }]);
+  await worker.row({
+    type: "user",
+    message: {
+      role: "user",
+      content: [{
+        type: "tool_result",
+        tool_use_id: "call",
+        is_error: true,
+        content:
+          "Permission to use Bash has been denied because Claude Code is running in dontAsk mode.",
+      }],
+    },
+  });
+  const now = new Date().toISOString();
+  const record = recordHandoffOutcome(intended, key, handoffId, {
+    ...evidence,
+    observedEffort: "xhigh",
+    turnStatus: "blocked",
+  }, now);
+  const entry = {
+    id: crypto.randomUUID(),
+    assignment: key,
+    from: `claude-code ${worker.id}`,
+    askedAt: now,
+    savedAt: now,
+    text: pr
+      ? `The ${skill} worker for ${key} needs attention.`
+      : `Claude reported a denied or deferred tool for ${key}; inspect its saved session and use the existing permission controls before resuming.`,
+  };
+  record.pendingQuestions.push(entry);
+  record.updatedAt = now;
+  return { worker, record, entry, prompt };
+}
+
+for (const skill of ["work-issue", "pr-review", "fix-pr"] as const) {
+  Deno.test(`older ${skill} notice survives an interrupted save and two replays without answering Josh`, () =>
+    withDirectorFixture(async (fx) => {
+      const { record, entry } = await oldWorker(fx, skill);
+      const director = fx.options(SESSION_A);
+      const { runId } = record;
+      const real = { ...entry, id: "decision", text: "Approve this checkout change?" };
+      record.pendingQuestions.push(real, { ...entry, id: "copy", from: "coordinator" }, {
+        ...entry,
+        id: "answered",
+        from: "another",
+        answer: { text: "No", answeredAt: entry.askedAt },
+      }, { ...entry, id: "usage", from: "director", allowance: "codex" });
+      record.recoveryHolds = ["WebJamApps/web-jam-tools#2354"];
+      await saveRecord(record, director);
+      const preview = await directorCommand(["status", runId], { director }) as {
+        pendingQuestions: { id: string }[];
+        checks: { nextCheck: string }[];
+      };
+      assertEquals(preview.pendingQuestions.map((item) => item.id), ["decision", "copy", "usage"]);
+      assertStringIncludes(preview.checks[0].nextCheck, "permission result");
+      assertEquals(await recordOf(fx, runId), record);
+      assertEquals(
+        (await observeWait(
+          record,
+          githubPullRequests(() => Promise.reject(new Error("unexpected read"))),
+        )).changed,
+        true,
+      );
+      await assertRejects(
+        () =>
+          resumeRun(runId, {
+            ...director,
+            beforeRename: () => Promise.reject(new Error("interrupted")),
+          }),
+        DirectorRefusal,
+        "interrupted",
+      );
+      assertEquals(await recordOf(fx, runId), record);
+      await resumeRun(runId, director);
+      const after = await recordOf(fx, runId);
+      assertEquals(after.pendingQuestions, record.pendingQuestions.slice(1));
+      assertEquals(after.recoveryHolds, record.recoveryHolds);
+      assertEquals(after.assignments[0].handoffs[0].notices?.[0].original, entry);
+      assertEquals(after.assignments[0].status, "dispatched");
+      assertEquals(after.approvals, []);
+      await resumeRun(runId, director);
+      assertEquals(await recordOf(fx, runId), after);
+      await assertRejects(() =>
+        directorCommand(["answer", runId, entry.assignment, entry.id, "fake"], { director })
+      );
+      assertEquals(await recordOf(fx, runId), after);
+    }));
+}
+
+Deno.test("a legacy agy review needs one conversation, one prompt and its own permission result", () =>
+  withDirectorFixture(async (fx) => {
+    const { record, entry, prompt } = await oldWorker(fx, "pr-review");
+    const a = record.assignments[0], attempt = a.handoffs[0];
+    const session = "fixture-conversation";
+    const model = "claude-sonnet-5-5-high";
+    a.worker = { tool: "agy", model, sessionRef: session, effort: "high" };
+    a.allowance = "agy-claude-gpt";
+    attempt.started = { sessionRef: session, reportedModel: model, worktree: fx.root };
+    Object.assign(attempt.outcome!, {
+      sessionRef: session,
+      reportedModel: model,
+      observedEffort: "high",
+    });
+    entry.from = "agy " + session;
+    const hook = join(fx.root, "hooks.jsonl");
+    const transcript = join(fx.root, "conversation.jsonl");
+    const elsewhere = join(fx.root, "elsewhere");
+    await Deno.mkdir(elsewhere);
+    fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = hook;
+    const ranIn = (cwd: string) =>
+      Deno.writeTextFile(
+        hook,
+        JSON.stringify({
+          conversationId: session,
+          modelName: model,
+          transcriptPath: transcript,
+          cwd,
+        }) + "\n",
+      );
+    await ranIn(fx.root);
+    const director = fx.options(SESSION_A);
+    for (const reason of ["HUMAN", "UNKNOWN", "UNATTENDED"]) {
+      const rows = [
+        { type: "USER_INPUT", source: "USER_EXPLICIT", content: prompt },
+        {
+          type: "PLANNER_RESPONSE",
+          source: "MODEL",
+          status: "DONE",
+          tool_calls: [{ name: "run_command", id: "cmd" }],
+        },
+        {
+          type: "TOOL_RESULT",
+          source: "SYSTEM",
+          status: "DENIED",
+          permission_mode: "request-review",
+          reason,
+          tool_call_id: "cmd",
+        },
+      ];
+      await Deno.writeTextFile(
+        transcript,
+        rows.map((row, step_index) =>
+          JSON.stringify({ ...row, step_index, timestamp: entry.askedAt })
+        ).join("\n") + "\n",
+      );
+      if (reason === "UNATTENDED") {
+        // The same refusal from another checkout, or a start recorded in one, proves nothing.
+        const before = structuredClone(record);
+        await ranIn(elsewhere);
+        assertEquals(await classifyWorkerNotices(record, director.env), false);
+        assertEquals(record, before);
+        await ranIn(fx.root);
+        attempt.started.worktree = elsewhere;
+        assertEquals(await classifyWorkerNotices(record, director.env), false);
+        assertEquals(record.pendingQuestions, [entry]);
+        attempt.started.worktree = fx.root;
+      }
+      assertEquals(await classifyWorkerNotices(record, director.env), reason === "UNATTENDED");
+    }
+    assertEquals(attempt.notices?.[0].original, entry);
+    assertEquals(record.pendingQuestions, []);
+    await saveRecord(record, director);
+  }));
+
+Deno.test("keep copied, ambiguous, answered and conflicting worker entries in place", () =>
+  withDirectorFixture(async (fx) => {
+    const { record, worker, entry } = await oldWorker(fx);
+    const director = fx.options(SESSION_A);
+    for (
+      const change of [
+        { from: "coordinator" },
+        { from: "agy " + worker.id },
+        { assignment: "other" },
+        { answer: { text: "No", answeredAt: entry.askedAt } },
+        { allowance: "codex" as const },
+        { askedAt: "2001-01-01T00:00:00.000Z" },
+        { id: "not-generated" },
+      ]
+    ) {
+      const copy = { ...record, pendingQuestions: [{ ...entry, ...change }] };
+      assertEquals(await classifyWorkerNotices(copy, director.env), false);
+    }
+    const duplicate = {
+      ...record,
+      pendingQuestions: [entry, { ...entry, id: crypto.randomUUID() }],
+    };
+    assertEquals(await classifyWorkerNotices(duplicate, director.env), false);
+    const second = join(worker.path, "../../another", worker.id + ".jsonl");
+    await Deno.mkdir(join(second, ".."), { recursive: true });
+    await Deno.copyFile(worker.path, second);
+    assertEquals(await classifyWorkerNotices(record, director.env), false);
+    await Deno.remove(second);
+    const original = await Deno.readTextFile(worker.path);
+    for (
+      const text of ["Josh denied the request", "Waiting for the original prompt", "Try again?"]
+    ) {
+      await Deno.writeTextFile(worker.path, original.replace(/Permission to use Bash[^"]+/, text));
+      assertEquals(await classifyWorkerNotices(record, director.env), false);
+    }
+    await Deno.writeTextFile(worker.path, original);
+    await worker.say("No, stop this action.");
+    assertEquals(await classifyWorkerNotices(record, director.env), false);
+    assertEquals(record.pendingQuestions, [entry]);
+  }));
+
+Deno.test("a stopped reviewer without a hold gets an inspection and a separate decision", () =>
+  withDirectorFixture(async (fx) => {
+    const { record, entry } = await oldWorker(fx, "pr-review");
+    const director = fx.options(SESSION_A);
+    const { runId } = record;
+    await saveRecord(record, director);
+    const queue = await directorCommand(["queue", runId], {
+      director,
+      queueSource: {
+        inspect: (repository, number) =>
+          Promise.resolve({
+            pullRequest: {
+              repository,
+              number,
+              state: "open",
+              draft: true,
+              owner: "worker",
+              headRepository: repository,
+              head: "a".repeat(40),
+              base: "b".repeat(40),
+              baseBranch: "dev",
+              title: "Review",
+            },
+            activeAuthor: true,
+            repairInProgress: false,
+            repairAccess: "denied",
+          }),
+      },
+    }) as { items: { action: string; reason: string }[] };
+    assertEquals(queue.items[0].action, "active");
+    assertStringIncludes(queue.items[0].reason, "review posting result");
+    const decision = "Approve the checkout change for the reviewer?";
+    const ask = () =>
+      directorCommand(["ask", runId, entry.assignment, decision], { director }) as Promise<{
+        created: boolean;
+        question: { id: string };
+      }>;
+    const { created, question } = await ask();
+    assert(created);
+    assertEquals(await ask(), { created: false, question });
+    await fx.shown(SESSION_A, decision);
+    const reply = await fx.human(SESSION_A, "No");
+    const answer = (key: string) =>
+      directorCommand(["answer", runId, key, question.id, reply], { director });
+    await assertRejects(() => answer(KEY));
+    const result = await answer(entry.assignment);
+    assertEquals(await answer(entry.assignment), result);
+    const saved = await recordOf(fx, runId);
+    assertEquals(saved.pendingQuestions.length, 1);
+    assertEquals(saved.pendingQuestions[0].answer?.text, "No");
+    assertEquals(saved.assignments[0].handoffs[0].notices?.[0].id, entry.id);
+    assertEquals(saved.approvals, []);
+  }));
 
 Deno.test("a started run is saved privately as one complete record", () =>
   withDirectorFixture(async (fx) => {

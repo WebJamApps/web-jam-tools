@@ -1289,8 +1289,11 @@ Deno.test("skills/design-issue/SKILL.md contains Design Tiers and Delegation Rul
 });
 
 // web-jam-tools#1337 runs the same three-surface check for fix-pr.
-for (const skill of ["design-issue", "fix-pr"]) {
-  Deno.test(`${skill} symlink resolves into fixture canonical clone across Claude Code, agy, and Codex fixture surfaces`, async () => {
+for (const skill of ["design-issue", "fix-pr", "director"]) {
+  const surfaces = skill === "director"
+    ? "Claude Code and Codex with agy workers only"
+    : "Claude Code, agy, and Codex";
+  Deno.test(`${skill} symlink resolves into fixture canonical clone across ${surfaces} fixture surfaces`, async () => {
     const root = new URL("../", import.meta.url).pathname;
     const tempDir = await Deno.makeTempDir({ prefix: `${skill.replace("-", "_")}_symlink_test_` });
     try {
@@ -1338,6 +1341,12 @@ for (const skill of ["design-issue", "fix-pr"]) {
       assertEquals(code, 0, "installCodex should succeed");
 
       const claudeSymlink = join(claudeDest, skill);
+      if (skill === "director") {
+        await Deno.symlink(
+          join(root, "scripts/director.ts"),
+          join(fixtureCanonical, "scripts/director.ts"),
+        );
+      }
       const claudeStat = Deno.lstatSync(claudeSymlink);
       assertEquals(claudeStat.isSymlink, true, "Claude Code skill must be a symlink");
       assertEquals(
@@ -1347,13 +1356,18 @@ for (const skill of ["design-issue", "fix-pr"]) {
       );
 
       const agySymlink = join(agyDest, skill);
-      const agyStat = Deno.lstatSync(agySymlink);
-      assertEquals(agyStat.isSymlink, true, "agy skill must be a symlink");
-      assertEquals(
-        await Deno.realPath(agySymlink),
-        await Deno.realPath(join(fixtureCanonical, `skills/${skill}`)),
-        "agy skill must resolve into fixture canonical clone",
-      );
+      if (skill === "director") {
+        assertThrows(() => Deno.lstatSync(agySymlink), Deno.errors.NotFound);
+        await exerciseDirectorWorkers(claudeSymlink, join(tempHome, ".codex/skills/director"));
+      } else {
+        const agyStat = Deno.lstatSync(agySymlink);
+        assertEquals(agyStat.isSymlink, true, "agy skill must be a symlink");
+        assertEquals(
+          await Deno.realPath(agySymlink),
+          await Deno.realPath(join(fixtureCanonical, `skills/${skill}`)),
+          "agy skill must resolve into fixture canonical clone",
+        );
+      }
 
       const codexSymlink = join(tempHome, ".codex/skills", skill);
       const codexStat = Deno.lstatSync(codexSymlink);
@@ -1371,6 +1385,83 @@ for (const skill of ["design-issue", "fix-pr"]) {
       }
     }
   });
+}
+
+async function exerciseDirectorWorkers(claudePath: string, codexPath: string) {
+  const { withDirectorFixture, SESSION_A, EPIC_SCOPE } = await import(
+    "./support/director_fixture.ts"
+  );
+  const { ClaudeSession } = await import("./support/claude_fixture.ts");
+  const { discoverWithLabels } = await import("./support/director_discovery_fixture.ts");
+  const { dispatchAgy } = await import("../src/director/dispatch.ts");
+  const { startRun } = await import("../src/director/run.ts");
+  const { loadModelLabels } = await import("../src/shared/model_label_rule.ts");
+  for (const path of [claudePath, codexPath]) {
+    const installed = join(await Deno.realPath(path), "../../scripts/director.ts");
+    const { directorCommand } = await import(
+      await Deno.realPath(installed)
+    ) as typeof import("../scripts/director.ts");
+    const skill = await Deno.readTextFile(join(path, "SKILL.md"));
+    assertStringIncludes(skill, "observe-workers <run-id>");
+    await withDirectorFixture(async (fx) => {
+      const session = new ClaudeSession(fx, SESSION_A);
+      if (path === claudePath) await session.start();
+      else await fx.session(SESSION_A);
+      const listing = {
+        readNativeListing: () => Promise.resolve({ "/root": "running" as const }),
+        readAllowanceBalances: () =>
+          Promise.resolve({ "agy-claude-gpt": [0.7, 0.7], codex: [0.7] }),
+      };
+      const director = path === claudePath
+        ? session.options(listing)
+        : fx.options(SESSION_A, listing);
+      const { runId } = await startRun(EPIC_SCOPE, director);
+      const labels = ["Sonnet"];
+      const model = "claude-sonnet-5-5-high";
+      const claim = await dispatchAgy(runId, {
+        repository: "WebJamApps/web-jam-tools",
+        number: 2355,
+        skill: "work-issue",
+        worker: { tool: "agy", model, effort: "high" },
+      }, {
+        director,
+        discover: discoverWithLabels(labels),
+        beforeLaunch: () => Promise.resolve(),
+        readiness: {
+          issue: () =>
+            Promise.resolve({
+              state: "OPEN",
+              labels,
+              body: "",
+              totalBlockedBy: 0,
+              openBlockedBy: 0,
+            }),
+          blockers: () => Promise.resolve([]),
+          existingWork: () => Promise.resolve(false),
+          modelLabels: loadModelLabels,
+        },
+        capacity: () => Promise.resolve("available"),
+        launch: () =>
+          Promise.resolve({
+            turn: "blocked",
+            evidence: { sessionRef: "fixture-worker", reportedModel: model },
+          }),
+      });
+      const report = await directorCommand(["observe-workers", runId], {
+        director,
+        recoveryInspect: (assignment) => {
+          assertEquals(assignment.worker.sessionRef, "fixture-worker");
+          return Promise.resolve({ worker: "stopped", worktree: "none" });
+        },
+      }) as {
+        pendingQuestions: unknown[];
+        checks: { key: string; observation: { worker: string } }[];
+      };
+      assertEquals(report.pendingQuestions, []);
+      assertEquals(report.checks[0].key, claim.key);
+      assertEquals(report.checks[0].observation.worker, "stopped");
+    });
+  }
 }
 
 Deno.test("skills/design-issue/SKILL.md contains installer-scope rule", async () => {

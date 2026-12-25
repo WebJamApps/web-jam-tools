@@ -21,6 +21,7 @@ import {
   recordNativeRead,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
+  reportedTurn,
   type RunRecord,
   takeOver,
   unansweredQuestions,
@@ -59,6 +60,51 @@ function intended(worker: WorkerRef = WORKERS.claude): RunRecord {
 function rule(fn: () => unknown, includes: string): void {
   assertThrows(fn, RecordRuleError, includes);
 }
+
+Deno.test("notice-aware runs fence older writers and never turn a worker stop into permission", () => {
+  const blocked = recordHandoffOutcome(intended(), KEY, "handoff-1", {
+    ...reportedTurn({ turn: "blocked", permissionBlocked: true }),
+    sessionRef: "worker",
+    reportedModel: WORKERS.claude.model,
+    observedEffort: "xhigh",
+  }, LATER);
+  const notice = blocked.assignments[0].handoffs[0].notices![0];
+  assertEquals(notice.turn, "handoff:handoff-1");
+  assertEquals(notice.reason, "permission");
+  assertEquals(unansweredQuestions(blocked), []);
+  assertEquals(blocked.approvals, []);
+  assertEquals(blocked.schema, 2);
+  assertEquals(parseRunRecord(blocked, RUN_ID), blocked);
+  assertThrows(() => parseRunRecord({ ...blocked, schema: 1 }, RUN_ID));
+  rule(() => beginContinuation(blocked, KEY, "again", LATER), "inspection");
+  rule(() => answerQuestion(blocked, notice.id, "yes", LATER), notice.id);
+  rule(
+    () =>
+      addPendingQuestion(blocked, {
+        id: notice.id,
+        askedAt: LATER,
+        text: "Really?",
+        from: "worker",
+      }),
+    notice.id,
+  );
+  assertEquals(reportedTurn({ turn: "blocked", quota: {} }), { turnStatus: "blocked" });
+});
+
+Deno.test("a worker notice is saved on the attempt it names, not on the newest one", () => {
+  const record = intended(), { handoffs } = record.assignments[0];
+  handoffs.push({ ...structuredClone(handoffs[0]), id: "handoff-2" });
+  const { handoffs: saved } = recordHandoffOutcome(record, KEY, "handoff-1", {
+    ...reportedTurn({ turn: "blocked", permissionBlocked: true }),
+    sessionRef: "worker",
+    reportedModel: WORKERS.claude.model,
+    observedEffort: "xhigh",
+  }, LATER).assignments[0];
+  assertEquals(saved.map(({ notices }) => notices?.map(({ turn }) => turn)), [
+    ["handoff:handoff-1"],
+    undefined,
+  ]);
+});
 
 Deno.test("assignment tool and allowance survive recovery without moving an active worker", () => {
   const worker: WorkerRef = { tool: "agy", model: "claude-sonnet-5-5-high", effort: "high" };

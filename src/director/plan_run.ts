@@ -1,7 +1,8 @@
 /** Persist advisory planning against a freshly refreshed issue discovery snapshot. */
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { planDiscovery, type PlanEvidence, type PlannedIssue } from "./plan.ts";
-import { type DirectorOptions, updateRun } from "./run.ts";
+import { type DirectorOptions, reconcileWorkerNotices, updateRun } from "./run.ts";
+import { workerChecks } from "./worker_notices.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { readRun } from "./store.ts";
 import { isActive } from "./record.ts";
@@ -20,6 +21,7 @@ export async function replanRun(
   ) {
     throw new DirectorRefusal("conflict", "Planning places exceed the Director terminal limit");
   }
+  await reconcileWorkerNotices(runId, options);
   const snapshot = await refreshDirectorDiscovery(runId, producer, options);
   const current = await readRun(runId, options);
   if (!("record" in current)) throw new DirectorRefusal("unreadable", "The run cannot be read");
@@ -39,6 +41,11 @@ export async function replanRun(
     places: Math.min(evidence.places, maxPlaces),
     active: [...new Set([...evidence.active, ...tracked.inside])],
   });
+  const checks = workerChecks(current.record);
+  for (const item of plan) {
+    const check = checks.find((entry) => entry.key.toLowerCase() === item.key.toLowerCase());
+    if (item.status === "active" && check) item.reason = check.nextCheck;
+  }
   const ready = snapshot.dependencyClear.map((item) =>
     `${item.ref.repo}#${item.ref.number}`.toLowerCase()
   ).sort();
@@ -50,6 +57,7 @@ export async function replanRun(
     runId,
     (record) => {
       if (
+        JSON.stringify(checks) !== JSON.stringify(workerChecks(record)) ||
         !Array.isArray(record.readyCandidates) ||
         record.readyCandidates.some((item) => typeof item !== "string") ||
         JSON.stringify([...record.readyCandidates].sort()) !== JSON.stringify(ready) ||
