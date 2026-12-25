@@ -664,12 +664,13 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     intent.repairReassignment ? () => options.recheckReassignment!(transferId) : undefined,
     sizing,
   );
+  const launchId = activeAssignment(launched, intent.assignment)?.handoffs.at(-1)?.launchId;
   if (intent.workerLabel === "Terra") {
     return {
       kind: "native-handoff",
       key: intent.assignment,
       handoffId: intent.nextHandoffId,
-      launchId: activeAssignment(launched, intent.assignment)?.handoffs.at(-1)?.launchId,
+      launchId,
       model: expected.model,
       effort: expected.effort,
       taskName: await (await import("./native_handoff.ts")).nativeTaskName(
@@ -693,6 +694,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
       runId,
       key: intent.assignment,
       transferId,
+      launchId: launchId!,
       model: expected.model,
       cwd: intent.worktree,
       prompt,
@@ -728,7 +730,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     ...reportedTurn(outcome),
   };
   if (outcome.worktree !== intent.worktree) delete evidence.reportedModel;
-  await recordTransferOutcome(
+  const after = await recordTransferOutcome(
     runId,
     transferId,
     intent.assignment,
@@ -736,8 +738,12 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     evidence,
     undefined,
     options.director,
+    launchId,
   );
-  return outcome;
+  // A launch that was refused before it started leaves the transfer ready for a new one.
+  return after.transferIntents?.find((item) => item.id === transferId)?.status === "verified"
+    ? { evidence: { notStarted: true }, turn: "failed" }
+    : outcome;
 }
 
 /** Recover an interrupted transfer by observing the guarded edit before retrying it. */

@@ -152,7 +152,7 @@ export interface Handoff {
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
   /** The one CLI launch of this handoff, saved before it runs: its exact instruction and folder. */
   cliLaunch?: { promptDigest: string; cwd: string };
-  /** The current launch of a Codex transfer. Launching it again replaces this, which ends the old one. */
+  /** The current launch of a transfer. Launching it again replaces this, which ends the old one. */
   launchId?: string;
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
@@ -1063,12 +1063,13 @@ function checkHandoff(
   optionalText(value.launchId, `${where}.launchId`);
   if (value.cliLaunch !== undefined) {
     if (
-      !isObj(value.cliLaunch) || (context && context.worker.tool !== "codex") ||
+      !isObj(value.cliLaunch) ||
+      (context && !["codex", "agy"].includes(context.worker.tool)) ||
       !/^[0-9a-f]{64}$/.test(
         text(value.cliLaunch.promptDigest, `${where}.cliLaunch.promptDigest`),
       ) ||
       !text(value.cliLaunch.cwd, `${where}.cliLaunch.cwd`).startsWith("/")
-    ) fail(`${where}.cliLaunch`, "must be a Codex worker's instruction digest and absolute folder");
+    ) fail(`${where}.cliLaunch`, "must be a CLI worker's instruction digest and absolute folder");
   }
   if (value.launchRefusal !== undefined) {
     if (!isObj(value.launchRefusal)) fail(`${where}.launchRefusal`, "must be an object");
@@ -1589,9 +1590,11 @@ function validateReadings(value: unknown): void {
       }
     }
     for (const time of ["readAt", "refreshedAt"]) optionalText(reading[time], `${where}.${time}`);
-    // Only a closed answer depends on both times. Without them an open one may still be true.
+    // A closed answer and one with refs can replace other reads, which takes both times. A bare
+    // open one without them may still be true.
     if (
       reading.state === "closed" ||
+      ["head", "baseBranch", "baseTip"].some((ref) => reading[ref] !== undefined) ||
       (reading.readAt !== undefined && reading.refreshedAt !== undefined)
     ) validateReadInterval(reading, where);
   }

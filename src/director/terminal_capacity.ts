@@ -1941,7 +1941,8 @@ function currentReadings(runs: RunRecord[], pr: string): TimedReading[] {
     const saved = Date.parse(run.updatedAt);
     let [from, to] = [reading.readAt, reading.refreshedAt].map((time) => Date.parse(time ?? ""));
     if (!(to <= saved)) to = NaN;
-    if (!(from <= (Number.isNaN(to) ? saved : to))) from = NaN;
+    // Only a complete interval can show that a read came after another one.
+    if (!(from <= to)) from = NaN;
     if (reading.state === "closed" && Number.isNaN(from + to)) return;
     all.push({
       ...reading,
@@ -1965,7 +1966,8 @@ function currentReadings(runs: RunRecord[], pr: string): TimedReading[] {
   }
   const merged = all.find(({ state }) => state === "merged");
   if (merged) return [merged];
-  return all.filter((item) => !all.some((other) => other.from > item.to));
+  const latest = all.reduce((start, { from }) => Math.max(start, from), -Infinity);
+  return all.filter(({ to }) => !(to < latest));
 }
 
 /** Whether an assignment's worker is running, or about to, and so holds its own reservation. */
@@ -1995,7 +1997,7 @@ function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number)
   // Everything that may still be true of an open pull request needs its review.
   const targets = [
     ...readings.filter(({ state, to }) => state === "open" && to >= began),
-    ...(readings.some(({ from }) => from >= confirmed) ? [] : [worked]),
+    ...(readings.some(({ from }) => from > confirmed) ? [] : [worked]),
   ];
   if (!targets.length) return true;
   const covers = (review: { head: string; baseBranch?: string; baseTip: string }) =>

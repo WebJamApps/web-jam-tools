@@ -6,7 +6,7 @@ export interface ClaudeCapacity {
   remaining: number[];
   /** The first window reset that the display shows in the known form. */
   resetAt?: string;
-  /** Another window may reset sooner, because its line could not be understood. */
+  /** A window may reset at another time, because its line is unreadable or ambiguous. */
   resetUnknown?: true;
 }
 
@@ -57,10 +57,15 @@ const RESET =
   /^Resets (?:([A-Z][a-z]{2}) (\d{1,2})(?:,| at) )?(\d{1,2})(?::(\d\d))?(am|pm) \(([^)]+)\)/;
 
 /**
- * The time in a "Resets 2:30am (America/New_York)" or "Resets Dec 22, 7pm (…)" line, or undefined
- * when it cannot be the next reset of a window that lasts `hours`.
+ * The earliest time that a "Resets 2:30am (America/New_York)" or "Resets Dec 22, 7pm (…)" line can
+ * mean, or undefined when it cannot be the next reset of a window that lasts `hours`. It is
+ * ambiguous when the clocks show that time twice and either could be the reset.
  */
-function resetTime(line: string, hours: number, now: Date): number | undefined {
+function resetTime(
+  line: string,
+  hours: number,
+  now: Date,
+): { time: number; ambiguous: boolean } | undefined {
   const match = RESET.exec(line);
   if (!match) return;
   const [, month, day, hour, minute, half, timeZone] = match;
@@ -88,7 +93,7 @@ function resetTime(line: string, hours: number, now: Date): number | undefined {
     return Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute);
   };
   const today = new Date(clock(now.getTime()));
-  /** That time in `year`, or NaN when the calendar or the clock of that zone does not have it. */
+  /** The moments of that time in `year`, earliest first. The calendar or clock may have none. */
   const at = (year: number, later: number) => {
     const shown = Date.UTC(
       year,
@@ -97,16 +102,23 @@ function resetTime(line: string, hours: number, now: Date): number | undefined {
       Number(hour) % 12 + (half === "pm" ? 12 : 0),
       Number(minute ?? 0),
     );
-    // The offset can change between the first guess and the time that it leads to.
-    const guess = shown - (clock(shown) - shown), time = shown - (clock(guess) - guess);
-    const real = clock(time) === shown && Number(minute ?? 0) < 60 &&
-      (!day || new Date(shown).getUTCDate() === Number(day));
-    return real ? time : NaN;
+    if (Number(minute ?? 0) >= 60 || (day && new Date(shown).getUTCDate() !== Number(day))) {
+      return [];
+    }
+    // A change of the clocks leaves one offset before that time and another one after it.
+    const moments = [-24, 24].map((hours) => {
+      const near = shown + hours * HOUR_MS;
+      return shown - (clock(near) - near);
+    });
+    return [...new Set(moments)].filter((time) => clock(time) === shown).sort((a, b) => a - b);
   };
   const year = today.getUTCFullYear();
   // The display rounds to the minute, so the window may already reset in the minute before.
-  return [at(year, 0), at(month ? year + 1 : year, 1)]
-    .find((time) => time > now.getTime() && time <= now.getTime() + hours * HOUR_MS + MINUTE_MS);
+  const latest = now.getTime() + hours * HOUR_MS + MINUTE_MS;
+  const upcoming = [at(year, 0), at(month ? year + 1 : year, 1)]
+    .map((times) => times.filter((time) => time > now.getTime() && time <= latest))
+    .find((times) => times.length);
+  return upcoming && { time: upcoming[0], ambiguous: upcoming.length > 1 };
 }
 
 /** Parse the rendered pane, never the escape sequence history or local activity percentages. */
@@ -122,7 +134,7 @@ export function parseClaudeUsage(screen: string, now = new Date()): ClaudeCapaci
     headings.length !== 2 || !/^Current session(?: · .+)?$/.test(headings[0]) ||
     !/^Current week \(all models\)(?: · .+)?$/.test(headings[1])
   ) return unavailable();
-  const remaining: number[] = [], resets: (number | undefined)[] = [];
+  const remaining: number[] = [], resets: ReturnType<typeof resetTime>[] = [];
   for (const heading of headings) {
     const index = lines.indexOf(heading);
     const match = /^[\s\u2500-\u259f]*(100|[1-9]?\d)% used$/.exec(lines[index + 1] ?? "");
@@ -132,12 +144,16 @@ export function parseClaudeUsage(screen: string, now = new Date()): ClaudeCapaci
     remaining.push((100 - Number(match[1])) / 100);
     resets.push(resetTime(lines[index + 2], heading === headings[0] ? 5 : 7 * 24, now));
   }
-  const known = resets.filter((time) => time !== undefined);
+  const known = resets.filter((reset) => reset !== undefined);
   return {
     status: remaining.includes(0) ? "exhausted" : "available",
     remaining,
-    ...(known.length ? { resetAt: new Date(Math.min(...known) - MINUTE_MS).toISOString() } : {}),
-    ...(known.length < headings.length ? { resetUnknown: true as const } : {}),
+    ...(known.length
+      ? { resetAt: new Date(Math.min(...known.map(({ time }) => time)) - MINUTE_MS).toISOString() }
+      : {}),
+    ...(known.length < headings.length || known.some(({ ambiguous }) => ambiguous)
+      ? { resetUnknown: true as const }
+      : {}),
   };
 }
 

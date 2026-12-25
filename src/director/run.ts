@@ -2679,8 +2679,8 @@ type LaunchedAssignment = RunRecord["assignments"][number];
 type LaunchedHandoff = LaunchedAssignment["handoffs"][number];
 
 /**
- * Free a current, unused Codex CLI launch whose place or allowance was refused, so that it can be
- * prepared once more. A transfer took over earlier work, so it keeps that work and returns to its
+ * Free a current launch that was refused before it started anything, so that it can be prepared once
+ * more. A transfer took over earlier work, so it keeps that work and returns to its
  * last verified step without a place or an allowance. Only launching it again reserves them.
  */
 function releaseUnusedLaunch(
@@ -2695,8 +2695,9 @@ function releaseUnusedLaunch(
   );
   if (transfer) {
     transfer.status = "verified";
-    const reservation = activeAssignment(next, key)?.handoffs.at(-1)?.allowanceReservation;
-    if (reservation) reservation.releasedAt = now;
+    const handoff = activeAssignment(next, key)?.handoffs.at(-1);
+    delete handoff?.cliLaunch;
+    if (handoff?.allowanceReservation) handoff.allowanceReservation.releasedAt = now;
     return next;
   }
   const checkout = next.repairCheckouts?.findLast((item) =>
@@ -2719,6 +2720,8 @@ function consumeLaunch(
   isCurrent: (item: LaunchedAssignment, handoff: LaunchedHandoff, record: RunRecord) => boolean,
   consume: (item: LaunchedAssignment, handoff: LaunchedHandoff) => void,
   options: DirectorOptions = {},
+  /** Check once more what the launch relies on outside the record. It may take no lock. */
+  confirm?: () => Promise<void>,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -2753,6 +2756,19 @@ function consumeLaunch(
         if (transfer && transfer.status !== "launching") {
           throw new DirectorRefusal("conflict", "The transfer must be checked and launched again");
         }
+        const unused = structuredClone(record),
+          releasable = !!transfer || item.worker.tool === "codex";
+        /** Nothing was started, so the launch can be prepared again. */
+        const refuse = async (error: unknown): Promise<never> => {
+          if (releasable) {
+            await save(releaseUnusedLaunch(unused, item, handoffId, nowIso(options)), options);
+          }
+          throw error;
+        };
+        const requireCurrent = (approval: CapacityApproval) => {
+          if (transfer) requireTransferEvidence(record, transfer, options);
+          if (releasable) requireUnexpired(approval, options);
+        };
         const reserve = async () => {
           const reviewerOverride = routedReviewer(record, item);
           if (hasBlockingQuestion(record, key, assignmentAllowances(item, reviewerOverride))) {
@@ -2765,26 +2781,28 @@ function consumeLaunch(
             assignment: item,
             reviewerOverride,
             requestMinimums: handoff.allowanceReservation?.minimums,
-            currentCapacity: item.worker.tool === "codex" ? "all" : undefined,
+            currentCapacity: item.worker.tool === "codex" || transfer?.repairReassignment
+              ? "all"
+              : undefined,
             exclude: { runId, key, handoffId, onlyIntended: true },
             options,
           });
-          if (transfer) {
-            requireTransferEvidence(record, transfer, options);
-            requireUnexpired(reserved.approval, options);
-          }
+          await confirm?.();
+          requireCurrent(reserved.approval);
           return reserved;
         };
-        const reserved = await reserve().catch(async (error) => {
-          if (item.worker.tool === "codex") {
-            await save(releaseUnusedLaunch(record, item, handoffId, nowIso(options)), options);
-          }
-          throw error;
-        });
+        const reserved = await reserve().catch(refuse);
         handoff.terminalOrigin = reserved.terminalOrigin;
         handoff.allowanceReservation = reserved.allowanceReservation;
         consume(item, handoff);
-        return await save(record, options);
+        const saved = await save(record, options);
+        try {
+          // Saving takes time as well.
+          requireCurrent(reserved.approval);
+        } catch (error) {
+          await refuse(error);
+        }
+        return saved;
       }, options);
     }, options);
   });
@@ -2837,6 +2855,69 @@ export function consumeCodexLaunch(
       (!item.prAction ||
         (!item.prAction.launchConsumed && item.prAction.promptDigest === launch.promptDigest)),
     (_item, handoff) => handoff.cliLaunch = launch,
+    options,
+  );
+}
+
+/** Use up the one launch of a transfer to Antigravity, right before its wrapper starts the worker. */
+export function consumeAgyTransfer(
+  runId: string,
+  key: string,
+  handoffId: string,
+  launch: NonNullable<LaunchedHandoff["cliLaunch"]>,
+  checks: { isCurrent: (record: RunRecord) => boolean; confirm: () => Promise<void> },
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return consumeLaunch(
+    runId,
+    key,
+    handoffId,
+    "Antigravity transfer",
+    (item, handoff, record) =>
+      item.worker.tool === "agy" && !handoff.started && !handoff.outcome &&
+      checks.isCurrent(record),
+    (_item, handoff) => handoff.cliLaunch = launch,
+    options,
+    checks.confirm,
+  );
+}
+
+/**
+ * The replacement of a transfer to Antigravity whose current launch started nothing. A launch is used
+ * up under the locks before its worker starts, and one that ended can no longer be used.
+ */
+function unusedAgyTransfer(
+  record: RunRecord,
+  id: string,
+  launchId?: string,
+): { item: LaunchedAssignment; handoffId: string } | undefined {
+  const intent = record.transferIntents?.find((entry) => entry.id === id);
+  const item = intent && activeAssignment(record, intent.assignment), last = item?.handoffs.at(-1);
+  return intent?.status === "launching" && item?.worker.tool === "agy" &&
+      item.status === "intended" && last?.id === intent.nextHandoffId && !!last.launchId &&
+      (launchId ?? last.launchId) === last.launchId && !last.cliLaunch && !last.started &&
+      !last.outcome
+    ? { item, handoffId: last.id }
+    : undefined;
+}
+
+/**
+ * Save that a launch of a transfer to Antigravity was refused before it started. Its work stays
+ * owned, and only a newly checked launch may start it. A launch that was used is left as it is.
+ */
+export function refuseAgyTransfer(
+  runId: string,
+  id: string,
+  launchId?: string,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const unused = unusedAgyTransfer(record, id, launchId);
+      return unused && releaseUnusedLaunch(record, unused.item, unused.handoffId, nowIso(options));
+    },
+    true,
     options,
   );
 }
@@ -3382,6 +3463,8 @@ export interface ContinuationDelivery {
   checkout: () => Promise<void>;
   /** Check that the worker is still idle after the turn that was verified. It runs last. */
   worker: () => Promise<void>;
+  /** Start the turn at once, before the locks are given up. */
+  start?: () => void;
 }
 
 /**
@@ -3434,6 +3517,7 @@ async function judgeContinuation(
         await delivery?.checkout();
         await delivery?.worker();
         requireUnexpired(approval, options);
+        delivery?.start?.();
         return attach?.(record);
       },
       true,
@@ -3456,7 +3540,10 @@ export async function recheckContinuation(
   return (await judgeContinuation(runId, key, continuationId, options)).approval;
 }
 
-/** The last step before a continuation is sent: nothing may be read or awaited after it. */
+/**
+ * The last step before a continuation is sent. One that is not sent by `start` has to be sent without
+ * reading or awaiting anything after this.
+ */
 export async function confirmContinuation(
   runId: string,
   key: string,
@@ -4125,9 +4212,7 @@ export function advanceTransferIntent(
           return handoff;
         };
         const handoff = reserve(next);
-        if (to === "launching" && assignment.worker.tool === "codex") {
-          handoff.launchId = crypto.randomUUID();
-        }
+        if (to === "launching") handoff.launchId = crypto.randomUUID();
         const apply = await edit?.prepare();
         current();
         if (apply) {
@@ -4139,10 +4224,27 @@ export function advanceTransferIntent(
             status: from,
           });
           await save(pending, options);
-          current();
+          try {
+            current();
+          } catch (error) {
+            // The edit certainly did not start, so the earlier claim stands.
+            await save(record, options);
+            throw error;
+          }
           await apply();
         }
-        return await save(next, options);
+        const saved = await save(next, options);
+        try {
+          // Saving takes time as well, and nothing may start on evidence that ended meanwhile.
+          if (to === "launching") current();
+        } catch (error) {
+          await save(
+            releaseUnusedLaunch(next, assignment, intent.nextHandoffId, nowIso(options)),
+            options,
+          );
+          throw error;
+        }
+        return saved;
       }, options);
     }, options);
   });
@@ -4190,10 +4292,22 @@ export function recordTransferOutcome(
   evidence: HandoffEvidence,
   question: Omit<PendingQuestion, "answer"> | undefined,
   options: DirectorOptions = {},
+  /** Which launch ended this way. An earlier one says nothing about the current one. */
+  launchId?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
     (record) => {
+      const intent = record.transferIntents?.find((item) => item.id === id);
+      const item = activeAssignment(record, key), last = item?.handoffs.at(-1);
+      if (item && last && last.id === handoffId && !evidence.sessionRef) {
+        if (launchId && (intent?.status === "verified" || last.launchId !== launchId)) return;
+        const unstarted = item.worker.tool === "agy"
+          ? !!unusedAgyTransfer(record, id)
+          : evidence.notStarted && intent?.status === "launching" && item.status === "intended" &&
+            !last.started;
+        if (unstarted) return releaseUnusedLaunch(record, item, handoffId, nowIso(options));
+      }
       const next = recordHandoffOutcome(
         record,
         key,

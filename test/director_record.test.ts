@@ -643,6 +643,11 @@ Deno.test("an invalid record is unreadable, never partly trusted; later fields a
       (r) => (r.reviewQueue = { readings: [{ ...read, [name]: undefined }] }),
       "read interval",
     ]),
+    // An open reading with refs needs both times too.
+    ...["head", "baseBranch", "baseTip"].map((ref): typeof broken[number] => {
+      const open = { ...read, state: "open", refreshedAt: undefined, [ref]: "a".repeat(40) };
+      return [(r) => (r.reviewQueue = { readings: [open] }), "read interval"];
+    }),
     [
       (r) => (r.assignments = [{ ...assignment, pullRequest: { number: 7, refreshedAt: NOW } }]),
       "pullRequest: must have a valid read interval",

@@ -14,6 +14,7 @@ import {
   type RecordedTurn,
   runCodexExecTurn,
   sameFolder,
+  sameSession,
   startedByCodexExec,
   verifyCodexExecSession,
 } from "./codex_exec.ts";
@@ -281,14 +282,12 @@ export async function resumeCodex(
   const { director } = options, env = environment(director);
   const fingerprint = options.fingerprint ?? worktreeFingerprint;
   const idle = options.isIdle ?? codexExecIdle;
-  const readTurns = async () =>
-    (await verifyCodexExecSession(sessionRef, model, effort, env)).turns.map(({ id }) => id);
-  /** Require that no process names the worker, and that no turn was added while that was checked. */
-  const requireSettled = async (turns: string[], handoffId: string | undefined) => {
+  /** Require that no process names the worker, and that its session is still the one first read. */
+  const requireSettled = async (handoffId: string | undefined) => {
     if (!await idle(sessionRef, handoffId)) {
       throw new DirectorRefusal("conflict", "The saved Codex session is still running");
     }
-    if ((await readTurns()).join() !== turns.join()) {
+    if (!sameSession(await readCodexExecSession(sessionRef, env), prior)) {
       throw new DirectorRefusal(
         "conflict",
         "The saved Codex session changed before continuation",
@@ -304,12 +303,17 @@ export async function resumeCodex(
   if (!supportedNewLaunch("codex", model)) {
     throw new DirectorRefusal("conflict", "The saved Codex model is unavailable for continuation");
   }
-  if (!await startedByCodexExec(sessionRef, env)) {
-    throw new DirectorRefusal(
-      "conflict",
-      "Only the Codex session that started this native worker can continue it; use the recovery commands",
-    );
-  }
+  // Everything below is judged for the session as it is here, so any later change to it is noticed.
+  const prior = await verifyCodexExecSession(sessionRef, model, effort, env).catch(
+    async (error) => {
+      throw new DirectorRefusal(
+        "conflict",
+        await startedByCodexExec(sessionRef, env)
+          ? (error as Error).message
+          : "Only the Codex session that started this native worker can continue it; use the recovery commands",
+      );
+    },
+  );
   const repair = options.repairTarget
     ? undefined
     : await repairResumeEvidence(runId, key, director, options.repair);
@@ -323,6 +327,22 @@ export async function resumeCodex(
   );
   const assignment = activeAssignment(record, key);
   let turn: CodexExecTurn, before: string, receipt: ExternalReceipt;
+  let refusal: { error: unknown } | undefined;
+  /** Record that the claimed continuation was never sent, which allows another one. */
+  const recordUnsent = () => {
+    const end = undefined;
+    return recordContinuation(
+      runId,
+      key,
+      continuationId,
+      { notStarted: true },
+      true,
+      end,
+      end,
+      end,
+      director,
+    );
+  };
   try {
     if (!assignment?.worktree || assignment.worker.sessionRef !== sessionRef) {
       throw new DirectorRefusal("unreadable", "The worker's saved worktree is required");
@@ -352,8 +372,7 @@ export async function resumeCodex(
     };
     const checkout = await verifyCheckout();
     const handoffId = assignment.handoffs.at(-1)?.id;
-    const turns = await readTurns();
-    await requireSettled(turns, handoffId);
+    await requireSettled(handoffId);
     before = await fingerprint(worktree);
     const expected = (options.repairTarget ? prAction?.worktreeDigest : undefined) ??
       assignment.worktreeDigest ??
@@ -376,9 +395,18 @@ export async function resumeCodex(
       model,
       effort,
       sessionRef,
-      priorTurns: turns,
+      prior,
     };
     receipt = await prepareExternalReceipt("codex", sessionRef, turn.prompt, env);
+    if (
+      receipt.transcriptPath !== prior.path ||
+      receipt.prefixDigest !== await invocationDigest(prior.text)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The saved Codex session changed before continuation",
+      );
+    }
     if (repair) {
       const { pr, tip } = repair.target;
       await recordExternalContinuation(
@@ -392,45 +420,39 @@ export async function resumeCodex(
       );
     }
     // Preparing took time, so the providers are read again. The last step then judges everything
-    // else once more while it holds the locks.
+    // else once more while it holds the locks, and starts the turn before it gives them up.
     const approval = await recheckContinuation(runId, key, continuationId, director);
-    await confirmContinuation(runId, key, continuationId, {
-      approval,
-      checkout: async () => {
-        if (repair) {
-          await recheckContinuedRepair(
-            runId,
-            key,
-            continuationId,
-            before,
-            repair,
-            director,
-            options.repair,
-          );
-        }
-        if (repairTarget) {
-          await recheckTarget!(repairTarget);
-          await verifyReservedRepairCheckout(repairTarget, expected, options.fingerprint);
-        }
-        if (await fingerprint(worktree) !== before || await verifyCheckout() !== checkout) {
-          throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
-        }
-      },
-      worker: () => requireSettled(turns, handoffId),
-    }, director);
+    turn.authorize = (start) =>
+      confirmContinuation(runId, key, continuationId, {
+        approval,
+        checkout: async () => {
+          if (repair) {
+            await recheckContinuedRepair(
+              runId,
+              key,
+              continuationId,
+              before,
+              repair,
+              director,
+              options.repair,
+            );
+          }
+          if (repairTarget) {
+            await recheckTarget!(repairTarget);
+            await verifyReservedRepairCheckout(repairTarget, expected, options.fingerprint);
+          }
+          if (await fingerprint(worktree) !== before || await verifyCheckout() !== checkout) {
+            throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
+          }
+        },
+        worker: () => requireSettled(handoffId),
+        start,
+      }, director).catch((error) => {
+        refusal = { error };
+        throw error;
+      });
   } catch (error) {
-    const end = undefined;
-    await recordContinuation(
-      runId,
-      key,
-      continuationId,
-      { notStarted: true },
-      true,
-      end,
-      end,
-      end,
-      director,
-    );
+    await recordUnsent();
     throw error;
   }
   let outcome: CodexExecOutcome;
@@ -438,6 +460,10 @@ export async function resumeCodex(
     outcome = await (options.launch ?? ((input) => runCodexExecTurn(input, env)))(turn);
   } catch {
     outcome = { evidence: {}, turn: "unknown" };
+  }
+  if (refusal && outcome.evidence.notStarted) {
+    await recordUnsent();
+    throw refusal.error;
   }
   let after: string | undefined;
   try {

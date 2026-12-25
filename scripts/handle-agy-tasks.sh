@@ -220,17 +220,17 @@ if [ "${1:-}" = "--director-pr-action" ]; then
     --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
 fi
 
-# A transfer runs only after the saved owner, checkout, and reservation are rechecked.
+# A transfer is consumed once after its owner, checkout, prompt and reservation are rechecked.
 if [ "${1:-}" = "--director-transfer" ]; then
-  if [ "$#" -ne 6 ]; then
+  if [ "$#" -ne 7 ]; then
     echo "ERROR: Invalid Director transfer arguments." >&2
     exit 1
   fi
-  director_run="$2" director_key="$3" director_transfer="$4" director_model="$5" director_prompt="$6"
+  director_run="$2" director_key="$3" director_transfer="$4" director_launch="$5" director_model="$6" director_prompt="$7"
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
-    "$director_run" "$director_key" "$director_transfer" "$director_model"; then
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux,agy,codex "$SCRIPT_DIR/../src/director/agy_transfer_guard.ts" \
+    "$director_run" "$director_key" "$director_transfer" "$director_launch" "$director_model" "$director_prompt"; then
     echo "ERROR: Director transfer evidence could not be verified." >&2
     exit 1
   fi

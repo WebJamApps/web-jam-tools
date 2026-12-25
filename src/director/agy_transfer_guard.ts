@@ -1,28 +1,37 @@
-/** Recheck a reserved transfer immediately before the scrubbed Antigravity launch. */
+/** Recheck a reserved transfer and use up its launch immediately before Antigravity starts. */
 import { gitLine, gitText, remoteCommit } from "./git_output.ts";
-import { verifyCoordinator } from "./identity.ts";
+import { invocationDigest } from "./invocation.ts";
 import {
   activeAssignment,
   assignmentAllowances,
   hasBlockingQuestion,
   type RunRecord,
-  sameCoordinator,
 } from "./record.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
-import type { DirectorOptions } from "./run.ts";
-import { readRun, runPaths, withFileLock } from "./store.ts";
+import { consumeAgyTransfer, type DirectorOptions, refuseAgyTransfer } from "./run.ts";
+import { requireOwnedRun } from "./authority.ts";
+import { transferPrompt } from "./transfer.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
 
-/** The saved transfer and its two assignments, while this launch may still use them. */
+/** What the wrapper was asked to start, and where. */
+export interface AgyTransferLaunch {
+  runId: string;
+  key: string;
+  transferId: string;
+  launchId: string;
+  model: string;
+  prompt: string;
+  cwd: string;
+}
+
+/** The saved transfer and its two assignments, while exactly this launch may still use them. */
 function pendingTransfer(
   record: RunRecord,
-  key: string,
-  transferId: string,
-  model: string,
+  { key, transferId, launchId, model, prompt }: AgyTransferLaunch,
   options: DirectorOptions,
 ) {
   const intent = record.transferIntents?.find((item) => item.id === transferId);
@@ -38,8 +47,9 @@ function pendingTransfer(
     !current || !handoff || current.status !== "intended" || current.worker.tool !== "agy" ||
     current.worker.model !== model || model !== "gemini-4-neon-high" ||
     handoff.id !== intent.nextHandoffId ||
-    (handoff.coordinatorGeneration !== undefined &&
-      handoff.coordinatorGeneration !== record.coordinator.generation) ||
+    handoff.coordinatorGeneration !== record.coordinator.generation ||
+    handoff.launchId !== launchId || handoff.cliLaunch || handoff.started ||
+    prompt !== transferPrompt(current, handoff.id, !!intent.repairReassignment) ||
     !previous ||
     previous.status !== "released" ||
     previous.worker.sessionRef !== intent.previousSession || !current.worktree ||
@@ -53,24 +63,10 @@ function pendingTransfer(
   return { intent, current, handoff, previous };
 }
 
-export async function verifyAgyTransfer(
-  runId: string,
-  key: string,
-  transferId: string,
-  model: string,
-  cwd: string,
-  options: DirectorOptions = {},
-): Promise<boolean> {
+async function verifyLaunch(launch: AgyTransferLaunch, options: DirectorOptions): Promise<boolean> {
+  const { runId, key, model, cwd } = launch;
   if (!supportedNewLaunch("agy", model)) return false;
-  const readPending = async () => {
-    const coordinator = await verifyCoordinator(options), saved = await readRun(runId, options);
-    if (
-      !("record" in saved) || saved.record.status !== "active" ||
-      !sameCoordinator(saved.record.coordinator, coordinator)
-    ) return;
-    return pendingTransfer(saved.record, key, transferId, model, options);
-  };
-  const pending = await readPending();
+  const pending = pendingTransfer((await requireOwnedRun(runId, options)).record, launch, options);
   if (!pending) return false;
   const { intent, current, handoff, previous } = pending;
   if (handoff.terminalOrigin) {
@@ -80,41 +76,32 @@ export async function verifyAgyTransfer(
     );
     if (originMatch !== true) return false;
   }
-  if (
-    await Deno.realPath(cwd) !== await Deno.realPath(intent.worktree) ||
-    await worktreeFingerprint(cwd) !== intent.worktreeDigest ||
-    !await verifyStoppedWorker(previous, options, true) ||
-    !await agyCheckoutIdle(cwd, handoff.started?.sessionRef, options)
-  ) return false;
-  const head = await new Deno.Command("git", {
-    args: ["rev-parse", "HEAD"],
-    cwd,
-    stdout: "piped",
-    stderr: "null",
-  }).output();
-  if (!head.success || new TextDecoder().decode(head.stdout).trim() !== intent.branchHead) {
-    return false;
-  }
-  const branch = await new Deno.Command("git", {
-    args: ["branch", "--show-current"],
-    cwd,
-    stdout: "piped",
-    stderr: "null",
-  }).output();
-  if (!branch.success || gitLine(gitText(branch.stdout)) !== intent.localBranch) {
-    return false;
-  }
-  const origin = await new Deno.Command("git", {
-    args: ["remote", "get-url", "origin"],
-    cwd,
-    stdin: "null",
-    stdout: "piped",
-    stderr: "null",
-  }).output();
-  if (!origin.success) return false;
-  if (!githubOriginMatches(new TextDecoder().decode(origin.stdout), current.repository)) {
-    return false;
-  }
+  const git = async (...args: string[]) => {
+    const { success, stdout } = await new Deno.Command("git", {
+      args,
+      cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    return success ? gitText(stdout) : undefined;
+  };
+  /**
+   * Whether the folder is still what the transfer was given, with nobody at work in it. Its contents
+   * are read last, so whatever an ended worker left there is noticed.
+   */
+  const checkoutUnchanged = async () => {
+    const head = await git("rev-parse", "HEAD"), branch = await git("branch", "--show-current");
+    const origin = await git("remote", "get-url", "origin");
+    return await Deno.realPath(cwd) === await Deno.realPath(intent.worktree) &&
+      head?.trim() === intent.branchHead && branch !== undefined &&
+      gitLine(branch) === intent.localBranch && origin !== undefined &&
+      githubOriginMatches(origin, current.repository) &&
+      await verifyStoppedWorker(previous, options, true) &&
+      await agyCheckoutIdle(cwd, undefined, options) &&
+      await worktreeFingerprint(cwd) === intent.worktreeDigest;
+  };
+  if (!await checkoutUnchanged()) return false;
   if (intent.pullRequest) {
     const result = await new Deno.Command("gh", {
       args: [
@@ -146,17 +133,8 @@ export async function verifyAgyTransfer(
     };
     if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) return false;
   }
-  const base = await new Deno.Command("git", {
-    args: ["ls-remote", "--exit-code", "origin", "refs/heads/dev"],
-    cwd,
-    stdin: "null",
-    stdout: "piped",
-    stderr: "null",
-  }).output();
-  if (
-    !base.success ||
-    remoteCommit(gitText(base.stdout), "refs/heads/dev") !== intent.baseCommit
-  ) {
+  const base = await git("ls-remote", "--exit-code", "origin", "refs/heads/dev");
+  if (base === undefined || remoteCommit(base, "refs/heads/dev") !== intent.baseCommit) {
     return false;
   }
   if (current.skill === "work-issue") {
@@ -177,19 +155,57 @@ export async function verifyAgyTransfer(
         ])) !== intent.metadataDigest
     ) return false;
   }
-  // Everything above took a while, so what the run says is read again once nothing can change it.
-  return await withFileLock(
-    runPaths(runId, options).lock,
-    async () => JSON.stringify(await readPending()) === JSON.stringify(pending),
+  // Everything above took a while, so all of it that can change here is judged again under the locks.
+  await consumeAgyTransfer(
+    runId,
+    key,
+    handoff.id,
+    { promptDigest: await invocationDigest(launch.prompt), cwd: await Deno.realPath(cwd) },
+    {
+      isCurrent: (record) =>
+        JSON.stringify(pendingTransfer(record, launch, options)) === JSON.stringify(pending),
+      confirm: async () => {
+        if (!await checkoutUnchanged()) throw new Error("The checkout changed before the launch");
+      },
+    },
     options,
   );
+  return true;
+}
+
+/**
+ * Allow exactly this launch once. A refusal is saved, so that the transfer can be checked and launched
+ * again, and never touches a launch that was already used.
+ */
+export async function verifyAndConsumeAgyTransfer(
+  launch: AgyTransferLaunch,
+  options: DirectorOptions = {},
+): Promise<boolean> {
+  let allowed = false;
+  try {
+    return allowed = await verifyLaunch(launch, options);
+  } finally {
+    if (!allowed) {
+      await refuseAgyTransfer(launch.runId, launch.transferId, launch.launchId, options)
+        .catch(() => {});
+    }
+  }
 }
 
 if (import.meta.main) {
   try {
+    const [runId, key, transferId, launchId, model, prompt] = Deno.args;
     if (
-      Deno.args.length !== 4 ||
-      !await verifyAgyTransfer(Deno.args[0], Deno.args[1], Deno.args[2], Deno.args[3], Deno.cwd())
+      Deno.args.length !== 6 ||
+      !await verifyAndConsumeAgyTransfer({
+        runId,
+        key,
+        transferId,
+        launchId,
+        model,
+        prompt,
+        cwd: Deno.cwd(),
+      })
     ) Deno.exit(1);
   } catch {
     Deno.exit(1);

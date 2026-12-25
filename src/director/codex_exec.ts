@@ -19,8 +19,13 @@ export interface CodexExecTurn {
   effort: string;
   /** Continue this saved session. Without it the command starts a new one. */
   sessionRef?: string;
-  /** The turns that the saved session had when it was checked. Another one stops this turn. */
-  priorTurns?: string[];
+  /** The saved session as it was when it was checked. Any change to it has to stop this turn. */
+  prior?: CodexExecSession;
+  /**
+   * Judge this turn one last time and call `start` at once, while nothing can change the answer. The
+   * turn is not started when this throws before `start` was called.
+   */
+  authorize?: (start: () => void) => Promise<unknown>;
   /** Called once the session shows the new turn with exactly this instruction, model and folder. */
   onStart?: (event: { sessionRef: string; model: string }) => Promise<void>;
 }
@@ -137,6 +142,10 @@ export function lastEndedTurn(session: Pick<CodexExecSession, "turns">): Recorde
   }
   return last;
 }
+
+/** Whether a saved session is still exactly what it was: its file, turns, models and efforts. */
+export const sameSession = (one: CodexExecSession, other: CodexExecSession): boolean =>
+  one.path === other.path && one.text === other.text;
 
 /** A saved worker session whose last turn ended on the expected model and effort. */
 export async function verifyCodexExecSession(
@@ -278,34 +287,40 @@ export async function runCodexExecTurn(
   const refused: CodexExecOutcome = { evidence: { notStarted: true }, turn: "failed" };
   if (!supportedNewLaunch("codex", turn.model)) return refused;
   const args = codexExecArguments(turn);
-  let prior: string[] = [], child: Deno.ChildProcess;
+  const home = env("CODEX_HOME"), path = env("PATH");
+  const command = new Deno.Command("codex", {
+    args,
+    cwd: turn.cwd,
+    // Codex names the worker's session itself, and a delegated prompt is never Josh's own request.
+    env: {
+      ...(home ? { CODEX_HOME: home } : {}),
+      ...(path ? { PATH: path } : {}),
+      CODEX_THREAD_ID: "",
+      CLAUDE_CODE_SESSION_ID: "",
+      CLAUDECODE: "",
+      WJT_UNATTENDED: "1",
+    },
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  });
+  let prior: string[] = [], started: Deno.ChildProcess | undefined;
+  const start = () => {
+    started ??= command.spawn();
+  };
   try {
     if (turn.sessionRef) {
-      const session = await readCodexExecSession(turn.sessionRef, env);
+      const session = turn.prior ?? await readCodexExecSession(turn.sessionRef, env);
       lastEndedTurn(session);
       prior = session.turns.map(({ id }) => id);
-      if (turn.priorTurns && turn.priorTurns.join() !== prior.join()) return refused;
     }
-    const home = env("CODEX_HOME"), path = env("PATH");
-    child = new Deno.Command("codex", {
-      args,
-      cwd: turn.cwd,
-      // Codex names the worker's session itself, and a delegated prompt is never Josh's own request.
-      env: {
-        ...(home ? { CODEX_HOME: home } : {}),
-        ...(path ? { PATH: path } : {}),
-        CODEX_THREAD_ID: "",
-        CLAUDE_CODE_SESSION_ID: "",
-        CLAUDECODE: "",
-        WJT_UNATTENDED: "1",
-      },
-      stdin: "null",
-      stdout: "piped",
-      stderr: "null",
-    }).spawn();
+    if (turn.authorize) await turn.authorize(start);
+    else start();
   } catch {
-    return refused;
+    // Once it runs, only its own session can tell how it went.
   }
+  if (!started) return refused;
+  const child: Deno.ChildProcess = started;
 
   let session: string | undefined, seen: RecordedTurn | undefined;
   /** The new turn once it shows its settings, or nothing while the record cannot prove it. */

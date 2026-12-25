@@ -905,8 +905,14 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(reviewed(old), undefined, [earlier]), 0.3);
     const after = spanning("2026-12-24T12:00:01.000Z", "2026-12-24T12:01:00.000Z");
     assertEquals(gemini(reviewed(old), undefined, [after]), 0.15);
+    // A read with a start and no end replaces nothing, so the review must still cover the other one.
+    const unended = other("open", "2026-12-24T15:00:00.000Z");
+    delete unended.pullRequestsRefreshedAt;
+    unended.pullRequests![0].baseTip = head;
+    assertEquals(gemini(reviewed(head), undefined, [moved, unended]), 0.3);
     // Director read the worker's own refs after the work ended. An earlier read of the queue says
-    // nothing about them, one at the same time leaves both open, and a later one replaces them.
+    // nothing about them, one that overlaps or touches leaves both open, and a later one replaces
+    // them.
     const verified = (tip: string) => (next: typeof record) => {
       Object.assign(next.assignments[0].pullRequest!, {
         readAt: "2026-12-24T12:10:00.000Z",
@@ -919,7 +925,8 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
         ["12:02", "12:05", 0.3, 0.15],
         ["12:05", "12:15", 0.3, 0.3],
         ["12:15", "12:30", 0.3, 0.3],
-        ["12:20", "12:30", 0.15, 0.3],
+        ["12:20", "12:30", 0.3, 0.3],
+        ["12:21", "12:30", 0.15, 0.3],
       ] as const
     ) {
       const read = spanning(`2026-12-24T${from}:00.000Z`, `2026-12-24T${to}:00.000Z`);
@@ -928,6 +935,8 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     }
     const early = other("closed", "2026-12-24T12:15:00.000Z");
     assertEquals(gemini(verified(old), undefined, [early]), 0.3);
+    const touching = other("closed", "2026-12-24T12:20:00.000Z");
+    assertEquals(gemini(verified(old), undefined, [touching]), 0.3);
     assertEquals(gemini(verified(old), undefined, [closed]), 0.15);
     // A later read replaces an earlier one even while a third one overlaps both. Nothing else goes.
     const seen = (tip: string, from: string, to: string) => {

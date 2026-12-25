@@ -942,14 +942,119 @@ Deno.test(
     };
     await assertRejects(() => resume({ isIdle }), Error, "session changed before continuation");
     assertEquals([probes, (await cli.calls()).length], [1, calls + 1]);
-    // The last look has passed, and the command reads the session once more before it starts.
-    const { evidence } = await resume({
-      launch: async (turn) => {
-        await extra();
-        return await runCodexExecTurn(turn, at.options.env);
+    // Everything is prepared, and the session is read once more before the turn starts.
+    await assertRejects(
+      () =>
+        resume({
+          launch: async (turn) => {
+            await extra();
+            return await runCodexExecTurn(turn, at.options.env);
+          },
+        }),
+      Error,
+      "session changed before continuation",
+    );
+    assertEquals((await cli.calls()).length, calls + 2);
+    assertEquals((await at.assignment()).continuation?.outcome?.attempted ?? false, false);
+  }),
+);
+
+Deno.test(
+  "a turn that runs while a continuation is claimed stops it before it is sent",
+  world(async (at) => {
+    const { cli } = at, { resume } = await finished(at);
+    const { sessionRef } = (await at.assignment()).worker;
+    const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    const calls = (await cli.calls()).length;
+    let reads = 0;
+    const director: DirectorOptions = {
+      ...at.options,
+      readAllowanceBalances: async () => {
+        if (++reads === 1) {
+          await runCodexExecTurn({
+            cwd: at.fx.root,
+            prompt: "Another turn",
+            model: WORKER.model,
+            effort: WORKER.effort,
+            sessionRef,
+          }, at.options.env);
+        }
+        return await at.options.readAllowanceBalances!();
       },
-    });
-    assertEquals([evidence, (await cli.calls()).length], [{ notStarted: true }, calls + 2]);
+    };
+    await assertRejects(
+      () => resume({ director }),
+      Error,
+      "session changed before continuation",
+    );
+    assertEquals((await cli.calls()).length, calls + 1);
+  }),
+);
+
+Deno.test(
+  "a session that records another model for the same turn gets no instruction",
+  world(async (at) => {
+    const { cli } = at, { resume } = await finished(at);
+    const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    const calls = (await cli.calls()).length;
+    await assertRejects(
+      () =>
+        resume({
+          launch: async (turn) => {
+            const { readCodexExecSession } = await import("../src/director/codex_exec.ts");
+            const { path, text, turns } = turn.prior!;
+            await Deno.writeTextFile(path, text.replaceAll(WORKER.model, "gpt-6.3-astra"));
+            const now = await readCodexExecSession(turn.sessionRef!, at.options.env);
+            assertEquals(now.turns.map(({ id }) => id), turns.map(({ id }) => id));
+            return await runCodexExecTurn(turn, at.options.env);
+          },
+        }),
+      Error,
+      "session changed before continuation",
+    );
+    assertEquals((await cli.calls()).length, calls);
+  }),
+);
+
+Deno.test(
+  "an approval that ends, or a question that is asked, up to the start of a continuation stops it",
+  world(async (at) => {
+    const { cli, runId } = at, { resume } = await finished(at);
+    const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+    const calls = (await cli.calls()).length;
+    // The approval ends while the session is read for the last time.
+    let late = 0, probes = 0;
+    await assertRejects(
+      () =>
+        resume({
+          director: { ...at.options, now: () => new Date(Date.now() + late) },
+          isIdle: () => {
+            if (++probes === 2) late = 6 * 60_000;
+            return Promise.resolve(true);
+          },
+        }),
+      Error,
+      "capacity evidence expired",
+    );
+    assertEquals([probes, (await cli.calls()).length], [2, calls]);
+    await assertRejects(
+      () =>
+        resume({
+          launch: async (turn) => {
+            await recordQuestion(runId, {
+              id: "which",
+              text: "Which way?",
+              from: "coordinator",
+              assignment: KEY,
+              askedAt: new Date().toISOString(),
+            }, at.options);
+            return await runCodexExecTurn(turn, at.options.env);
+          },
+        }),
+      Error,
+      "question",
+    );
+    assertEquals((await cli.calls()).length, calls);
   }),
 );
 
@@ -1239,8 +1344,8 @@ Deno.test(
       Error,
       "changed before continuation",
     );
-    // Only the three foreign turns ran, one in each reading of the worktree.
-    calls += 3;
+    // Only the foreign turn ran.
+    calls++;
     assertEquals((await cli.calls()).length, calls);
     // Another turn that ends during the last reading alone is noticed too.
     let last = 0;

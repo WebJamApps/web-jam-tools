@@ -1010,7 +1010,12 @@ for (const interrupt of [false, true]) {
           source: nextSource,
         }) as Promise<typeof native>;
       // A CLI launch refused for its allowance gives it up and leaves the transfer ready to launch.
-      const consume = (codex: number, launchId = native.launchId, late = 0) =>
+      const consume = (
+        codex: number,
+        launchId = native.launchId,
+        late = 0,
+        extra: Partial<typeof director> = {},
+      ) =>
         consumeCodexLaunch(
           run.runId,
           prior.key,
@@ -1021,6 +1026,7 @@ for (const interrupt of [false, true]) {
             ...director,
             now: () => new Date(Date.now() + late),
             readAllowanceBalances: () => Promise.resolve({ codex: [codex] }),
+            ...extra,
           },
         );
       await assertRejects(() => consume(0), Error, "codex allowance is unavailable");
@@ -1035,6 +1041,22 @@ for (const interrupt of [false, true]) {
       // A launch keeps to the route and the assessment that prepared it, until the CLI starts.
       const { launchId: aged } = await relaunch();
       await assertRejects(() => consume(0.9, aged, 65_000), Error, "changed or expired");
+      assertEquals(await codexHolds(), reserved - 1);
+      // Saving that the launch is used takes time too.
+      const { launchId: slow } = await relaunch();
+      let passed = 0;
+      await assertRejects(
+        () =>
+          consume(0.9, slow, 0, {
+            now: () => new Date(Date.now() + passed),
+            beforeRename: () => {
+              passed = 65_000;
+              return Promise.resolve();
+            },
+          }),
+        Error,
+        "changed or expired",
+      );
       assertEquals(await codexHolds(), reserved - 1);
       const { launchId: replaced } = await relaunch();
       const reassessed = await readRun(run.runId, director);

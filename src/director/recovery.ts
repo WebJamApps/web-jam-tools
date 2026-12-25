@@ -26,6 +26,7 @@ import {
   finishRecovery,
   type ReadUnder,
   recoverFailedPrLaunch,
+  refuseAgyTransfer,
   releaseRecoveryHold,
   resumeRun,
 } from "./run.ts";
@@ -87,12 +88,22 @@ export async function reconcileHeldAssignment(
   },
   options: DirectorOptions = {},
 ) {
-  const saved = await readRun(runId, options);
+  let saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.recoveryPending !== undefined ||
     !saved.record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())
   ) {
     throw new Error("The assignment has no recovery hold");
+  }
+  // An unused launch of an interrupted transfer to Antigravity ends here, so it can be made again.
+  const launching = saved.record.transferIntents?.find((item) =>
+    item.assignment.toLowerCase() === key.toLowerCase() && item.status === "launching"
+  );
+  if (launching) {
+    saved = {
+      ...saved,
+      record: await refuseAgyTransfer(runId, launching.id, undefined, options),
+    };
   }
   const current = saved.record.assignments.find((item) =>
     item.key.toLowerCase() === key.toLowerCase() && ACTIVE_STATUSES.includes(item.status)

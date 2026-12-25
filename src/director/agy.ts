@@ -271,6 +271,7 @@ export async function runAgyTransfer(input: {
   runId: string;
   key: string;
   transferId: string;
+  launchId: string;
   model: string;
   cwd: string;
   prompt: string;
@@ -289,6 +290,7 @@ export async function runAgyTransfer(input: {
         input.runId,
         input.key,
         input.transferId,
+        input.launchId,
         input.model,
         input.prompt,
       ],

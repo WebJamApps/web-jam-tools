@@ -135,6 +135,30 @@ Deno.test("Claude /usage tells when the first of its windows resets, or that it 
   }
 });
 
+Deno.test("Claude /usage takes the first of a repeated local time and reads it again", () => {
+  const cases = [
+    ["Europe/London", "Oct 25", "2026-10-25T00:30:00Z", "4am (UTC)", "Oct 27, 7pm (UTC)"],
+    ["America/New_York", "Nov 1", "2026-11-01T05:30:00Z", "9am (UTC)", "Nov 3, 7pm (UTC)"],
+  ];
+  for (const [zone, day, first, session, week] of cases) {
+    const from = (minutes: number) => new Date(Date.parse(first) + minutes * 60_000);
+    const repeated = `1:30am (${zone})`;
+    for (const lines of [[repeated, week], [session, `${day}, ${repeated}`]]) {
+      const at = (minutes: number) => {
+        const { resetAt, resetUnknown } = parseClaudeUsage(
+          display.replace("2:30am (America/New_York)", lines[0])
+            .replace("Dec 22, 7pm (America/New_York)", lines[1]),
+          from(minutes),
+        );
+        return [resetAt, resetUnknown];
+      };
+      // Before the first of the two, and then between them.
+      assertEquals(at(-3), [from(-1).toISOString(), true], lines.join());
+      assertEquals(at(3), [from(59).toISOString(), undefined], lines.join());
+    }
+  }
+});
+
 Deno.test("a Claude reviewer's reading ends at its window reset, or is read again when that is unknown", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
