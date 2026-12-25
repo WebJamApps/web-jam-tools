@@ -120,8 +120,10 @@ fi
 # and short timeout, never failing on error or timeout.
 NTFY_SERVER="${NTFY_SERVER:-https://ntfy.sh}"
 if [ -n "$ALERT_ID" ]; then
-  curl -s --fail --max-time 3 -H "Priority: high" -H "X-Sequence-ID: ${ALERT_ID:0:64}" \
-    -d "$MESSAGE" "$NTFY_SERVER/$TOPIC" >/dev/null 2>&1 || exit 1
+  # curl counts a redirect as a success, so the response must also be a 2xx. Redirects are not followed.
+  STATUS=$(curl -s --fail --max-time 3 -o /dev/null -w '%{http_code}' -H "Priority: high" \
+    -H "X-Sequence-ID: ${ALERT_ID:0:64}" -d "$MESSAGE" "$NTFY_SERVER/$TOPIC" 2>/dev/null) || exit 1
+  if [[ "$STATUS" != 2[0-9][0-9] ]]; then exit 1; fi
   exit 0
 fi
 curl -s --max-time 3 -H "Priority: high" -d "$MESSAGE" "$NTFY_SERVER/$TOPIC" >/dev/null 2>&1 || true

@@ -123,12 +123,15 @@ export async function captureCoordinatorLimit(
       next.coordinatorAlerts!.find((item) =>
         item.id === event.id && item.sessionId === event.sessionId
       )!;
-    // The change is kept in memory even when saving it fails, so the next save carries it too.
-    const change = async (values: Partial<SavedAlert>) => {
+    const set = (values: Partial<SavedAlert>) => {
       const changed = { ...current(), ...values };
       next.coordinatorAlerts = next.coordinatorAlerts!.map((item) =>
         item.id === event.id && item.sessionId === event.sessionId ? changed : item
       );
+    };
+    // The change is kept in memory even when saving it fails, so the next save carries it too.
+    const change = async (values: Partial<SavedAlert>) => {
+      set(values);
       await saveRecord(next, options);
     };
     let unsaved = false;
@@ -137,7 +140,13 @@ export async function captureCoordinatorLimit(
         const attempts = current().phoneAttempts ?? 0;
         let delivered = false;
         if (attempts < PHONE_ATTEMPTS) {
-          await change({ phoneAttempts: attempts + 1 });
+          try {
+            await change({ phoneAttempts: attempts + 1 });
+          } catch (error) {
+            // Nothing was sent, so the attempt does not count.
+            set({ phoneAttempts: attempts });
+            throw error;
+          }
           delivered = await phone(event.id).then(() => true, () => false);
         }
         if (delivered) await change({ phonedAt: new Date().toISOString() });
