@@ -1,8 +1,6 @@
 /**
- * Match a message from Josh to the one question that it answers. Director never interprets text.
- * A plain yes, no or listed number answers a question when the question was all that Josh was shown
- * since his last message. Any other reply, or one that follows other text, is saved only after
- * Director shows those exact words with the question, and nothing else, and Josh replies "yes".
+ * Match Josh's message to one saved question. Only a numbered choice can follow progress reports.
+ * Other uncertain replies need a separate confirmation of the exact words.
  */
 import type { ConversationMessage, HumanMessage, ShownText } from "./human_messages.ts";
 import type { RunRecord } from "./record.ts";
@@ -26,10 +24,48 @@ const needsMore = (question: string) =>
   /(?:^|[.!:;\n])\s*(?:what|which|who|whose|where|when|why|how)\b|\bor\b|\?[\s\S]*\?|^\s*\d+[.)]\s/im
     .test(question);
 
-function decides(reply: string, question: string): boolean {
-  const choice = /^(?:option |number )?(\d+)$/.exec(bare(reply))?.[1];
-  if (choice) return [...question.matchAll(/^\s*(\d+)[.)]\s/gm)].some(([, n]) => n === choice);
-  return !needsMore(question) && (YES.test(bare(reply)) || NO.test(bare(reply)));
+// Recognize whole reports. Never discard an unknown clause, quotation or list as decoration.
+const RESULTS =
+  /^(?:all )?(?:\d+ )?(?:tests?|checks?|build|ci|lint|type checks?) (?:passed|failed|finished|completed|succeeded)$/i;
+const WORK =
+  /^I (?:checked|reviewed|inspected|ran|verified) (?:all )?(?:\d+ |the )?(?:pull requests?|PRs?|files?|tests?|checks?|build|branch|diff|suite)$/i;
+const BRANCH = /^the branch (?:merges cleanly|is up to date|has conflicts)$/i;
+const COMMIT = / (?:at|on) (?:commit )?(?:[0-9a-f]{7,40}|`[0-9a-f]{7,40}`)$/i;
+
+/** Tie the recommendation to a named action in the question, never to a reply number. */
+function recommendation(sentence: string, question: string): boolean {
+  const match = /^I recommend (updating|rebasing|merging) (?:it|the branch)(?: first)?$/i.exec(
+    sentence,
+  );
+  if (!match) return false;
+  const action = match[1].toLowerCase().replace(/ing$/, "e");
+  const subject = question.split("\n")[0].toLowerCase().replace(/^should (?:i|we) /, "");
+  return subject === `${action} the branch?`;
+}
+
+function progress(text: string, question: string): boolean {
+  return text.trim().replace(/[.!]$/, "").split(/[.!]\s+/).every((sentence) => {
+    // A commit reference may qualify a result without naming a choice.
+    return RESULTS.test(sentence.replace(COMMIT, "")) || WORK.test(sentence) ||
+      BRANCH.test(sentence) || recommendation(sentence, question);
+  });
+}
+
+function decides(reply: string, question: string, texts: ShownText[], start: number): boolean {
+  const alone = texts.length === 1;
+  const answer = bare(reply);
+  const choice = /^(?:option |number )?(\d+)$/.exec(answer)?.[1];
+  if (!choice) return alone && !needsMore(question) && (YES.test(answer) || NO.test(answer));
+  const options = [...question.matchAll(/^\s*(\d+)[.)]\s/gm)];
+  if (options.filter(([, n]) => n === choice).length !== 1) return false;
+  if (alone) return true;
+  // Check every update in transcript order, even those sent before the question was saved.
+  for (const [index, { shown, sentAt }] of texts.entries()) {
+    if (!(sentAt >= start)) return false;
+    if (index < texts.length - 1 && !progress(shown, question)) return false;
+    start = sentAt;
+  }
+  return true;
 }
 
 /** What Director shows, as a message of its own, to have Josh confirm his words. */
@@ -88,7 +124,8 @@ export function replyToQuestion(
       texts.every((text) => text.coordinator) && last.sentAt >= from &&
       last.sentAt <= time(message) && !(previous && last.sentAt < time(previous));
     if (valid && last.shown === question.text) {
-      if (alone && decides(message.text, question.text)) settled = [message];
+      const start = previous ? Math.max(since, time(previous)) : since;
+      if (decides(message.text, question.text, texts, start)) settled = [message];
       else unconfirmed = message;
     } else if (
       valid && waiting && alone && CONFIRMED.test(message.text.trim()) &&

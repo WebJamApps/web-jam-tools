@@ -457,9 +457,18 @@ once for the specific action and target when the command returns `created: true`
 An answer grants no authority to bypass the performing tool's checks.
 
 Show pending questions as they arise, one at a time. Save each as one yes or no question, or one
-numbered list, with the explanation Josh needs in its wording. Send that wording, unchanged, as the
-only text before he replies. A plain yes, no or listed number is then his answer. After any other
-text or reply, send only the saved wording, a blank line and
+numbered list, with the explanation Josh needs in its wording. Send the saved wording unchanged,
+once, in its own message just before he replies. If that is all he has seen since his last message,
+accept a plain yes or no to a yes or no question, or a number listed exactly once.
+
+For a numbered choice, first try recording his reply even after separate progress updates from
+you. Keep updates simple, such as “I checked 15 pull requests.”, “Tests passed.” or “The branch
+merges cleanly. I recommend updating it first.” for a branch update. The shared check must recognize
+every earlier message as a work report, result or recommendation about the same decision. A second
+question, other instructions, changed target, unclear text or qualified reply requires confirmation.
+On success, continue without asking or alerting again, including on retry.
+
+When confirmation is needed, send only the saved wording, a blank line and
 `Save this answer: "<his exact words>"?`. Save his words after he replies with just "yes". Otherwise
 ask again. Continue unrelated work, and keep guarded confirmation and merge decisions with Josh. Use
 `prepare-wait` and `monitor` for a verified merge-only wait; recheck the queue and plan after
