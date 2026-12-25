@@ -24,6 +24,7 @@ import {
   claimPullRequestAction,
   recordAssignmentProgress,
   recordOutcome,
+  recordQuestion,
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
@@ -505,7 +506,7 @@ for (const mode of ["generation", "worker", "prompt", "target", "consumed", "pro
 
 Deno.test("a competing checkout appearing after the last queue read prevents a linked launch", () =>
   withDirectorFixture(async (fx) => {
-    const { runId, prepare, inspect } = await linkedReview(fx);
+    const { runId, options, prepare, inspect } = await linkedReview(fx);
     await fx.session(SESSION_B);
     await fx.invocation(SESSION_B, "prs web-jam-tools");
     const outside = fx.options(SESSION_B);
@@ -528,7 +529,34 @@ Deno.test("a competing checkout appearing after the last queue read prevents a l
     const after = await readRun(second.runId, outside);
     assert("record" in after);
     assertEquals(after.record, second);
+    const own = await readRun(runId, options);
+    assert("record" in own);
+    const attempt = own.record.assignments[0];
+    assertEquals(attempt.status, "failed");
+    assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
   }));
+
+for (const mode of ["deselected", "partial", "unverified"]) {
+  Deno.test(`linked review releases its attempt when the last checkout read finds ${mode} issues`, () =>
+    withDirectorFixture(async (fx) => {
+      const { runId, options, prepare, source } = await linkedReview(fx);
+      let reads = 0;
+      source.checkout = async () => {
+        if (++reads === 2) {
+          const saved = await readRun(runId, options);
+          assert("record" in saved);
+          if (mode === "unverified") savedLinks(saved.record)[0].unverified = true;
+          else saved.record.selectedIssueRefs = mode === "partial" ? [local] : [];
+          await saveRecord(saved.record, options);
+        }
+        return "c".repeat(64);
+      };
+      await assertRejects(() => prepare(), Error, "no longer exclusive");
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.assignments.map((a) => a.status), ["failed"]);
+    }));
+}
 
 for (const repositoryFirst of [false, true]) {
   Deno.test(`only the first queue launches and posts for a draft (repository first: ${repositoryFirst})`, () =>
@@ -659,6 +687,10 @@ for (
     "create",
     "reuse",
     "missing",
+    "question",
+    "deselected",
+    "unverified",
+    "generation",
     "replaced",
     "changed",
     "during-fetch",
@@ -680,7 +712,10 @@ for (
         const saved = await readRun(runId, options);
         assert("record" in saved);
         const claim = saved.record.repairCheckouts!.at(-1)!;
-        if (mode === "changed") claim.headBranch = "replacement";
+        if (mode === "generation") saved.record.coordinator.generation++;
+        else if (mode === "deselected") saved.record.selectedIssueRefs = [];
+        else if (mode === "unverified") savedLinks(saved.record)[0].unverified = true;
+        else if (mode === "changed") claim.headBranch = "replacement";
         else claim.id = crypto.randomUUID();
         await saveRecord(saved.record, options);
         replacement = saved.record;
@@ -690,6 +725,18 @@ for (
         if (item.branch) item.branch.state = "behind";
         reads++;
         if (reads === 2 && mode === "missing") delete item.ownerRuns;
+        if (reads === 3 && mode === "question") {
+          await recordQuestion(runId, {
+            id: "hold-checkout",
+            text: "Hold this repair?",
+            from: `codex ${SESSION_A}`,
+            assignment: `pr:${repo}#11`,
+            askedAt: new Date().toISOString(),
+          }, options);
+        }
+        if (reads === 3 && ["deselected", "unverified", "generation"].includes(mode)) {
+          await replace();
+        }
         if (
           reads === 2 && ["replaced", "changed"].includes(mode) ||
           reuse && reads === 3 && mode === "during-reuse"
@@ -734,7 +781,7 @@ for (
             ? ["fetch", "worktree"]
             : [],
         );
-        if (mode === "missing") {
+        if (["missing", "question", "deselected", "unverified"].includes(mode)) {
           const saved = await readRun(runId, options);
           assert("record" in saved);
           assertEquals(saved.record.repairCheckouts?.[0].status, "cancelled");

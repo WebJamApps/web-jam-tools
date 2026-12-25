@@ -2359,8 +2359,10 @@ function requireLinkedOwnership(
     : claim.skill === "fix-pr"
     ? claim.prAction!.worktree
     : "";
+  // An existing handoff pins its original links for recovery, not for a new launch.
+  const selected = new Set(record.selectedIssueRefs?.map(issueKey));
   if (
-    !link || !stillSelected(record, link) ||
+    !link || !link.issues.every((issue) => selected.has(issueKey(issue))) ||
     !mayClaimIssuePr(record, runs, repository, number, evidence) ||
     runs.some((run) => run.runId !== record.runId && holdsRepair(run, { repository, number, path }))
   ) {
@@ -2374,8 +2376,9 @@ function changePrReservation(
   change: (record: RunRecord) => RunRecord | undefined,
   options: DirectorOptions,
 ) {
-  const commit = () => changeRun(before.runId, change, true, options);
-  if (!savedLink(before, attempt.repository, attempt.number)) return commit();
+  if (!savedLink(before, attempt.repository, attempt.number)) {
+    return changeRun(before.runId, change, true, options);
+  }
   return withFileLock(ownershipLockPath(options), async () => {
     const runs = (await listRuns(options)).map((entry) => {
       if (!("record" in entry)) {
@@ -2383,8 +2386,15 @@ function changePrReservation(
       }
       return entry.record;
     });
-    requireLinkedOwnership(before, runs, attempt);
-    return await commit();
+    return await changeRun(
+      before.runId,
+      (record) => {
+        requireLinkedOwnership(record, runs, attempt);
+        return change(record);
+      },
+      true,
+      options,
+    );
   }, options);
 }
 
@@ -2466,10 +2476,14 @@ export function advanceRepairCheckout(
     if (expected) {
       if (
         !original || expected.reserved.runId !== runId ||
+        spelled(record.coordinator) !== spelled(expected.reserved.coordinator) ||
         spelled(claim) !== spelled({ ...original, status: from })
       ) {
         throw new DirectorRefusal("conflict", "The repair checkout claim changed");
       }
+    }
+    // A changed target or pending decision can prevent work without preventing cleanup.
+    if (expected && original && to !== "cancelled") {
       const key = assignmentKey(original.repository, original.number, "pr");
       requireRecovered(record, key);
       requireSamePr(record, expected.reserved, original.repository, original.number);
@@ -2659,7 +2673,6 @@ function requirePendingPr(
   before: RunRecord,
   failed = false,
 ) {
-  requireRecovered(record, key);
   const item = activeAssignment(record, key);
   const latest = item?.handoffs.at(-1);
   if (
@@ -2667,13 +2680,16 @@ function requirePendingPr(
     item.worker.sessionRef || item.endedReason || latest?.id !== handoffId ||
     latest.started || latest.launchRefusal || latest.outcome ||
     latest.coordinatorGeneration !== record.coordinator.generation ||
+    spelled(record.coordinator) !== spelled(before.coordinator) ||
     spelled(item) !== spelled(activeAssignment(before, key))
   ) throw new DirectorRefusal("conflict", "The PR handoff is no longer pending");
+  if (failed) return item;
+  requireRecovered(record, key);
   requireSamePr(record, before, item.repository, item.number);
   const checkouts = (run: RunRecord) => prCheckouts(run, item.repository, item.number);
   if (
-    !failed && (spelled(checkouts(record)) !== spelled(checkouts(before)) ||
-      hasBlockingQuestion(record, key, []))
+    spelled(checkouts(record)) !== spelled(checkouts(before)) ||
+    hasBlockingQuestion(record, key, [])
   ) {
     throw new DirectorRefusal("conflict", "The checkout or pending decisions changed");
   }

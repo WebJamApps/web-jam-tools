@@ -688,14 +688,7 @@ export async function preparePrHandoff(
       !sameInspection(expected, current.item) || current.digest !== initial.digest ||
       JSON.stringify(current.selection) !== JSON.stringify(initial.selection)
     ) throw new Error("PR evidence changed");
-  } catch {
-    await finishPrPreparation(claim, true, options);
-    throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
-  }
-  const prepared = {
-    key: claim.key,
-    handoffId: claim.handoffId,
-    taskName: await nativeTaskName(
+    const taskName = await nativeTaskName(
       claim.handoffId,
       target.repository,
       target.number,
@@ -703,11 +696,14 @@ export async function preparePrHandoff(
       target.worker.model,
       target.worker.effort,
       action.promptDigest,
-    ),
-    prompt,
-  };
-  await finishPrPreparation(claim, false, options);
-  return prepared;
+    );
+    await finishPrPreparation(claim, false, options);
+    return { key: claim.key, handoffId: claim.handoffId, taskName, prompt };
+  } catch (error) {
+    await finishPrPreparation(claim, true, options);
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
+  }
 }
 
 /** Recheck the prepared action and use the existing provider adapter exactly once. */
