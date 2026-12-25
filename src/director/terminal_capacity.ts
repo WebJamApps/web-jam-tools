@@ -403,6 +403,77 @@ async function defaultReadTmuxPaneDetailed(
 }
 
 /**
+ * Shared Bash helpers for timestamp normalization and conservative client-start bounds.
+ * Interpolated into the live Linux verifier and exported for deterministic clock/tick boundary tests.
+ */
+export const CODEX_CLIENT_START_BOUNDS_BASH = `normalize_ts_ns() {
+  local raw=$1
+  if [[ ! "$raw" =~ ^[0-9]+$ ]]; then return 1; fi
+  case \${#raw} in
+    19) norm_ns=$(( 10#$raw )); norm_unit_ns=1 ;;
+    16) norm_ns=$(( 10#$raw * 1000 )); norm_unit_ns=1000 ;;
+    13) norm_ns=$(( 10#$raw * 1000000 )); norm_unit_ns=1000000 ;;
+    10) norm_ns=$(( 10#$raw * 1000000000 )); norm_unit_ns=1000000000 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Derive conservative lower/upper bounds on the verified client's true wall-clock start time T_c:
+#   client_start_lower_ns <= T_c <= client_start_upper_ns
+# Sets client_start_lower_ns, client_start_upper_ns, or bound_fail_code on invalid/out-of-order inputs.
+compute_client_start_bounds() {
+  local clk_tck=$1 t_before_ns=$2 t_after_ns=$3 now_ticks=$4 start_ticks=$5
+  local tick_ns_floor tick_ns_ceil tick_delta min_client_age_ns max_client_age_ns
+  bound_fail_code=
+  client_start_lower_ns=
+  client_start_upper_ns=
+  if [[ ! "$t_before_ns" =~ ^[0-9]{19}$ || ! "$t_after_ns" =~ ^[0-9]{19}$ || ! "$clk_tck" =~ ^[0-9]+$ || "$clk_tck" -le 0 ]]; then
+    bound_fail_code=thread_binding_missing
+    return 1
+  fi
+  if (( 10#$t_after_ns < 10#$t_before_ns )); then
+    bound_fail_code=thread_binding_missing
+    return 1
+  fi
+  if [[ ! "$now_ticks" =~ ^[0-9]+$ || ! "$start_ticks" =~ ^[0-9]+$ ]]; then
+    bound_fail_code=thread_binding_missing
+    return 1
+  fi
+  if (( 10#$start_ticks > 10#$now_ticks )); then
+    bound_fail_code=verification_changed
+    return 1
+  fi
+  tick_ns_floor=$(( 1000000000 / clk_tck ))
+  tick_ns_ceil=$(( (1000000000 + clk_tck - 1) / clk_tck ))
+  tick_delta=$(( 10#$now_ticks - 10#$start_ticks ))
+  if (( tick_delta > 0 )); then
+    min_client_age_ns=$(( (tick_delta - 1) * tick_ns_floor ))
+  else
+    min_client_age_ns=0
+  fi
+  max_client_age_ns=$(( (tick_delta + 1) * tick_ns_ceil ))
+  client_start_upper_ns=$(( 10#$t_after_ns - min_client_age_ns ))
+  client_start_lower_ns=$(( 10#$t_before_ns - max_client_age_ns ))
+  return 0
+}
+
+# Fail closed: accept this snapshot ONLY when both filename timestamp and mtime are provably
+# at or after client_start_upper_ns (never accepting pre-startup or uncertain snapshots).
+is_snapshot_fresh_for_client() {
+  local snap_ts_ns=$1 snap_mtime_ns=$2 upper_ns=$3
+  [[ "$snap_ts_ns" =~ ^[0-9]+$ && "$snap_mtime_ns" =~ ^[0-9]+$ && "$upper_ns" =~ ^[0-9]+$ ]] &&
+    (( 10#$snap_ts_ns >= 10#$upper_ns && 10#$snap_mtime_ns >= 10#$upper_ns ))
+}
+
+# Skip a competing thread's snapshot ONLY when its latest possible instant is strictly older than
+# both client_start_lower_ns and the verified thread's own snapshot timestamp.
+is_competing_snapshot_predating() {
+  local other_ts_ns=$1 other_unit_ns=$2 lower_ns=$3 snap_ts_ns=$4
+  local other_ts_upper_ns=$(( 10#$other_ts_ns + 10#$other_unit_ns - 1 ))
+  (( other_ts_upper_ns < 10#$lower_ns && other_ts_upper_ns < 10#$snap_ts_ns ))
+}`;
+
+/**
  * Verify on Linux that:
  * 1. This command descends from the installed Codex shared app-server daemon.
  * 2. That daemon holds the active thread-writer lock for `threadId` and the thread's newest
@@ -474,17 +545,7 @@ read_status() {
   st_ppid=$((st_ppid))
 }
 
-normalize_ts_ns() {
-  local raw=$1
-  if [[ ! "$raw" =~ ^[0-9]+$ ]]; then return 1; fi
-  case \${#raw} in
-    19) norm_ns=$(( 10#$raw )); norm_unit_ns=1 ;;
-    16) norm_ns=$(( 10#$raw * 1000 )); norm_unit_ns=1000 ;;
-    13) norm_ns=$(( 10#$raw * 1000000 )); norm_unit_ns=1000000 ;;
-    10) norm_ns=$(( 10#$raw * 1000000000 )); norm_unit_ns=1000000000 ;;
-    *) return 1 ;;
-  esac
-}
+${CODEX_CLIENT_START_BOUNDS_BASH}
 
 # Return codes: 0=valid single TMUX+TMUX_PANE, 3=clean non-tmux snapshot (neither present),
 # 2=ambiguous conflicting assignments, 1=unreadable or partial/malformed.
@@ -839,14 +900,10 @@ clk_tck=$(getconf CLK_TCK 2>/dev/null || printf '100')
 t_before_ns=$(date +%s%N 2>/dev/null || true)
 now_stat=$(cat /proc/self/stat 2>/dev/null || true)
 t_after_ns=$(date +%s%N 2>/dev/null || true)
-[[ "$t_before_ns" =~ ^[0-9]{19}$ && "$t_after_ns" =~ ^[0-9]{19}$ && -n "$now_stat" && "$clk_tck" =~ ^[0-9]+$ && "$clk_tck" -gt 0 ]] || {
+[[ -n "$now_stat" ]] || {
   printf 'FAIL:thread_binding_missing\\n'
   exit 0
 }
-if (( 10#$t_after_ns < 10#$t_before_ns )); then
-  printf 'FAIL:thread_binding_missing\\n'
-  exit 0
-fi
 nrest=\${now_stat##*)}
 read -ra nfields <<< "$nrest"
 now_ticks=\${nfields[19]:-}
@@ -854,29 +911,11 @@ cstat=$(<"/proc/$verified_client/stat") 2>/dev/null || { printf 'FAIL:verificati
 crest=\${cstat##*)}
 read -ra cfields <<< "$crest"
 start_ticks=\${cfields[19]:-}
-if [[ ! "$now_ticks" =~ ^[0-9]+$ || ! "$start_ticks" =~ ^[0-9]+$ ]]; then
-  printf 'FAIL:thread_binding_missing\\n'
+if ! compute_client_start_bounds "$clk_tck" "$t_before_ns" "$t_after_ns" "$now_ticks" "$start_ticks"; then
+  printf 'FAIL:%s\\n' "$bound_fail_code"
   exit 0
 fi
-if (( 10#$start_ticks > 10#$now_ticks )); then
-  printf 'FAIL:verification_changed\\n'
-  exit 0
-fi
-tick_ns_floor=$(( 1000000000 / clk_tck ))
-tick_ns_ceil=$(( (1000000000 + clk_tck - 1) / clk_tck ))
-tick_delta=$(( 10#$now_ticks - 10#$start_ticks ))
-if (( tick_delta > 0 )); then
-  min_client_age_ns=$(( (tick_delta - 1) * tick_ns_floor ))
-else
-  min_client_age_ns=0
-fi
-max_client_age_ns=$(( (tick_delta + 1) * tick_ns_ceil ))
-# Conservative bounds: client_start_lower_ns <= T_c <= client_start_upper_ns.
-# Fail closed: accept this snapshot ONLY when both filename timestamp and mtime are provably
-# at or after client_start_upper_ns (never accepting pre-startup or uncertain snapshots).
-client_start_upper_ns=$(( 10#$t_after_ns - min_client_age_ns ))
-client_start_lower_ns=$(( 10#$t_before_ns - max_client_age_ns ))
-if (( snap_ts_ns < client_start_upper_ns || 10#$snap_mtime_ns < client_start_upper_ns )); then
+if ! is_snapshot_fresh_for_client "$snap_ts_ns" "$snap_mtime_ns" "$client_start_upper_ns"; then
   printf 'FAIL:thread_binding_stale\\n'
   exit 0
 fi
@@ -895,8 +934,7 @@ for other_snap in "$snap_dir/"*.sh; do
     exit 0
   fi
   other_ts_ns=$norm_ns
-  other_ts_upper_ns=$(( other_ts_ns + norm_unit_ns - 1 ))
-  if (( other_ts_upper_ns < client_start_lower_ns && other_ts_upper_ns < snap_ts_ns )); then
+  if is_competing_snapshot_predating "$other_ts_ns" "$norm_unit_ns" "$client_start_lower_ns" "$snap_ts_ns"; then
     continue
   fi
   if [[ ! -f "$other_snap" || -L "$other_snap" || ! -O "$other_snap" || ! -r "$other_snap" ]]; then

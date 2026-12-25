@@ -11,6 +11,7 @@ import {
   agyCheckoutIdle,
   agyWorkerIdle,
   allowanceFitsWithReservations,
+  CODEX_CLIENT_START_BOUNDS_BASH,
   countTerminalLiveJobs,
   evaluateAllowanceFit,
   readAgyProcesses,
@@ -1713,9 +1714,9 @@ wait "$child"
     // 7b. Pane reuse: a NEW client starts immediately in the SAME pane 2 shell while only thread2's
     //     OLD snapshot (or snapshots stamped just before replacement startup, e.g. 30 ms or 1 ms before)
     //     remains! Must fail closed ("predates the live interactive client") and keep all 6 jobs counted!
-    const preRestartMs = Date.now();
     await Deno.writeTextFile(join(root, "start-2b"), "1");
-    await waitForFile(join(root, "ready-2b"));
+    const replacementPid = Number((await waitForFile(join(root, "ready-2b"))).trim());
+    assert(Number.isSafeInteger(replacementPid) && replacementPid > 1);
     const reusedPaneRes = await probeFromServer({
       CODEX_THREAD_ID: thread2,
       TMUX: `${p2.socketPath},${p2.serverPid},0`,
@@ -1725,7 +1726,37 @@ wait "$child"
     assertNoPrivateLeak(reusedPaneRes.failureReason);
     await assertCountsAllSix(reusedPaneRes);
 
-    // Controlled pre-startup timestamps just before replacement startup (30 ms and 1 ms before):
+    // Anchor pre-startup controlled timestamps directly to the replacement client's actual kernel
+    // start time (so shell polling or slow CI runners cannot shift them outside the 50 ms window).
+    const replacementBoundOut = await new Deno.Command("/bin/bash", {
+      args: [
+        "-c",
+        `${CODEX_CLIENT_START_BOUNDS_BASH}
+clk_tck=$(getconf CLK_TCK 2>/dev/null || printf '100')
+t_before_ns=$(date +%s%N)
+now_stat=$(cat /proc/self/stat)
+t_after_ns=$(date +%s%N)
+nrest=\${now_stat##*)}
+read -ra nfields <<< "$nrest"
+cstat=$(<"/proc/$1/stat")
+crest=\${cstat##*)}
+read -ra cfields <<< "$crest"
+compute_client_start_bounds "$clk_tck" "$t_before_ns" "$t_after_ns" "\${nfields[19]}" "\${cfields[19]}"
+printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
+`,
+        "measure-client-start",
+        String(replacementPid),
+      ],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(replacementBoundOut.code, 0, new TextDecoder().decode(replacementBoundOut.stderr));
+    const [replacementLowerNs] = new TextDecoder().decode(replacementBoundOut.stdout).trim()
+      .split(/\s+/).map((v) => BigInt(v));
+    const replacementStartMs = Number(replacementLowerNs / 1_000_000n);
+
+    // Controlled pre-startup timestamps just before the replacement client's actual start time:
     // neither filename time nor mtime within the old 50 ms window may be accepted as fresh.
     for (
       const spec of [
@@ -1735,8 +1766,8 @@ wait "$child"
         { nameOffsetMs: 500, mtimeOffsetMs: -5 },
       ]
     ) {
-      const nameMs = preRestartMs + spec.nameOffsetMs;
-      const mtimeDate = new Date(preRestartMs + spec.mtimeOffsetMs);
+      const nameMs = replacementStartMs + spec.nameOffsetMs;
+      const mtimeDate = new Date(replacementStartMs + spec.mtimeOffsetMs);
       const controlledSnap = await writeSnapshot(
         thread2,
         p2,
@@ -2061,3 +2092,179 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
     assertEquals(reloaded.record.assignments.length, 6);
     assertEquals(reloaded.record.coordinator.sessionId, SESSION_A);
   }));
+
+Deno.test(
+  "shared Codex client start bounds reject pre-startup and uncertain snapshots deterministically",
+  async () => {
+    if (Deno.build.os !== "linux") return;
+
+    const evalBounds = async (
+      clkTck: number,
+      tBeforeNs: bigint,
+      tAfterNs: bigint,
+      nowTicks: number,
+      startTicks: number,
+    ): Promise<
+      | { ok: true; lowerNs: bigint; upperNs: bigint }
+      | { ok: false; failCode: string }
+    > => {
+      const out = await new Deno.Command("/bin/bash", {
+        args: [
+          "-c",
+          `${CODEX_CLIENT_START_BOUNDS_BASH}
+if compute_client_start_bounds "$1" "$2" "$3" "$4" "$5"; then
+  printf 'OK %s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
+else
+  printf 'FAIL %s\\n' "$bound_fail_code"
+fi
+`,
+          "eval-bounds",
+          String(clkTck),
+          String(tBeforeNs),
+          String(tAfterNs),
+          String(nowTicks),
+          String(startTicks),
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+      const parts = new TextDecoder().decode(out.stdout).trim().split(/\s+/);
+      if (parts[0] === "OK") {
+        return { ok: true, lowerNs: BigInt(parts[1]), upperNs: BigInt(parts[2]) };
+      }
+      return { ok: false, failCode: parts[1] ?? "" };
+    };
+
+    const evalFresh = async (
+      snapTsNs: bigint,
+      snapMtimeNs: bigint,
+      upperNs: bigint,
+    ): Promise<boolean> => {
+      const out = await new Deno.Command("/bin/bash", {
+        args: [
+          "-c",
+          `${CODEX_CLIENT_START_BOUNDS_BASH}
+if is_snapshot_fresh_for_client "$1" "$2" "$3"; then printf 'FRESH\\n'; else printf 'STALE\\n'; fi
+`,
+          "eval-fresh",
+          String(snapTsNs),
+          String(snapMtimeNs),
+          String(upperNs),
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+      return new TextDecoder().decode(out.stdout).trim() === "FRESH";
+    };
+
+    const evalCompetingPredates = async (
+      rawOtherTs: string,
+      lowerNs: bigint,
+      snapTsNs: bigint,
+    ): Promise<boolean> => {
+      const out = await new Deno.Command("/bin/bash", {
+        args: [
+          "-c",
+          `${CODEX_CLIENT_START_BOUNDS_BASH}
+normalize_ts_ns "$1" || exit 2
+if is_competing_snapshot_predating "$norm_ns" "$norm_unit_ns" "$2" "$3"; then
+  printf 'SKIP\\n'
+else
+  printf 'INSPECT\\n'
+fi
+`,
+          "eval-competing",
+          rawOtherTs,
+          String(lowerNs),
+          String(snapTsNs),
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+      return new TextDecoder().decode(out.stdout).trim() === "SKIP";
+    };
+
+    // Controlled 100 Hz kernel clock (10 ms/tick): nominal client start T0 = 1_798_216_000_000_000_000 ns,
+    // 20 ticks (200 ms) elapsed with a 2 ms wall-clock bracket [T0+200ms, T0+202ms].
+    const t0 = 1_798_216_000_000_000_000n;
+    const ms = 1_000_000n;
+    const bounds = await evalBounds(100, t0 + 200n * ms, t0 + 202n * ms, 5020, 5000);
+    assert(bounds.ok);
+    // min age = 19 * 10ms = 190ms => upper = T0 + 12ms; max age = 21 * 10ms = 210ms => lower = T0 - 10ms.
+    assertEquals(bounds.lowerNs, t0 - 10n * ms);
+    assertEquals(bounds.upperNs, t0 + 12n * ms);
+
+    // Every pre-startup snapshot — including 30 ms and 1 ms before T0 (inside the former 50 ms window)
+    // as well as anything inside the [T0, upperNs) uncertainty band — MUST be rejected as stale!
+    assertEquals(await evalFresh(t0 - 30n * ms, t0 - 30n * ms, bounds.upperNs), false);
+    assertEquals(await evalFresh(t0 - 1n * ms, t0 - 1n * ms, bounds.upperNs), false);
+    assertEquals(await evalFresh(t0, t0, bounds.upperNs), false);
+    assertEquals(await evalFresh(bounds.upperNs - 1n, bounds.upperNs - 1n, bounds.upperNs), false);
+    // Both filename timestamp and mtime must meet client_start_upper_ns.
+    assertEquals(await evalFresh(bounds.upperNs, bounds.upperNs - 1n, bounds.upperNs), false);
+    assertEquals(await evalFresh(bounds.upperNs - 1n, bounds.upperNs, bounds.upperNs), false);
+    // Exact boundary and after-boundary snapshots are accepted.
+    assertEquals(await evalFresh(bounds.upperNs, bounds.upperNs, bounds.upperNs), true);
+    assertEquals(await evalFresh(t0 + 80n * ms, t0 + 80n * ms, bounds.upperNs), true);
+
+    // tick_delta = 0 and tick_delta = 1 collapse min_client_age_ns to 0 => upperNs == t_after_ns.
+    for (const delta of [0, 1]) {
+      const freshClient = await evalBounds(100, t0 + 5n * ms, t0 + 7n * ms, 5000 + delta, 5000);
+      assert(freshClient.ok);
+      assertEquals(freshClient.upperNs, t0 + 7n * ms);
+      assertEquals(
+        await evalFresh(t0 + 7n * ms - 1n, t0 + 7n * ms - 1n, freshClient.upperNs),
+        false,
+      );
+    }
+
+    // Non-dividing CLK_TCK (e.g., 300 Hz) rounds floor down for min_age and ceil up for max_age.
+    const bounds300 = await evalBounds(300, t0 + 100n * ms, t0 + 101n * ms, 1030, 1000);
+    assert(bounds300.ok);
+    assertEquals(bounds300.upperNs, t0 + 101n * ms - 29n * 3_333_333n);
+    assertEquals(bounds300.lowerNs, t0 + 100n * ms - 31n * 3_333_334n);
+
+    // Invalid clock ordering fails closed with the expected static error codes.
+    const backwardsWall = await evalBounds(100, t0 + 202n * ms, t0 + 200n * ms, 5020, 5000);
+    assertEquals(backwardsWall, { ok: false, failCode: "thread_binding_missing" });
+    const futureClientTick = await evalBounds(100, t0 + 200n * ms, t0 + 202n * ms, 5000, 5001);
+    assertEquals(futureClientTick, { ok: false, failCode: "verification_changed" });
+
+    // Competing snapshot cutoff uses lowerNs + coarse-unit upper bound so uncertain/overlapping
+    // competing snapshots are never skipped.
+    const verifiedSnapNs = t0 + 80n * ms;
+    assertEquals(
+      await evalCompetingPredates(String(bounds.lowerNs - 1n), bounds.lowerNs, verifiedSnapNs),
+      true,
+    );
+    assertEquals(
+      await evalCompetingPredates(String(bounds.lowerNs), bounds.lowerNs, verifiedSnapNs),
+      false,
+    );
+    // 13-digit ms timestamp whose 1 ms bucket overlaps a sub-ms lowerNs (even though norm_ns < lowerNs): must inspect!
+    const lowerWithSubMs = bounds.lowerNs + 500_000n;
+    const overlappingMs = String(bounds.lowerNs / 1_000_000n);
+    assertEquals(
+      await evalCompetingPredates(overlappingMs, lowerWithSubMs, verifiedSnapNs),
+      false,
+    );
+    // 13-digit ms timestamp strictly before lowerWithSubMs bucket: safely skipped.
+    const olderMs = String(bounds.lowerNs / 1_000_000n - 1n);
+    assertEquals(await evalCompetingPredates(olderMs, lowerWithSubMs, verifiedSnapNs), true);
+    // 10-digit s timestamp whose 1 s bucket overlaps lowerNs (t0 - 10 ms falls in second 1_798_215_999): must inspect!
+    assertEquals(
+      await evalCompetingPredates("1798215999", bounds.lowerNs, verifiedSnapNs),
+      false,
+    );
+    assertEquals(
+      await evalCompetingPredates("1798215998", bounds.lowerNs, verifiedSnapNs),
+      true,
+    );
+  },
+);
