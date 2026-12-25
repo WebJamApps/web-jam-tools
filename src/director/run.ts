@@ -71,6 +71,7 @@ import {
   RecordRuleError,
   resolveUsageLimit,
   reviewObstacle,
+  routedReviewer,
   type RoutingIntent,
   type RunRecord,
   type RunScope,
@@ -109,7 +110,7 @@ import {
   readClaudeCapacity,
 } from "./claude_capacity.ts";
 import { readCodexSnapshot } from "./codex_capacity.ts";
-import { readAgyBalances } from "./quota.ts";
+import { type Capacity, readAgyBalances } from "./quota.ts";
 import {
   listRuns,
   newRunId,
@@ -407,6 +408,12 @@ export function savedPlanMinimums(
   return raw as Partial<Record<DirectorAllowance, number>>;
 }
 
+/**
+ * The allowances that need a current provider reading or operator report before work may start:
+ * all of them, or only the reviewer's when the caller checks the worker's own by itself.
+ */
+export type CurrentCapacity = "all" | "reviewer";
+
 async function reserveTerminalAndAllowance(input: {
   identity: CoordinatorIdentity;
   record: RunRecord;
@@ -420,8 +427,7 @@ async function reserveTerminalAndAllowance(input: {
   reviewerOverride?: string;
   reviewerTool?: import("./record.ts").WorkerRef["tool"];
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
-  /** Refuse an allowance without a current reading or report: any, or any but the worker's own. */
-  verifyFallbackBalances?: boolean | "reviewer";
+  currentCapacity?: CurrentCapacity;
   exclude?: {
     runId: string;
     key: string;
@@ -478,10 +484,11 @@ async function reserveTerminalAndAllowance(input: {
   }
   // Checking a saved worker again keeps each estimate it holds until a new one replaces it.
   const held = input.record.assignments.find((item) => item === input.assignment);
+  const given = input.requestMinimums ?? input.options.allowanceMinimums;
   const minimums = {
+    ...(given ? undefined : savedPlanMinimums(input.record)),
     ...(held ? latestReservation(held)?.minimums : undefined),
-    ...(input.requestMinimums ?? input.options.allowanceMinimums ??
-      savedPlanMinimums(input.record)),
+    ...given,
   };
   const allowanceReservation = buildAllowanceReservation(
     input.assignment,
@@ -561,6 +568,28 @@ async function reserveTerminalAndAllowance(input: {
       input.exclude,
       observedLive,
     );
+    /**
+     * Judge provider windows and operator reports together, by the rules that every tool uses. A
+     * reported outage always stops the work. Missing evidence does so only where it is required.
+     */
+    const requireCurrent = async (allowance: DirectorAllowance, provider: Capacity) => {
+      const own = input.assignment.allowance ?? allowanceForWorker(worker);
+      const { toolCapacity } = await import("./tool_capacity.ts");
+      const status = await toolCapacity(input.record.runId, allowance, input.options, {
+        provider: () => Promise.resolve({ status: provider }),
+      });
+      if (status === "exhausted") {
+        throw new DirectorRefusal("conflict", `The ${allowance} allowance is reported unavailable`);
+      }
+      const required = input.currentCapacity === "all" ||
+        (input.currentCapacity === "reviewer" && allowance !== own);
+      if (status !== "available" && required) {
+        throw new DirectorRefusal(
+          "unreadable",
+          `Missing current ${allowance} capacity evidence for this launch`,
+        );
+      }
+    };
     const unsized: DirectorAllowance[] = [];
     for (const allowance of allowanceReservation.allowances) {
       const remaining = balances[allowance];
@@ -583,21 +612,7 @@ async function reserveTerminalAndAllowance(input: {
               : `Cannot size overlapping ${allowance} reservations against a current balance`,
           );
         }
-        if (
-          input.verifyFallbackBalances === true ||
-          (input.verifyFallbackBalances === "reviewer" &&
-            allowance !== (input.assignment.allowance ?? allowanceForWorker(worker)))
-        ) {
-          const { operatorCapacity } = await import("./operator_capacity.ts");
-          if (
-            await operatorCapacity(input.record.runId, allowance, input.options) !== "available"
-          ) {
-            throw new DirectorRefusal(
-              "unreadable",
-              `Missing current ${allowance} capacity evidence for fallback launch`,
-            );
-          }
-        }
+        await requireCurrent(allowance, "unknown");
         continue;
       }
       const fit = evaluateAllowanceFit({
@@ -634,6 +649,7 @@ async function reserveTerminalAndAllowance(input: {
             `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
         );
       }
+      await requireCurrent(allowance, "available");
     }
     if (unsized.length) throw new UnsizedLaunch(unsized);
   }
@@ -988,6 +1004,8 @@ function changeRun(
           "repairCheckouts",
           "recoveryReceiptHolds",
           "pullRequests",
+          "pullRequestsReadAt",
+          "pullRequestsRefreshedAt",
           "reviewReceipts",
           "reviewPosts",
           "reviewQueue",
@@ -1388,6 +1406,7 @@ export function recordQueueSnapshot(
     invalidReceipts?: string[];
     orderedPullRequests?: string;
     limit: number | null;
+    readAt: string;
     refreshedAt: string;
   },
   options: DirectorOptions = {},
@@ -1455,7 +1474,7 @@ export async function refreshPullRequestRun(
   const call = await invocation(identity, options);
   const current = await readOwned(runId, identity, options, call);
   if (current.scope.kind !== "prs") throw new DirectorRefusal("conflict", "Not a PR run");
-  const previous = current.pullRequests ?? [];
+  const previous = current.pullRequests ?? [], readAt = nowIso(options);
   const tracked = await refreshPullRequests(
     source,
     current.scope.repository,
@@ -1482,6 +1501,8 @@ export async function refreshPullRequestRun(
         ...record,
         ...keepSourceBranches(record),
         pullRequests: tracked,
+        pullRequestsReadAt: readAt,
+        pullRequestsRefreshedAt: nowIso(options),
         ...(retained ? { reviewReceipts: retained } : {}),
       };
     },
@@ -2548,16 +2569,14 @@ function consumeLaunch(
         if (transfer && transfer.status !== "launching") {
           throw new DirectorRefusal("conflict", "The transfer must be checked and launched again");
         }
-        const route = transfer ??
-          record.routingIntents?.find((intent) => intent.handoffId === handoffId);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
           runs: runs.map((run) => run.runId === runId ? record : run),
           assignment: item,
-          reviewerOverride: route?.reviewer,
+          reviewerOverride: routedReviewer(record, item),
           requestMinimums: handoff.allowanceReservation?.minimums,
-          verifyFallbackBalances: item.worker.tool === "codex",
+          currentCapacity: item.worker.tool === "codex" ? "all" : undefined,
           exclude: { runId, key, handoffId, onlyIntended: true },
           options,
         }).catch(async (error) => {
@@ -2605,7 +2624,7 @@ export function consumeCodexLaunch(
   runId: string,
   key: string,
   handoffId: string,
-  worker: { model: string; effort?: string },
+  worker: { model: string; effort?: string; launchId?: string },
   launch: NonNullable<LaunchedHandoff["cliLaunch"]>,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
@@ -2617,6 +2636,7 @@ export function consumeCodexLaunch(
     (item, handoff, record) =>
       item.worker.tool === "codex" && item.worker.model === worker.model &&
       item.worker.effort === worker.effort && !handoff.started && !handoff.outcome &&
+      handoff.launchId === worker.launchId &&
       handoff.coordinatorGeneration === record.coordinator.generation &&
       (!item.prAction ||
         (!item.prAction.launchConsumed && item.prAction.promptDigest === launch.promptDigest)),
@@ -3021,7 +3041,7 @@ export function claimContinuation(
   repairRecheck?: (
     record: RunRecord,
   ) => Promise<Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>>,
-  cli = false,
+  currentCapacity?: CurrentCapacity,
 ): Promise<{ record: RunRecord; continuationId: string }> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3146,8 +3166,8 @@ export function claimContinuation(
           runs: runRecords.map((item) => item.runId === runId ? record : item),
           assignment,
           usePlanBudget: record.scope.kind !== "prs",
-          // The native path has just checked the worker's own allowance.
-          verifyFallbackBalances: assignment.worker.tool === "codex" && (cli || "reviewer"),
+          reviewerOverride: routedReviewer(record, assignment),
+          currentCapacity,
           exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id },
           options,
         });
@@ -3156,6 +3176,51 @@ export function claimContinuation(
       }, options);
     }, options);
   });
+}
+
+/**
+ * Check a claimed continuation once more just before it is sent. Preparing it took time, so the
+ * capacity evidence may have expired. Its own claim is left out and nothing is saved.
+ */
+export function recheckContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  currentCapacity: CurrentCapacity,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return withFileLock(ownershipLockPath(options), async () => {
+    const runs = (await listRuns(options)).map((entry) => {
+      if ("record" in entry) return entry.record;
+      throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+    });
+    const identity = await verifyCoordinator(options);
+    return await changeRun(
+      runId,
+      async (record) => {
+        requireRecovered(record, key);
+        const assignment = activeAssignment(record, key), pending = assignment?.continuation;
+        if (!assignment || pending?.id !== continuationId || pending.outcome) {
+          throw new DirectorRefusal("conflict", "The continuation is no longer current");
+        }
+        await reserveTerminalAndAllowance({
+          identity,
+          record,
+          runs: runs.map((run) => run.runId === runId ? record : run),
+          assignment,
+          usePlanBudget: record.scope.kind !== "prs",
+          reviewerOverride: routedReviewer(record, assignment),
+          requestMinimums: pending.allowanceReservation?.minimums,
+          currentCapacity,
+          exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
+          options,
+        });
+        return undefined;
+      },
+      true,
+      options,
+    );
+  }, options);
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */
@@ -3578,7 +3643,7 @@ export function claimRoutingLaunch(
           assignment,
           usePlanBudget: true,
           reviewerOverride: intent.reviewer,
-          verifyFallbackBalances: true,
+          currentCapacity: "all",
           exclude,
           options,
         });
@@ -3637,7 +3702,7 @@ export function recordTransferIntent(
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           usePlanBudget: record.scope.kind !== "prs",
           reviewerOverride: intent.reviewer,
-          verifyFallbackBalances: !!intent.repairReassignment,
+          currentCapacity: intent.repairReassignment ? "all" : undefined,
           requestMinimums: request.allowanceReservation?.minimums,
           exclude: { runId, key: intent.assignment, handoffId: intent.previousHandoffId },
           options,
@@ -3720,7 +3785,7 @@ export function advanceTransferIntent(
             assignment,
             usePlanBudget: record.scope.kind !== "prs",
             reviewerOverride: intent.reviewer,
-            verifyFallbackBalances: !!intent.repairReassignment,
+            currentCapacity: intent.repairReassignment ? "all" : undefined,
             ...(intent.repairReassignment
               ? { requestMinimums: assignment.handoffs.at(-1)?.allowanceReservation?.minimums }
               : {}),
@@ -3740,6 +3805,7 @@ export function advanceTransferIntent(
             if (reserved.allowanceReservation) {
               handoff.allowanceReservation = reserved.allowanceReservation;
             }
+            if (assignment.worker.tool === "codex") handoff.launchId = crypto.randomUUID();
           }
           return await save(next, options);
         }

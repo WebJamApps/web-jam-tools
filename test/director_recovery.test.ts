@@ -1162,7 +1162,11 @@ Deno.test("issue-linked PR recovers a busy Claude Code launch without an issue p
   withDirectorFixture(async (fixture) => {
     const t0 = new Date("2026-12-20T13:00:00.000Z");
     await fixture.session(SESSION_A);
-    const director = fixture.options(SESSION_A, { now: () => t0 });
+    const director = fixture.options(SESSION_A, {
+      now: () => t0,
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.1 },
+    });
     const run = await startRun(EPIC_SCOPE, director);
     // Completed issue assignment linked to PR #77.
     const issueClaim = await claimAssignment(run.runId, {

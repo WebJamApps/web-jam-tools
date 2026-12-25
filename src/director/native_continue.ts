@@ -28,6 +28,7 @@ import {
 import {
   claimContinuation,
   type DirectorOptions,
+  recheckContinuation,
   recordContinuation,
   recordNativeContinuation,
 } from "./run.ts";
@@ -485,13 +486,15 @@ export async function prepareNativeContinuation(
         return again;
       }
       : undefined,
+    // The worker's own allowance is checked below, after its claim and again before delivery.
+    "reviewer",
   );
   const assignment = activeAssignment(claimed.record, key);
+  const capacity = dependencies.capacity ?? (() => toolCapacity(runId, "codex", options));
   try {
     if (
       !assignment || !assignment.worktree || !assignment.worktreeDigest ||
-      await (dependencies.capacity ?? (() => toolCapacity(runId, "codex", options)))() !==
-        "available"
+      await capacity() !== "available"
     ) {
       throw new Error("The native worker or Codex allowance is unavailable");
     }
@@ -554,6 +557,11 @@ export async function prepareNativeContinuation(
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
         : instructions
     }`;
+    // Preparing took time, so both the reviewer's evidence and the worker's may have expired.
+    await recheckContinuation(runId, key, claimed.continuationId, "reviewer", options);
+    if (await capacity() !== "available") {
+      throw new Error("The Codex allowance became unavailable during preparation");
+    }
     const notice = nativeContinuationNotice(runId, assignment.key, claimed.continuationId);
     await recordNativeContinuation(runId, key, claimed.continuationId, {
       path: evidence.path,

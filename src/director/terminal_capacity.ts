@@ -16,6 +16,7 @@ import {
   assignmentKey,
   isActive,
   reviewerAllowances,
+  routedReviewer,
   type RunRecord,
   sameCoordinator,
   type TerminalOrigin,
@@ -924,41 +925,74 @@ export const latestReservation = ({ continuation, handoffs }: Assignment) =>
 const launchRetired = (assignment: Assignment): boolean =>
   assignment.status === "intended" && !!latestReservation(assignment)?.releasedAt;
 
+/**
+ * Whether the pull request `pr` was merged, or was closed when it was last read. A closed one can
+ * reopen, so the newest read across all runs decides, and only one from after the work ended counts.
+ * A read takes time. A closed answer counts from when its read began and an open one from when it
+ * ended, so an overlap of the two keeps the pull request open.
+ */
+function ended(runs: RunRecord[], pr: string, since: number): boolean {
+  const reads: { at: number; closed: boolean }[] = [];
+  const add = (closed: boolean, began?: string, finished?: string) =>
+    reads.push({ at: Date.parse((closed ? began : finished) ?? began ?? finished ?? ""), closed });
+  for (const run of runs) {
+    const samePr = (item: { repository: string; number: number }) =>
+      lower(assignmentKey(item.repository, item.number, "pr")) === pr;
+    const tracked = run.pullRequests?.find((item) => samePr(item.pullRequest))?.pullRequest.state;
+    const queue = run.reviewQueue as {
+      items?: {
+        repository: string;
+        number: number;
+        action: string;
+        reason?: string;
+        unread?: true;
+      }[];
+      readAt?: string;
+      refreshedAt?: string;
+    } | undefined;
+    const queued = queue?.items?.find(samePr);
+    if (tracked === "merged" || (queued?.action === "closed" && queued.reason === "merged")) {
+      return true;
+    }
+    if (tracked) {
+      add(tracked === "closed", run.pullRequestsReadAt, run.pullRequestsRefreshedAt);
+    }
+    if (queued && !queued.unread) {
+      add(queued.action === "closed", queue?.readAt, queue?.refreshedAt);
+    }
+  }
+  const newest = Math.max(...reads.flatMap(({ at }) => Number.isFinite(at) ? [at] : []));
+  const latest = reads.filter(({ at }) => at === newest);
+  return newest >= since && latest.every(({ closed }) => closed);
+}
+
 /** Whether saved evidence shows that the finished work needs no further review. */
-function reviewSettled(runs: RunRecord[], assignment: Assignment, ended: number): boolean {
+function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number): boolean {
   const { pullRequest, prAction } = assignment, pr = pullRequestKey(assignment);
   if (pullRequest?.merge === "merged") return true;
-  const head = pullRequest?.verifiedHead;
-  const branch = pullRequest?.baseBranch ?? prAction?.baseBranch;
-  /** A review counts only for this work's own commit and target branch. */
-  const covers = (reviewed: string, target: string | undefined) =>
-    !!head && !!branch && reviewed === head && target === branch;
+  const work = {
+    head: pullRequest?.verifiedHead,
+    baseBranch: pullRequest?.baseBranch ?? prAction?.baseBranch,
+    baseTip: pullRequest?.baseTip ?? prAction?.baseTip,
+  };
+  /** A review counts only for this work's own commit, target branch and target commit. */
+  const covers = (review: { head: string; baseBranch?: string; baseTip: string }) =>
+    !!work.head && !!work.baseBranch && !!work.baseTip && review.head === work.head &&
+    review.baseBranch === work.baseBranch && review.baseTip === work.baseTip;
   const samePr = (item: { repository: string; number: number }) =>
     lower(assignmentKey(item.repository, item.number, "pr")) === pr;
-  return runs.some((run) => {
+  return (!!pr && ended(runs, pr, since)) || runs.some((run) =>
     // A later assignment for the same work holds its own share.
-    if (
-      run.assignments.some((item) =>
-        item !== assignment && !["failed", "released"].includes(item.status) &&
-        (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
-        Date.parse(item.handoffs.at(-1)?.intendedAt ?? "") >= ended
-      )
-    ) return true;
-    if (!pr) return false;
-    // A merge is final. A closed pull request can reopen, so only a queue read since then counts.
-    const queue = run.reviewQueue as
-      | { items?: { repository: string; number: number; action: string }[]; refreshedAt?: string }
-      | undefined;
-    return !!run.pullRequests?.some(({ pullRequest: seen, approval }) =>
-      samePr(seen) && (seen.state === "merged" ||
-        (!!approval && covers(approval.head, approval.baseBranch ?? seen.baseBranch)))
+    run.assignments.some((item) =>
+      item !== assignment && !["failed", "released"].includes(item.status) &&
+      (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
+      Date.parse(item.handoffs.at(-1)?.intendedAt ?? "") >= since
     ) ||
-      !!run.reviewReceipts?.some((receipt) =>
-        samePr(receipt) && covers(receipt.head, receipt.baseBranch)
-      ) ||
-      (Date.parse(queue?.refreshedAt ?? "") >= ended &&
-        !!queue?.items?.some((item) => item.action === "closed" && samePr(item)));
-  });
+    run.pullRequests?.some(({ pullRequest: { baseBranch, ...seen }, approval }) =>
+      samePr(seen) && !!approval && covers({ baseBranch, ...approval })
+    ) ||
+    run.reviewReceipts?.some((receipt) => samePr(receipt) && covers(receipt))
+  );
 }
 
 /**
@@ -983,13 +1017,16 @@ function pendingReviewShare(
   if (selected && issues.length && !issues.some((key) => selected.includes(lower(key)))) return;
   if (reviewSettled(runs, assignment, Date.parse(reservation.releasedAt))) return;
   const own = assignment.allowance ?? allowanceForWorker(worker);
-  const reviewer = skill === "fix-pr"
+  const routed = routedReviewer(run, assignment);
+  const named = routed
+    ? reviewerAllowances(routed)
+    : skill === "fix-pr"
     ? reviewerAllowances(prAction?.reviewer, prAction?.reviewerTool)
     : reviewerAllowances(assignment.issueReviewer);
-  const separate = reservation.allowances.filter((name) => name !== own || reviewer.includes(name));
-  if (separate.length) return { reservation, allowances: separate };
-  // No reviewer was recorded, so only an estimate shows that there is anything to keep.
-  return reservation.minimums && { reservation, allowances: reservation.allowances };
+  // Work without a recorded reviewer is reviewed on Codex, as `assignmentAllowances` assumes too.
+  const reviewer = named.length ? named : ["codex" as const];
+  const others = reservation.allowances.filter((name) => name !== own);
+  return { reservation, allowances: [...new Set([...others, ...reviewer])] };
 }
 
 /**

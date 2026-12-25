@@ -51,6 +51,7 @@ import {
   claimContinuation,
   consumeCodexLaunch,
   type DirectorOptions,
+  recheckContinuation,
   recordCodexTerminal,
   recordCodexWorkerStart,
   recordContinuation,
@@ -65,6 +66,8 @@ export type LaunchCodex = (turn: CodexExecTurn) => Promise<CodexExecOutcome>;
 export interface PreparedCodexHandoff {
   key: string;
   handoffId: string;
+  /** Which launch of a transfer this is. An earlier, refused one can never run. */
+  launchId?: string;
   model: string;
   effort?: string;
   prompt: string;
@@ -116,7 +119,7 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
 ): Promise<
   T | { kind: "codex-turn"; key: string; handoffId: string; outcome: CodexExecOutcome }
 > {
-  const { director } = options, { key, handoffId, model, effort, prompt } = prepared;
+  const { director } = options, { key, handoffId, launchId, model, effort, prompt } = prepared;
   if ((await verifyCoordinator(director)).tool !== "claude-code") return prepared;
   const saved = await readRun(runId, director);
   if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
@@ -129,7 +132,7 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
     runId,
     key,
     handoffId,
-    { model, effort },
+    { model, effort, launchId },
     { promptDigest: await invocationDigest(prompt), cwd: folder },
     director,
   );
@@ -303,7 +306,7 @@ export async function resumeCodex(
     director,
     options.repairTarget,
     repair ? repairRecheck(runId, key, repair, director, options.repair) : undefined,
-    true,
+    "all",
   );
   const assignment = activeAssignment(record, key);
   let turn: CodexExecTurn, before: string, receipt: ExternalReceipt;
@@ -377,7 +380,8 @@ export async function resumeCodex(
         director,
       );
     }
-    // Preparing took time: another process or coordinator may have taken over meanwhile.
+    // Preparing took time: evidence may have expired, or someone else may have taken over.
+    await recheckContinuation(runId, key, continuationId, "all", director);
     if (await settledTurns(handoffId) !== turns) {
       throw new DirectorRefusal("conflict", "The saved Codex session changed before continuation");
     }

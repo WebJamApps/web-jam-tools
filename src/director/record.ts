@@ -147,6 +147,8 @@ export interface Handoff {
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
   /** The one CLI launch of this handoff, saved before it runs: its exact instruction and folder. */
   cliLaunch?: { promptDigest: string; cwd: string };
+  /** The current launch of a Codex transfer. Launching it again replaces this, which ends the old one. */
+  launchId?: string;
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   previousVerifiedTargets?: VerifiedRepairTarget[];
@@ -536,6 +538,9 @@ export interface RunRecord {
     release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
+  /** When the read that these pull requests come from began, and when it ended. */
+  pullRequestsReadAt?: string;
+  pullRequestsRefreshedAt?: string;
   reviewReceipts?: Array<
     {
       repository: string;
@@ -1013,6 +1018,7 @@ function checkHandoff(
       }
     }
   }
+  optionalText(value.launchId, `${where}.launchId`);
   if (value.cliLaunch !== undefined) {
     if (
       !isObj(value.cliLaunch) || (context && context.worker.tool !== "codex") ||
@@ -1724,6 +1730,8 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
     }
   }
+  optionalText(value.pullRequestsReadAt, "pullRequestsReadAt");
+  optionalText(value.pullRequestsRefreshedAt, "pullRequestsRefreshedAt");
   if (value.reviewReceipts !== undefined) {
     const seen = new Set<string>();
     for (const receipt of objects(value.reviewReceipts, "reviewReceipts")) {
@@ -2894,6 +2902,13 @@ export function assignmentAllowances(
     for (const allowance of reviewer) result.add(allowance);
   }
   return [...result];
+}
+
+/** The reviewer chosen when a fallback or a transfer gave an assignment its latest handoff. */
+export function routedReviewer(record: RunRecord, assignment: Assignment): string | undefined {
+  const id = assignment.handoffs.at(-1)?.id;
+  return (record.transferIntents?.find((intent) => intent.nextHandoffId === id) ??
+    record.routingIntents?.find((intent) => intent.handoffId === id))?.reviewer;
 }
 
 export function blocksAssignmentQuestion(

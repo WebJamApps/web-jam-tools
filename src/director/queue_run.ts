@@ -235,6 +235,7 @@ export async function refreshReviewQueue(
     mayAssignNewIssues: boolean;
   }
 > {
+  const readAt = (options.now?.() ?? new Date()).toISOString();
   const identity = await verifyCoordinator(options);
   let saved = await readRun(runId, options);
   if (
@@ -391,6 +392,7 @@ export async function refreshReviewQueue(
         reason: read?.status === "rejected"
           ? safeFailureReason(read.reason)
           : "Pull request references changed during queue refresh",
+        unread: true,
       });
     }
   });
@@ -491,6 +493,7 @@ export async function refreshReviewQueue(
       : {}),
     invalidReceipts,
     limit: effectiveLimit,
+    readAt,
     refreshedAt: (options.now?.() ?? new Date()).toISOString(),
   }, options);
   return result;

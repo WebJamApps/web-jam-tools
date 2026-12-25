@@ -39,6 +39,8 @@ export interface QueueItemDecision {
   url: string;
   action: ReviewDecision["kind"] | "repair-base" | "active" | "resume-author" | "closed";
   reason: string;
+  /** This refresh could not read the pull request, so the item says nothing about its state. */
+  unread?: true;
   /** In an ordered run: no worker could start this now, so the next item may. */
   cannotStart?: true;
 }

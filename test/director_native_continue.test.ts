@@ -42,13 +42,19 @@ for (const outcome of ["finished", "failed"] as const) {
   Deno.test(`native continuation binds the exact saved worker, prompt and ${outcome} terminal turn`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
-      const options = fx.options(SESSION_A), run = await startRun(EPIC_SCOPE, options);
+      const balances: Record<string, number[]> = { codex: [0.9], "agy-gemini": [0.9, 0.9] };
+      const options = fx.options(SESSION_A, {
+        readAllowanceBalances: () => Promise.resolve(balances),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+      });
+      const run = await startRun(EPIC_SCOPE, options);
       const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
       const claim = await claimAssignment(run.runId, {
         repository: EPIC_SCOPE.repository,
         number: 2355,
         skill: "work-issue",
         worker,
+        issueReviewer: "gemini-4-neon-high",
       }, options);
       const task = await nativeTaskName(
         claim.handoffId,
@@ -151,6 +157,32 @@ for (const outcome of ["finished", "failed"] as const) {
         fingerprint: () => Promise.resolve(digest),
         capacity: () => Promise.resolve("available" as const),
       };
+      // The reviewer's evidence disappears while the continuation is being prepared.
+      const lapsing = {
+        ...deps,
+        fingerprint: () => {
+          delete balances["agy-gemini"];
+          return Promise.resolve(digest);
+        },
+      };
+      await assertRejects(
+        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, lapsing),
+        Error,
+        "Missing current agy-gemini capacity evidence",
+      );
+      balances["agy-gemini"] = [0.9, 0.9];
+      // So does the evidence for the worker's own allowance.
+      let checks = 0;
+      const exhausting = {
+        ...deps,
+        capacity: () => Promise.resolve(checks++ ? "unknown" as const : "available" as const),
+      };
+      await assertRejects(
+        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, exhausting),
+        Error,
+        "became unavailable during preparation",
+      );
+      assertEquals(checks, 2);
       const prepared = await prepareNativeContinuation(
         run.runId,
         claim.key,

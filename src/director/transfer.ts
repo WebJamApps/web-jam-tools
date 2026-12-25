@@ -621,7 +621,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   if (current.prAction && await digest(prompt) !== current.prAction.promptDigest) {
     throw new DirectorRefusal("conflict", "The transfer prompt changed");
   }
-  await advanceTransferIntent(
+  const launched = await advanceTransferIntent(
     runId,
     transferId,
     "verified",
@@ -634,6 +634,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
       kind: "native-handoff",
       key: intent.assignment,
       handoffId: intent.nextHandoffId,
+      launchId: activeAssignment(launched, intent.assignment)?.handoffs.at(-1)?.launchId,
       model: expected.model,
       effort: expected.effort,
       taskName: await (await import("./native_handoff.ts")).nativeTaskName(

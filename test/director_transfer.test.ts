@@ -883,7 +883,7 @@ for (const interrupt of [false, true]) {
       const native = await launchOpusTransfer(run.runId, terra.transferId, {
         ...settings,
         source: nextSource,
-      }) as { kind: string; effort: string; prompt: string; taskName: string };
+      }) as { kind: string; effort: string; prompt: string; taskName: string; launchId: string };
       assertEquals(native.kind, "native-handoff");
       assertEquals(native.effort, "xhigh");
       assert(native.prompt.includes(terra.handoffId));
@@ -897,12 +897,12 @@ for (const interrupt of [false, true]) {
       };
       const reserved = await codexHolds();
       // A CLI launch refused for its allowance gives it up and leaves the transfer ready to launch.
-      const consume = (codex: number) =>
+      const consume = (codex: number, launchId = native.launchId) =>
         consumeCodexLaunch(
           run.runId,
           prior.key,
           terra.handoffId,
-          { model: "gpt-6.1-terra", effort: "xhigh" },
+          { model: "gpt-6.1-terra", effort: "xhigh", launchId },
           { promptDigest: "a".repeat(64), cwd: "/tmp" },
           { ...director, readAllowanceBalances: () => Promise.resolve({ codex: [codex] }) },
         );
@@ -915,11 +915,24 @@ for (const interrupt of [false, true]) {
       // The refused preparation cannot run, even with allowance to spare. It must launch again.
       await assertRejects(() => consume(0.9), Error, "checked and launched again");
       assertEquals(await codexHolds(), reserved - 1);
-      assertEquals(
-        await launchOpusTransfer(run.runId, terra.transferId, { ...settings, source: nextSource }),
-        native,
-      );
+      const second = await launchOpusTransfer(run.runId, terra.transferId, {
+        ...settings,
+        source: nextSource,
+      }) as typeof native;
+      // The transfer and its checkout stay the same, but this is another launch.
+      assertEquals({ ...second, launchId: native.launchId }, native);
+      assert(second.launchId && second.launchId !== native.launchId);
       assertEquals(await codexHolds(), reserved);
+      // The refused preparation stays refused, and trying it leaves the new one as it was.
+      await assertRejects(() => consume(0.9), Error, "stale or consumed");
+      assertEquals(await codexHolds(), reserved);
+      const ready = await readRun(run.runId, director);
+      assert("record" in ready);
+      assertEquals(ready.record.transferIntents?.at(-1)?.status, "launching");
+      assertEquals(
+        activeAssignment(ready.record, prior.key)?.handoffs.at(-1)?.launchId,
+        second.launchId,
+      );
       assertEquals(pending.record.transferIntents?.at(-1)?.originalModel, "claude-opus-5-6");
       assertEquals(activeAssignment(pending.record, prior.key)?.worker.sessionRef, undefined);
       const childPath = `/root/${native.taskName}`;

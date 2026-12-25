@@ -85,12 +85,34 @@ Deno.test("queue refresh discovers PRs, persists results and honors a recorded l
     }, options);
     await refreshReviewQueue(run.runId, source, null, options);
     prs = [];
-    const result = await refreshReviewQueue(run.runId, source, undefined, options);
+    // The saved time is when the reads began, because a pull request can reopen while they run.
+    let minute = 0;
+    const began = Date.now();
+    const result = await refreshReviewQueue(
+      run.runId,
+      {
+        ...source,
+        pullRequests: {
+          ...source.pullRequests,
+          open: () => {
+            minute = 1;
+            return source.pullRequests.open();
+          },
+        },
+      },
+      undefined,
+      { ...options, now: () => new Date(began + minute * 60_000) },
+    );
     assertEquals(result.items[0].action, "closed");
     assertEquals(result.uncertain, 0);
     const saved = await readRun(run.runId, options);
     assert("record" in saved);
-    assertEquals((saved.record.reviewQueue as { limit: number | null }).limit, null);
+    const queue = saved.record.reviewQueue as { limit: null; readAt: string; refreshedAt: string };
+    assertEquals(queue.limit, null);
+    assertEquals(
+      [Date.parse(queue.readAt), Date.parse(queue.refreshedAt)],
+      [began, began + 60_000],
+    );
     await assertRejects(() =>
       completePrRun(run.runId, {
         ...source,

@@ -8,6 +8,11 @@ import {
 } from "../src/director/codex_worker.ts";
 import { codexTurnStatus } from "../src/director/codex_turn.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
+import {
+  attestOperatorAvailability,
+  attestOperatorLimit,
+  challengeOperatorLimit,
+} from "../src/director/operator_capacity.ts";
 import { activeAssignment, type RunRecord } from "../src/director/record.ts";
 import {
   claimAssignment,
@@ -19,6 +24,7 @@ import {
   recordOutcome,
   startOrResumeRun,
   startRun,
+  updateRun,
 } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
 import {
@@ -507,6 +513,107 @@ Deno.test(
     await cli.next({ end: "error" });
     assertEquals((await resume()).error, "usage_limit_exceeded");
     assertEquals((await assignment()).continuation?.outcome?.turnStatus, "failed");
+  }),
+);
+
+Deno.test(
+  "a saved plan does not replace an estimate that a later start gave",
+  world(async (at) => {
+    const { runId } = at, { director } = withGemini(at.options);
+    const newer = { ...director, allowanceMinimums: { codex: 0.2, "agy-gemini": 0.3 } };
+    const { resume } = await finished(at, { options: newer, request: NEON });
+    await updateRun(runId, (record) => ({
+      ...record,
+      planJudgments: { minimums: { codex: 0.1, "agy-gemini": 0.1 } },
+    }), director);
+    const { allowanceMinimums: _none, ...unstated } = director;
+    let during: unknown;
+    await resume({
+      director: unstated,
+      fingerprint: async () => {
+        during ??= await held(runId, director);
+        return "a".repeat(64);
+      },
+    });
+    assertEquals(during, [0.2, 0.3]);
+    assertEquals(await held(runId, director), [0, 0.3]);
+  }),
+);
+
+Deno.test(
+  "a reviewer that Josh reports exhausted stops every claim, launch and continuation",
+  world(async (at) => {
+    const { cli, claude, fx, runId } = at, { director } = withGemini(at.options);
+    const report = async () => {
+      await claude.say("Gemini is out of usage.");
+      const { digest } = await challengeOperatorLimit(runId, "agy-gemini", director);
+      await attestOperatorLimit(runId, "agy-gemini", digest, true, director);
+    };
+    const { resume } = await finished(at, { options: director, request: NEON });
+    const calls = (await cli.calls()).length;
+    const other = await claimAssignment(runId, {
+      repository: REPO,
+      number: 2356,
+      skill: "work-issue",
+      worker: WORKER,
+      ...NEON,
+    }, director);
+    await report();
+    await assertRejects(() => resume({ director }), Error, "agy-gemini allowance is reported");
+    const prompt = `Director handoff: ${other.handoffId}\n$work-issue web-jam-tools#2356\n\nGo.`;
+    const { model, effort } = WORKER;
+    await assertRejects(
+      () => startCodexHandoff(runId, { ...other, model, effort, prompt }, fx.root, { director }),
+      Error,
+      "agy-gemini allowance is reported",
+    );
+    assertEquals((await cli.calls()).length, calls);
+    // New work is not claimed either, because Gemini could not review it.
+    await assertRejects(
+      () =>
+        claimAssignment(runId, {
+          repository: REPO,
+          number: 2357,
+          skill: "work-issue",
+          worker: WORKER,
+          ...NEON,
+        }, director),
+      Error,
+      "agy-gemini allowance is reported",
+    );
+    // The finished worker keeps its reviewer's share, and the refused start holds nothing.
+    assertEquals(await held(runId, director), [0, 0.1]);
+  }),
+);
+
+Deno.test(
+  "a reviewer's report that expires while a continuation is prepared stops it before it is sent",
+  world(async (at) => {
+    const { cli, claude, runId } = at, { balances, director } = withGemini(at.options);
+    const { resume } = await finished(at, { options: director, request: NEON });
+    const calls = (await cli.calls()).length;
+    delete balances["agy-gemini"];
+    await claude.say("Gemini currently has usable capacity for this run.");
+    const { digest } = await challengeOperatorLimit(runId, "agy-gemini", director);
+    await attestOperatorAvailability(runId, "agy-gemini", digest, true, director);
+    let late = 0;
+    const slow = { ...director, now: () => new Date(Date.now() + late) };
+    const attempt = (minutes: number) => {
+      late = 0;
+      return resume({
+        director: slow,
+        fingerprint: () => {
+          late = minutes * 60_000;
+          return Promise.resolve("a".repeat(64));
+        },
+      });
+    };
+    await assertRejects(() => attempt(6), Error, "Missing current agy-gemini capacity evidence");
+    assertEquals((await cli.calls()).length, calls);
+    assertEquals(await held(runId, director), [0, 0.1]);
+    // With the report still current, the same continuation is sent once.
+    assertEquals((await attempt(0)).turn, "finished");
+    assertEquals((await cli.calls()).length, calls + 1);
   }),
 );
 

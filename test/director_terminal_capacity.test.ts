@@ -22,6 +22,7 @@ import {
   claimAssignment,
   recordOutcome,
   recordRoutingIntent,
+  refreshPullRequestRun,
   startRun,
 } from "../src/director/run.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
@@ -677,7 +678,12 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     const { record } = saved, ended = "2026-12-24T12:00:00.000Z", head = "a".repeat(40);
     record.assignments.forEach((item, index) => {
       item.status = "completed";
-      item.pullRequest = { number: 71 + index, verifiedHead: head, baseBranch: "dev" };
+      item.pullRequest = {
+        number: 71 + index,
+        verifiedHead: head,
+        baseBranch: "dev",
+        baseTip: head,
+      };
       item.handoffs[0].allowanceReservation!.releasedAt = ended;
     });
     const key = `pr:${repository}#71`;
@@ -718,6 +724,10 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     const receipt = { repository, number: 71, head, baseBranch: "dev", baseTip: head };
     const queue = (action: string, refreshedAt: string) => (next: typeof record) =>
       next.reviewQueue = { items: [{ repository, number: 71, action }], refreshedAt };
+    const tracked = (state: "open" | "closed", readAt?: string) => (next: typeof record) => {
+      next.pullRequests = [{ pullRequest: { ...pullRequest, state } }];
+      next.pullRequestsReadAt = readAt;
+    };
     // Both finished issues still wait for their reviews. Evidence about an older commit, another
     // target branch, an open pull request or an earlier queue read settles nothing.
     for (
@@ -734,6 +744,29 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
           }],
         (next: typeof record) =>
           next.pullRequests = [{ pullRequest: { ...pullRequest, baseBranch: "main" }, approval }],
+        (next: typeof record) =>
+          next.pullRequests = [{ pullRequest, approval: { ...approval, baseTip: old } }],
+        (next: typeof record) =>
+          next.reviewReceipts = [{ ...receipt, baseTip: old, reviewer: "Neon" }],
+        (next: typeof record) => {
+          delete next.assignments[0].pullRequest!.baseTip;
+          next.pullRequests = [{ pullRequest, approval }];
+        },
+        tracked("closed", "2026-12-24T11:00:00.000Z"),
+        tracked("closed"),
+        // Reopened after it was closed, whichever of the two reads saw it last.
+        (next: typeof record) => {
+          queue("closed", "2026-12-24T13:00:00.000Z")(next);
+          tracked("open", "2026-12-24T14:00:00.000Z")(next);
+        },
+        (next: typeof record) => {
+          tracked("closed", "2026-12-24T13:00:00.000Z")(next);
+          queue("blocked", "2026-12-24T14:00:00.000Z")(next);
+        },
+        (next: typeof record) => {
+          tracked("closed", "2026-12-24T13:00:00.000Z")(next);
+          queue("blocked", "2026-12-24T13:00:00.000Z")(next);
+        },
         (next: typeof record) =>
           next.reviewReceipts = [{ ...receipt, head: old, reviewer: "Neon" }],
         (next: typeof record) =>
@@ -754,6 +787,34 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
       }],
     });
     assertEquals(gemini(undefined, undefined, [past]), 0.3);
+    // The newest read of any run decides whether a closed pull request reopened.
+    const other = (state: "open" | "closed", readAt: string) => {
+      const next = structuredClone(past);
+      next.runId = `${state}-${readAt}`;
+      tracked(state, readAt)(next);
+      return next;
+    };
+    const closed = other("closed", "2026-12-24T13:00:00.000Z");
+    assertEquals(gemini(undefined, undefined, [closed]), 0.15);
+    const reopened = other("open", "2026-12-24T14:00:00.000Z");
+    assertEquals(gemini(undefined, undefined, [closed, reopened]), 0.3);
+    assertEquals(gemini(undefined, undefined, [reopened, closed]), 0.3);
+    // A queue refresh can see it reopened at any moment until it ends.
+    const during = (extra = {}) => {
+      const next = structuredClone(past);
+      Object.assign(next, { runId: "queue", pullRequests: undefined });
+      next.reviewQueue = {
+        items: [{ repository, number: 71, action: "blocked", ...extra }],
+        readAt: "2026-12-24T12:58:00.000Z",
+        refreshedAt: "2026-12-24T13:05:00.000Z",
+      };
+      return next;
+    };
+    assertEquals(gemini(undefined, undefined, [closed, during()]), 0.3);
+    // A read that failed says nothing about it.
+    assertEquals(gemini(undefined, undefined, [closed, during({ unread: true })]), 0.15);
+    const again = other("closed", "2026-12-24T15:00:00.000Z");
+    assertEquals(gemini(undefined, undefined, [closed, reopened, again]), 0.15);
     // One of them is reviewed, approved, closed, merged or no longer part of the run.
     for (
       const settled of [
@@ -765,6 +826,7 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
         (next: typeof record) => next.reviewReceipts = [{ ...receipt, reviewer: "Neon" }],
         (next: typeof record) => next.selectedIssueRefs = [ref],
         queue("closed", "2026-12-24T13:00:00.000Z"),
+        tracked("closed", "2026-12-24T13:00:00.000Z"),
       ]
     ) assertEquals(gemini(settled), 0.15);
     // A review without an estimate still counts, as one whose size is unknown.
@@ -776,4 +838,120 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(undefined, own), 0.15);
     assertEquals(gemini(unsized, own), 0.15);
     assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }), 0.3);
+  }));
+
+Deno.test("finished Codex work keeps the Codex share of the reviewer that its route named", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const director = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.1 },
+    });
+    const { runId } = await startRun(EPIC_SCOPE, director), { repository } = EPIC_SCOPE;
+    await claimAssignment(runId, {
+      repository,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, director);
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const { record } = saved, [work] = record.assignments, handoffId = work.handoffs[0].id;
+    work.status = "completed";
+    work.pullRequest = { number: 71 };
+    work.handoffs[0].allowanceReservation!.releasedAt = "2026-12-24T12:00:00.000Z";
+    const shares = (reviewer: string | undefined, kind: "fallback" | "transfer", sized = true) => {
+      const next = structuredClone(record);
+      if (!sized) delete next.assignments[0].handoffs[0].allowanceReservation!.minimums;
+      const intent = kind === "fallback" ? { handoffId } : { nextHandoffId: handoffId };
+      if (reviewer) {
+        Object.assign(next, {
+          [kind === "fallback" ? "routingIntents" : "transferIntents"]: [{ ...intent, reviewer }],
+        });
+      }
+      const { minimums, unsized } = activeAllowanceReservations([next]);
+      return [minimums.codex, unsized.codex, unsized["agy-gemini"]];
+    };
+    for (const kind of ["fallback", "transfer"] as const) {
+      assertEquals(shares("Astra", kind), [0.1, 0, 0]);
+      // Without an estimate it still counts, as a share whose size is unknown.
+      assertEquals(shares("Astra", kind, false), [0, 1, 0]);
+      // The route's own reviewer decides, not the Codex review that is otherwise assumed.
+      assertEquals(shares("Neon", kind, false), [0, 0, 1]);
+    }
+    // An older record that names no reviewer was reserved for a review on Codex.
+    assertEquals(shares(undefined, "transfer", false), [0, 1, 0]);
+  }));
+
+Deno.test("each refresh saves when it read the pull requests, so a reopened one waits again", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    let at = "2026-12-24T11:00:00.000Z", state: "open" | "closed" = "open";
+    const director = fixture.options(SESSION_A, {
+      now: () => new Date(at),
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.1 },
+    });
+    const { repository } = EPIC_SCOPE, head = "a".repeat(40);
+    const { runId } = await startRun({ kind: "prs", repository, goal: "PRs" }, director);
+    const read = () => ({
+      repository,
+      number: 71,
+      title: "Finished work",
+      state,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      headBranch: "feature",
+      head,
+      base: head,
+      baseBranch: "dev",
+    });
+    const refresh = async (to: typeof state, when: string) => {
+      [state, at] = [to, when];
+      await refreshPullRequestRun(runId, {
+        open: () => {
+          at = new Date(Date.parse(when) + 60_000).toISOString();
+          return Promise.resolve(state === "open" ? [read()] : []);
+        },
+        read: () => Promise.resolve(read()),
+        baseTip: () => Promise.resolve(head),
+      }, director);
+      const saved = await readRun(runId, director);
+      assert("record" in saved);
+      const { pullRequestsReadAt, pullRequestsRefreshedAt } = saved.record;
+      const ended = new Date(Date.parse(when) + 60_000).toISOString();
+      assertEquals([pullRequestsReadAt, pullRequestsRefreshedAt], [when, ended]);
+      return saved.record;
+    };
+    const opened = await refresh("open", at);
+    /** A repair in another run, finished at noon, whose review is still owed. */
+    const owed = structuredClone(opened);
+    Object.assign(owed, { runId: "repair", pullRequests: undefined });
+    owed.assignments = [{
+      key: `pr:${repository}#71`,
+      targetKind: "pr",
+      repository,
+      number: 71,
+      skill: "fix-pr",
+      status: "completed",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+      pullRequest: { number: 71 },
+      handoffs: [{
+        id: "repair",
+        intendedAt: "2026-12-24T11:00:00.000Z",
+        allowanceReservation: {
+          allowances: ["codex"],
+          minimums: { codex: 0.1 },
+          reservedAt: "2026-12-24T11:00:00.000Z",
+          releasedAt: "2026-12-24T12:00:00.000Z",
+        },
+      }],
+    }] as unknown as typeof owed.assignments;
+    const held = (record: typeof owed) =>
+      activeAllowanceReservations([owed, record]).minimums.codex;
+    assertEquals(held(opened), 0.1);
+    assertEquals(held(await refresh("closed", "2026-12-24T13:00:00.000Z")), 0);
+    assertEquals(held(await refresh("open", "2026-12-24T14:00:00.000Z")), 0.1);
   }));
