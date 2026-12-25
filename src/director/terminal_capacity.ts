@@ -189,6 +189,15 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
 async function killProcessTree(rootPid: number): Promise<void> {
   if (!Number.isSafeInteger(rootPid) || rootPid <= 1) return;
   const script = `root=$1
+read_start_ticks() {
+  local stat_snap rest
+  local -a fields
+  stat_snap=$(<"/proc/$1/stat") 2>/dev/null || return 1
+  rest=\${stat_snap##*)}
+  read -ra fields <<< "$rest"
+  [[ "\${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+  proc_start_ticks=\${fields[19]}
+}
 collect_descendants() {
   local -A children=()
   local dir pid snapshot line ppid
@@ -216,18 +225,32 @@ collect_descendants() {
     done
   done
 }
+declare -A recorded_start=()
+if read_start_ticks "$root"; then
+  recorded_start["$root"]=$proc_start_ticks
+fi
 collect_descendants
+for p in "\${descendants[@]}"; do
+  if read_start_ticks "$p"; then
+    recorded_start["$p"]=$proc_start_ticks
+  fi
+done
 for (( i=\${#descendants[@]}-1; i>=0; i-- )); do
   kill -TERM "\${descendants[$i]}" 2>/dev/null || true
 done
 kill -TERM "$root" 2>/dev/null || true
 sleep 0.05
-prev=("\${descendants[@]}")
 collect_descendants
-for p in "\${prev[@]}" "\${descendants[@]}"; do
-  kill -KILL "$p" 2>/dev/null || true
+for p in "\${descendants[@]}"; do
+  if [[ -z "\${recorded_start[$p]:-}" ]] && read_start_ticks "$p"; then
+    recorded_start["$p"]=$proc_start_ticks
+  fi
 done
-kill -KILL "$root" 2>/dev/null || true
+for p in "\${!recorded_start[@]}"; do
+  if read_start_ticks "$p" && [[ "$proc_start_ticks" == "\${recorded_start[$p]}" ]]; then
+    kill -KILL "$p" 2>/dev/null || true
+  fi
+done
 `;
   try {
     await new Deno.Command("/bin/bash", {
@@ -421,6 +444,8 @@ async function defaultVerifySharedCodexTerminal(
     if (value !== undefined) safeEnv[name] = value;
   }
   const script = `shopt -s nullglob
+probe_now_ns=$(date +%s%N 2>/dev/null || true)
+self_stat=$(<"/proc/$$/stat") 2>/dev/null || self_stat=
 home=$1
 pane_pid=$2
 pane_tty=$3
@@ -451,16 +476,6 @@ read_status() {
   st_ppid=$((st_ppid))
 }
 
-compare_num_str() {
-  local a=\${1#"\${1%%[!0]*}"} b=\${2#"\${2%%[!0]*}"}
-  a=\${a:-0}; b=\${b:-0}
-  if (( \${#a} > \${#b} )); then return 0; fi
-  if (( \${#a} < \${#b} )); then return 2; fi
-  if [[ "$a" > "$b" ]]; then return 0; fi
-  if [[ "$a" < "$b" ]]; then return 2; fi
-  return 1
-}
-
 normalize_ts_ns() {
   local raw=$1
   if [[ ! "$raw" =~ ^[0-9]+$ ]]; then return 1; fi
@@ -473,6 +488,8 @@ normalize_ts_ns() {
   esac
 }
 
+# Return codes: 0=valid single TMUX+TMUX_PANE, 3=clean non-tmux snapshot (neither present),
+# 2=ambiguous conflicting assignments, 1=unreadable or partial/malformed.
 parse_snapshot_tmux() {
   local file=$1 line val
   parsed_tmux=; parsed_tmux_count=0
@@ -500,6 +517,9 @@ parse_snapshot_tmux() {
       (( parsed_pane_count += 1 ))
     fi
   done < "$file" || return 1
+  if (( parsed_tmux_count == 0 && parsed_pane_count == 0 )); then
+    return 3
+  fi
   (( parsed_tmux_count > 0 && parsed_pane_count > 0 )) || return 1
   return 0
 }
@@ -602,7 +622,7 @@ fi
 verify_exclusive_lock thread_lock_not_held thread_lock_competing
 first_lock_key=$lock_devino_key
 
-newest_snap=; newest_ts=; snap_tie=0
+newest_snap=; snap_ts_ns=0; snap_tie=0
 for cand_snap in "$snap_dir/$thread_id."*.sh; do
   base=\${cand_snap##*/}
   if [[ ! "$base" =~ ^$thread_id\\.([0-9]+)\\.sh$ ]]; then
@@ -613,20 +633,18 @@ for cand_snap in "$snap_dir/$thread_id."*.sh; do
     printf 'FAIL:thread_binding_missing\\n'
     exit 0
   fi
+  normalize_ts_ns "$ts" || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
+  cand_ns=$norm_ns
   if [[ -z "$newest_snap" ]]; then
     newest_snap=$cand_snap
-    newest_ts=$ts
+    snap_ts_ns=$cand_ns
     snap_tie=0
-  else
-    compare_num_str "$ts" "$newest_ts"
-    cmp=$?
-    if (( cmp == 0 )); then
-      newest_snap=$cand_snap
-      newest_ts=$ts
-      snap_tie=0
-    elif (( cmp == 1 )); then
-      snap_tie=1
-    fi
+  elif (( cand_ns > snap_ts_ns )); then
+    newest_snap=$cand_snap
+    snap_ts_ns=$cand_ns
+    snap_tie=0
+  elif (( cand_ns == snap_ts_ns )); then
+    snap_tie=1
   fi
 done
 if [[ -z "$newest_snap" ]]; then
@@ -637,8 +655,6 @@ if (( snap_tie == 1 )); then
   printf 'FAIL:thread_binding_ambiguous\\n'
   exit 0
 fi
-normalize_ts_ns "$newest_ts" || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
-snap_ts_ns=$norm_ns
 snap_mtime_ns=$(date -r "$newest_snap" +%s%N 2>/dev/null || true)
 if [[ ! "$snap_mtime_ns" =~ ^[0-9]{19}$ ]]; then
   printf 'FAIL:thread_binding_missing\\n'
@@ -818,32 +834,36 @@ if (( matched_count > 1 )); then
 fi
 
 # Verify the thread's snapshot was created for this live client session (not left by an earlier client in the same pane).
-now_ns=$(date +%s%N 2>/dev/null || true)
-uptime_snap=$(<"/proc/uptime") 2>/dev/null || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
-uptime_raw=\${uptime_snap%%[[:space:]]*}
-IFS=. read -r up_s up_frac <<< "$uptime_raw"
-if [[ ! "$now_ns" =~ ^[0-9]{19}$ || ! "$up_s" =~ ^[0-9]+$ || ! "$up_frac" =~ ^[0-9]+$ ]]; then
+# Derive client age strictly from the delta between /proc/$$/stat and /proc/$verified_client/stat
+# (same kernel CLOCK_BOOTTIME tick base, immune to containerized /proc/uptime virtualization).
+clk_tck=$(getconf CLK_TCK 2>/dev/null || printf '100')
+[[ "$probe_now_ns" =~ ^[0-9]{19}$ && -n "$self_stat" && "$clk_tck" =~ ^[0-9]+$ && "$clk_tck" -gt 0 ]] || {
   printf 'FAIL:thread_binding_missing\\n'
   exit 0
-fi
-up_cs=\${up_frac:0:2}
-while (( \${#up_cs} < 2 )); do up_cs="\${up_cs}0"; done
-up_ns=$(( 10#$up_s * 1000000000 + 10#$up_cs * 10000000 ))
-clk_tck=$(getconf CLK_TCK 2>/dev/null || printf '100')
-[[ "$clk_tck" =~ ^[0-9]+$ && "$clk_tck" -gt 0 ]] || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
+}
+srest=\${self_stat##*)}
+read -ra sfields <<< "$srest"
+self_start_ticks=\${sfields[19]:-}
 cstat=$(<"/proc/$verified_client/stat") 2>/dev/null || { printf 'FAIL:verification_changed\\n'; exit 0; }
 crest=\${cstat##*)}
 read -ra cfields <<< "$crest"
 start_ticks=\${cfields[19]:-}
-[[ "$start_ticks" =~ ^[0-9]+$ ]] || { printf 'FAIL:thread_binding_missing\\n'; exit 0; }
-boot_wall_ns=$(( 10#$now_ns - up_ns ))
-client_start_ns=$(( boot_wall_ns + 10#$start_ticks * (1000000000 / clk_tck) ))
-if (( snap_ts_ns + 20000000 < client_start_ns || 10#$snap_mtime_ns + 20000000 < client_start_ns )); then
+if [[ ! "$self_start_ticks" =~ ^[0-9]+$ || ! "$start_ticks" =~ ^[0-9]+$ ]]; then
+  printf 'FAIL:thread_binding_missing\\n'
+  exit 0
+fi
+if (( 10#$start_ticks > 10#$self_start_ticks )); then
+  printf 'FAIL:verification_changed\\n'
+  exit 0
+fi
+client_age_ns=$(( (10#$self_start_ticks - 10#$start_ticks) * (1000000000 / clk_tck) ))
+client_start_ns=$(( 10#$probe_now_ns - client_age_ns ))
+if (( snap_ts_ns + 50000000 < client_start_ns || 10#$snap_mtime_ns + 50000000 < client_start_ns )); then
   printf 'FAIL:thread_binding_stale\\n'
   exit 0
 fi
 
-# Reject if another thread also has a snapshot for this exact pane created at or after this client started (or newer than this thread's snapshot).
+# Reject if another thread has a relevant snapshot that claims this pane OR cannot be ruled out (unreadable/ambiguous/malformed).
 for other_snap in "$snap_dir/"*.sh; do
   obase=\${other_snap##*/}
   if [[ ! "$obase" =~ ^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.([0-9]+)\\.sh$ ]]; then
@@ -852,21 +872,38 @@ for other_snap in "$snap_dir/"*.sh; do
   other_thread=\${BASH_REMATCH[1]}
   other_ts=\${BASH_REMATCH[2]}
   [[ "$other_thread" == "$thread_id" ]] && continue
-  [[ -f "$other_snap" && ! -L "$other_snap" && -O "$other_snap" && -r "$other_snap" ]] || continue
-  normalize_ts_ns "$other_ts" || continue
+  if ! normalize_ts_ns "$other_ts"; then
+    printf 'FAIL:thread_binding_ambiguous\\n'
+    exit 0
+  fi
   other_ts_ns=$norm_ns
-  if (( other_ts_ns + 20000000 < client_start_ns && other_ts_ns < snap_ts_ns )); then
+  if (( other_ts_ns + 50000000 < client_start_ns && other_ts_ns < snap_ts_ns )); then
     continue
   fi
-  if parse_snapshot_tmux "$other_snap"; then
-    IFS=, read -r osock osrv _orest <<< "$parsed_tmux"
-    if [[ -n "$osock" && "$osock" == /* && "$osrv" =~ ^[0-9]+$ ]]; then
-      osock_real=$(readlink -f "$osock" 2>/dev/null || printf '%s' "$osock")
-      if [[ "$osock_real" == "$expected_tmux_sock" && "$osrv" == "$expected_tmux_srv_pid" && "$parsed_pane" == "$expected_tmux_pane" ]]; then
-        printf 'FAIL:thread_binding_ambiguous\\n'
-        exit 0
-      fi
-    fi
+  if [[ ! -f "$other_snap" || -L "$other_snap" || ! -O "$other_snap" || ! -r "$other_snap" ]]; then
+    printf 'FAIL:thread_binding_ambiguous\\n'
+    exit 0
+  fi
+  parse_snapshot_tmux "$other_snap"
+  other_rc=$?
+  if (( other_rc == 3 )); then
+    # Clean non-tmux snapshot (neither TMUX nor TMUX_PANE present).
+    continue
+  fi
+  if (( other_rc != 0 )); then
+    # Unreadable, partial, or conflicting assignments: cannot rule out a competing claim on this pane.
+    printf 'FAIL:thread_binding_ambiguous\\n'
+    exit 0
+  fi
+  IFS=, read -r osock osrv orest <<< "$parsed_tmux"
+  if [[ -z "$osock" || "$osock" != /* || ! "$osrv" =~ ^[0-9]+$ || -z "$orest" ]]; then
+    printf 'FAIL:thread_binding_ambiguous\\n'
+    exit 0
+  fi
+  osock_real=$(readlink -f "$osock" 2>/dev/null || printf '%s' "$osock")
+  if [[ "$osock_real" == "$expected_tmux_sock" && "$osrv" == "$expected_tmux_srv_pid" && "$parsed_pane" == "$expected_tmux_pane" ]]; then
+    printf 'FAIL:thread_binding_ambiguous\\n'
+    exit 0
   fi
 done
 

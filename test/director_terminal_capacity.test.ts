@@ -1047,8 +1047,8 @@ sleep 120`,
     for (const n of [1, 2, 3, 4]) {
       await waitForFile(join(root, `ready-${n}`));
     }
-    // Wait briefly so fresh thread snapshots clearly postdate client startup ticks.
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    // Wait briefly so fresh thread snapshots clearly postdate client startup ticks on fast/CI runners.
+    await new Promise((resolve) => setTimeout(resolve, 80));
 
     const nowNs = () => String(BigInt(Date.now()) * 1_000_000n);
     const writeSnapshot = async (
@@ -1376,8 +1376,92 @@ exec "${realTmuxPath}" "$@"
       assertEquals(ambigRes.origin, undefined);
       assertStringIncludes(ambigRes.failureReason ?? "", "binding is ambiguous");
       assertNoPrivateLeak(ambigRes.failureReason);
+
+      // While another thread's fresh competing snapshot is ambiguous/conflicting, thread1 on pane 1
+      // must ALSO fail closed and keep all six jobs counted!
+      const blockedByAmbig = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(blockedByAmbig.failureReason ?? "", "binding is ambiguous");
+      assertNoPrivateLeak(blockedByAmbig.failureReason);
+      await assertCountsAllSix(blockedByAmbig);
     } finally {
       await Deno.remove(ambigSnap).catch(() => {});
+    }
+
+    // Unreadable fresh competing snapshot also blocks thread1 and keeps all six jobs counted,
+    // while a valid fresh snapshot for a clearly unrelated pane (thread2 -> p2) still lets thread1 pass!
+    const unreadableCompSnap = join(snapshotsDir, `${threadAmbiguous}.${nowNs()}.sh`);
+    await Deno.writeTextFile(
+      unreadableCompSnap,
+      `declare -x TMUX="${p1.socketPath},${p1.serverPid},0"\ndeclare -x TMUX_PANE="${p1.paneId}"\n`,
+    );
+    await Deno.chmod(unreadableCompSnap, 0o000);
+    try {
+      const blockedByUnreadable = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(blockedByUnreadable.failureReason ?? "", "binding is ambiguous");
+      assertNoPrivateLeak(blockedByUnreadable.failureReason);
+      await assertCountsAllSix(blockedByUnreadable);
+    } finally {
+      await Deno.chmod(unreadableCompSnap, 0o600).catch(() => {});
+      await Deno.remove(unreadableCompSnap).catch(() => {});
+    }
+
+    // Positive control: with only valid unrelated-pane snapshots (thread2 -> p2), thread1 resolves cleanly!
+    const positiveControl = await probeFromServer({
+      CODEX_THREAD_ID: thread1,
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    });
+    assertEquals(
+      positiveControl.origin?.id,
+      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+      positiveControl.failureReason ?? "expected positive control for thread1",
+    );
+
+    // 1c2. Mixed timestamp units & same-instant ties across snapshots for the same thread:
+    //      A newer ms snapshot for pane 2 must outrank an older ns snapshot for pane 1,
+    //      and two representations of the exact same instant (ms vs ns) must fail closed as ambiguous!
+    const baseMs = BigInt(Date.now()) + 1_000n;
+    const olderNsForP1 = String(baseMs * 1_000_000n);
+    const newerMsForP2 = String(baseMs + 1_000n);
+    const sameInstantNsForP1 = String((baseMs + 1_000n) * 1_000_000n);
+    const mixedOlderP1 = await writeSnapshot(thread1, p1, olderNsForP1);
+    const mixedNewerP2 = await writeSnapshot(thread1, p2, newerMsForP2);
+    try {
+      // Newer ms snapshot points to pane 2, so claiming pane 1 must fail as a mismatch (not pick older ns!).
+      const staleP1 = await probeFromServer({
+        CODEX_THREAD_ID: thread1,
+        TMUX: `${p1.socketPath},${p1.serverPid},0`,
+        TMUX_PANE: p1.paneId,
+      });
+      assertStringIncludes(staleP1.failureReason ?? "", "does not match the claimed tmux pane");
+      assertNoPrivateLeak(staleP1.failureReason);
+      await assertCountsAllSix(staleP1);
+
+      // Two representations of the exact same instant (ms vs ns) must fail closed as ambiguous!
+      const tieNsP1 = await writeSnapshot(thread1, p1, sameInstantNsForP1);
+      try {
+        const tieRes = await probeFromServer({
+          CODEX_THREAD_ID: thread1,
+          TMUX: `${p1.socketPath},${p1.serverPid},0`,
+          TMUX_PANE: p1.paneId,
+        });
+        assertStringIncludes(tieRes.failureReason ?? "", "binding is ambiguous");
+        assertNoPrivateLeak(tieRes.failureReason);
+        await assertCountsAllSix(tieRes);
+      } finally {
+        await Deno.remove(tieNsP1).catch(() => {});
+      }
+    } finally {
+      await Deno.remove(mixedOlderP1).catch(() => {});
+      await Deno.remove(mixedNewerP2).catch(() => {});
     }
 
     // 1d. Reconnect between pass 1 and pass 2 with BOTH processes alive at the same PIDs fails closed!
@@ -1580,7 +1664,7 @@ wait "$child"
 
     // 7b. Pane reuse: a NEW client starts in the SAME pane 2 shell while only thread2's OLD snapshot remains!
     //     Must fail closed ("predates the live interactive client") and keep all 6 jobs counted!
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await new Promise((resolve) => setTimeout(resolve, 120));
     await Deno.writeTextFile(join(root, "start-2b"), "1");
     await waitForFile(join(root, "ready-2b"));
     const reusedPaneRes = await probeFromServer({
