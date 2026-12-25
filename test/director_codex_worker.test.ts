@@ -511,6 +511,29 @@ Deno.test(
 );
 
 Deno.test(
+  "continuing a worker keeps its reviewer's estimate and needs a current reading for it",
+  world(async (at) => {
+    const { cli, runId } = at, { balances, director } = withGemini(at.options);
+    const { resume, change } = await finished(at, { options: director, request: NEON });
+    assertEquals(await held(runId, director), [0, 0.1]);
+    // Only the worker's estimate is given again, so the reviewer keeps the one it had.
+    const later = { director: { ...director, allowanceMinimums: { codex: 0.2 } } };
+    assertEquals((await resume(later)).turn, "finished");
+    assertEquals(await held(runId, director), [0, 0.1]);
+    change("c");
+    await assertRejects(() => resume(later), Error, "changed before continuation");
+    assertEquals(await held(runId, director), [0, 0.1]);
+    change("a");
+    // Without a Gemini reading, nothing shows that the review could still run.
+    const calls = (await cli.calls()).length;
+    delete balances["agy-gemini"];
+    await assertRejects(() => resume(later), Error, "Missing current agy-gemini capacity evidence");
+    assertEquals((await cli.calls()).length, calls);
+    assertEquals(await held(runId, director), [0, 0.1]);
+  }),
+);
+
+Deno.test(
   "a Codex worker that cannot be continued safely gets no instruction",
   world(async (at) => {
     const { cli, assignment } = at;

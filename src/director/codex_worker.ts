@@ -303,6 +303,7 @@ export async function resumeCodex(
     director,
     options.repairTarget,
     repair ? repairRecheck(runId, key, repair, director, options.repair) : undefined,
+    true,
   );
   const assignment = activeAssignment(record, key);
   let turn: CodexExecTurn, before: string, receipt: ExternalReceipt;

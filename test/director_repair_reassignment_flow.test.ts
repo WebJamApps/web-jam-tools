@@ -37,6 +37,7 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
     const terminal = { kind: "tty" as const, id: "tty:/dev/pts/81", tty: "/dev/pts/81" };
     const director = fx.options(SESSION_A, {
         readAllowanceBalances: () => Promise.resolve({ codex: [guardBalance, guardBalance] }),
+        allowanceMinimums: { codex: 0.1 },
         readTerminalOrigin: () => Promise.resolve(terminal),
         readExternalJobs: () =>
           Promise.resolve(

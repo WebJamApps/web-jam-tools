@@ -84,7 +84,7 @@ export async function launchReservations(
   const approval = await codexOverride(record, options);
   if (!approval) return total;
   const cutoff = Date.parse(approval.observedAt);
-  const [runs, ...rest] = args;
+  const [runs, exclude, live] = args;
   const later = runs.map((run) => ({
     ...run,
     assignments: run.assignments.filter((assignment) => {
@@ -94,6 +94,6 @@ export async function launchReservations(
         Date.parse(reserved.reservedAt) < cutoff);
     }),
   }));
-  total.minimums.codex = activeAllowanceReservations(later, ...rest).minimums.codex;
+  total.minimums.codex = activeAllowanceReservations(later, exclude, live).minimums.codex;
   return total;
 }

@@ -42,6 +42,7 @@ import {
   addUsageLimit,
   advanceReassignmentBase,
   advanceTransfer,
+  allowanceForWorker,
   type AllowanceReservation,
   answerQuestion,
   type ApprovalRef,
@@ -94,6 +95,7 @@ import {
   type DirectorAllowance,
   evaluateAllowanceFit,
   type ExternalLocalJob,
+  latestReservation,
   readCoordinatorNativeListing,
   readExternalLocalJobs,
   resolveTerminalOrigin,
@@ -418,7 +420,8 @@ async function reserveTerminalAndAllowance(input: {
   reviewerOverride?: string;
   reviewerTool?: import("./record.ts").WorkerRef["tool"];
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
-  verifyFallbackBalances?: boolean;
+  /** Refuse an allowance without a current reading or report: any, or any but the worker's own. */
+  verifyFallbackBalances?: boolean | "reviewer";
   exclude?: {
     runId: string;
     key: string;
@@ -473,8 +476,13 @@ async function reserveTerminalAndAllowance(input: {
       );
     }
   }
-  const minimums = input.requestMinimums ?? input.options.allowanceMinimums ??
-    savedPlanMinimums(input.record);
+  // Checking a saved worker again keeps each estimate it holds until a new one replaces it.
+  const held = input.record.assignments.find((item) => item === input.assignment);
+  const minimums = {
+    ...(held ? latestReservation(held)?.minimums : undefined),
+    ...(input.requestMinimums ?? input.options.allowanceMinimums ??
+      savedPlanMinimums(input.record)),
+  };
   const allowanceReservation = buildAllowanceReservation(
     input.assignment,
     nowIso(input.options),
@@ -552,7 +560,6 @@ async function reserveTerminalAndAllowance(input: {
       input.runs,
       input.exclude,
       observedLive,
-      input.assignment.skill === "pr-review",
     );
     const unsized: DirectorAllowance[] = [];
     for (const allowance of allowanceReservation.allowances) {
@@ -576,7 +583,11 @@ async function reserveTerminalAndAllowance(input: {
               : `Cannot size overlapping ${allowance} reservations against a current balance`,
           );
         }
-        if (input.verifyFallbackBalances) {
+        if (
+          input.verifyFallbackBalances === true ||
+          (input.verifyFallbackBalances === "reviewer" &&
+            allowance !== (input.assignment.allowance ?? allowanceForWorker(worker)))
+        ) {
           const { operatorCapacity } = await import("./operator_capacity.ts");
           if (
             await operatorCapacity(input.record.runId, allowance, input.options) !== "available"
@@ -2464,7 +2475,8 @@ type LaunchedHandoff = LaunchedAssignment["handoffs"][number];
 
 /**
  * Free a current, unused Codex CLI launch whose place or allowance was refused, so that it can be
- * prepared once more. A transfer took over earlier work, so it returns to its last verified step.
+ * prepared once more. A transfer took over earlier work, so it keeps that work and returns to its
+ * last verified step without a place or an allowance. Only launching it again reserves them.
  */
 function releaseUnusedLaunch(
   record: RunRecord,
@@ -2478,6 +2490,8 @@ function releaseUnusedLaunch(
   );
   if (transfer) {
     transfer.status = "verified";
+    const reservation = activeAssignment(next, key)?.handoffs.at(-1)?.allowanceReservation;
+    if (reservation) reservation.releasedAt = now;
     return next;
   }
   const checkout = next.repairCheckouts?.findLast((item) =>
@@ -2528,8 +2542,14 @@ function consumeLaunch(
         ) {
           throw new DirectorRefusal("conflict", `The prepared ${name} is stale or consumed`);
         }
-        const route = record.routingIntents?.find((intent) => intent.handoffId === handoffId) ??
-          record.transferIntents?.find((intent) => intent.nextHandoffId === handoffId);
+        const transfer = record.transferIntents?.find((intent) =>
+          intent.nextHandoffId === handoffId
+        );
+        if (transfer && transfer.status !== "launching") {
+          throw new DirectorRefusal("conflict", "The transfer must be checked and launched again");
+        }
+        const route = transfer ??
+          record.routingIntents?.find((intent) => intent.handoffId === handoffId);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -3001,6 +3021,7 @@ export function claimContinuation(
   repairRecheck?: (
     record: RunRecord,
   ) => Promise<Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>>,
+  cli = false,
 ): Promise<{ record: RunRecord; continuationId: string }> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3125,6 +3146,8 @@ export function claimContinuation(
           runs: runRecords.map((item) => item.runId === runId ? record : item),
           assignment,
           usePlanBudget: record.scope.kind !== "prs",
+          // The native path has just checked the worker's own allowance.
+          verifyFallbackBalances: assignment.worker.tool === "codex" && (cli || "reviewer"),
           exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id },
           options,
         });

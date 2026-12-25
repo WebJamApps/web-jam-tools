@@ -31,6 +31,7 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
+import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
@@ -889,28 +890,36 @@ for (const interrupt of [false, true]) {
       const pending = await readRun(run.runId, director);
       assert("record" in pending);
       assertEquals(pending.record.transferIntents?.at(-1)?.status, "launching");
-      // A CLI launch refused for its allowance leaves the transfer ready to launch once more.
-      await assertRejects(
-        () =>
-          consumeCodexLaunch(
-            run.runId,
-            prior.key,
-            terra.handoffId,
-            { model: "gpt-6.1-terra", effort: "xhigh" },
-            { promptDigest: "a".repeat(64), cwd: "/tmp" },
-            { ...director, readAllowanceBalances: () => Promise.resolve({ codex: [0] }) },
-          ),
-        Error,
-        "codex allowance is unavailable",
-      );
+      const codexHolds = async () => {
+        const saved = await readRun(run.runId, director);
+        assert("record" in saved);
+        return activeAllowanceReservations([saved.record]).counts.codex;
+      };
+      const reserved = await codexHolds();
+      // A CLI launch refused for its allowance gives it up and leaves the transfer ready to launch.
+      const consume = (codex: number) =>
+        consumeCodexLaunch(
+          run.runId,
+          prior.key,
+          terra.handoffId,
+          { model: "gpt-6.1-terra", effort: "xhigh" },
+          { promptDigest: "a".repeat(64), cwd: "/tmp" },
+          { ...director, readAllowanceBalances: () => Promise.resolve({ codex: [codex] }) },
+        );
+      await assertRejects(() => consume(0), Error, "codex allowance is unavailable");
       const refused = await readRun(run.runId, director);
       assert("record" in refused);
       assertEquals(refused.record.transferIntents?.at(-1)?.status, "verified");
       assertEquals(activeAssignment(refused.record, prior.key)?.status, "intended");
+      assertEquals(await codexHolds(), reserved - 1);
+      // The refused preparation cannot run, even with allowance to spare. It must launch again.
+      await assertRejects(() => consume(0.9), Error, "checked and launched again");
+      assertEquals(await codexHolds(), reserved - 1);
       assertEquals(
         await launchOpusTransfer(run.runId, terra.transferId, { ...settings, source: nextSource }),
         native,
       );
+      assertEquals(await codexHolds(), reserved);
       assertEquals(pending.record.transferIntents?.at(-1)?.originalModel, "claude-opus-5-6");
       assertEquals(activeAssignment(pending.record, prior.key)?.worker.sessionRef, undefined);
       const childPath = `/root/${native.taskName}`;

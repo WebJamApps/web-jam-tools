@@ -655,7 +655,7 @@ Deno.test("pending reservation verification reproduces 54% vs 42% math and fails
     await saveRecord(savedA.record, optsA);
   }));
 
-Deno.test("a finished worker's reviewer share ends with its review, and never holds a review back", () =>
+Deno.test("a finished worker's reviewer share ends only with current evidence about its own review", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     const director = fixture.options(SESSION_A, {
@@ -677,23 +677,20 @@ Deno.test("a finished worker's reviewer share ends with its review, and never ho
     const { record } = saved, ended = "2026-12-24T12:00:00.000Z", head = "a".repeat(40);
     record.assignments.forEach((item, index) => {
       item.status = "completed";
-      item.pullRequest = { number: 71 + index, verifiedHead: head };
+      item.pullRequest = { number: 71 + index, verifiedHead: head, baseBranch: "dev" };
       item.handoffs[0].allowanceReservation!.releasedAt = ended;
     });
     const key = `pr:${repository}#71`;
     const gemini = (
       change: (next: typeof record) => void = () => {},
-      ...claim: [Parameters<typeof activeAllowanceReservations>[1]?, boolean?]
+      claim?: Parameters<typeof activeAllowanceReservations>[1],
+      others: typeof record[] = [],
+      unknown = 0,
     ) => {
       const next = structuredClone(record);
       change(next);
-      const { minimums, counts, unsized } = activeAllowanceReservations(
-        [next],
-        claim[0],
-        undefined,
-        claim[1],
-      );
-      assertEquals([minimums.codex, counts.codex, unsized["agy-gemini"]], [0, 0, 0]);
+      const { minimums, counts, unsized } = activeAllowanceReservations([next, ...others], claim);
+      assertEquals([minimums.codex, counts.codex, unsized["agy-gemini"]], [0, 0, unknown]);
       return minimums["agy-gemini"];
     };
     /** Another assignment for pull request 71, holding no allowance of its own. */
@@ -717,16 +714,46 @@ Deno.test("a finished worker's reviewer share ends with its review, and never ho
       baseBranch: "dev",
     };
     const approval = { head, baseTip: head, reviewer: "Neon" };
-    const ref = { repo: repository, number: 2356 };
-    // Both finished issues still wait for their reviews.
+    const ref = { repo: repository, number: 2356 }, old = "c".repeat(40);
+    const receipt = { repository, number: 71, head, baseBranch: "dev", baseTip: head };
+    const queue = (action: string, refreshedAt: string) => (next: typeof record) =>
+      next.reviewQueue = { items: [{ repository, number: 71, action }], refreshedAt };
+    // Both finished issues still wait for their reviews. Evidence about an older commit, another
+    // target branch, an open pull request or an earlier queue read settles nothing.
     for (
       const waiting of [
         undefined,
         later("failed", "2026-12-24T13:00:00.000Z"),
         later("completed", "2026-12-24T11:00:00.000Z"),
         (next: typeof record) => next.pullRequests = [{ pullRequest }],
+        (next: typeof record) => next.assignments[0].pullRequest!.merge = "open",
+        (next: typeof record) =>
+          next.pullRequests = [{
+            pullRequest: { ...pullRequest, head: old },
+            approval: { ...approval, head: old },
+          }],
+        (next: typeof record) =>
+          next.pullRequests = [{ pullRequest: { ...pullRequest, baseBranch: "main" }, approval }],
+        (next: typeof record) =>
+          next.reviewReceipts = [{ ...receipt, head: old, reviewer: "Neon" }],
+        (next: typeof record) =>
+          next.reviewReceipts = [{ ...receipt, baseBranch: "main", reviewer: "Neon" }],
+        queue("closed", "2026-12-24T11:00:00.000Z"),
+        queue("blocked", "2026-12-24T13:00:00.000Z"),
       ]
     ) assertEquals(gemini(waiting), 0.3);
+    // The same holds for what another, already completed run saved about an older commit.
+    const past = structuredClone(record);
+    Object.assign(past, {
+      runId: "past",
+      status: "complete",
+      assignments: [],
+      pullRequests: [{
+        pullRequest: { ...pullRequest, head: old },
+        approval: { ...approval, head: old },
+      }],
+    });
+    assertEquals(gemini(undefined, undefined, [past]), 0.3);
     // One of them is reviewed, approved, closed, merged or no longer part of the run.
     for (
       const settled of [
@@ -735,17 +762,18 @@ Deno.test("a finished worker's reviewer share ends with its review, and never ho
         (next: typeof record) =>
           next.pullRequests = [{ pullRequest: { ...pullRequest, state: "merged" } }],
         (next: typeof record) => next.assignments[0].pullRequest!.merge = "merged",
-        (next: typeof record) =>
-          next.reviewReceipts = [{ repository, number: 71, head, baseTip: head, reviewer: "Neon" }],
+        (next: typeof record) => next.reviewReceipts = [{ ...receipt, reviewer: "Neon" }],
         (next: typeof record) => next.selectedIssueRefs = [ref],
-        (next: typeof record) =>
-          delete next.assignments[0].handoffs[0].allowanceReservation!.minimums,
+        queue("closed", "2026-12-24T13:00:00.000Z"),
       ]
     ) assertEquals(gemini(settled), 0.15);
-    // A repair takes over its own share only. A review was admitted with its share already.
+    // A review without an estimate still counts, as one whose size is unknown.
+    const unsized = (next: typeof record) =>
+      delete next.assignments[0].handoffs[0].allowanceReservation!.minimums;
+    assertEquals(gemini(unsized, undefined, [], 1), 0.15);
+    // A claim takes over its own pull request's share and leaves every other one in place.
     const own = { runId, key, onlyIntended: true };
     assertEquals(gemini(undefined, own), 0.15);
-    assertEquals(gemini(undefined, own, true), 0);
-    // A review that nothing was kept for waits behind both.
-    assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }, true), 0.3);
+    assertEquals(gemini(unsized, own), 0.15);
+    assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }), 0.3);
   }));

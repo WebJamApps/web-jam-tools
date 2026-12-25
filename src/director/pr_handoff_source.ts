@@ -482,14 +482,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       (!!reviewAllowance && reviewCheck.status === "available");
     if ((options.readAllowanceBalances || claude) && (available || reviewerAvailable)) {
       const balances = await options.readAllowanceBalances?.();
-      const reserved = await launchReservations(
-        record,
-        options,
-        runs,
-        exclude,
-        undefined,
-        skill === "pr-review",
-      );
+      const reserved = await launchReservations(record, options, runs, exclude);
       const fits = (allowance: Allowance, remaining: number[]) => {
         const required = minimums?.[allowance];
         if (allowance === "agy-claude-gpt") {
@@ -694,7 +687,14 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
               ...(dependencies.capacity ? [worker.model, plan.reviewer.model] : []),
             ]);
             const obstacle = tried.get(draws) ??
-              await planObstacle(plan, minimums, skill, record, runs);
+              await planObstacle(
+                plan,
+                minimums,
+                skill,
+                record,
+                runs,
+                ownClaim(repository, number),
+              );
             if (!obstacle) return { status: "startable" };
             tried.set(draws, obstacle);
             if (obstacle instanceof UnsizedLaunch) needsEstimate();
