@@ -828,6 +828,20 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
       next.reviewReceipts = [{ ...receipt, baseTip, reviewer: "Neon" }];
     assertEquals(gemini(reviewed(head), undefined, [moved]), 0.3);
     assertEquals(gemini(reviewed(old), undefined, [moved]), 0.15);
+    // A read that ended last may have begun first, so a review has to cover both of two that overlap.
+    const overlapping = (readAt: string, refreshedAt: string) => {
+      const next = during();
+      Object.assign(next, { runId: "overlapping" });
+      Object.assign(next.reviewQueue as object, {
+        readings: [{ ...reading, baseTip: head, readAt, refreshedAt }],
+      });
+      return next;
+    };
+    const inside = overlapping("2026-12-24T13:01:00.000Z", "2026-12-24T13:02:00.000Z");
+    assertEquals(gemini(reviewed(old), undefined, [moved, inside]), 0.3);
+    assertEquals(gemini(reviewed(head), undefined, [moved, inside]), 0.3);
+    const before = overlapping("2026-12-24T12:50:00.000Z", "2026-12-24T12:55:00.000Z");
+    assertEquals(gemini(reviewed(old), undefined, [moved, before]), 0.15);
     // A target that could not be read settles nothing.
     Object.assign(moved.reviewQueue as object, { readings: [{ ...reading, baseTip: undefined }] });
     assertEquals(gemini(reviewed(head), undefined, [moved]), 0.3);

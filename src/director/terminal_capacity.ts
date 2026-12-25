@@ -956,7 +956,13 @@ function newestReadings(runs: RunRecord[], pr: string): { at: number; seen: Pull
   const merged = all.find(({ reading }) => reading.state === "merged");
   if (merged) return { at: Infinity, seen: [merged.reading] };
   const at = Math.max(...all.flatMap((item) => Number.isFinite(item.at) ? [item.at] : []));
-  return { at, seen: all.flatMap((item) => item.at === at ? [item.reading] : []) };
+  const newest = all.filter((item) => item.at === at);
+  const began = Math.min(...newest.map(({ reading }) => Date.parse(reading.readAt ?? "")));
+  // An open read that ended after the newest one began may have seen the later refs, so both count.
+  const seen = all.filter((item) =>
+    item.at === at || (item.reading.state === "open" && item.at >= began)
+  );
+  return { at, seen: seen.map(({ reading }) => reading) };
 }
 
 /** Whether saved evidence shows that the finished work needs no further review. */
