@@ -528,7 +528,7 @@ Deno.test("agy timeout closes readers, exits promptly and terminates retained-pi
         script,
         `#!/bin/sh
 trap '' TERM
-(sleep 1; echo survived > '${marker}') &
+(sleep 4; echo survived > '${marker}') &
 ${leaderExit ? "exit 0" : "wait"}
 `,
       );
@@ -544,6 +544,7 @@ const result = await defaultAgyCommandExecutor.run("fixture", 100, { agyPath: ${
         } });
 console.log(JSON.stringify(result));`,
       );
+      // The time includes starting Deno, which can take over a second on a busy machine.
       const start = performance.now();
       const result = await new Deno.Command(Deno.execPath(), {
         args: ["run", "-A", "--config", join(REPO_ROOT, "deno.json"), helper],
@@ -554,10 +555,10 @@ console.log(JSON.stringify(result));`,
       assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
       assertEquals(JSON.parse(new TextDecoder().decode(result.stdout)).timedOut, true);
       assert(
-        performance.now() - start < 900,
+        performance.now() - start < 3600,
         "Deno must exit before the retained pipe closes naturally",
       );
-      await new Promise((resolve) => setTimeout(resolve, 1050));
+      await new Promise((resolve) => setTimeout(resolve, 4050));
       await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
     }
   } finally {
