@@ -21,6 +21,15 @@ import { readCodexIdentity } from "../shared/codex_running_model.ts";
 import { verifyRepairCheckout } from "./repair_checkout.ts";
 import { type PrAttributionSource, releasedDraftCheckout } from "./pr_attribution.ts";
 import { type DraftAuthorProof, verifyDraftAuthor } from "./draft_author.ts";
+import {
+  DRAFT_HELD,
+  type DraftHandover,
+  handoverFor,
+  NOT_JUDGED,
+  repairsUnderWay,
+  verifyDraftHandover,
+  WORKER_DRAFT,
+} from "./draft_handover.ts";
 import { DraftHold } from "./draft_publication.ts";
 import { worktreeFingerprint } from "./progress.ts";
 
@@ -258,7 +267,7 @@ export function githubQueueSource(
         const owned = issueOwners.length > 0 || owners.length > 0 && !ownClaim ||
           checkoutClaims.length > 0 && !ownCheckout && !ownReservation && !ownCreating &&
             !ownStaleCheckout;
-        let stoppedCheckout: string | undefined;
+        let stoppedCheckout: string | string[] | undefined;
         let verifiedAuthorHead = false;
         const completedAuthors = allRuns.flatMap((item) =>
           "record" in item
@@ -425,13 +434,28 @@ export function githubQueueSource(
           throw new Error("Ambiguous standalone draft author history");
         }
         let standaloneAuthor: DraftAuthorProof | undefined;
-        let held = completedAuthors.length || completedRepairs.length
-          ? "Director cannot confirm that its worker published the latest commit"
-          : "its contributors have not been judged";
+        let held = completedAuthors.length || completedRepairs.length ? WORKER_DRAFT : NOT_JUDGED;
         const retained = prior?.draftAuthor;
+        // Josh's word needs no release, but it holds only while nothing unpublished is found.
+        const checkHandover = async (handover: DraftHandover) => {
+          const { proof, checkouts } = await verifyDraftHandover(
+            pullRequest,
+            handover,
+            saved.record.coordinator,
+            options,
+            repairsUnderWay(saved.record, pullRequest),
+          );
+          stoppedCheckout = checkouts;
+          return proof;
+        };
+        const handover = !retained && !owned && pullRequest.draft && !verifiedAuthorHead &&
+            !verifiedRepairHead
+          ? handoverFor(saved.record, pullRequest)
+          : undefined;
         const recheck = async () => {
           if (!retained) return;
           if (prior?.headBranch !== pullRequest.headBranch) throw new Error("Draft branch changed");
+          if (retained.handover) return await checkHandover(retained.handover);
           const live = await verifyDraftAuthor(
             { ...pullRequest, head: retained.head },
             retained.author,
@@ -443,10 +467,21 @@ export function githubQueueSource(
           return live;
         };
         if (!owned && pullRequest.draft && retained) {
-          standaloneAuthor = await recheck();
-          stoppedCheckout = standaloneAuthor?.checkout;
-        }
-        if (
+          try {
+            standaloneAuthor = await recheck();
+            stoppedCheckout = standaloneAuthor?.checkout ?? stoppedCheckout;
+          } catch (error) {
+            if (!retained.handover || !(error instanceof DraftHold)) throw error;
+            held = error.message;
+          }
+        } else if (handover) {
+          try {
+            standaloneAuthor = await checkHandover(handover);
+          } catch (error) {
+            if (!(error instanceof DraftHold)) throw error;
+            held = error.message;
+          }
+        } else if (
           !retained && !owned && pullRequest.draft && baseTip && !completedAuthors.length &&
           !completedRepairs.length && saved.record.scope.kind === "prs" &&
           Array.isArray(saved.record.prAttributions) && saved.record.prAttributions.some((entry) =>
@@ -469,11 +504,12 @@ export function githubQueueSource(
               : "the evidence for its release cannot be read";
           }
         }
-        const draftVerified = (!retained && !!standaloneAuthor) || verifiedAuthorHead ||
-          verifiedRepairHead ||
-          finishingLinked ||
-          !!stoppedClaimHead ||
-          (ownClaim && owners[0].assignment.skill === "fix-pr" && consumedCheckout?.draft === true);
+        const draftVerified = retained?.handover && !owned && !standaloneAuthor
+          ? false
+          : (!retained && !!standaloneAuthor) || verifiedAuthorHead || verifiedRepairHead ||
+            finishingLinked || !!stoppedClaimHead ||
+            (ownClaim && owners[0].assignment.skill === "fix-pr" &&
+              consumedCheckout?.draft === true);
         let facts: Partial<import("./review_queue.ts").QueueItemEvidence> = {};
         if (
           !owned && pullRequest.state === "open" && (!pullRequest.draft || draftVerified) &&
@@ -550,6 +586,8 @@ export function githubQueueSource(
           standaloneAuthor && baseTip &&
           (retained
               ? await recheck()
+              : handover
+              ? await checkHandover(handover)
               : await releasedDraftCheckout(runId, pullRequest, baseTip, options, attribution))
               ?.digest !== standaloneAuthor.digest
         ) {
@@ -576,9 +614,7 @@ export function githubQueueSource(
           repairInProgress: owned ? true : null,
           repairAccess: "unknown" as const,
           ...(resumeAuthor ? { resumeAuthor: true } : {}),
-          ...(!owned && pullRequest.draft && !draftVerified
-            ? { obstacle: `The draft stays with its author: ${held}` }
-            : {}),
+          ...(!owned && pullRequest.draft && !draftVerified ? { obstacle: DRAFT_HELD + held } : {}),
           ...(!owned && pullRequest.headRepository?.toLowerCase() !== repository.toLowerCase()
             ? { obstacle: "Fork ownership or access is unverified" }
             : {}),

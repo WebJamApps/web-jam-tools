@@ -267,6 +267,15 @@ clear this hold. A handoff supplies no review or approval. After a verified repa
 the original author at the published commit kept in the repair claim and the repair worker
 at the new head. Leave both checkouts intact for the next review.
 
+When the queue returns `notices`, pass each one on to Josh once and keep the rest of the queue
+moving. Josh can hand over any standalone draft in his own words, and only he can for one from
+Antigravity. Run `challenge-draft-handover <run-id>`, compare his message with every listed draft
+and send `{"digest":"<challenge digest>","messageId":"<his message>","fits":[<PR number>]}` on
+stdin to `attest-draft-handover <run-id>`. List every draft that fits. If several or none do, ask
+him which one he means. Never choose for him, and never count your own words or another agent's as
+his. Tell him what the command reports about unpublished work. If it stops, tell him what it found,
+leave the checkout and session alone and keep the draft held. A later commit needs his word again.
+
 A Claude Code coordinator can review directly only while Ultracode is off. When Director verifies
 that the coordinator is eligible to review directly in this session, use
 `prepare-direct-review <run-id> <repo> <pr>
