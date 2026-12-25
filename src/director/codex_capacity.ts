@@ -588,8 +588,9 @@ function terminalIdentity(env: (name: string) => string | undefined): string {
 
 /**
  * Single authoritative Codex capacity check for the verified coordinator.
- * Checks the fresh coordinator session first; when that cannot establish capacity,
- * queries the local read-only Codex app server before returning unknown.
+ * Checks a Codex coordinator's own fresh session first; when that cannot establish capacity,
+ * queries the local read-only Codex app server before returning unknown. A Claude Code coordinator
+ * has no Codex session, so it always asks for the local account that its Codex workers use.
  */
 export async function readCodexSnapshot(
   options: DirectorOptions = {},
@@ -599,10 +600,10 @@ export async function readCodexSnapshot(
   if (!Number.isFinite(nowMs)) return unknownSnapshot();
 
   const identity = await verifyCoordinator(options);
-  const session = await readCodexSession(options);
-  if (session.threadId !== identity.sessionId) return unknownSnapshot();
+  const session = identity.tool === "codex" ? await readCodexSession(options) : undefined;
+  if (session && session.threadId !== identity.sessionId) return unknownSnapshot();
 
-  const meta = readSessionMetaInfo(session.text);
+  const meta: Partial<SessionMetadataInfo> = session ? readSessionMetaInfo(session.text) : {};
   if (meta.malformedProvider) return unknownSnapshot();
 
   const env = options.env ?? ((name: string) => Deno.env.get(name));
@@ -620,8 +621,8 @@ export async function readCodexSnapshot(
   const cached = options.codexCapacityCache?.get(cacheKey, nowMs);
   if (cached) return cached;
 
-  const sessionSnapshot = parseCodexSessionSnapshot(session.text, now);
-  if (sessionSnapshot.status === "available" || sessionSnapshot.status === "exhausted") {
+  const sessionSnapshot = session && parseCodexSessionSnapshot(session.text, now);
+  if (sessionSnapshot?.status === "available" || sessionSnapshot?.status === "exhausted") {
     options.codexCapacityCache?.set(cacheKey, sessionSnapshot, nowMs, meta.creatorAccountId);
     return sessionSnapshot;
   }

@@ -43,7 +43,9 @@ for (const outcome of ["finished", "failed"] as const) {
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       const balances: Record<string, number[]> = { codex: [0.9], "agy-gemini": [0.9, 0.9] };
+      let late = 0;
       const options = fx.options(SESSION_A, {
+        now: () => new Date(Date.now() + late),
         readAllowanceBalances: () => Promise.resolve(balances),
         allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
       });
@@ -183,6 +185,22 @@ for (const outcome of ["finished", "failed"] as const) {
         "became unavailable during preparation",
       );
       assertEquals(checks, 2);
+      // The evidence can also expire after it was read, while the worker and checkout are read again.
+      let prints = 0;
+      const expiring = {
+        ...deps,
+        fingerprint: () => {
+          if (++prints === 2) late = 6 * 60_000;
+          return Promise.resolve(digest);
+        },
+      };
+      await assertRejects(
+        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, expiring),
+        Error,
+        "changed or expired before delivery",
+      );
+      assertEquals(prints, 2);
+      late = 0;
       const prepared = await prepareNativeContinuation(
         run.runId,
         claim.key,

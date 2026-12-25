@@ -23,6 +23,7 @@ import {
   type WorkerRef,
   type WorkerTool,
 } from "./record.ts";
+import { type PullRequestReading, type SavedQueue, savedReading } from "./review_queue.ts";
 import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 
@@ -926,70 +927,67 @@ const launchRetired = (assignment: Assignment): boolean =>
   assignment.status === "intended" && !!latestReservation(assignment)?.releasedAt;
 
 /**
- * Whether the pull request `pr` was merged, or was closed when it was last read. A closed one can
- * reopen, so the newest read across all runs decides, and only one from after the work ended counts.
- * A read takes time. A closed answer counts from when its read began and an open one from when it
- * ended, so an overlap of the two keeps the pull request open.
+ * The newest verified readings of the pull request `pr` across all runs, or one that saw it merged. A
+ * read takes time, and a closed pull request can reopen. So a closed answer counts from when its read
+ * began and an open one from when it ended, and an overlap of the two keeps it open.
  */
-function ended(runs: RunRecord[], pr: string, since: number): boolean {
-  const reads: { at: number; closed: boolean }[] = [];
-  const add = (closed: boolean, began?: string, finished?: string) =>
-    reads.push({ at: Date.parse((closed ? began : finished) ?? began ?? finished ?? ""), closed });
+function newestReadings(runs: RunRecord[], pr: string): { at: number; seen: PullRequestReading[] } {
+  const all: { at: number; reading: PullRequestReading }[] = [];
+  const add = (reading: PullRequestReading | undefined) => {
+    if (!reading) return;
+    const { state, readAt, refreshedAt } = reading;
+    const at = Date.parse((state === "open" ? refreshedAt : readAt) ?? readAt ?? refreshedAt ?? "");
+    all.push({ at, reading });
+  };
   for (const run of runs) {
-    const samePr = (item: { repository: string; number: number }) =>
-      lower(assignmentKey(item.repository, item.number, "pr")) === pr;
-    const tracked = run.pullRequests?.find((item) => samePr(item.pullRequest))?.pullRequest.state;
-    const queue = run.reviewQueue as {
-      items?: {
-        repository: string;
-        number: number;
-        action: string;
-        reason?: string;
-        unread?: true;
-      }[];
-      readAt?: string;
-      refreshedAt?: string;
-    } | undefined;
-    const queued = queue?.items?.find(samePr);
-    if (tracked === "merged" || (queued?.action === "closed" && queued.reason === "merged")) {
-      return true;
+    for (const { pullRequest, baseTip } of run.pullRequests ?? []) {
+      const { repository, number, state, head, baseBranch } = pullRequest;
+      if (lower(assignmentKey(repository, number, "pr")) !== pr) continue;
+      const { pullRequestsReadAt: readAt, pullRequestsRefreshedAt: refreshedAt } = run;
+      add({ repository, number, state, head, baseBranch, baseTip, readAt, refreshedAt });
     }
-    if (tracked) {
-      add(tracked === "closed", run.pullRequestsReadAt, run.pullRequestsRefreshedAt);
-    }
-    if (queued && !queued.unread) {
-      add(queued.action === "closed", queue?.readAt, queue?.refreshedAt);
+    const queue = run.reviewQueue as SavedQueue | undefined;
+    for (const item of queue?.readings ?? queue?.items ?? []) {
+      if (lower(assignmentKey(item.repository, item.number, "pr")) === pr) {
+        add(savedReading(queue, item));
+      }
     }
   }
-  const newest = Math.max(...reads.flatMap(({ at }) => Number.isFinite(at) ? [at] : []));
-  const latest = reads.filter(({ at }) => at === newest);
-  return newest >= since && latest.every(({ closed }) => closed);
+  const merged = all.find(({ reading }) => reading.state === "merged");
+  if (merged) return { at: Infinity, seen: [merged.reading] };
+  const at = Math.max(...all.flatMap((item) => Number.isFinite(item.at) ? [item.at] : []));
+  return { at, seen: all.flatMap((item) => item.at === at ? [item.reading] : []) };
 }
 
 /** Whether saved evidence shows that the finished work needs no further review. */
 function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number): boolean {
   const { pullRequest, prAction } = assignment, pr = pullRequestKey(assignment);
   if (pullRequest?.merge === "merged") return true;
-  const work = {
+  const { at, seen } = pr ? newestReadings(runs, pr) : { at: -Infinity, seen: [] };
+  const current = at >= since;
+  if (current && seen.every(({ state }) => state !== "open")) return true;
+  // The queue asks for a review of what it read last, so a review of older refs settles nothing.
+  const targets: Partial<PullRequestReading>[] = current ? seen : [{
     head: pullRequest?.verifiedHead,
     baseBranch: pullRequest?.baseBranch ?? prAction?.baseBranch,
     baseTip: pullRequest?.baseTip ?? prAction?.baseTip,
-  };
-  /** A review counts only for this work's own commit, target branch and target commit. */
+  }];
   const covers = (review: { head: string; baseBranch?: string; baseTip: string }) =>
-    !!work.head && !!work.baseBranch && !!work.baseTip && review.head === work.head &&
-    review.baseBranch === work.baseBranch && review.baseTip === work.baseTip;
+    targets.every(({ head, baseBranch, baseTip }) =>
+      !!head && !!baseBranch && !!baseTip && review.head === head &&
+      review.baseBranch === baseBranch && review.baseTip === baseTip
+    );
   const samePr = (item: { repository: string; number: number }) =>
     lower(assignmentKey(item.repository, item.number, "pr")) === pr;
-  return (!!pr && ended(runs, pr, since)) || runs.some((run) =>
+  return runs.some((run) =>
     // A later assignment for the same work holds its own share.
     run.assignments.some((item) =>
       item !== assignment && !["failed", "released"].includes(item.status) &&
       (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
       Date.parse(item.handoffs.at(-1)?.intendedAt ?? "") >= since
     ) ||
-    run.pullRequests?.some(({ pullRequest: { baseBranch, ...seen }, approval }) =>
-      samePr(seen) && !!approval && covers({ baseBranch, ...approval })
+    run.pullRequests?.some(({ pullRequest: { baseBranch, ...item }, approval }) =>
+      samePr(item) && !!approval && covers({ baseBranch, ...approval })
     ) ||
     run.reviewReceipts?.some((receipt) => samePr(receipt) && covers(receipt))
   );
@@ -1023,10 +1021,10 @@ function pendingReviewShare(
     : skill === "fix-pr"
     ? reviewerAllowances(prAction?.reviewer, prAction?.reviewerTool)
     : reviewerAllowances(assignment.issueReviewer);
+  if (named.length) return { reservation, allowances: named };
   // Work without a recorded reviewer is reviewed on Codex, as `assignmentAllowances` assumes too.
-  const reviewer = named.length ? named : ["codex" as const];
   const others = reservation.allowances.filter((name) => name !== own);
-  return { reservation, allowances: [...new Set([...others, ...reviewer])] };
+  return { reservation, allowances: others.length ? others : ["codex"] };
 }
 
 /**

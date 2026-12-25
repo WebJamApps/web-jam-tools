@@ -52,6 +52,7 @@ import {
   type AssignmentProgress,
   beginContinuation,
   consumeApproval,
+  continuationHold,
   type CoordinatorRecord,
   endAssignment,
   type HandoffEvidence,
@@ -414,6 +415,16 @@ export function savedPlanMinimums(
  */
 export type CurrentCapacity = "all" | "reviewer";
 
+/** What a capacity decision relied on. It holds only while the reports stay the same and current. */
+export interface CapacityApproval {
+  reports: string;
+  validUntil: number;
+}
+
+const APPROVAL_MS = 5 * 60_000;
+const operatorReports = (record: RunRecord): string =>
+  JSON.stringify([record.operatorLimits ?? null, record.operatorLimitWatermarks ?? null]);
+
 async function reserveTerminalAndAllowance(input: {
   identity: CoordinatorIdentity;
   record: RunRecord;
@@ -436,7 +447,15 @@ async function reserveTerminalAndAllowance(input: {
     onlyIntended?: boolean;
   };
   options: DirectorOptions;
-}): Promise<{ terminalOrigin?: TerminalOrigin; allowanceReservation?: AllowanceReservation }> {
+}): Promise<{
+  terminalOrigin?: TerminalOrigin;
+  allowanceReservation?: AllowanceReservation;
+  approval: CapacityApproval;
+}> {
+  const approval: CapacityApproval = {
+    reports: operatorReports(input.record),
+    validUntil: Date.parse(nowIso(input.options)) + APPROVAL_MS,
+  };
   const { worker, issueReviewer, prAction } = input.assignment;
   const reviewer = input.reviewerOverride ?? issueReviewer ?? prAction?.reviewer;
   if (
@@ -486,7 +505,7 @@ async function reserveTerminalAndAllowance(input: {
   const held = input.record.assignments.find((item) => item === input.assignment);
   const given = input.requestMinimums ?? input.options.allowanceMinimums;
   const minimums = {
-    ...(given ? undefined : savedPlanMinimums(input.record)),
+    ...savedPlanMinimums(input.record),
     ...(held ? latestReservation(held)?.minimums : undefined),
     ...given,
   };
@@ -574,10 +593,16 @@ async function reserveTerminalAndAllowance(input: {
      */
     const requireCurrent = async (allowance: DirectorAllowance, provider: Capacity) => {
       const own = input.assignment.allowance ?? allowanceForWorker(worker);
-      const { toolCapacity } = await import("./tool_capacity.ts");
-      const status = await toolCapacity(input.record.runId, allowance, input.options, {
-        provider: () => Promise.resolve({ status: provider }),
-      });
+      const { inspectToolCapacity } = await import("./tool_capacity.ts");
+      const { status, operator } = await inspectToolCapacity(
+        input.record.runId,
+        allowance,
+        input.options,
+        { provider: () => Promise.resolve({ status: provider }) },
+      );
+      if (provider !== "available" && operator.validUntil) {
+        approval.validUntil = Math.min(approval.validUntil, Date.parse(operator.validUntil));
+      }
       if (status === "exhausted") {
         throw new DirectorRefusal("conflict", `The ${allowance} allowance is reported unavailable`);
       }
@@ -656,6 +681,7 @@ async function reserveTerminalAndAllowance(input: {
   return {
     ...(currentTerminal ? { terminalOrigin: currentTerminal } : {}),
     ...(allowanceReservation ? { allowanceReservation } : {}),
+    approval,
   };
 }
 
@@ -1405,6 +1431,7 @@ export function recordQueueSnapshot(
     mayAssignNewIssues: boolean;
     invalidReceipts?: string[];
     orderedPullRequests?: string;
+    readings: import("./review_queue.ts").PullRequestReading[];
     limit: number | null;
     readAt: string;
     refreshedAt: string;
@@ -2569,6 +2596,10 @@ function consumeLaunch(
         if (transfer && transfer.status !== "launching") {
           throw new DirectorRefusal("conflict", "The transfer must be checked and launched again");
         }
+        const allowances = assignmentAllowances(item, routedReviewer(record, item));
+        if (hasBlockingQuestion(record, key, allowances)) {
+          throw new DirectorRefusal("conflict", `${key} has a pending question`);
+        }
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -3179,17 +3210,19 @@ export function claimContinuation(
 }
 
 /**
- * Check a claimed continuation once more just before it is sent. Preparing it took time, so the
- * capacity evidence may have expired. Its own claim is left out and nothing is saved.
+ * Check the capacity of a claimed continuation again after it was prepared, which took time. Its own
+ * claim is left out and nothing is saved. Reading the providers takes time too, so the caller then
+ * checks the worker and its checkout, and `confirmContinuation` has the last word.
  */
-export function recheckContinuation(
+export async function recheckContinuation(
   runId: string,
   key: string,
   continuationId: string,
   currentCapacity: CurrentCapacity,
   options: DirectorOptions = {},
-): Promise<RunRecord> {
-  return withFileLock(ownershipLockPath(options), async () => {
+): Promise<CapacityApproval> {
+  let approval: CapacityApproval | undefined;
+  await withFileLock(ownershipLockPath(options), async () => {
     const runs = (await listRuns(options)).map((entry) => {
       if ("record" in entry) return entry.record;
       throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
@@ -3203,7 +3236,7 @@ export function recheckContinuation(
         if (!assignment || pending?.id !== continuationId || pending.outcome) {
           throw new DirectorRefusal("conflict", "The continuation is no longer current");
         }
-        await reserveTerminalAndAllowance({
+        ({ approval } = await reserveTerminalAndAllowance({
           identity,
           record,
           runs: runs.map((run) => run.runId === runId ? record : run),
@@ -3214,13 +3247,60 @@ export function recheckContinuation(
           currentCapacity,
           exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
           options,
-        });
+        }));
         return undefined;
       },
       true,
       options,
     );
   }, options);
+  return approval!;
+}
+
+/** Refuse a pending continuation when anything it was approved on has changed in the locked record. */
+function requireDeliverable(
+  record: RunRecord,
+  key: string,
+  continuationId: string,
+  approval: CapacityApproval,
+  options: DirectorOptions,
+): void {
+  requireRecovered(record, key);
+  const assignment = activeAssignment(record, key), pending = assignment?.continuation;
+  if (
+    !assignment || assignment.status !== "dispatched" || pending?.id !== continuationId ||
+    pending.outcome || pending.coordinatorGeneration !== record.coordinator.generation
+  ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
+  const hold = continuationHold(record, assignment);
+  if (hold) throw new DirectorRefusal("conflict", hold);
+  if (
+    approval.reports !== operatorReports(record) ||
+    !(Date.parse(nowIso(options)) <= approval.validUntil)
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The capacity evidence changed or expired before delivery",
+    );
+  }
+}
+
+/** The last step before a continuation is sent: nothing may be read or awaited after it. */
+export function confirmContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  approval: CapacityApproval,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      requireDeliverable(record, key, continuationId, approval, options);
+      return undefined;
+    },
+    true,
+    options,
+  );
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */
@@ -3268,12 +3348,13 @@ export function recordNativeContinuation(
   key: string,
   id: string,
   evidence: NonNullable<NonNullable<RunRecord["assignments"][number]["continuation"]>["native"]>,
+  approval: CapacityApproval,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   return changeRun(
     runId,
     (record) => {
-      requireRecovered(record, key);
+      requireDeliverable(record, key, id, approval, options);
       const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
       if (
         !assignment || assignment.worker.tool !== "codex" || !continuation ||
@@ -3733,6 +3814,7 @@ export function advanceTransferIntent(
   to: "verified" | "launching",
   options: DirectorOptions = {},
   recheckReassignment?: () => Promise<void>,
+  assessed?: Partial<Record<DirectorAllowance, number>>,
 ): Promise<RunRecord> {
   if (to !== "launching") {
     return changeRun(
@@ -3786,9 +3868,9 @@ export function advanceTransferIntent(
             usePlanBudget: record.scope.kind !== "prs",
             reviewerOverride: intent.reviewer,
             currentCapacity: intent.repairReassignment ? "all" : undefined,
-            ...(intent.repairReassignment
-              ? { requestMinimums: assignment.handoffs.at(-1)?.allowanceReservation?.minimums }
-              : {}),
+            // The transfer's own assessment sizes it, not the run's plan for other work.
+            requestMinimums: assessed ??
+              assignment.handoffs.at(-1)?.allowanceReservation?.minimums,
             exclude: {
               runId,
               key: intent.assignment,

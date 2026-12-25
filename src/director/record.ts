@@ -307,6 +307,8 @@ export interface Assignment {
     coordinatorGeneration?: number;
     terminalOrigin?: TerminalOrigin;
     allowanceReservation?: AllowanceReservation;
+    /** What the worker held before this continuation, which counts again if it is never sent. */
+    heldReservation?: AllowanceReservation;
     priorTurnStatus: "finished" | "blocked";
     priorPrompted: boolean;
     priorObservableChange?: boolean;
@@ -1173,6 +1175,12 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       checkTerminalOrigin(
         value.continuation.terminalOrigin,
         `${where}.continuation.terminalOrigin`,
+      );
+    }
+    if (value.continuation.heldReservation !== undefined) {
+      checkAllowanceReservation(
+        value.continuation.heldReservation,
+        `${where}.continuation.heldReservation`,
       );
     }
     if (value.continuation.allowanceReservation !== undefined) {
@@ -2531,6 +2539,19 @@ export function setVerifiedRepairTarget(
 }
 
 /** Record a continuation intent before resuming the already verified session. */
+/** Why a worker may not be continued now, whether its continuation is being claimed or delivered. */
+export function continuationHold(record: RunRecord, assignment: Assignment): string | undefined {
+  const { key, worker } = assignment;
+  const allowances = assignmentAllowances(assignment, routedReviewer(record, assignment));
+  if (hasBlockingQuestion(record, key, allowances)) return `${key} has a pending question`;
+  const limited = record.usageLimits?.some((limit) =>
+    limit.assignment.toLowerCase() === key.toLowerCase() && !limit.resolvedAt &&
+    limit.tool === worker.tool && limit.model === worker.model &&
+    limit.sessionRef === worker.sessionRef
+  );
+  return limited ? `${key} has an unresolved usage limit` : undefined;
+}
+
 export function beginContinuation(
   record: RunRecord,
   key: string,
@@ -2559,19 +2580,11 @@ export function beginContinuation(
   if (prior !== "finished" && prior !== "blocked") {
     throw new RecordRuleError(`${key} has no verified finished or blocked prior turn`);
   }
-  if (hasBlockingQuestion(next, key, assignmentAllowances(assignment))) {
-    throw new RecordRuleError(`${key} has a pending question`);
-  }
-  if (
-    next.usageLimits?.some((limit) =>
-      limit.assignment.toLowerCase() === key.toLowerCase() && !limit.resolvedAt &&
-      limit.tool === assignment.worker.tool && limit.model === assignment.worker.model &&
-      limit.sessionRef === assignment.worker.sessionRef
-    )
-  ) {
-    throw new RecordRuleError(`${key} has an unresolved usage limit`);
-  }
+  const hold = continuationHold(next, assignment);
+  if (hold) throw new RecordRuleError(hold);
   if (!id.trim()) throw new RecordRuleError("A continuation needs an id");
+  const heldReservation = previous?.allowanceReservation ??
+    assignment.handoffs.at(-1)?.allowanceReservation;
   const priorPrompted = previous?.outcome?.obstacleReviewed
     ? false
     : previous?.outcome?.attempted
@@ -2598,6 +2611,7 @@ export function beginContinuation(
     intendedAt: now,
     coordinatorGeneration: record.coordinator.generation,
     ...(meta?.terminalOrigin ? { terminalOrigin: { ...meta.terminalOrigin } } : {}),
+    ...(heldReservation ? { heldReservation: structuredClone(heldReservation) } : {}),
     ...(meta?.allowanceReservation
       ? {
         allowanceReservation: {
@@ -2714,8 +2728,15 @@ export function observeContinuation(
     continuation.outcome.turnStatus = evidence.notStarted
       ? continuation.priorTurnStatus
       : evidence.turnStatus;
-    if (continuation.allowanceReservation && !continuation.allowanceReservation.releasedAt) {
-      continuation.allowanceReservation.releasedAt = now;
+    const { allowanceReservation, heldReservation } = continuation;
+    if (evidence.notStarted && heldReservation) {
+      // No turn ran, so an estimate given for it does not change what the earlier work holds.
+      continuation.allowanceReservation = {
+        ...heldReservation,
+        releasedAt: heldReservation.releasedAt ?? now,
+      };
+    } else if (allowanceReservation && !allowanceReservation.releasedAt) {
+      allowanceReservation.releasedAt = now;
     }
   }
   return next;
@@ -2887,13 +2908,13 @@ export function assignmentAllowances(
       result.add(allowance);
     }
   }
-  if (assignment.skill === "fix-pr") {
+  if (assignment.skill === "fix-pr" && !reviewerOverride) {
     const reviewer = assignment.prAction?.reviewer;
     if (reviewer) {
       for (const allowance of reviewerAllowances(reviewer, assignment.prAction?.reviewerTool)) {
         result.add(allowance);
       }
-    } else if (!reviewerOverride) {
+    } else {
       result.add("codex");
     }
   } else if (assignment.skill === "work-issue" && !reviewerOverride) {
@@ -3055,7 +3076,8 @@ export function addTransferIntent(
       after.baseTip !== (intent.repairReassignment ? intent.baseCommit : before.baseTip) ||
       after.headBranch !== before.headBranch || after.baseBranch !== before.baseBranch ||
       after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
-      after.action !== before.action || after.reviewer !== before.reviewer ||
+      after.action !== before.action ||
+      after.reviewer !== (intent.repairReassignment ? before.reviewer : intent.reviewer) ||
       after.launchConsumed !== undefined
     ) {
       throw new RecordRuleError("Transfer PR action does not match the verified repair");

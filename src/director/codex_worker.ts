@@ -32,7 +32,6 @@ import {
   type ExternalReceipt,
   prepareExternalReceipt,
 } from "./external_receipt.ts";
-import { requireOwnedRun } from "./authority.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
@@ -49,6 +48,7 @@ import {
 } from "./record.ts";
 import {
   claimContinuation,
+  confirmContinuation,
   consumeCodexLaunch,
   type DirectorOptions,
   recheckContinuation,
@@ -358,6 +358,9 @@ export async function resumeCodex(
       sessionRef,
     };
     receipt = await prepareExternalReceipt("codex", sessionRef, turn.prompt, env);
+    // Preparing took time, so capacity is read again. What follows is quick and checks everything
+    // that could have changed during that read. The locked record has the last word.
+    const approval = await recheckContinuation(runId, key, continuationId, "all", director);
     if (repair) {
       await recheckContinuedRepair(
         runId,
@@ -380,15 +383,16 @@ export async function resumeCodex(
         director,
       );
     }
-    // Preparing took time: evidence may have expired, or someone else may have taken over.
-    await recheckContinuation(runId, key, continuationId, "all", director);
+    if (options.repairTarget) {
+      await verifyReservedRepairCheckout(options.repairTarget, expected, options.fingerprint);
+    }
     if (await settledTurns(handoffId) !== turns) {
       throw new DirectorRefusal("conflict", "The saved Codex session changed before continuation");
     }
-    const owned = activeAssignment((await requireOwnedRun(runId, director)).record, key);
-    if (owned?.continuation?.id !== continuationId || owned.continuation.outcome) {
-      throw new DirectorRefusal("conflict", "The continuation is no longer current");
+    if (await fingerprint(worktree) !== before) {
+      throw new DirectorRefusal("conflict", "The saved worktree changed before delivery");
     }
+    await confirmContinuation(runId, key, continuationId, approval, director);
   } catch (error) {
     const end = undefined;
     await recordContinuation(

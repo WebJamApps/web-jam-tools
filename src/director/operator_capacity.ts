@@ -105,6 +105,8 @@ export interface OperatorCapacityState {
   invalid?: boolean;
   tool?: WorkerTool;
   observedAt?: string;
+  /** When a report of usable capacity stops counting. */
+  validUntil?: string;
   timeZone?: string;
   resetAt?: string;
   sessionId?: string;
@@ -1138,6 +1140,7 @@ export async function inspectOperatorCapacity(
         expired: !current,
         tool,
         observedAt: report.observedAt,
+        validUntil: new Date(at + FIVE_MINUTES_MS).toISOString(),
         sessionId: report.sessionId,
         messageId: report.messageId,
       };

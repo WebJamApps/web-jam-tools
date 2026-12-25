@@ -468,9 +468,20 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
         pullRequest: { number: previous.pullRequest.number },
         prAction: {
           ...previous.prAction,
+          reviewer: snapshot.reviewer,
+          reviewerTool: undefined,
           launchConsumed: undefined,
           worktreeDigest: snapshot.worktreeDigest,
           promptDigest: await digest(transferPrompt(previous, handoffId)),
+        },
+      }
+      : {}),
+    ...(report.minimums
+      ? {
+        allowanceReservation: {
+          allowances: [worker.tool === "codex" ? "codex" : "agy-gemini"],
+          minimums: report.minimums,
+          reservedAt: intent.recordedAt,
         },
       }
       : {}),
@@ -568,6 +579,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   ) {
     throw new DirectorRefusal("conflict", "The reserved transfer worker changed");
   }
+  let assessed: Awaited<ReturnType<typeof freshRoute>>["report"]["minimums"];
   if (intent.repairReassignment) {
     if (!options.recheckReassignment) {
       throw new DirectorRefusal("conflict", "Reassignment verification is required");
@@ -601,6 +613,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
         "Capacity or independent reviewer changed before transfer",
       );
     }
+    assessed = report.minimums;
   }
   if (current.skill === "work-issue") {
     const issue = await options.pickup.readIssue(current.repository, current.number);
@@ -628,6 +641,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     "launching",
     options.director,
     intent.repairReassignment ? () => options.recheckReassignment!(transferId) : undefined,
+    assessed,
   );
   if (intent.workerLabel === "Terra") {
     return {

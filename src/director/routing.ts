@@ -266,6 +266,8 @@ export interface CapacityReport {
   observedAt: string;
   validUntil: string;
   holdReason?: string;
+  /** What the work and its review were assessed to need, when the assessment gave amounts. */
+  minimums?: Partial<Record<"codex" | "agy-gemini", number>>;
 }
 
 export async function freshRoute(

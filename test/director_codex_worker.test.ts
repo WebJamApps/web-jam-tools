@@ -22,11 +22,12 @@ import {
   finishAssignment,
   recordAssignmentProgress,
   recordOutcome,
+  recordQuestion,
   startOrResumeRun,
   startRun,
   updateRun,
 } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import {
   activeAllowanceReservations,
   type DirectorAllowance,
@@ -517,6 +518,206 @@ Deno.test(
 );
 
 Deno.test(
+  "a Claude Code coordinator reads the local Codex account for a claim, a launch and a continuation",
+  world(async (at) => {
+    const { cli, options } = at, { readAllowanceBalances: _stub, ...real } = options;
+    let reads = 0, used = 16;
+    const director: DirectorOptions = {
+      ...real,
+      allowanceMinimums: { codex: 0.1 },
+      readCodexAccount: () => {
+        reads++;
+        return Promise.resolve({
+          ordinaryUsageAllowed: true,
+          accountId: "acct-local",
+          rateLimits: {},
+          rateLimitsByLimitId: {
+            codex: {
+              limitId: "codex",
+              limitName: null,
+              normalModelSlug: null,
+              primary: {
+                usedPercent: used,
+                windowDurationMins: 10_080,
+                resetsAt: Math.floor(Date.now() / 1000) + 86_400,
+              },
+              secondary: null,
+              credits: null,
+              individualLimit: null,
+              spendControlReached: false,
+              planType: "prolite",
+              rateLimitReachedType: null,
+            },
+          },
+          rateLimitResetCredits: null,
+          rateLimitUpsell: null,
+        });
+      },
+    };
+    const { resume } = await finished(at, { options: director });
+    // The claim and the launch each read it, and so do a continuation's claim and its last check.
+    assertEquals(reads, 2);
+    assertEquals((await resume({ director })).turn, "finished");
+    assertEquals(reads, 4);
+    const calls = (await cli.calls()).length;
+    used = 95;
+    await assertRejects(() => resume({ director }), Error, "codex");
+    assertEquals((await cli.calls()).length, calls);
+  }),
+);
+
+Deno.test(
+  "a prepared worker is not launched while a question about its work is pending",
+  world(async ({ fx, cli, runId, options, prepare, assignment }) => {
+    const prepared = await prepare();
+    const ask = (id: string, about: string) =>
+      recordQuestion(runId, {
+        id,
+        text: "Which way?",
+        from: "coordinator",
+        assignment: about,
+        askedAt: new Date().toISOString(),
+      }, options);
+    await ask("other", `${REPO}#2356`);
+    await ask("own", KEY);
+    const start = () => startCodexHandoff(runId, prepared, fx.root, { director: options });
+    await assertRejects(start, Error, "has a pending question");
+    assertEquals(await cli.calls(), []);
+    // The claim stays, so the same handoff can start once the question is answered.
+    assertEquals((await assignment()).status, "intended");
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    const own = saved.record.pendingQuestions.find(({ id }) => id === "own")!;
+    own.answer = { text: "Left", answeredAt: new Date().toISOString() };
+    await saveRecord(saved.record, options);
+    await start();
+    assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
+  }),
+);
+
+Deno.test(
+  "a start that sizes one allowance still takes the plan's estimate for the other",
+  world(async (at) => {
+    const { cli, runId } = at, { balances, director } = withGemini(at.options);
+    const { allowanceMinimums: _none, ...unsized } = director;
+    const { resume } = await finished(at, { options: unsized, request: NEON });
+    await updateRun(runId, (record) => ({
+      ...record,
+      planJudgments: { minimums: { "agy-gemini": 0.2 } },
+    }), director);
+    balances["agy-gemini"] = [0.1, 0.9];
+    const calls = (await cli.calls()).length;
+    const partly = { ...director, allowanceMinimums: { codex: 0.15 } };
+    await assertRejects(() => resume({ director: unsized }), Error, "Insufficient agy-gemini");
+    await assertRejects(() => resume({ director: partly }), Error, "Insufficient agy-gemini");
+    assertEquals((await cli.calls()).length, calls);
+  }),
+);
+
+Deno.test(
+  "an estimate given for a continuation that never ran does not change the share held before it",
+  world(async (at) => {
+    const { runId } = at, { director } = withGemini(at.options);
+    const larger = { ...director, allowanceMinimums: { codex: 0.1, "agy-gemini": 0.2 } };
+    const { resume, change } = await finished(at, { options: larger, request: NEON });
+    const smaller = { ...director, allowanceMinimums: { codex: 0.1, "agy-gemini": 0.05 } };
+    change("c");
+    await assertRejects(() => resume({ director: smaller }), Error, "changed before continuation");
+    assertEquals(await held(runId, director), [0, 0.2]);
+    // Once its turn runs, the newer estimate is the one that counts.
+    change("a");
+    assertEquals((await resume({ director: smaller })).turn, "finished");
+    assertEquals(await held(runId, director), [0, 0.05]);
+  }),
+);
+
+Deno.test(
+  "nothing that changes during the last checks lets a continuation go out",
+  world(async (at) => {
+    const { cli, claude, runId } = at, { balances, director } = withGemini(at.options);
+    const { resume, change } = await finished(at, { options: director, request: NEON });
+    const calls = (await cli.calls()).length;
+    let late = 0, idles = 0, step = () => Promise.resolve();
+    const clock = { ...director, now: () => new Date(Date.now() + late) };
+    /** Run `during` when the worker's session is read for the second and last time. */
+    const attempt = (during: () => Promise<void>) => {
+      [late, idles, step] = [0, 0, during];
+      return resume({
+        director: clock,
+        isIdle: async () => {
+          if (++idles === 2) await step();
+          return true;
+        },
+      });
+    };
+    const refused = async (during: () => Promise<void>, reason: string) => {
+      await assertRejects(() => attempt(during), Error, reason);
+      assertEquals(idles, 2);
+      assertEquals((await cli.calls()).length, calls);
+      assertEquals(await held(runId, director), [0, 0.1]);
+    };
+    // The report that Gemini is usable ends at that moment.
+    delete balances["agy-gemini"];
+    await claude.say("Gemini currently has usable capacity for this run.");
+    const usable = await challengeOperatorLimit(runId, "agy-gemini", director);
+    await attestOperatorAvailability(runId, "agy-gemini", usable.digest, true, director);
+    await refused(() => {
+      late = 5 * 60_000 + 1_000;
+      return Promise.resolve();
+    }, "changed or expired before delivery");
+    balances["agy-gemini"] = [0.9, 0.9];
+    // Josh reports an outage at that moment.
+    await refused(async () => {
+      await claude.say("Gemini is out of usage.");
+      const { digest } = await challengeOperatorLimit(runId, "agy-gemini", director);
+      await attestOperatorLimit(runId, "agy-gemini", digest, true, director);
+    }, "changed or expired before delivery");
+    await updateRun(runId, (record) => ({ ...record, operatorLimits: [] }), director);
+    // The checkout changes while the balances are read.
+    const { readAllowanceBalances: read } = director;
+    let changes = 0;
+    await assertRejects(
+      () =>
+        resume({
+          director: {
+            ...director,
+            readAllowanceBalances: () => {
+              if (++changes === 2) change("d");
+              return read!();
+            },
+          },
+        }),
+      Error,
+      "changed before delivery",
+    );
+    assertEquals([changes, (await cli.calls()).length], [2, calls]);
+    change("a");
+    // A question about other work holds nothing. One about this work does.
+    const ask = (id: string, assignment: string) =>
+      recordQuestion(runId, {
+        id,
+        text: "Which way?",
+        from: "worker",
+        assignment,
+        askedAt: new Date().toISOString(),
+      }, director);
+    await attempt(async () => {
+      await ask("other", `${REPO}#2356`);
+    });
+    assertEquals((await cli.calls()).length, calls + 1);
+    await assertRejects(
+      () =>
+        attempt(async () => {
+          await ask("own", KEY);
+        }),
+      Error,
+      "has a pending question",
+    );
+    assertEquals((await cli.calls()).length, calls + 1);
+  }),
+);
+
+Deno.test(
   "a saved plan does not replace an estimate that a later start gave",
   world(async (at) => {
     const { runId } = at, { director } = withGemini(at.options);
@@ -713,7 +914,7 @@ Deno.test(
     let prints = 0;
     const joined = await resume({
       fingerprint: async () => {
-        if (++prints === 1) return digest;
+        if (++prints < 3) return digest;
         await runCodexExecTurn({
           cwd: at.fx.root,
           prompt: "Someone else's turn",

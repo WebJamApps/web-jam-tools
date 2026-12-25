@@ -811,8 +811,26 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
       return next;
     };
     assertEquals(gemini(undefined, undefined, [closed, during()]), 0.3);
-    // A read that failed says nothing about it.
-    assertEquals(gemini(undefined, undefined, [closed, during({ unread: true })]), 0.15);
+    // A review counts only for the refs that were read last, wherever it was saved.
+    const moved = during();
+    const reading = {
+      repository,
+      number: 71,
+      state: "open" as const,
+      head,
+      baseBranch: "dev",
+      baseTip: old,
+      readAt: "2026-12-24T12:58:00.000Z",
+      refreshedAt: "2026-12-24T13:05:00.000Z",
+    };
+    Object.assign(moved.reviewQueue as object, { readings: [reading] });
+    const reviewed = (baseTip: string) => (next: typeof record) =>
+      next.reviewReceipts = [{ ...receipt, baseTip, reviewer: "Neon" }];
+    assertEquals(gemini(reviewed(head), undefined, [moved]), 0.3);
+    assertEquals(gemini(reviewed(old), undefined, [moved]), 0.15);
+    // A target that could not be read settles nothing.
+    Object.assign(moved.reviewQueue as object, { readings: [{ ...reading, baseTip: undefined }] });
+    assertEquals(gemini(reviewed(head), undefined, [moved]), 0.3);
     const again = other("closed", "2026-12-24T15:00:00.000Z");
     assertEquals(gemini(undefined, undefined, [closed, reopened, again]), 0.15);
     // One of them is reviewed, approved, closed, merged or no longer part of the run.

@@ -29,6 +29,7 @@ import {
   recordOutcome,
   refreshPullRequestRun,
   startRun,
+  updateRun,
 } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
@@ -229,10 +230,22 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
       "unavailable",
     );
     balance = 0.8;
+    // The run's plan was sized for other work. This transfer reserves what it was assessed to need.
+    await updateRun(run.runId, (record) => ({
+      ...record,
+      planJudgments: { minimums: { codex: 0.05, "agy-gemini": 0.05 } },
+    }), director);
+    const reserved = async () => {
+      const saved = await readRun(run.runId, director);
+      assert("record" in saved);
+      const { handoffs } = activeAssignment(saved.record, prior.key)!;
+      return handoffs.at(-1)!.allowanceReservation?.minimums;
+    };
     const prepared = await directorCommand(
       ["prepare-opus-transfer", run.runId, prior.key],
       options,
     ) as { transferId: string };
+    assertEquals(await reserved(), { codex: 0.1, "agy-gemini": 0.1 });
     assertEquals(issue.labels, ["Neon"]);
     // A saved transfer is compared in the form that it saved, which an older one did not name.
     const pending = await readRun(run.runId, director);
@@ -246,6 +259,7 @@ Deno.test("live transfer assessment follows stopped ownership and fresh independ
     }
     await directorCommand(["launch-opus-transfer", run.runId, prepared.transferId], options);
     assertEquals(launches, 1);
+    assertEquals(await reserved(), { codex: 0.1, "agy-gemini": 0.1 });
   }));
 
 Deno.test("transfer requires freshly attributed PR contributors as well as the stopped worker", () =>
@@ -1044,7 +1058,7 @@ for (const form of ["any-order", undefined] as const) {
         worktree: fx.root,
         worktreeDigest: fingerprint,
         action: "fix-implementer" as const,
-        reviewer: "Astra",
+        reviewer: "Neon",
       };
       const handoffId = crypto.randomUUID();
       const claim = await claimPullRequestAction(
@@ -1177,6 +1191,12 @@ for (const form of ["any-order", undefined] as const) {
       assertEquals(replacement.targetKind, "pr");
       assertEquals(replacement.prAction?.head, head);
       assertEquals(replacement.prAction?.worktreeDigest, fingerprint);
+      // Astra reviews the transferred repair. The earlier choice stays with the worker that stopped.
+      assertEquals(replacement.prAction?.reviewer, "Astra");
+      assertEquals(
+        before.record.assignments.find((item) => item.status === "released")?.prAction?.reviewer,
+        "Neon",
+      );
       await launchOpusTransfer(run.runId, transfer.id, {
         ...settings,
         launchAgy: (input) =>

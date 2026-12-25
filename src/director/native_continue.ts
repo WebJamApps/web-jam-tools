@@ -525,11 +525,22 @@ export async function prepareNativeContinuation(
     if (before !== assignment.worktreeDigest) {
       throw new Error("The saved worktree changed before continuation");
     }
+    // Preparing took time, so both the reviewer's evidence and the worker's may have expired. What
+    // follows checks everything that could have changed during these reads.
+    const approval = await recheckContinuation(
+      runId,
+      key,
+      claimed.continuationId,
+      "reviewer",
+      options,
+    );
+    if (await capacity() !== "available") {
+      throw new Error("The Codex allowance became unavailable during preparation");
+    }
     const again = await workerEvidence(assignment, identity.sessionId, options);
     if (
       again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
-      again.turnId !== evidence.turnId ||
-      await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) !== before
+      again.turnId !== evidence.turnId
     ) {
       throw new Error("The native worker or checkout changed during preparation");
     }
@@ -541,6 +552,9 @@ export async function prepareNativeContinuation(
       if (JSON.stringify(checked.target) !== JSON.stringify(repair.target)) {
         throw new Error("The repair target changed before continuation");
       }
+    }
+    if (await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) !== before) {
+      throw new Error("The native worker or checkout changed during preparation");
     }
     const firstTarget = repair && !previous.handoffs.at(-1)?.verifiedTarget &&
       !previous.continuation &&
@@ -557,22 +571,24 @@ export async function prepareNativeContinuation(
         ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
         : instructions
     }`;
-    // Preparing took time, so both the reviewer's evidence and the worker's may have expired.
-    await recheckContinuation(runId, key, claimed.continuationId, "reviewer", options);
-    if (await capacity() !== "available") {
-      throw new Error("The Codex allowance became unavailable during preparation");
-    }
     const notice = nativeContinuationNotice(runId, assignment.key, claimed.continuationId);
-    await recordNativeContinuation(runId, key, claimed.continuationId, {
-      path: evidence.path,
-      coordinatorSessionId: identity.sessionId,
-      sessionId: evidence.sessionId,
-      priorTurnId: evidence.turnId,
-      worktreeDigest: before,
-      promptDigest: await invocationDigest(prompt),
-      noticeDigest: await invocationDigest(notice),
-      ...(repairRefsDigest ? { repairRefsDigest } : {}),
-    }, options);
+    await recordNativeContinuation(
+      runId,
+      key,
+      claimed.continuationId,
+      {
+        path: evidence.path,
+        coordinatorSessionId: identity.sessionId,
+        sessionId: evidence.sessionId,
+        priorTurnId: evidence.turnId,
+        worktreeDigest: before,
+        promptDigest: await invocationDigest(prompt),
+        noticeDigest: await invocationDigest(notice),
+        ...(repairRefsDigest ? { repairRefsDigest } : {}),
+      },
+      approval,
+      options,
+    );
     return { key, continuationId: claimed.continuationId, target: evidence.path, prompt, notice };
   } catch (error) {
     await recordContinuation(

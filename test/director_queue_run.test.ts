@@ -1,9 +1,19 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
-import { completePrRun, recordApproval, startRun, updateRun } from "../src/director/run.ts";
+import type { RunRecord } from "../src/director/record.ts";
+import {
+  claimAssignment,
+  completePrRun,
+  recordApproval,
+  recordAssignmentProgress,
+  recordOutcome,
+  startRun,
+  updateRun,
+} from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
-import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
+import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 const repo = "WebJamApps/web-jam-tools";
 const sha = "a".repeat(40), head = "b".repeat(40);
@@ -179,4 +189,74 @@ Deno.test("queue inspection bounds concurrent reads and isolates errors", () =>
     assertEquals(peak, 4);
     assertEquals(result.uncertain, 1);
     assertEquals(result.items.filter((item) => item.action === "active").length, 100);
+  }));
+
+Deno.test("a failed queue read keeps the last verified state of a pull request and its refs", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    let at = "2026-12-24T11:00:00.000Z";
+    const options = fixture.options(SESSION_A, {
+      now: () => new Date(at),
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.2 },
+    });
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    const { key, handoffId } = await claimAssignment(runId, {
+      repository: repo,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, options);
+    await recordOutcome(runId, key, handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      sessionRef: "terra",
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, options);
+    await recordAssignmentProgress(runId, key, handoffId, { pullRequest: { number: 71 } }, options);
+    let state: "open" | "closed" | "unreadable" = "open", baseTip = sha;
+    const source = {
+      inspect: (_repository: string, number: number) =>
+        state === "unreadable" ? Promise.reject(new Error("offline")) : Promise.resolve({
+          pullRequest: { ...pr(number), state },
+          currentBaseTip: baseTip,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+        }),
+    };
+    /** What the finished work still holds after a refresh, next to what another run has saved. */
+    const held = async (to: typeof state, hour: number, others: Partial<RunRecord> = {}) => {
+      [state, at] = [to, `2026-12-24T${hour}:00:00.000Z`];
+      await refreshReviewQueue(runId, source, undefined, options);
+      const saved = await readRun(runId, options);
+      assert("record" in saved);
+      const other = { ...saved.record, runId: "other", assignments: [], reviewQueue: undefined };
+      return activeAllowanceReservations([saved.record, { ...other, ...others }]).minimums.codex;
+    };
+    const closed: Partial<RunRecord> = {
+      pullRequests: [{ pullRequest: { ...pr(71), state: "closed" } }],
+      pullRequestsReadAt: "2026-12-24T13:00:00.000Z",
+      pullRequestsRefreshedAt: "2026-12-24T13:00:00.000Z",
+    };
+    assertEquals(await held("open", 12, closed), 0);
+    assertEquals(await held("open", 14, closed), 0.2);
+    // The failed read does not bring the older closure back.
+    assertEquals(await held("unreadable", 15, closed), 0.2);
+    assertEquals(await held("closed", 16, closed), 0);
+    assertEquals(await held("unreadable", 17, closed), 0);
+    // Reopened, reviewed by another run, and then `dev` moves on.
+    const reviewReceipts = [{
+      repository: repo,
+      number: 71,
+      head,
+      baseBranch: "dev",
+      baseTip: sha,
+      reviewer: "Astra",
+    }];
+    assertEquals(await held("open", 18), 0.2);
+    assertEquals(await held("open", 19, { reviewReceipts }), 0);
+    assertEquals(await held("unreadable", 20, { reviewReceipts }), 0);
+    baseTip = "c".repeat(40);
+    assertEquals(await held("open", 21, { reviewReceipts }), 0.2);
   }));

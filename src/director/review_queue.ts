@@ -33,14 +33,53 @@ export interface QueueItemEvidence {
   };
 }
 
+/** What one verified read of a pull request showed, and when that read began and ended. */
+export interface PullRequestReading {
+  repository: string;
+  number: number;
+  state: PullRequest["state"];
+  head?: string;
+  baseBranch?: string;
+  /** The live tip of the target branch, when it could be read. */
+  baseTip?: string;
+  readAt?: string;
+  refreshedAt?: string;
+}
+
+/** The part of a saved queue that says what its pull requests looked like. */
+export interface SavedQueue {
+  items?: Pick<QueueItemDecision, "repository" | "number" | "action" | "reason">[];
+  /** The newest verified reading of each item. A refresh that could not read one keeps its last. */
+  readings?: PullRequestReading[];
+  readAt?: string;
+  refreshedAt?: string;
+}
+
+/** A pull request's newest verified reading, also from a queue saved before readings were kept. */
+export function savedReading(
+  queue: SavedQueue | undefined,
+  target: { repository: string; number: number },
+): PullRequestReading | undefined {
+  const same = (entry: { repository: string; number: number }) =>
+    entry.number === target.number &&
+    entry.repository.toLowerCase() === target.repository.toLowerCase();
+  if (queue?.readings) return queue.readings.find(same);
+  const item = queue?.items?.find(same);
+  return item && {
+    repository: item.repository,
+    number: item.number,
+    state: item.action !== "closed" ? "open" : item.reason === "merged" ? "merged" : "closed",
+    ...(queue?.readAt ? { readAt: queue.readAt } : {}),
+    ...(queue?.refreshedAt ? { refreshedAt: queue.refreshedAt } : {}),
+  };
+}
+
 export interface QueueItemDecision {
   repository: string;
   number: number;
   url: string;
   action: ReviewDecision["kind"] | "repair-base" | "active" | "resume-author" | "closed";
   reason: string;
-  /** This refresh could not read the pull request, so the item says nothing about its state. */
-  unread?: true;
   /** In an ordered run: no worker could start this now, so the next item may. */
   cannotStart?: true;
 }

@@ -2,7 +2,14 @@
 import { BRANCH_CHECK_REASONS, BranchCheckError, evidenceChanged } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
-import { type QueueItemDecision, type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import {
+  type PullRequestReading,
+  type QueueItemDecision,
+  type QueueItemEvidence,
+  reviewQueue,
+  type SavedQueue,
+  savedReading,
+} from "./review_queue.ts";
 import {
   availableQueueItems,
   type DirectorOptions,
@@ -332,6 +339,7 @@ export async function refreshReviewQueue(
   );
   const evidence: QueueItemEvidence[] = [];
   const unreadable: QueueItemDecision[] = [];
+  const verifiedReads = new Map<string, QueueItemEvidence>();
   reads.forEach((read, index) => {
     const target = references[index];
     const url = `https://github.com/${target.repository}/pull/${target.number}`;
@@ -351,6 +359,7 @@ export async function refreshReviewQueue(
       (!prior ||
         matchesTracked(prior, read.value))
     ) {
+      verifiedReads.set(key, read.value);
       const candidate = candidates.get(key);
       const link = candidate && bindIssuePr(candidate, read.value);
       if (inFlight.has(key) && read.value.pullRequest.state !== "open") retain();
@@ -392,7 +401,6 @@ export async function refreshReviewQueue(
         reason: read?.status === "rejected"
           ? safeFailureReason(read.reason)
           : "Pull request references changed during queue refresh",
-        unread: true,
       });
     }
   });
@@ -414,6 +422,22 @@ export async function refreshReviewQueue(
       }
     }
   }
+  const refreshedAt = (options.now?.() ?? new Date()).toISOString();
+  const readings = references.flatMap((target): PullRequestReading[] => {
+    const key = itemKey(target.repository, target.number), read = verifiedReads.get(key);
+    const state = read?.pullRequest.state ?? knownClosed.get(key);
+    if (!state) return [savedReading(priorQueue as SavedQueue | undefined, target) ?? []].flat();
+    const { head, baseBranch } = read?.pullRequest ?? {}, baseTip = read?.currentBaseTip;
+    return [{
+      ...target,
+      state,
+      ...(head ? { head } : {}),
+      ...(baseBranch ? { baseBranch } : {}),
+      ...(baseTip ? { baseTip } : {}),
+      readAt,
+      refreshedAt,
+    }];
+  });
   const uncertain = evaluated.uncertain +
     unreadable.filter((item) => item.action === "blocked").length;
   const result = {
@@ -492,9 +516,10 @@ export async function refreshReviewQueue(
       ? { orderedPullRequests: await orderedQueueDigest(saved.record) }
       : {}),
     invalidReceipts,
+    readings,
     limit: effectiveLimit,
     readAt,
-    refreshedAt: (options.now?.() ?? new Date()).toISOString(),
+    refreshedAt,
   }, options);
   return result;
 }

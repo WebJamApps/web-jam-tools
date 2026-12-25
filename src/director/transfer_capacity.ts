@@ -262,6 +262,7 @@ export async function assessedTransferCapacity(
         ...(receipt.terra ? ["Terra"] : []),
       ].filter((model) => restrictionAllows(record.scope, model)),
     },
+    minimums: receipt.minimums,
     sourceRef: `transfer:${record.coordinator.sessionId}:${receipt.digest}`,
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 60_000).toISOString(),
