@@ -128,6 +128,44 @@ function assignment(snapshot: string, key: "TMUX" | "TMUX_PANE") {
   return values[0];
 }
 
+function isHelperCodexMeta(meta: Record<string, unknown>, id: string): boolean {
+  if (meta.thread_source === "user") return false;
+  const source = meta.source;
+  if (!source || typeof source !== "object" || Array.isArray(source)) return false;
+  const sourceObj = source as Record<string, unknown>;
+  const sourceKeys = Object.keys(sourceObj);
+  if (sourceKeys.length !== 1 || sourceKeys[0] !== "subagent") return false;
+  const topParent = meta.parent_thread_id;
+  if (topParent !== undefined && topParent !== null) {
+    if (typeof topParent !== "string" || !CODEX_UUID_RE.test(topParent) || topParent === id) {
+      return false;
+    }
+  }
+  const subagent = sourceObj.subagent;
+  if (typeof subagent === "string") {
+    return /^[a-z][a-z0-9_-]*$/i.test(subagent);
+  }
+  if (!subagent || typeof subagent !== "object" || Array.isArray(subagent)) return false;
+  const subObj = subagent as Record<string, unknown>;
+  const subKeys = Object.keys(subObj);
+  if (subKeys.length !== 1 || subKeys[0] !== "thread_spawn") return false;
+  const spawn = subObj.thread_spawn;
+  if (!spawn || typeof spawn !== "object" || Array.isArray(spawn)) return false;
+  const spawnObj = spawn as Record<string, unknown>;
+  const spawnParent = spawnObj.parent_thread_id;
+  if (typeof spawnParent !== "string" || !CODEX_UUID_RE.test(spawnParent) || spawnParent === id) {
+    return false;
+  }
+  if (typeof topParent === "string" && topParent !== spawnParent) return false;
+  if (
+    spawnObj.depth !== undefined &&
+    (!Number.isInteger(spawnObj.depth) || (spawnObj.depth as number) < 1)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function classifyCodexLock(raw: string, id: string): "human" | "helper" {
   const metas: Record<string, unknown>[] = [];
   for (const line of raw.split("\n")) {
@@ -154,15 +192,7 @@ function classifyCodexLock(raw: string, id: string): "human" | "helper" {
   }
   const meta = metas[0];
   if (isHumanStartedCodexMeta(meta)) return "human";
-  const source = meta.source;
-  const subagent = typeof source === "object" && source !== null && !Array.isArray(source)
-    ? (source as Record<string, unknown>).subagent
-    : undefined;
-  const isSubagent = (typeof subagent === "string" && subagent.trim().length > 0) ||
-    (typeof subagent === "object" && subagent !== null && !Array.isArray(subagent));
-  const hasParent = typeof meta.parent_thread_id === "string" &&
-    CODEX_UUID_RE.test(meta.parent_thread_id);
-  if (isSubagent || hasParent) return "helper";
+  if (isHelperCodexMeta(meta, id)) return "helper";
   throw new Error("Unclassified Codex writer lock");
 }
 

@@ -401,15 +401,58 @@ Deno.test("an in-process Codex thread is verified from its held writer lock with
     await Deno.writeTextFile(subRollout, "{");
     await assertRejects(lookup);
 
-    // Unclassified non-helper rollout (neither human nor helper) fails closed.
+    // Contradictory or empty helper metadata fails closed: self-parenting,
+    // conflicting user metadata, empty subagent objects, and non-helper sources.
+    for (
+      const badMeta of [
+        { id: subId, source: "exec", originator: "codex_exec" },
+        {
+          id: subId,
+          source: "cli",
+          originator: "codex-tui",
+          thread_source: "user",
+          parent_thread_id: subId,
+        },
+        {
+          id: subId,
+          source: "cli",
+          originator: "codex-tui",
+          parent_thread_id: mainId,
+        },
+        { id: subId, source: { subagent: {} }, originator: "codex-tui" },
+        {
+          id: subId,
+          source: { subagent: "collab" },
+          originator: "codex-tui",
+          thread_source: "user",
+        },
+        {
+          id: subId,
+          source: { subagent: { thread_spawn: { parent_thread_id: subId, depth: 1 } } },
+          originator: "codex-tui",
+        },
+      ]
+    ) {
+      await Deno.writeTextFile(
+        subRollout,
+        JSON.stringify({ type: "session_meta", payload: badMeta }) + "\n",
+      );
+      await assertRejects(lookup);
+    }
+
+    // Valid thread_spawn helper referencing mainId is accepted.
     await Deno.writeTextFile(
       subRollout,
       JSON.stringify({
         type: "session_meta",
-        payload: { id: subId, source: "exec", originator: "codex_exec" },
+        payload: {
+          id: subId,
+          source: { subagent: { thread_spawn: { parent_thread_id: mainId, depth: 1 } } },
+          originator: "codex-tui",
+        },
       }) + "\n",
     );
-    await assertRejects(lookup);
+    assertEquals(await lookup(), mainId);
 
     // Duplicated second rollout fails closed.
     await Deno.writeTextFile(subRollout, subMeta);
@@ -435,21 +478,21 @@ Deno.test("an in-process Codex thread is verified from its held writer lock with
     secondHuman.lockSync(true);
     await assertRejects(lookup);
     secondHuman.unlockSync();
+    sub.unlockSync();
+    one.unlockSync();
 
-    // Non-UUID and malformed 36-character lock files in thread-writer-locks are rejected.
+    // Lone non-UUID and malformed 36-character lock files are rejected specifically.
     using bad = await Deno.open(locks + "not-a-uuid.lock", { create: true, write: true });
     bad.lockSync(true);
-    await assertRejects(lookup);
+    await assertRejects(lookup, Error, "Invalid Codex lock");
     bad.unlockSync();
     using badDashes = await Deno.open(locks + "-".repeat(36) + ".lock", {
       create: true,
       write: true,
     });
     badDashes.lockSync(true);
-    await assertRejects(lookup);
+    await assertRejects(lookup, Error, "Invalid Codex lock");
     badDashes.unlockSync();
-    sub.unlockSync();
-    one.unlockSync();
 
     // With 0 locks held directly by pid (daemon-backed Codex), fall back to shell_snapshots.
     await Deno.mkdir(dir + "shell_snapshots", { recursive: true });

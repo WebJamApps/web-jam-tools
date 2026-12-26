@@ -145,21 +145,44 @@ const readable = (text: string) => /^[\x20-\x7e\u00c0-\u024f]+$/u.test(text);
 function codexWrappedRows(text: string, width: number): number[] {
   const rows: number[] = [];
   let current = 2;
-  for (const word of text.split(" ")) {
-    const sep = current > 2 ? 1 : 0;
-    if (current > 2 && current + sep + word.length > width) {
-      rows.push(current);
-      current = 2;
-    } else {
-      current += sep;
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === " ") {
+      let end = i;
+      while (end < text.length && text[end] === " ") end++;
+      const spaces = end - i;
+      let wordEnd = end;
+      while (wordEnd < text.length && text[wordEnd] !== " ") wordEnd++;
+      const nextWord = wordEnd - end;
+      if (spaces === 1 && nextWord > 0 && current > 2 && current + 1 + nextWord > width) {
+        rows.push(current);
+        current = 2;
+        i = end;
+        continue;
+      }
+      let rem = spaces;
+      while (rem > 0) {
+        if (current >= width) {
+          rows.push(width);
+          current = 2;
+        }
+        const take = Math.min(rem, width - current);
+        current += take;
+        rem -= take;
+      }
+      i = end;
+      continue;
     }
-    let remaining = word.length;
-    while (current + remaining > width) {
+    let wordEnd = i;
+    while (wordEnd < text.length && text[wordEnd] !== " ") wordEnd++;
+    let rem = wordEnd - i;
+    while (current + rem > width) {
       rows.push(width);
-      remaining -= width - current;
+      rem -= width - current;
       current = 2;
     }
-    current += remaining;
+    current += rem;
+    i = wordEnd;
   }
   rows.push(current);
   return rows;
@@ -167,11 +190,11 @@ function codexWrappedRows(text: string, width: number): number[] {
 
 export function fits(s: Screen, text: string, tool?: Tool) {
   if (!readable(text) || s.width < 4 || s.y < 0 || s.y >= s.height) return false;
+  // Include a spare cursor cell. Unknown terminal cell widths are refused.
+  if (text.length + 2 >= s.width * (s.height - s.y)) return false;
   if (tool === "codex") {
     const rows = codexWrappedRows(text, s.width);
     return rows.length <= s.height - s.y && rows.at(-1)! < s.width;
   }
-  // Include a spare cursor cell. Unknown terminal cell widths are refused.
-  return text.length + 2 < s.width * (s.height - s.y) &&
-    (text.length + 2) % s.width !== 0;
+  return (text.length + 2) % s.width !== 0;
 }
