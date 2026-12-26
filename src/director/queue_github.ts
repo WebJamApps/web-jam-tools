@@ -85,7 +85,18 @@ function version(value: unknown): number[] | undefined {
   return parts.every(Number.isSafeInteger) ? parts : undefined;
 }
 
-function versionState(base: unknown, head: unknown): "current" | "needs-bump" | "unknown" {
+export function nodeVersionRequired(repository: string) {
+  const nodeRepos = [
+    "collegelutheran",
+    "jammusic",
+    "timshermanmusic",
+    "web-jam-back",
+    "webjamsocketcluster",
+  ];
+  return nodeRepos.includes(repository.split("/")[1]?.toLowerCase());
+}
+
+export function versionState(base: unknown, head: unknown): "current" | "needs-bump" | "unknown" {
   const a = version(object(base).version), b = version(object(head).version);
   if (!a || !b) return "unknown";
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return b[i] > a[i] ? "current" : "needs-bump";
@@ -277,17 +288,10 @@ export async function githubQueueFacts(
     reportedBaseState,
     state: headCompare.state,
   };
-  const nodeRepos = [
-    "collegelutheran",
-    "jammusic",
-    "timshermanmusic",
-    "web-jam-back",
-    "webjamsocketcluster",
-  ];
   const short = pr.repository.split("/")[1].toLowerCase();
   let versionResult: "current" | "needs-bump" | "not-applicable" | "unknown" = "unknown";
   if (short === "web-jam-tools") versionResult = "not-applicable";
-  else if (nodeRepos.includes(short)) {
+  else if (nodeVersionRequired(pr.repository)) {
     try {
       versionResult = versionState(
         await packageVersion(run, pr.repository, baseTip),

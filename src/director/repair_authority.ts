@@ -9,6 +9,7 @@ import {
   observedRepairWorkerSession,
   type RunRecord,
   type VerifiedRepairTarget,
+  verifiedWorktreeTurn,
   workerRestriction,
   type WorkerTool,
 } from "./record.ts";
@@ -206,7 +207,12 @@ export function verifyBoundRepairTarget(
     !sha(bound.head) || !sha(bound.reportedBase) || !sha(bound.baseTip) || !sha(bound.localHead) ||
     bound.head !== live.head || bound.reportedBase !== live.reportedBase ||
     bound.baseTip !== live.baseTip || bound.localHead !== live.localHead ||
-    (bound.localHead !== bound.head && reassignedRepairHead(run, assignment) !== bound.localHead)
+    (bound.localHead !== bound.head &&
+      reassignedRepairHead(run, assignment) !== bound.localHead &&
+      !(assignment.continuation?.outcome?.attempted &&
+        assignment.worktreeObservedTurn === "continuation:" + assignment.continuation.id &&
+        verifiedWorktreeTurn(assignment) === assignment.worktreeObservedTurn &&
+        assignment.handoffs.at(-1)?.verifiedTarget === bound))
   ) {
     throw new Error("The verified target commit evidence does not match live refs");
   }
