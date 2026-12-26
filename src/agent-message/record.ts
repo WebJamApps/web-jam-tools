@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 /** Private append history, one replaceable record per attempt. Times are UTC milliseconds. */
 export type Tool = "claude" | "codex" | "agy";
 export interface Endpoint {
@@ -31,7 +33,8 @@ export interface Ledger {
   deliveries: Delivery[];
 }
 
-export const sameSession = (a: Endpoint, b: Endpoint) =>
+export type Recipient = Pick<Endpoint, "tool" | "session">;
+export const sameSession = (a: Recipient, b: Recipient) =>
   a.tool === b.tool && a.session === b.session;
 export const samePane = (a: Endpoint, b: Endpoint) => a.server === b.server && a.pane === b.pane;
 export const sameOwner = (a: Endpoint, b: Endpoint) =>
@@ -50,7 +53,7 @@ export function normalize(body: string): string {
   return text;
 }
 
-function labels(from: Endpoint) {
+export function labels(from: Endpoint) {
   const source = from.tool + " in tab " + from.tab + ", not Josh]";
   return ["[Message from " + source + " ", " [End of message from " + source];
 }
@@ -174,7 +177,14 @@ export class Records {
     if (!raw.endsWith("\n")) throw new Error("Truncated history");
     const [header, ...deliveries] = raw.slice(0, -1).split("\n").map((line) => JSON.parse(line));
     if (Object.keys(header).length !== 1) throw new Error("Invalid header");
-    const list = { coverageStart: header.coverageStart, deliveries };
+    // A copied row is the same attempt. Contradictory versions must never pick a winner.
+    const unique = new Map<string, Delivery>();
+    for (const delivery of deliveries) {
+      const prior = unique.get(delivery.id);
+      if (prior && !isDeepStrictEqual(prior, delivery)) throw new Error("Conflicting delivery");
+      unique.set(delivery.id, delivery);
+    }
+    const list = { coverageStart: header.coverageStart, deliveries: [...unique.values()] };
     validate(list);
     return list;
   }
@@ -199,6 +209,12 @@ export class Records {
 
   read() {
     return this.locked(() => this.load());
+  }
+
+  /** Writers publish by atomic rename. Read-only hooks must never create a lock or history. */
+  snapshot(): Ledger {
+    check(Deno.lstatSync(this.dir), true);
+    return this.load();
   }
 
   update(edit: (list: Ledger) => void, now: number) {
