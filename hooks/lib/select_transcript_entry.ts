@@ -38,6 +38,8 @@
  *   printf '%s' "$input" | deno run --allow-read hooks/lib/select_transcript_entry.ts [--text|--model|--json|--opus-gate]
  */
 
+import type { AttributedMessage, MessageHistory, Uncertain } from "./agent_messages.ts";
+
 export interface TranscriptContentBlock {
   type?: string;
   text?: string;
@@ -415,7 +417,8 @@ export function selectSessionModel(entries: readonly TranscriptEntry[]): string 
 }
 
 /**
- * Is this entry a prompt a person actually sent (web-jam-tools#965)?
+ * Does Claude Code mark this as a human prompt (web-jam-tools#965)?
+ * This tool-level predicate cannot distinguish keyboard delivery from Josh's own typing.
  *
  * Narrower than isUserTurnBoundary(), which also accepts task notifications
  * (`origin.kind: "task-notification"`), hook and skill-body injections (`isMeta: true`), and
@@ -442,6 +445,15 @@ export function selectLastHumanPromptEntry(
     }
   }
   return null;
+}
+
+/** Unlike a turn boundary, a verified agent input cannot replace the latest human prompt.
+ * Return uncertainty to the caller: skipping it might hide a cancellation. */
+export function selectLastAttributedPrompt(
+  history: MessageHistory,
+): AttributedMessage | Uncertain | null {
+  if (history.kind === "uncertain") return history;
+  return history.turns.findLast((turn) => turn.kind !== "agent") ?? null;
 }
 
 export interface OpusGateInfo {
