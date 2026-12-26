@@ -256,7 +256,8 @@ Deno.test("repair settlement verifies the current digest twice across aliases an
     }];
     await saveRecord(record, options);
     const verified: string[][] = [];
-    let actual = digest, running = false;
+    let actual = digest;
+    let previousState: "running" | "unknown" | "stopped" = "stopped";
     let unusedReads = 0;
     const source = githubQueueSource(
       record.runId,
@@ -268,7 +269,7 @@ Deno.test("repair settlement verifies the current digest twice across aliases an
       },
       (worker) =>
         Promise.resolve({
-          worker: running ? "running" : "stopped",
+          worker: worker.worktreeDigest === previous.worktreeDigest ? previousState : "stopped",
           worktree: worker.worktreeDigest === actual ? "unchanged" : "changed",
         }),
       false,
@@ -292,9 +293,15 @@ Deno.test("repair settlement verifies the current digest twice across aliases an
     assertEquals(verified, [[canonical, digest], [canonical, digest]]);
     record.repairCheckouts = [];
     await saveRecord(record, options);
-    running = true;
+    // The newer repair matches, but the earlier worker could still be writing.
+    previousState = "unknown";
+    const blocked = await source.inspect(repository, number);
+    assertEquals(blocked.activeAuthor, true);
+    assertEquals(blocked.repairInProgress, true);
+    assertEquals(blocked.obstacle, "A worker has not been verified stopped");
+    previousState = "running";
     assertEquals(await held(), true);
-    running = false;
+    previousState = "stopped";
     actual = "f".repeat(64);
     assertEquals(await held(), true);
     await Deno.remove(path);

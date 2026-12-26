@@ -481,14 +481,17 @@ export function githubQueueSource(
               const matches = [];
               for (const worker of workers) {
                 const observed = await inspectWorker(worker);
-                if (observed.worker === "running") {
-                  throw new CheckoutHold("A worker is still editing the checkout");
+                // A stale digest does not prove the previous worker has stopped.
+                if (observed.worker !== "stopped") {
+                  throw new CheckoutHold(
+                    observed.worker === "running"
+                      ? "A worker is still editing the checkout"
+                      : "A worker has not been verified stopped",
+                  );
                 }
                 if (observed.worktree === "changed") continue;
-                if (observed.worker !== "stopped" || observed.worktree !== "unchanged") {
-                  throw new CheckoutHold(
-                    "A worker or checkout has not been verified stopped and unchanged",
-                  );
+                if (observed.worktree !== "unchanged") {
+                  throw new CheckoutHold("The checkout has not been verified unchanged");
                 }
                 matches.push(worker);
               }
