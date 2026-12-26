@@ -417,8 +417,19 @@ Deno.test("an in-process Codex thread is verified from its held writer lock with
 
     // With 0 locks held directly by pid (daemon-backed Codex), fall back to shell_snapshots.
     await Deno.mkdir(dir + "shell_snapshots", { recursive: true });
+    const uptimeOut = await new Deno.Command("/bin/bash", {
+      args: ["-c", 'read -r secs rest < /proc/uptime && echo "$secs"'],
+    }).output();
+    const launched = Date.now() -
+      Number(new TextDecoder().decode(uptimeOut.stdout).trim()) * 1000 +
+      Number(start) * 10;
+    // Ensure snapshot stamp + mtime are strictly after `launched` even in
+    // containers where /proc/uptime and /proc/$pid/stat use different epochs.
+    const snapMs = Math.max(Date.now(), Math.ceil(launched) + 5000);
+    const snapPath = dir + "shell_snapshots/" + mainId + "." + snapMs + ".sh";
     const content = 'declare -x TMUX="/test.sock,19,0"\nexport TMUX_PANE="%2"\n';
-    await Deno.writeTextFile(dir + "shell_snapshots/" + mainId + "." + Date.now() + ".sh", content);
+    await Deno.writeTextFile(snapPath, content);
+    await Deno.utime(snapPath, snapMs / 1000, snapMs / 1000);
     // Hold the lock from a separate child process so Deno.pid itself holds 0 locks.
     const daemon = new Deno.Command(Deno.execPath(), {
       args: [
