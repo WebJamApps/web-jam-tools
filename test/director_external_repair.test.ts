@@ -407,6 +407,18 @@ for (const tool of ["claude-code", "agy"] as const) {
           assert("record" in repeated);
           assertEquals(repeated.record.recoveryHolds, [`pr:${repo.toLowerCase()}#8`]);
         }
+        // Control: issue continuation recovery refuses PR repair assignments; observe-external-continuation owns PR repairs.
+        if (mode === "invalid-receipt") {
+          await assertRejects(
+            () =>
+              directorCommand(
+                ["recover-issue-continuation", run.runId, handoff.key, continuationId],
+                { director: currentOptions },
+              ),
+            Error,
+            "No unresolved external issue continuation",
+          );
+        }
       }));
   }
 }
