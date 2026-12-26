@@ -141,14 +141,18 @@ function isInvalidToolOrModel(val: string): boolean {
  * Refuses a review body with no well-formed "🤖 Reviewed by <tool> — <model>"
  * line, so a posted review always says which agent and model wrote it. A
  * pure function of the body text: it has no way to fail on its own, so there
- * is no "cannot be determined" outcome. It checks the line is present and
- * well-formed on the last non-empty line, outside any code block — never that
- * the named model is the one really running.
+ * is no "cannot be determined" outcome. It checks the raw final non-empty line
+ * against the same signature grammar the signer uses while verifying it is
+ * visible (outside code blocks and HTML comments) — never that the named model
+ * is the one really running.
  */
 export function checkReviewerLine(body: string): GuardResult {
   const lines = body.trimEnd().split(/\r?\n/);
+  const rawLast = lines[lines.length - 1] ?? "";
   const last = visibleLines(body).at(-1);
-  const match = last?.lineNum === lines.length ? last.text.match(REVIEWER_LINE) : null;
+  const match = last?.lineNum === lines.length && rawLast.trimEnd() === last.text
+    ? rawLast.match(REVIEWER_LINE)
+    : null;
   if (!match) {
     return {
       ok: false,
@@ -373,11 +377,20 @@ function repeatedPart(headings: string[]): string | undefined {
   return undefined;
 }
 
+/** Exact summary heading accepted by review readers and the duplicate check. */
+const CANONICAL_REVIEW_HEADING = /^## PR Review Summary[ \t]*$/;
+
 function parseReviewForm(body: string): ParsedForm | string {
   // The closing reviewer line is checked on its own.
+  const rawLines = body.trimEnd().split(/\r?\n/);
   const lines = visibleLines(body).slice(0, -1);
   const start = lines.findIndex((line) => headingOf(line) === REVIEW_SUMMARY_HEADER);
   if (start < 0) return `missing a standalone "${REVIEW_SUMMARY_HEADER}" heading`;
+  const rawHeading = rawLines[lines[start].lineNum - 1] ?? "";
+  if (!CANONICAL_REVIEW_HEADING.test(rawHeading)) {
+    return `the "${REVIEW_SUMMARY_HEADER}" heading must be written exactly as ` +
+      `"${REVIEW_SUMMARY_HEADER}" (found "${rawHeading}")`;
+  }
   const early = lines.slice(0, start).map(headingOf).find((heading) =>
     heading !== undefined && FORM_PARTS.some((part) => part.includes(heading))
   );

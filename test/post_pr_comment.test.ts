@@ -13,6 +13,7 @@ import {
   REVIEW_SUMMARY_HEADER,
   runFormGuards,
 } from "../scripts/gh-write/guard.ts";
+import { selectCurrentReviewFindings } from "../src/fix-pr/review_findings.ts";
 import { variedFakeBody } from "./support/varied_fake_value.ts";
 import { withClaudeSigningFixture } from "./support/claude_signing_fixture.ts";
 import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixture.ts";
@@ -812,7 +813,7 @@ const FOLLOW_UP_FORM_CASES: ReadonlyArray<readonly [string, string, string | nul
   [
     "a follow-up whose heading has leading spaces and no finding",
     "  ## PR Review Summary\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon",
-    'missing "### 🟡 Suggestions"',
+    'must be written exactly as "## PR Review Summary"',
   ],
   [
     "a follow-up whose heading is in other letters",
@@ -896,4 +897,142 @@ Deno.test("post-pr-comment: an unreadable body file is REFUSED with a clear mess
   assertEquals(code, 1);
   assertEquals(calls, []);
   assertStringIncludes(errors.join("\n"), "cannot read body file /tmp/example-comment.md");
+});
+
+const FOLLOW_UP_BLOCKING =
+  "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Failing: Format check.\n\n🤖 Reviewed by Claude Code — Claude Opus";
+
+Deno.test("post-pr-comment: rejects inline HTML comment inside reviewer marker under Codex Luna signing", () =>
+  withSigningFixture(async (signing) => {
+    const controlCalls: string[][] = [];
+    assertEquals(
+      await run(
+        ARGS,
+        fakeDeps({
+          signing,
+          readFileText: () => Promise.resolve(FOLLOW_UP_BLOCKING),
+          runCmd: (cmd) => {
+            controlCalls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+          },
+        }),
+      ),
+      0,
+    );
+    const controlPost = controlCalls.find((cmd) => cmd[0] === "gh" && cmd[2] === "comment");
+    assert(controlPost);
+    const controlPostedBody = controlPost[controlPost.indexOf("--body") + 1];
+    assertStringIncludes(controlPostedBody, LUNA_SIGNATURE);
+    assertEquals(
+      selectCurrentReviewFindings({
+        reviews: [],
+        comments: [{ body: controlPostedBody, createdAt: "2026-12-22T17:04:49Z" }],
+      }).length,
+      1,
+    );
+
+    const refusedMarkers = [
+      "🤖 Reviewed <!--note-->by Claude Code — Claude Opus",
+      "  🤖 Reviewed by Claude Code — Claude Opus",
+    ];
+    for (const marker of refusedMarkers) {
+      const calls: string[][] = [];
+      const errors: string[] = [];
+      const originalError = console.error;
+      console.error = (...args: unknown[]) => errors.push(args.join(" "));
+      let code: number;
+      try {
+        code = await run(
+          ARGS,
+          fakeDeps({
+            signing,
+            readFileText: () =>
+              Promise.resolve(FOLLOW_UP_BLOCKING.replace(CLAUDE_REVIEWER, marker)),
+            runCmd: (cmd) => {
+              calls.push(cmd);
+              return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+            },
+          }),
+        );
+      } finally {
+        console.error = originalError;
+      }
+      assertEquals(code, 1, `expected refusal for ${JSON.stringify(marker)}`);
+      assertEquals(calls, [], `expected no gh call for ${JSON.stringify(marker)}`);
+      assertStringIncludes(
+        errors.join("\n"),
+        'missing the "🤖 Reviewed by <tool> — <model>" line',
+      );
+    }
+
+    const commentedAuthorMarkers = [
+      "🤖 Reviewed by Claude Code<!--note--> — Claude Opus",
+      "🤖 Reviewed by Claude Code — <!--note-->Claude Opus",
+      "🤖 Reviewed by Claude Code — Claude Opus <!--note-->",
+    ];
+    for (const marker of commentedAuthorMarkers) {
+      // Unrewritten inline comments on the final line are refused by the guard.
+      assertEquals(
+        runFormGuards(FOLLOW_UP_BLOCKING.replace(CLAUDE_REVIEWER, marker), {
+          requireReviewerLine: true,
+          reviewForm: "follow-up",
+        }).ok,
+        false,
+        `expected guard refusal for ${JSON.stringify(marker)}`,
+      );
+      // Under Codex signing, the signer recognizes the raw marker and replaces it with Luna.
+      const calls: string[][] = [];
+      const code = await run(
+        ARGS,
+        fakeDeps({
+          signing,
+          readFileText: () => Promise.resolve(FOLLOW_UP_BLOCKING.replace(CLAUDE_REVIEWER, marker)),
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+          },
+        }),
+      );
+      assertEquals(code, 0, `expected Codex rewrite for ${JSON.stringify(marker)}`);
+      const post = calls.find((cmd) => cmd[0] === "gh" && cmd[2] === "comment");
+      assert(post);
+      const postedBody = post[post.indexOf("--body") + 1];
+      assertStringIncludes(postedBody, LUNA_SIGNATURE);
+      assert(!postedBody.includes("<!--note-->"));
+    }
+  }));
+
+Deno.test("post-pr-comment: refuses non-canonical summary headings so accepted follow-ups match review readers", async () => {
+  const badHeadings = [
+    "## PR  Review Summary",
+    "## PR\tReview Summary",
+    "  ## PR Review Summary",
+    "## PR Review Summary ##",
+    "## PR <!--note-->Review Summary",
+  ];
+  for (const heading of badHeadings) {
+    const body = FOLLOW_UP_BLOCKING.replace(REVIEW_SUMMARY_HEADER, heading);
+    const calls: string[][] = [];
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.join(" "));
+    let code: number;
+    try {
+      code = await run(
+        ARGS,
+        fakeDeps({
+          readFileText: () => Promise.resolve(body),
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+          },
+        }),
+      );
+    } finally {
+      console.error = originalError;
+    }
+    assertEquals(code, 1, `expected refusal for ${JSON.stringify(heading)}`);
+    assertEquals(calls, [], `expected no gh call for ${JSON.stringify(heading)}`);
+    assertStringIncludes(errors.join("\n"), 'must be written exactly as "## PR Review Summary"');
+  }
 });
