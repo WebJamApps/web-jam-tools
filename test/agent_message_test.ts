@@ -6,77 +6,8 @@ import { type Endpoint, labelled, Records, type Tool } from "../src/agent-messag
 import { inspect, type Screen } from "../src/agent-message/screen.ts";
 import { boundary, reconcile, transcript } from "../src/agent-message/transcript.ts";
 
-const from: Endpoint = {
-  tool: "claude",
-  session: "source",
-  tab: 4,
-  pane: 0,
-  pid: 123,
-  start: "44",
-  tty: "/dev/pts/4",
-  server: 8,
-};
-const to: Endpoint = {
-  ...from,
-  tool: "codex",
-  session: "dest",
-  tab: 2,
-  pane: 1,
-  pid: 234,
-  tty: "/dev/pts/5",
-};
+import { from, iso, json, row, setup, to } from "./fixtures/agent_messages.ts";
 const mark = { claude: "❯", codex: "›", agy: ">" };
-const json = (...rows: unknown[]) => rows.map((row) => JSON.stringify(row) + "\n").join("");
-const iso = (time: number) => new Date(time).toISOString();
-
-function setup(tool: Tool) {
-  if (tool === "codex") {
-    return json({
-      type: "session_meta",
-      payload: { id: "dest", source: "cli", originator: "codex-tui" },
-    });
-  }
-  return "";
-}
-
-function row(tool: Tool, text: string, time: number, n = 1) {
-  const id = "ref" + n;
-  const timestamp = iso(time);
-  if (tool === "agy") {
-    return {
-      type: "USER_INPUT",
-      source: "USER_EXPLICIT",
-      created_at: timestamp,
-      status: "DONE",
-      step_index: n,
-      content: "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>",
-    };
-  }
-  if (tool === "claude") {
-    return {
-      type: "user",
-      message: { role: "user", content: text },
-      entrypoint: "cli",
-      origin: { kind: "human" },
-      sessionId: "dest",
-      timestamp,
-      uuid: id,
-      parentUuid: n > 1 ? "ref" + (n - 1) : null,
-    };
-  }
-  return {
-    type: "response_item",
-    timestamp,
-    payload: {
-      type: "message",
-      role: "user",
-      id,
-      internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
-      content: [{ type: "input_text", text }],
-    },
-  };
-}
-
 function view(tool: Tool, text = "", width = 110): Screen {
   const value = mark[tool] + " " + text;
   const lines = [];
