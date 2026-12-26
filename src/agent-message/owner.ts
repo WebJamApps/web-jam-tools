@@ -1,4 +1,8 @@
-import { findSessionFiles } from "../../hooks/lib/codex_session_reader.ts";
+import {
+  CODEX_UUID_RE,
+  findSessionFiles,
+  isHumanStartedCodexMeta,
+} from "../../hooks/lib/codex_session_reader.ts";
 import { resolveAntigravityTokenOwnerSync } from "../../hooks/lib/agy_session_reader.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import { callByShell, callShells, readClaudeRecord } from "../director/claude_session.ts";
@@ -10,43 +14,48 @@ export interface Pane {
   server: number;
   pane: number;
   tab: number;
-  tool: Tool;
   tty: string;
   root: number;
 }
 
-// Only emit a foreground process number and kernel start ticks. Never inspect
-// a shell's environment or use a tmux window name as evidence of ownership.
+// Discover the single live agent binary (claude, codex or agy) owning this
+// pane's foreground tty, emitting only tool name, PID and kernel start ticks.
+// Never inspect a shell's environment or rely on a tmux window name.
 const FOREGROUND = `set -eu
-for pid in $(pgrep -x "$1"); do
-  [[ -O /proc/$pid && /proc/$pid/fd/0 -ef $2 ]] || continue
-  IFS= read -r stat < "/proc/$pid/stat"
-  read -ra fields <<< "\${stat##*) }"
-  [[ \${fields[2]} == "\${fields[5]}" ]] || continue
-  start=\${fields[19]}
-  current=$pid
-  while (( current > 1 && current != $3 )); do
-    IFS= read -r stat < "/proc/$current/stat"
-    read -ra f <<< "\${stat##*) }"
-    current=\${f[1]}
-    if (( current > 1 )); then
-      read -r parent < "/proc/$current/comm"
-      case $parent in claude|codex|agy) exit 1;; esac
+for tool in claude codex agy; do
+  for pid in $(pgrep -x "$tool" || true); do
+    [[ -O /proc/$pid && /proc/$pid/fd/0 -ef $1 ]] || continue
+    read -r comm < "/proc/$pid/comm"
+    [[ $comm == "$tool" ]] || continue
+    IFS= read -r stat < "/proc/$pid/stat"
+    read -ra fields <<< "\${stat##*) }"
+    [[ \${fields[2]} == "\${fields[5]}" ]] || continue
+    start=\${fields[19]}
+    current=$pid
+    while (( current > 1 && current != $2 )); do
+      IFS= read -r stat < "/proc/$current/stat"
+      read -ra f <<< "\${stat##*) }"
+      current=\${f[1]}
+      if (( current > 1 )); then
+        read -r parent < "/proc/$current/comm"
+        case $parent in claude|codex|agy) exit 1;; esac
+      fi
+    done
+    if (( current == $2 )); then
+      echo "$tool $pid $start"
     fi
   done
-  if (( current == $3 )); then
-    echo "$pid $start"
-  fi
 done`;
 
 async function foreground(p: Pane) {
   const result = await new Deno.Command("/bin/bash", {
-    args: ["-c", FOREGROUND, "owner", p.tool, p.tty, String(p.root)],
+    args: ["-c", FOREGROUND, "owner", p.tty, String(p.root)],
     stderr: "null",
   }).output();
-  const match = result.success && /^(\d+) (\d+)\n$/.exec(new TextDecoder().decode(result.stdout));
+  const match = result.success &&
+    /^(claude|codex|agy) (\d+) (\d+)\n$/.exec(new TextDecoder().decode(result.stdout));
   if (!match) throw new Error("No unique foreground owner");
-  return { pid: Number(match[1]), start: match[2] };
+  return { tool: match[1] as Tool, pid: Number(match[2]), start: match[3] };
 }
 
 function single(ids: string[]) {
@@ -56,9 +65,10 @@ function single(ids: string[]) {
   return ids[0];
 }
 
-// Interactive agy has no --conversation argument. Its live conversation
-// owns an exclusive presence lock. Check the kernel's holder PID and start
-// ticks, and verify that the descriptor still names the original file.
+// Inspect exclusive advisory FLOCK locks held directly by the foreground
+// process under a lock directory. Checks kernel holder PID and start ticks
+// before and after scanning, and verifies each descriptor still names its
+// owned non-symlink file.
 const PRESENCE = `set -eu
 check_start() {
   IFS= read -r stat < "/proc/$1/stat"
@@ -82,14 +92,18 @@ for info in /proc/"$1"/fdinfo/*; do
 done
 check_start "$1" "$2"`;
 
-export async function agyId(home: string, pid: number, start: string) {
-  const dir = home + "/.gemini/antigravity-cli/presence";
+async function heldLocks(dir: string, pid: number, start: string): Promise<string[]> {
   const result = await new Deno.Command("/bin/bash", {
     args: ["-c", PRESENCE, "presence", String(pid), start, dir],
     stderr: "null",
   }).output();
-  if (!result.success) throw new Error("Unverified agy presence");
-  return single(new TextDecoder().decode(result.stdout).trimEnd().split("\n"));
+  if (!result.success) throw new Error("Unverified lock presence");
+  const out = new TextDecoder().decode(result.stdout).trimEnd();
+  return out ? out.split("\n") : [];
+}
+
+export async function agyId(home: string, pid: number, start: string) {
+  return single(await heldLocks(home + "/.gemini/antigravity-cli/presence", pid, start));
 }
 
 export async function claudeId(home: string, pid: number, start: string) {
@@ -114,14 +128,120 @@ function assignment(snapshot: string, key: "TMUX" | "TMUX_PANE") {
   return values[0];
 }
 
-/** The latest shell snapshot of a live thread must name this server and pane
- * and must have been taken after the foreground client started. */
-export async function codexId(home: string, tmux: string, pane: number, start: string) {
+const RECOGNIZED_CODEX_SUBAGENT_KINDS = new Set([
+  "collab",
+  "review",
+  "compact",
+  "memory_consolidation",
+]);
+
+function isHelperCodexMeta(meta: Record<string, unknown>, id: string): boolean {
+  if (
+    (meta.originator !== undefined && meta.originator !== "codex-tui") ||
+    (meta.thread_source !== undefined && meta.thread_source !== "subagent")
+  ) return false;
+  const source = meta.source;
+  if (!source || typeof source !== "object" || Array.isArray(source)) return false;
+  const sourceObj = source as Record<string, unknown>;
+  const sourceKeys = Object.keys(sourceObj);
+  if (sourceKeys.length !== 1 || sourceKeys[0] !== "subagent") return false;
+  const topParent = meta.parent_thread_id;
+  if (topParent !== undefined && topParent !== null) {
+    if (typeof topParent !== "string" || !CODEX_UUID_RE.test(topParent) || topParent === id) {
+      return false;
+    }
+  }
+  const subagent = sourceObj.subagent;
+  if (typeof subagent === "string") {
+    return RECOGNIZED_CODEX_SUBAGENT_KINDS.has(subagent);
+  }
+  if (!subagent || typeof subagent !== "object" || Array.isArray(subagent)) return false;
+  const subObj = subagent as Record<string, unknown>;
+  const subKeys = Object.keys(subObj);
+  if (subKeys.length !== 1 || subKeys[0] !== "thread_spawn") return false;
+  const spawn = subObj.thread_spawn;
+  if (!spawn || typeof spawn !== "object" || Array.isArray(spawn)) return false;
+  const spawnObj = spawn as Record<string, unknown>;
+  const spawnParent = spawnObj.parent_thread_id;
+  if (typeof spawnParent !== "string" || !CODEX_UUID_RE.test(spawnParent) || spawnParent === id) {
+    return false;
+  }
+  if (typeof topParent === "string" && topParent !== spawnParent) return false;
+  if (
+    spawnObj.depth !== undefined &&
+    (!Number.isInteger(spawnObj.depth) || (spawnObj.depth as number) < 1)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function classifyCodexLock(raw: string, id: string): "human" | "helper" {
+  const metas: Record<string, unknown>[] = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new Error("Unreadable Codex rollout");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid Codex rollout");
+    }
+    const row = parsed as Record<string, unknown>;
+    if (row.type === "session_meta") {
+      if (!row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
+        throw new Error("Invalid Codex session metadata");
+      }
+      metas.push(row.payload as Record<string, unknown>);
+    }
+  }
+  if (metas.length !== 1 || metas[0].id !== id) {
+    throw new Error("Ambiguous Codex session metadata");
+  }
+  const meta = metas[0];
+  if (isHumanStartedCodexMeta(meta)) return "human";
+  if (isHelperCodexMeta(meta, id)) return "helper";
+  throw new Error("Unclassified Codex writer lock");
+}
+
+async function humanCodexSessions(root: string, ids: string[]): Promise<string[]> {
+  const human: string[] = [];
+  for (const id of ids) {
+    const paths = await findSessionFiles(root + "/sessions", "-" + id + ".jsonl");
+    if (paths.length !== 1) throw new Error("Unclassified Codex writer lock");
+    if (!(await Deno.lstat(paths[0])).isFile) throw new Error("Invalid Codex rollout path");
+    const raw = new TextDecoder("utf-8", { fatal: true }).decode(await Deno.readFile(paths[0]));
+    if (classifyCodexLock(raw, id) === "human") human.push(id);
+  }
+  return human;
+}
+
+/** Identify a live Codex thread: first by exclusive writer lock(s) held
+ * directly by the foreground process (in-process TUI, which may not write
+ * shell snapshots), and otherwise by a post-launch shell snapshot naming this
+ * tmux server and pane whose writer lock is held (daemon-backed TUI). */
+export async function codexId(
+  home: string,
+  tmux: string,
+  pane: number,
+  start: string,
+  pid?: number,
+) {
   const root = home + "/.codex";
+  if (pid !== undefined) {
+    const held = await heldLocks(root + "/thread-writer-locks", pid, start);
+    if (held.length > 0) {
+      if (held.some((id) => !CODEX_UUID_RE.test(id))) throw new Error("Invalid Codex lock");
+      if (held.length === 1) return single(held);
+      return single(await humanCodexSessions(root, held));
+    }
+  }
   const latest = new Map<string, string>();
   for await (const file of Deno.readDir(root + "/shell_snapshots")) {
     const m = /^([a-f0-9-]{36})\.(\d+)\.sh$/.exec(file.name);
-    if (!m) continue;
+    if (!m || !CODEX_UUID_RE.test(m[1])) continue;
     if (!file.isFile || ![10, 13, 16, 19].includes(m[2].length)) {
       throw new Error("Unreadable snapshot");
     }
@@ -157,13 +277,13 @@ export class Owners {
   constructor(readonly home: string, readonly tmux: string) {}
 
   async identify(p: Pane, caller: boolean): Promise<Endpoint> {
-    const { pid, start } = await foreground(p);
-    const session = p.tool === "claude"
+    const { tool, pid, start } = await foreground(p);
+    const session = tool === "claude"
       ? await claudeId(this.home, pid, start)
-      : p.tool === "codex"
-      ? await codexId(this.home, this.tmux, p.pane, start)
+      : tool === "codex"
+      ? await codexId(this.home, this.tmux, p.pane, start, pid)
       : await agyId(this.home, pid, start);
-    const owner = { ...p, pid, start, session };
+    const owner: Endpoint = { ...p, tool, pid, start, session };
     if (caller) {
       const names = {
         claude: "CLAUDE_CODE_SESSION_ID",
@@ -175,11 +295,11 @@ export class Owners {
       if (
         source?.kind !== "tmux" || source.tmuxPane !== "%" + p.pane ||
         source.tmuxServerPid !== p.server ||
-        env(names[p.tool]) !== session || Object.values(names).filter((name) =>
+        env(names[tool]) !== session || Object.values(names).filter((name) =>
             env(name)
           ).length !== 1
       ) throw new Error("Unverified caller");
-      if (p.tool === "claude") {
+      if (tool === "claude") {
         const call = callByShell(await readClaudeRecord(session, env), await callShells());
         if (!call || call === "ambiguous") throw new Error("Cannot verify top-level call");
       }

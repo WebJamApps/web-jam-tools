@@ -45,22 +45,159 @@ export function inspect(s: Screen, tool: Tool, draft = "") {
   // tmux trims trailing cells. Accept only a fully visible hard wrap, with no
   // guessed spaces, paste previews, hidden lines, or ambiguous display widths.
   if (!readable(draft)) return "draft";
-  let read = "";
-  for (const [i, line] of rows.entries()) {
-    if (i < rows.length - 1 && line.length !== s.width) return "draft";
-    read += i === 0 ? line.slice(2) : line;
+  if (s.x !== rows.at(-1)!.length) return "draft";
+  let hard = "";
+  let hardWrap = true;
+  for (const [i, row] of rows.entries()) {
+    if (
+      (i < rows.length - 1 && row.length !== s.width) ||
+      (tool === "codex" && i > 0 && row.startsWith("  "))
+    ) {
+      hardWrap = false;
+      break;
+    }
+    hard += i === 0 ? row.slice(2) : row;
   }
-  if (!read || s.x !== rows.at(-1)!.length) return "draft";
-  if (read === draft) return "exact";
-  return draft.startsWith(read) ? "partial" : "draft";
+  if (hardWrap && hard) {
+    if (hard === draft) return "exact";
+    if (draft.startsWith(hard)) return "partial";
+  }
+  if (tool === "codex" && rows.length > 1) {
+    // Codex indents wrapped composer lines by two spaces and wraps on word
+    // boundaries. Require every break to be strictly below full width so a
+    // consumed space cannot look identical to a hard mid-word wrap.
+    let pos = 0;
+    let ok = true;
+    for (const [i, row] of rows.entries()) {
+      if (i > 0 && !row.startsWith("  ")) {
+        ok = false;
+        break;
+      }
+      const chunk = row.slice(2);
+      if (i > 0) {
+        const prev = rows[i - 1];
+        const nextWord = /^(\S*)/.exec(chunk)![1].length;
+        if (
+          prev.length >= s.width || nextWord === 0 ||
+          draft[pos] !== " " || draft[pos + 1] === " " ||
+          prev.length + 1 + nextWord <= s.width
+        ) {
+          ok = false;
+          break;
+        }
+        pos++;
+      }
+      if (!draft.startsWith(chunk, pos)) {
+        ok = false;
+        break;
+      }
+      pos += chunk.length;
+    }
+    if (ok && pos > 0) return pos === draft.length ? "exact" : "partial";
+  }
+  return "draft";
+}
+
+// Codex hides its idle shortcut hint from the bottom status line once text is
+// entered in the composer. Allow only that exact prefix to disappear from the
+// original bottom status line so extra composer lines still abort Enter.
+const codexShortcutHint = /^ {2}(?:← for agents · )?\? for shortcuts(?=$|\s)/;
+
+export function sameFooter(initial: Screen, current: Screen, tool: Tool): boolean {
+  const prior = initial.lines.slice(initial.y + 1).filter((line) => line.length);
+  const after = current.lines.slice(current.y + 1).filter((line) => line.length);
+  if (tool !== "codex") {
+    return after.length === prior.length && after.every((line, i) => line === prior[i]);
+  }
+  let p = 0;
+  let a = 0;
+  let usedHint = false;
+  while (p < prior.length) {
+    const priorLine = prior[p];
+    const afterLine = after[a];
+    if (afterLine === priorLine) {
+      p++;
+      a++;
+      continue;
+    }
+    if (!usedHint && p === prior.length - 1 && codexShortcutHint.test(priorLine)) {
+      usedHint = true;
+      const stripped = priorLine.replace(codexShortcutHint, (match) => " ".repeat(match.length));
+      if (stripped.trim().length === 0) {
+        p++;
+        continue;
+      }
+      if (afterLine === stripped) {
+        p++;
+        a++;
+        continue;
+      }
+    }
+    return false;
+  }
+  return a === after.length;
 }
 
 // ASCII and ordinary Latin letters are one terminal cell each. Combining
 // characters, wide glyphs and emoji need an independent display-width proof.
 const readable = (text: string) => /^[\x20-\x7e\u00c0-\u024f]+$/u.test(text);
 
-export function fits(s: Screen, text: string) {
+function codexWrappedRows(text: string, width: number): number[] | null {
+  const rows: number[] = [];
+  let current = 2;
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === " ") {
+      let end = i;
+      while (end < text.length && text[end] === " ") end++;
+      const spaces = end - i;
+      let wordEnd = end;
+      while (wordEnd < text.length && text[wordEnd] !== " ") wordEnd++;
+      const nextWord = wordEnd - end;
+      if (spaces === 1 && nextWord > 0 && current > 2 && current + 1 + nextWord > width) {
+        rows.push(current);
+        current = 2;
+        i = end;
+        continue;
+      }
+      // Repeated spaces that reach or trigger a wrap create an uncertain break
+      // that inspect() refuses before Enter; refuse them before typing.
+      if (
+        spaces > 1 &&
+        (current + spaces >= width || (nextWord > 0 && current + spaces + nextWord > width))
+      ) {
+        return null;
+      }
+      if (current >= width) {
+        rows.push(width);
+        current = 2;
+      }
+      current += spaces;
+      i = end;
+      continue;
+    }
+    let wordEnd = i;
+    while (wordEnd < text.length && text[wordEnd] !== " ") wordEnd++;
+    let rem = wordEnd - i;
+    while (current + rem > width) {
+      rows.push(width);
+      rem -= width - current;
+      current = 2;
+    }
+    current += rem;
+    i = wordEnd;
+  }
+  rows.push(current);
+  return rows;
+}
+
+export function fits(s: Screen, text: string, tool?: Tool) {
+  if (!readable(text) || s.width < 4 || s.y < 0 || s.y >= s.height) return false;
   // Include a spare cursor cell. Unknown terminal cell widths are refused.
-  return readable(text) && text.length + 2 < s.width * (s.height - s.y) &&
-    (text.length + 2) % s.width !== 0;
+  if (text.length + 2 >= s.width * (s.height - s.y)) return false;
+  if (tool === "codex") {
+    const rows = codexWrappedRows(text, s.width);
+    return rows !== null && rows.length <= s.height - s.y && rows.at(-1)! < s.width;
+  }
+  return (text.length + 2) % s.width !== 0;
 }
