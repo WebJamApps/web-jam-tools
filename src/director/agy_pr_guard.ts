@@ -275,9 +275,9 @@ async function installedGuard(
   const wrapper = Deno.ppid;
   return {
     recordRefusal: true,
-    verifyPrWrapper: async () => {
+    readPrLauncher: async () => {
       const saved = await readRun(runId);
-      if (!("record" in saved)) return false;
+      if (!("record" in saved)) return undefined;
       const item = activeAssignment(saved.record, key);
       const handoff = item?.handoffs.at(-1), route = handoff?.agyPrRoute;
       if (
@@ -285,35 +285,9 @@ async function installedGuard(
         handoff.launchRefusal || handoff.started || handoff.outcome ||
         handoff.coordinatorGeneration !== saved.record.coordinator.generation ||
         route.challengeDigest !== digest || Deno.ppid !== wrapper
-      ) return false;
+      ) return undefined;
 
-      // Match the Bash script descriptor, executables, checkout and parent edges.
-      // Never inspect command lines or process environments.
-      const script = `parent_is() {
-  local line
-  while IFS= read -r line; do
-    case "$line" in PPid:*) [[ \${line#PPid:} -eq $2 ]]; return;; esac
-  done < "/proc/$1/status"
-  return 1
-}
-[[ "/proc/$1/exe" -ef /bin/bash && "/proc/$1/fd/255" -ef "$HOME/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh" &&
-   "/proc/$1/cwd" -ef . && "/proc/$2/exe" -ef "/proc/$PPID/exe" &&
-   "/proc/$3/exe" -ef "/proc/$PPID/exe" ]] &&
-  parent_is "$PPID" "$1" && parent_is "$1" "$2" && parent_is "$2" "$3"`;
-      const result = await new Deno.Command("/bin/bash", {
-        args: [
-          "-c",
-          script,
-          "director-pr",
-          String(wrapper),
-          String(route.pid),
-          String(route.parent),
-        ],
-        stdin: "null",
-        stdout: "null",
-        stderr: "null",
-      }).output();
-      return result.success;
+      return { wrapper, pid: route.pid, parent: route.parent };
     },
   };
 }

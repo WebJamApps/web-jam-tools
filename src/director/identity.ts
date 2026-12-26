@@ -110,7 +110,7 @@ export interface CoordinatorCheckOptions extends RunningModelOptions {
   /** Supplies process names nearest first; used by isolated process fixtures. */
   readCallerAncestry?: () => Promise<string[]>;
   /** Only the installed PR guard sets this, after reading the private launch pipe. */
-  verifyPrWrapper?: () => Promise<boolean>;
+  readPrLauncher?: () => Promise<PrLauncher | undefined>;
   /** Supplies this command's Claude Code shell, then others launched with it; used by fixtures. */
   readCallShells?: () => Promise<CallShell[]>;
 }
@@ -122,8 +122,16 @@ export function parseCallerStatus(status: string): { name: string; parent: numbe
   return { name, parent: Number(parent) };
 }
 
-/** Read process names and verify a possible pair without arguments or environment values. */
-async function callerAncestry(): Promise<{ names: string[]; verifiedPair?: string }> {
+interface PrLauncher {
+  wrapper: number;
+  pid: number;
+  parent: number;
+}
+
+/** Verify the wrapper, launcher and possible Codex pair in the same ancestry walk. */
+async function callerAncestry(
+  launcher?: PrLauncher,
+): Promise<{ names: string[]; verifiedPair?: string }> {
   // Deno prohibits reading procfs without --allow-all, even with --allow-read=/proc. This
   // fixed script reads Name/PPid and compares file identities using Bash builtins; it never
   // reads process arguments or environments.
@@ -141,6 +149,17 @@ pid=$PPID; skip=1; count=0; codex_count=0
 while (( pid > 1 )); do
   (( count += 1 )); (( count <= 65 )) || exit 1
   read_status "$pid" || exit 1
+  if (( $# )); then
+    case "$count" in
+      1) [[ $((parent)) == "$1" ]] || exit 1 ;;
+      2) [[ "$pid" == "$1" && $((parent)) == "$2" && "$name" == bash &&
+            "/proc/$pid/exe" -ef /bin/bash && "/proc/$pid/cwd" -ef . &&
+            "/proc/$pid/fd/255" -ef "$HOME/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh" ]] || exit 1 ;;
+      3) [[ "$pid" == "$2" && $((parent)) == "$3" && "$name" == deno &&
+            "/proc/$pid/exe" -ef "/proc/$PPID/exe" ]] || exit 1 ;;
+      4) [[ "$pid" == "$3" && "/proc/$pid/exe" -ef "/proc/$PPID/exe" ]] || exit 1 ;;
+    esac
+  fi
   if (( skip )); then skip=0; else
     printf 'Name:%s\\nPPid:%s\\n\\n' "$name" "$parent"
     if [[ "$name" == codex ]]; then
@@ -149,6 +168,7 @@ while (( pid > 1 )); do
   fi
   pid=$((parent))
 done
+(( $# == 0 || count >= 4 )) || exit 1
 if (( codex_count == 2 )); then
   near=\${codex_pids[1]}; far=\${codex_pids[2]}
   server="$HOME/.codex/packages/app-server-daemon/current/bin/codex"
@@ -165,7 +185,18 @@ if (( codex_count == 2 )); then
 fi`;
   // A vanished process is a refusal, never a retry that could accept a different chain.
   const result = await new Deno.Command("/bin/bash", {
-    args: ["-c", script],
+    args: [
+      "-c",
+      script,
+      "director-ancestry",
+      ...launcher
+        ? [
+          String(launcher.wrapper),
+          String(launcher.pid),
+          String(launcher.parent),
+        ]
+        : [],
+    ],
     stdout: "piped",
     stderr: "null",
   }).output();
@@ -194,20 +225,16 @@ async function verifyCaller(
   let names: string[];
   let verifiedPair: string | undefined;
   try {
-    if (options.readCallerAncestry) names = await options.readCallerAncestry();
+    if (options.readPrLauncher) {
+      const launcher = await options.readPrLauncher();
+      if (!launcher) throw new Error("Missing launch binding");
+      ({ names, verifiedPair } = await callerAncestry(launcher));
+      // Keep the direct caller checks above the two verified wrapper and launcher processes.
+      names = names.slice(2);
+    } else if (options.readCallerAncestry) names = await options.readCallerAncestry();
     else ({ names, verifiedPair } = await callerAncestry());
   } catch {
     throw new DirectorRefusal("missing", "The calling process ancestry cannot be read");
-  }
-  if (options.verifyPrWrapper) {
-    if (names[0] !== "bash" || names[1] !== "deno" || !await options.verifyPrWrapper()) {
-      throw new DirectorRefusal(
-        "ineligible",
-        "The reserved Director PR wrapper cannot be verified",
-      );
-    }
-    // Apply the normal direct caller and paired-client checks above the verified launcher.
-    names = names.slice(2);
   }
   const host = tool === "codex" ? "codex" : "claude";
   // A Claude Code worker keeps no record of the tool that launched it, so none may stand above it.
