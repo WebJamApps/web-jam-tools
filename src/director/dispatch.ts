@@ -359,12 +359,26 @@ async (record: RunRecord, key: string): Promise<LaunchEvidence> => {
   if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
   if (queued?.refusal) throw new DirectorRefusal("conflict", queued.refusal);
   if (live && !live.ready.has(key.toLowerCase())) throw notCandidate();
-  let same = before !== undefined && before === again.selected(repository, number);
+  const afterRaw = again.selected(repository, number);
+  let same = before !== undefined && before === afterRaw;
+  const discovered = live?.issues.get(key.toLowerCase());
+  if (same && live) {
+    const after = JSON.parse(afterRaw!) as { body?: string };
+    same = !!discovered && discovered.state === "open" && !discovered.epic &&
+      discovered.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
+      discovered.body === after.body;
+  }
   if (same && intent) {
     const { digest, normalized, validateIssue } = await import("./routing.ts");
     if (issue) validateIssue(issue, repository, number);
     same = !!issue && issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
       issue.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
+      (!discovered || (
+        discovered.title === issue.title &&
+        discovered.body === issue.body &&
+        discovered.state.toUpperCase() === issue.state.toUpperCase() &&
+        discovered.labels.toSorted().join("\n") === issue.labels.toSorted().join("\n")
+      )) &&
       await digest(normalized(issue, [
           ...issue.labels.filter((label) => label !== intent.workerLabel),
           stale?.oldLabel ?? "Opus",

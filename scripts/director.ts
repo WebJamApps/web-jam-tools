@@ -118,6 +118,7 @@ import {
   assessedTransferCapacity,
   attestTransfer,
   challengeTransfer,
+  currentTransferCapacity,
 } from "../src/director/transfer_capacity.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import {
@@ -1551,7 +1552,14 @@ export async function directorCommand(
       if (!pickup) throw new Error("Transfer evidence is unavailable");
       return assessedTransferCapacity(rest[0], key, pickup, options.director, sources);
     });
-    pickup = options.pickup ?? (home ? githubPickup(home, capacity) : undefined);
+    pickup = options.pickup ?? (home
+      ? {
+        ...githubPickup(home, capacity),
+        ...(options.capacity ? {} : {
+          recheck: (report, record) => currentTransferCapacity(report, record, liveReading),
+        }),
+      }
+      : undefined);
     if (!pickup) throw new Error("Verified capacity evidence is required");
     const settings = {
       source: options.transferSource ?? githubTransferSource(pickup, options.director),

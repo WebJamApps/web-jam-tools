@@ -6,7 +6,12 @@ import {
   runConsumedTurn,
   startedExecSession,
 } from "./codex_exec.ts";
-import { type LaunchCodex, resumeCodex, type ResumeCodexOptions } from "./codex_worker.ts";
+import {
+  type LaunchCodex,
+  requireVerifiedTurn,
+  resumeCodex,
+  type ResumeCodexOptions,
+} from "./codex_worker.ts";
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, refreshForStart } from "./queue_run.ts";
@@ -1098,19 +1103,25 @@ async function requireRepairOrigin(
   const prior = await startedExecSession(session, director.env).catch(() => {
     throw new DirectorRefusal("unreadable", "The Codex worker's session cannot be verified");
   });
+  if (prior) {
+    try {
+      requireWorkerSettings(prior, model, effort);
+    } catch (error) {
+      throw new DirectorRefusal("conflict", (error as Error).message);
+    }
+    await requireVerifiedTurn(prior, assignment);
+    return prior;
+  }
   try {
-    if (prior) requireWorkerSettings(prior, model, effort);
-    else if (coordinator.tool !== "codex") throw new Error();
-    else await requireNativeChild(assignment, coordinator.sessionId, director);
-  } catch (error) {
+    if (coordinator.tool !== "codex") throw new Error();
+    await requireNativeChild(assignment, coordinator.sessionId, director);
+  } catch {
     throw new DirectorRefusal(
       "conflict",
-      prior
-        ? (error as Error).message
-        : "Only the Codex session that started this native worker can send it a target",
+      "Only the Codex session that started this native worker can send it a target",
     );
   }
-  return prior;
+  return undefined;
 }
 
 /** Verify the target together with the observed worker that will receive it, then save it. */
@@ -1152,7 +1163,7 @@ async function verifyRepairWorker(
       "The repair worker session must be observed before verifying its pull request target",
     );
   }
-  const prior = await requireRepairOrigin(initialAssignment, observedSession, identity, director);
+  let prior = await requireRepairOrigin(initialAssignment, observedSession, identity, director);
   const resolveArgs = [
     "--director-run",
     runId,
@@ -1296,6 +1307,22 @@ async function verifyRepairWorker(
       );
     }
     await verifyReservedRepairCheckout(verifiedTarget, currentAssignment.prAction?.worktreeDigest);
+    const rechecked = await requireRepairOrigin(
+      currentAssignment,
+      currentSession,
+      identity,
+      director,
+    );
+    if (
+      !!rechecked !== !!prior ||
+      (prior && rechecked && JSON.stringify(rechecked) !== JSON.stringify(prior))
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The Codex worker's session changed during repair target verification",
+      );
+    }
+    prior = rechecked;
     const updated = setVerifiedRepairTarget(currentRecord, key, handoffId, verifiedTarget);
     const next: RunRecord = { ...updated, updatedAt: verifiedAt };
     delete next.monitorWait;

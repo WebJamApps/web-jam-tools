@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   type DirectorIssue,
   discover,
@@ -491,4 +491,66 @@ Deno.test("one issue is looked at again without reading what does not decide abo
   await assertRejects(() => own.recheck(scope, a(3)), Error, "inaccessible");
   items.splice(2, 0, lost);
   assertEquals(await clear(a(3)), true);
+  // A previously closed sibling reopened and added as a blocker of the parent Epic must be refreshed.
+  const idx6 = items.findIndex((item) => item.ref.number === 6);
+  items[idx6] = { ...items[idx6], state: "closed" };
+  await own.discover(scope);
+  items[idx6] = { ...items[idx6], state: "open" };
+  const prevParentBlockers = blockers[first];
+  blockers[first] = [a(6)];
+  const rechecked = await own.recheck(scope, a(3));
+  const fullAfter = await discover(source, scope, yes, yes);
+  assertEquals(
+    rechecked.dependencyClear.some((item) => issueKey(item.ref) === issueKey(a(3))),
+    false,
+  );
+  assertEquals(
+    fullAfter.dependencyClear.some((item) => issueKey(item.ref) === issueKey(a(3))),
+    false,
+  );
+  blockers[first] = prevParentBlockers;
+  items[idx6] = { ...items[idx6], state: "open" };
+});
+
+Deno.test("rememberDiscovery bounds concurrent reads in a wide Epic recheck", async () => {
+  const root = a(1);
+  const epics = Array.from({ length: 10 }, (_, i) => issue(a(i + 2), { epic: true }));
+  const shared = issue(b(99));
+  const items = [issue(root, { epic: true }), ...epics, shared];
+  const children: Record<string, IssueRef[]> = {
+    [issueKey(root)]: epics.map((e) => e.ref),
+  };
+  const blockers: Record<string, IssueRef[]> = {};
+  for (const e of epics) {
+    children[issueKey(e.ref)] = [];
+    blockers[issueKey(e.ref)] = [shared.ref];
+  }
+  const source = fixture(items, children, blockers);
+  let active = 0, peak = 0;
+  const wrap = <T>(fn: () => Promise<T>): Promise<T> => {
+    active++;
+    peak = Math.max(peak, active);
+    return new Promise<T>((resolve, reject) =>
+      setTimeout(() => fn().then(resolve, reject).finally(() => active--), 5)
+    );
+  };
+  const own = rememberDiscovery(
+    {
+      ...source,
+      issue: (ref) => wrap(() => source.issue(ref)),
+      children: (ref) => wrap(() => source.children(ref)),
+      blockers: (ref) => wrap(() => source.blockers(ref)),
+    },
+    yes,
+    yes,
+  );
+  const scope = { kind: "epic" as const, ref: root };
+  await own.discover(scope);
+  peak = 0;
+  const snapshot = await own.recheck(scope, shared.ref);
+  assertEquals(
+    snapshot.dependencyClear.some((item) => issueKey(item.ref) === issueKey(shared.ref)),
+    true,
+  );
+  assert(peak >= 2 && peak <= 4, `expected bounded peak concurrency (<= 4), got ${peak}`);
 });

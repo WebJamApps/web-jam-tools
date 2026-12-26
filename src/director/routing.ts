@@ -159,7 +159,21 @@ export async function launchOpusFallback(
     );
     return report;
   });
-  await claimRoutingLaunch(runId, routeId, options.director, report);
+  const recheck = report.endUnknown
+    ? async (saved: RunRecord) => {
+      const { route: again } = await recheckRoute(options.pickup, report, saved, options.director);
+      if (
+        again.kind !== "worker" || again.model !== intent.workerLabel ||
+        again.reviewer !== intent.reviewer
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The allowances no longer lead to this fallback worker and reviewer",
+        );
+      }
+    }
+    : undefined;
+  await claimRoutingLaunch(runId, routeId, options.director, report, recheck);
   if (intent.workerLabel === "Terra") {
     return {
       kind: "native-handoff",
@@ -287,12 +301,7 @@ export interface CapacityReport {
   assessment?: { saved: string; validUntil: string };
 }
 
-export async function freshRoute(
-  source: PickupSource,
-  options?: DirectorOptions,
-  pending?: PendingReservationRef,
-) {
-  const report = await source.capacity(pending);
+function checkReport(report: CapacityReport, options?: DirectorOptions) {
   const now = (options?.now?.() ?? new Date()).getTime();
   const observed = Date.parse(report?.observedAt), expiry = Date.parse(report?.validUntil);
   if (
@@ -303,6 +312,25 @@ export async function freshRoute(
     throw new DirectorRefusal("unreadable", "Capacity evidence is missing or stale");
   }
   return { route: chooseOpusRoute(report.evidence), report };
+}
+
+export async function freshRoute(
+  source: PickupSource,
+  options?: DirectorOptions,
+  pending?: PendingReservationRef,
+) {
+  return checkReport(await source.capacity(pending), options);
+}
+
+/** Recheck an earlier route against live allowances after the run was saved, without taking locks. */
+export async function recheckRoute(
+  source: PickupSource,
+  report: CapacityReport,
+  saved: RunRecord,
+  options?: DirectorOptions,
+) {
+  const latest = source.recheck ? await source.recheck(report, saved) : await source.capacity();
+  return checkReport(latest, options);
 }
 
 export function normalized(issue: IssueMetadata, labels = issue.labels): string {
@@ -453,7 +481,7 @@ export async function prepareOpusFallback(
     }, options.director);
     editAttempted = true;
     const intent = saved.routingIntents!.find((item) => item.id === routeId)!;
-    await applyRoute(runId, intent, repo, number, options, true);
+    await applyRoute(runId, intent, repo, number, options, true, current.report);
   } catch (error) {
     if (!editAttempted) {
       await recordOutcome(
@@ -550,6 +578,7 @@ async function applyRoute(
   number: number,
   options: { pickup: PickupSource; director?: DirectorOptions },
   mayEdit: boolean,
+  report?: CapacityReport,
 ) {
   const read = async () => {
     const issue = await options.pickup.readIssue(repo, number);
@@ -564,23 +593,38 @@ async function applyRoute(
           "Opus",
         ]),
       ) === intent.metadataDigest;
-  await recordRoutingReadback(runId, intent, async () => {
-    const live = await read();
-    if (await matches(live)) return;
-    if (!mayEdit || await digest(normalized(live)) !== intent.metadataDigest) {
-      throw new DirectorRefusal(
-        "unreadable",
-        "The label edit outcome or issue metadata is ambiguous",
-      );
-    }
-    await options.pickup.editLabels(repo, number, "Opus", intent.workerLabel);
-    if (!await matches(await read())) {
-      throw new DirectorRefusal(
-        "unreadable",
-        "The complete label and metadata readback did not match",
-      );
-    }
-  }, options.director);
+  await recordRoutingReadback(
+    runId,
+    intent,
+    async () => {
+      const live = await read();
+      if (await matches(live)) return;
+      if (!mayEdit || await digest(normalized(live)) !== intent.metadataDigest) {
+        throw new DirectorRefusal(
+          "unreadable",
+          "The label edit outcome or issue metadata is ambiguous",
+        );
+      }
+      const validUntil = Date.parse(report?.validUntil ?? intent.capacityValidUntil);
+      const now = Date.parse((options.director?.now?.() ?? new Date()).toISOString());
+      if (!(now < validUntil)) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The decision that chose this worker expired before the label edit",
+          "launch-stale",
+        );
+      }
+      await options.pickup.editLabels(repo, number, "Opus", intent.workerLabel);
+      if (!await matches(await read())) {
+        throw new DirectorRefusal(
+          "unreadable",
+          "The complete label and metadata readback did not match",
+        );
+      }
+    },
+    options.director,
+    mayEdit ? report : undefined,
+  );
 }
 
 /** Reconcile an interrupted label write by reading the live issue before considering a retry. */
@@ -700,5 +744,5 @@ export async function reconcileOpusFallback(
       pending,
     );
   }
-  await applyRoute(runId, intent, assignment.repository, assignment.number, options, true);
+  await applyRoute(runId, intent, assignment.repository, assignment.number, options, true, report);
 }

@@ -2943,12 +2943,28 @@ const unclaimed = () =>
     "launch-stale",
   );
 
-/** Require that the latest handoff says what it claimed, even if that was released since. */
-function requireSameClaim(record: RunRecord, key: string): void {
+/**
+ * Require that the latest handoff holds its reservation and matching claim whenever its work draws
+ * on an allowance. A released pair is permitted only for a verified retry that still matches the
+ * retired attempt.
+ */
+function requireSameClaim(
+  record: RunRecord,
+  key: string,
+  { allowRetired = false }: { allowRetired?: boolean } = {},
+): void {
   const assignment = activeAssignment(record, key), handoff = assignment?.handoffs.at(-1);
+  if (!assignment || !handoff) throw unclaimed();
+  const needed = assignmentAllowances(assignment, routedReviewer(record, assignment)) ?? [];
+  if (!needed.length) return;
+  const held = handoff.allowanceReservation;
+  const released = held?.releasedAt !== undefined;
+  const retiredRetry = allowRetired && released && handoff.launchRetiredAt !== undefined &&
+    held.releasedAt === handoff.launchRetiredAt;
   if (
-    assignment && handoff?.allowanceReservation &&
-    handoff.allowanceClaim !== spellClaim(record, assignment, handoff)
+    !held || (released && !retiredRetry) ||
+    handoff.allowanceClaim !== spellClaim(record, assignment, handoff) ||
+    held.allowances.toSorted().join() !== needed.toSorted().join()
   ) throw unclaimed();
 }
 
@@ -3076,11 +3092,12 @@ function consumeLaunch(
         const unused = structuredClone(record),
           releasable = !!transfer || item.worker.tool === "codex";
         let used = false;
+        let observedReadings = false;
         /** Nothing was started, so the launch can be prepared or made again. */
         const refuse = async (error: unknown): Promise<never> => {
           if (releasable) {
             await save(releaseUnusedLaunch(unused, item, handoffId, nowIso(options)), options);
-          } else if (used) await save(unused, options);
+          } else if (used || observedReadings) await save(unused, options);
           throw error;
         };
         /** The last word on a launch. What it reads quickly comes after what it reads slowly. */
@@ -3120,9 +3137,13 @@ function consumeLaunch(
             approval.validUntil = Math.min(approval.validUntil, Date.parse(found.validUntil));
           }
           if (found?.readings) {
+            const observedAt = nowIso(options);
             record.reviewQueue = { ...(record.reviewQueue as object), readings: found.readings };
             // A reading counts only up to when its run was saved.
-            record.updatedAt = nowIso(options);
+            record.updatedAt = observedAt;
+            unused.reviewQueue = { ...(unused.reviewQueue as object), readings: found.readings };
+            unused.updatedAt = observedAt;
+            observedReadings = true;
           }
           return found?.again;
         };
@@ -4275,11 +4296,13 @@ async function saveRoute(
   next: RunRecord,
   handoffId: string,
   options: DirectorOptions,
+  recheck?: (saved: RunRecord) => Promise<void>,
 ): Promise<RunRecord> {
   requireRoute(next, handoffId, options);
   const saved = await save(next, options);
   try {
     requireRoute(next, handoffId, options);
+    await recheck?.(saved);
   } catch (error) {
     await save(before, options);
     throw error;
@@ -4357,6 +4380,7 @@ export function recordRoutingReadback(
   expected: RoutingIntent,
   readback: () => Promise<void>,
   options: DirectorOptions = {},
+  report?: Pick<TransferSizing, "sourceRef" | "observedAt" | "validUntil">,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -4369,9 +4393,16 @@ export function recordRoutingReadback(
           "The fallback route changed before readback",
         );
       }
+      requireSameClaim(record, expected.assignment);
       // Verify the exact active handoff before the external edit. A failed write or
       // readback leaves the persisted intent pending for recovery.
       const next = verifyRoutingIntent(record, expected.id);
+      if (report) {
+        const verified = next.routingIntents!.find((item) => item.id === expected.id)!;
+        verified.capacitySourceRef = report.sourceRef;
+        verified.capacityObservedAt = report.observedAt;
+        verified.capacityValidUntil = report.validUntil;
+      }
       await readback();
       return next;
     },
@@ -4385,9 +4416,17 @@ export function claimRoutingLaunch(
   id: string,
   options: DirectorOptions = {},
   /** The report that the launch was just judged by. */
-  report?: Pick<TransferSizing, "sourceRef" | "observedAt" | "validUntil">,
+  report?: Pick<TransferSizing, "sourceRef" | "observedAt" | "validUntil" | "endUnknown">,
+  /** Recheck any skipped allowance with an unknown reset time after saving the launch. */
+  recheck?: (saved: RunRecord) => Promise<void>,
 ): Promise<RunRecord> {
   return refusing(async () => {
+    if (report?.endUnknown && !recheck) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Skipped allowance with unknown reset time must be rechecked after saving",
+      );
+    }
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
@@ -4454,7 +4493,7 @@ export function claimRoutingLaunch(
           saved.capacityObservedAt = report.observedAt;
           saved.capacityValidUntil = report.validUntil;
         }
-        return await saveRoute(record, next, intent.handoffId, options);
+        return await saveRoute(record, next, intent.handoffId, options, recheck);
       }, options);
     }, options);
   });
@@ -4467,6 +4506,9 @@ export interface TransferSizing {
   sourceRef: string;
   observedAt: string;
   validUntil: string;
+  endUnknown?: boolean;
+  /** Recheck any skipped allowance with an unknown reset time after saving the launch. */
+  recheck?: (saved: RunRecord) => Promise<void>;
 }
 
 /** Bind a pending transfer to the evidence that its current step relies on. */
@@ -4645,7 +4687,15 @@ export function advanceTransferIntent(
           await recheckReassignment();
         }
         if (sizing) bindTransfer(intent, sizing);
-        requireSameClaim(record, intent.assignment);
+        if (to === "launching" && sizing?.endUnknown && !sizing.recheck) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Skipped allowance with unknown reset time must be rechecked after saving",
+          );
+        }
+        requireSameClaim(record, intent.assignment, {
+          allowRetired: from === "verified" && to === "launching",
+        });
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -4710,7 +4760,10 @@ export function advanceTransferIntent(
         const saved = await save(next, options);
         try {
           // Saving takes time as well, and nothing may start on evidence that ended meanwhile.
-          if (to === "launching") await current();
+          if (to === "launching") {
+            await current();
+            await sizing?.recheck?.(saved);
+          }
         } catch (error) {
           await save(
             releaseUnusedLaunch(next, assignment, intent.nextHandoffId, nowIso(options)),

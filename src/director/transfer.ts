@@ -33,6 +33,7 @@ import {
   freshRoute,
   normalized,
   type PickupSource,
+  recheckRoute,
   validateIssue,
 } from "./routing.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
@@ -819,6 +820,34 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     current.prAction?.promptDigest,
   );
   const folder = await transferFolder(intent, options);
+  const launchSizing = sizing
+    ? {
+      ...sizing,
+      ...(sizing.endUnknown
+        ? {
+          recheck: async (saved: RunRecord) => {
+            const { route, report: latest } = await recheckRoute(
+              options.pickup,
+              sizing,
+              saved,
+              options.director,
+            );
+            if (
+              route.kind !== "worker" || route.model !== intent.workerLabel ||
+              route.reviewer !== intent.reviewer ||
+              [...latest.evidence.contributors ?? []].sort().join("\0") !==
+                [...sizing.evidence.contributors ?? []].sort().join("\0")
+            ) {
+              throw new DirectorRefusal(
+                "conflict",
+                "Capacity or independent reviewer changed before transfer",
+              );
+            }
+          },
+        }
+        : {}),
+    }
+    : undefined;
   const launched = await advanceTransferIntent(
     runId,
     transferId,
@@ -826,7 +855,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     "launching",
     options.director,
     intent.repairReassignment ? () => options.recheckReassignment!(transferId) : undefined,
-    sizing,
+    launchSizing,
     undefined,
     transferChecks(intent, previous, folder, options),
   );

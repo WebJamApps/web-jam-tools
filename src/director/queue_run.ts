@@ -296,7 +296,6 @@ async function inspectReviewQueue(
     ? await findIssuePrs(record, source.issueHistory(), issue ? [issue] : [])
     : { candidates: new Map<string, { issues: IssueRef[]; entry: never }>(), holds: [] };
   const issueLinks: IssuePrLink[] = [];
-  const heldIssues = new Set(holds.map((hold) => hold.issue));
   for (const [key, { entry }] of candidates) {
     targets.set(key, { repository: entry.repository, number: entry.number });
   }
@@ -305,9 +304,10 @@ async function inspectReviewQueue(
     targets.set(key, { repository: link.repository, number: link.number });
   }
   const references = [...targets.values()];
-  const open = references.filter((target) =>
-    !knownClosed.has(itemKey(target.repository, target.number))
-  );
+  const open = references.filter((target) => {
+    const key = itemKey(target.repository, target.number);
+    return candidates.has(key) || !knownClosed.has(key);
+  });
   const openReads = await inspectAll(source, open, (key) => candidates.get(key)?.issues ?? []);
   const reads = references.map((target) =>
     openReads[open.indexOf(target)] as typeof openReads[number] | undefined
@@ -325,7 +325,7 @@ async function inspectReviewQueue(
     const retain = () => {
       if (last) issueLinks.push({ ...last, unverified: true });
     };
-    if (closed) {
+    if (closed && !candidates.has(key)) {
       if (inFlight.has(key)) retain();
       unreadable.push({ ...target, url, action: "closed", reason: closed });
     } else if (
@@ -352,10 +352,7 @@ async function inspectReviewQueue(
         return;
       }
       if (link) issueLinks.push(link);
-      else if (
-        read.value.pullRequest.state === "open" &&
-        (candidate || last?.issues.some((ref) => heldIssues.has(issueKey(ref))))
-      ) retain();
+      else if (read.value.pullRequest.state === "open" && (candidate || last)) retain();
       if (
         (candidate && !link) ||
         (previous.has(key) && !link && read.value.pullRequest.state === "open")
@@ -369,12 +366,13 @@ async function inspectReviewQueue(
       } else evidence.push(read.value);
     } else {
       retain();
-      // Reads that contradict each other, or the checkout of a repair, say that the refs moved. A
-      // failed read says nothing.
+      // Reads that contradict each other, open history, or the checkout of a repair say that the
+      // refs moved or the PR reopened. A plain failed read with no contrary evidence says nothing.
       if (
-        read && (read.status === "fulfilled" || evidenceChanged(read.reason) ||
+        candidates.has(key) ||
+        (read && (read.status === "fulfilled" || evidenceChanged(read.reason) ||
           (read.reason instanceof BranchCheckError &&
-            read.reason.code === "repairCheckoutBaseChanged"))
+            read.reason.code === "repairCheckoutBaseChanged")))
       ) {
         conflicting.add(key);
       }
@@ -407,8 +405,8 @@ async function inspectReviewQueue(
   const refreshedAt = (options.now?.() ?? new Date()).toISOString();
   const readings = references.flatMap((target): PullRequestReading[] => {
     const key = itemKey(target.repository, target.number), read = verifiedReads.get(key);
-    const state = read?.pullRequest.state ?? knownClosed.get(key) ??
-      (conflicting.has(key) ? "open" : undefined);
+    const state = read?.pullRequest.state ??
+      (conflicting.has(key) ? "open" : knownClosed.get(key));
     if (!state) {
       return [savedReading(record.reviewQueue as SavedQueue | undefined, target) ?? []].flat();
     }

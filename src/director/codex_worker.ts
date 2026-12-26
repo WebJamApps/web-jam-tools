@@ -238,7 +238,7 @@ async function givenInstruction(
  * changed. A turn that somebody else ran there stays in the way until the worker is reconciled,
  * however often it is tried again.
  */
-async function requireVerifiedTurn(
+export async function requireVerifiedTurn(
   { turns }: CodexExecSession,
   assignment: Assignment,
 ): Promise<void> {

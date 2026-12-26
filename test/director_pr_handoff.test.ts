@@ -1533,6 +1533,11 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     [views, movedFrom] = [0, 3];
     await assertRejects(deliver, Error, "moved before delivery");
     assertEquals([views, (await cli.calls()).length], [3, 1]);
+    // Clear verifiedTarget from the earlier movedFrom trial so we prove neither resolve nor deliver saves one.
+    const beforeUnverified = await readRun(runId, director);
+    assert("record" in beforeUnverified);
+    delete activeAssignment(beforeUnverified.record, key)!.handoffs[0].verifiedTarget;
+    await saveRecord(beforeUnverified.record, director);
     // Another turn runs in the worker's session while the target is still being resolved.
     [views, movedFrom] = [0, Infinity];
     atView = async () => {
@@ -1543,12 +1548,30 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       );
     };
     const { path, text: before } = await readCodexExecSession(sessionRef, director.env);
-    await assertRejects(deliver, Error, "session changed before continuation");
-    assertEquals((await cli.calls()).length, 2);
-    atView = () => Promise.resolve();
-    // Trying again does not make that turn the worker's own.
     await assertRejects(deliver, Error, "a turn that Director did not verify");
     assertEquals((await cli.calls()).length, 2);
+    const afterUnverified = await readRun(runId, director);
+    assert("record" in afterUnverified);
+    assertEquals(
+      activeAssignment(afterUnverified.record, key)?.handoffs[0].verifiedTarget,
+      undefined,
+    );
+    atView = () => Promise.resolve();
+    // Trying again does not make that turn the worker's own, and neither resolve nor deliver saves a target.
+    await assertRejects(
+      () =>
+        verifyPrRepairTarget(runId, key, handoffId, {
+          director,
+          resolveDeps: options.resolveRepairDeps,
+        }),
+      Error,
+      "a turn that Director did not verify",
+    );
+    await assertRejects(deliver, Error, "a turn that Director did not verify");
+    assertEquals((await cli.calls()).length, 2);
+    const afterRetry = await readRun(runId, director);
+    assert("record" in afterRetry);
+    assertEquals(activeAssignment(afterRetry.record, key)?.handoffs[0].verifiedTarget, undefined);
     // Turns that repeat make the session unreadable, which does not make it a native child.
     await Deno.writeTextFile(path, before + before.slice(before.indexOf("\n") + 1));
     await assertRejects(deliver, Error, "session cannot be verified");
