@@ -431,6 +431,22 @@ Deno.test("an in-process Codex thread is verified from its held writer lock with
           source: { subagent: { thread_spawn: { parent_thread_id: subId, depth: 1 } } },
           originator: "codex-tui",
         },
+        {
+          id: subId,
+          source: { subagent: "not_a_known_helper" },
+          originator: "codex-tui",
+        },
+        {
+          id: subId,
+          source: { subagent: { thread_spawn: { parent_thread_id: mainId, depth: 1 } } },
+          originator: "codex-tui",
+          thread_source: "unknown",
+        },
+        {
+          id: subId,
+          source: { subagent: { thread_spawn: { parent_thread_id: mainId, depth: 1 } } },
+          originator: "codex_exec",
+        },
       ]
     ) {
       await Deno.writeTextFile(

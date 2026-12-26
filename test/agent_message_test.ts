@@ -751,6 +751,7 @@ Deno.test("Codex allows only the original shortcut hint to disappear and rejects
 Deno.test("Codex preflight fits() accounts for word-wrapping and repeated spaces before typing", () =>
   exercise(async (f, m) => {
     const longWords = Array(13).fill("a".repeat(31)).join(" ");
+    const doubleSpacedWords = Array(13).fill("a".repeat(31)).join("  ");
     const manySpaces = "a" + " ".repeat(1000) + "b";
     const wrappedSpaces = "a" + " ".repeat(500) + "b";
     const idle: Screen = {
@@ -768,10 +769,12 @@ Deno.test("Codex preflight fits() accounts for word-wrapping and repeated spaces
     };
     assertEquals(fits(idle, longWords, "codex"), false);
     assertEquals(fits(idle, labelled(from, longWords), "codex"), false);
+    assertEquals(fits(idle, labelled(from, doubleSpacedWords), "codex"), false);
     assertEquals(fits(idle, labelled(from, manySpaces), "codex"), false);
     assertEquals(fits(idle, labelled(from, wrappedSpaces), "codex"), false);
     f.screen = () => Promise.resolve(idle);
     await assertRejects(() => m.send(2, longWords), Error, "sufficient size");
+    await assertRejects(() => m.send(2, doubleSpacedWords), Error, "sufficient size");
     await assertRejects(() => m.send(2, manySpaces), Error, "sufficient size");
     await assertRejects(() => m.send(2, wrappedSpaces), Error, "sufficient size");
     assertEquals(f.keys, []);

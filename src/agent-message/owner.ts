@@ -128,8 +128,18 @@ function assignment(snapshot: string, key: "TMUX" | "TMUX_PANE") {
   return values[0];
 }
 
+const RECOGNIZED_CODEX_SUBAGENT_KINDS = new Set([
+  "collab",
+  "review",
+  "compact",
+  "memory_consolidation",
+]);
+
 function isHelperCodexMeta(meta: Record<string, unknown>, id: string): boolean {
-  if (meta.thread_source === "user") return false;
+  if (
+    (meta.originator !== undefined && meta.originator !== "codex-tui") ||
+    (meta.thread_source !== undefined && meta.thread_source !== "subagent")
+  ) return false;
   const source = meta.source;
   if (!source || typeof source !== "object" || Array.isArray(source)) return false;
   const sourceObj = source as Record<string, unknown>;
@@ -143,7 +153,7 @@ function isHelperCodexMeta(meta: Record<string, unknown>, id: string): boolean {
   }
   const subagent = sourceObj.subagent;
   if (typeof subagent === "string") {
-    return /^[a-z][a-z0-9_-]*$/i.test(subagent);
+    return RECOGNIZED_CODEX_SUBAGENT_KINDS.has(subagent);
   }
   if (!subagent || typeof subagent !== "object" || Array.isArray(subagent)) return false;
   const subObj = subagent as Record<string, unknown>;

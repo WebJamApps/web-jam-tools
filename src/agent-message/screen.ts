@@ -142,7 +142,7 @@ export function sameFooter(initial: Screen, current: Screen, tool: Tool): boolea
 // characters, wide glyphs and emoji need an independent display-width proof.
 const readable = (text: string) => /^[\x20-\x7e\u00c0-\u024f]+$/u.test(text);
 
-function codexWrappedRows(text: string, width: number): number[] {
+function codexWrappedRows(text: string, width: number): number[] | null {
   const rows: number[] = [];
   let current = 2;
   let i = 0;
@@ -160,16 +160,19 @@ function codexWrappedRows(text: string, width: number): number[] {
         i = end;
         continue;
       }
-      let rem = spaces;
-      while (rem > 0) {
-        if (current >= width) {
-          rows.push(width);
-          current = 2;
-        }
-        const take = Math.min(rem, width - current);
-        current += take;
-        rem -= take;
+      // Repeated spaces that reach or trigger a wrap create an uncertain break
+      // that inspect() refuses before Enter; refuse them before typing.
+      if (
+        spaces > 1 &&
+        (current + spaces >= width || (nextWord > 0 && current + spaces + nextWord > width))
+      ) {
+        return null;
       }
+      if (current >= width) {
+        rows.push(width);
+        current = 2;
+      }
+      current += spaces;
       i = end;
       continue;
     }
@@ -194,7 +197,7 @@ export function fits(s: Screen, text: string, tool?: Tool) {
   if (text.length + 2 >= s.width * (s.height - s.y)) return false;
   if (tool === "codex") {
     const rows = codexWrappedRows(text, s.width);
-    return rows.length <= s.height - s.y && rows.at(-1)! < s.width;
+    return rows !== null && rows.length <= s.height - s.y && rows.at(-1)! < s.width;
   }
   return (text.length + 2) % s.width !== 0;
 }
