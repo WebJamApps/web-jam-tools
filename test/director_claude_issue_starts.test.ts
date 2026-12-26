@@ -713,55 +713,81 @@ Deno.test("production startTarget shares one fresh paginated PR history traversa
     const logFile = `${fx.root}/gh-pulls.log`;
     const binDir = `${fx.root}/fake-bin`;
     await Deno.mkdir(binDir, { recursive: true });
-    // Fake gh returning two pages (100 + 1) of open PRs per repo and logging every /pulls call.
-    const ghScript = `#!/usr/bin/env bash
-set -euo pipefail
+    // Pre-write two-page (100 + 1) PR history fixtures in TypeScript so the fake gh needs only POSIX sh + cat.
+    const makePages = (repo: string) => [
+      Array.from({ length: 100 }, (_, idx) => ({
+        number: idx + 10,
+        state: "open",
+        merged_at: null,
+        body: "unrelated",
+        head: { ref: `feat-${idx + 10}`, sha: "b".repeat(40), repo: { full_name: repo } },
+        base: { ref: "dev", repo: { full_name: repo } },
+      })),
+      [{
+        number: 110,
+        state: "open",
+        merged_at: null,
+        body: "unrelated",
+        head: { ref: "feat-110", sha: "b".repeat(40), repo: { full_name: repo } },
+        base: { ref: "dev", repo: { full_name: repo } },
+      }],
+    ];
+    const mainPagesFile = `${fx.root}/pulls-main.json`;
+    const otherPagesFile = `${fx.root}/pulls-other.json`;
+    const issueFile = `${fx.root}/issue-2355.json`;
+    await Deno.writeTextFile(mainPagesFile, JSON.stringify(makePages(REPO)));
+    await Deno.writeTextFile(otherPagesFile, JSON.stringify(makePages(otherRepo)));
+    await Deno.writeTextFile(
+      issueFile,
+      JSON.stringify({
+        number: 2355,
+        repository_url: `https://api.github.com/repos/${REPO}`,
+        state: "open",
+        title: "Task",
+        body: "",
+        user: { login: "owner" },
+        labels: [{ name: "Terra" }],
+        assignees: [],
+        issue_dependencies_summary: { blocked_by: 0, total_blocked_by: 0 },
+      }),
+    );
+    const ghScript = `#!/bin/sh
+set -eu
 args="$*"
-if [[ "$args" == *"repos/"*"/pulls"* ]]; then
-  echo "$args" >> "${logFile}"
-  python3 -c '
-import json, sys
-arg = sys.argv[1]
-repo = arg.split("repos/")[1].split("/pulls")[0]
-page1 = [{
-  "number": i,
-  "state": "open",
-  "merged_at": None,
-  "body": "unrelated",
-  "head": {"ref": f"feat-{i}", "sha": "b"*40, "repo": {"full_name": repo}},
-  "base": {"ref": "dev", "repo": {"full_name": repo}},
-} for i in range(10, 110)]
-page2 = [{
-  "number": 110,
-  "state": "open",
-  "merged_at": None,
-  "body": "unrelated",
-  "head": {"ref": "feat-110", "sha": "b"*40, "repo": {"full_name": repo}},
-  "base": {"ref": "dev", "repo": {"full_name": repo}},
-}]
-print(json.dumps([page1, page2]))
-' "$args"
-  exit 0
-fi
-if [[ "$args" == *"repos/${REPO}/issues/2355/dependencies/blocked_by"* ]]; then
-  echo '[[]]'
-  exit 0
-fi
-if [[ "$args" == *"repos/${REPO}/issues/2355"* ]]; then
-  echo '{"number":2355,"repository_url":"https://api.github.com/repos/${REPO}","state":"open","title":"Task","body":"","user":{"login":"owner"},"labels":[{"name":"Terra"}],"assignees":[],"issue_dependencies_summary":{"blocked_by":0,"total_blocked_by":0}}'
-  exit 0
-fi
+case "$args" in
+  *"repos/${REPO}/pulls"*)
+    printf '%s\n' "$args" >> "${logFile}"
+    cat "${mainPagesFile}"
+    exit 0
+    ;;
+  *"repos/${otherRepo}/pulls"*)
+    printf '%s\n' "$args" >> "${logFile}"
+    cat "${otherPagesFile}"
+    exit 0
+    ;;
+  *"repos/${REPO}/issues/2355/dependencies/blocked_by"*)
+    printf '%s\n' '[[]]'
+    exit 0
+    ;;
+  *"repos/${REPO}/issues/2355"*)
+    cat "${issueFile}"
+    exit 0
+    ;;
+esac
 exit 1
 `;
     await Deno.writeTextFile(`${binDir}/gh`, ghScript);
     await Deno.chmod(`${binDir}/gh`, 0o755);
     const origPath = Deno.env.get("PATH") ?? "";
     const realGit = new TextDecoder().decode(
-      (await new Deno.Command("which", { args: ["git"], stdout: "piped" }).output()).stdout,
+      (await new Deno.Command("/bin/sh", {
+        args: ["-c", "command -v git"],
+        stdout: "piped",
+      }).output()).stdout,
     ).trim();
-    const gitScript = `#!/usr/bin/env bash
-set -euo pipefail
-if [[ "\${1:-}" == "ls-remote" ]]; then
+    const gitScript = `#!/bin/sh
+set -eu
+if [ "\${1:-}" = "ls-remote" ]; then
   exit 0
 fi
 exec "${realGit}" "$@"
@@ -771,9 +797,14 @@ exec "${realGit}" "$@"
     const repoDir = `${fx.root}/repo`;
     await Deno.mkdir(repoDir, { recursive: true });
     const git = (args: string[]) =>
-      new Deno.Command(realGit, { args, cwd: repoDir, stdout: "null", stderr: "null" }).output();
-    await git(["init", "-b", "dev"]);
-    await git(["remote", "add", "origin", `https://github.com/${REPO}.git`]);
+      new Deno.Command(realGit, {
+        args: ["-c", "core.hooksPath=/dev/null", ...args],
+        cwd: repoDir,
+        stdout: "null",
+        stderr: "null",
+      }).output();
+    assert((await git(["init", "-b", "dev"])).success);
+    assert((await git(["remote", "add", "origin", `https://github.com/${REPO}.git`])).success);
 
     Deno.env.set("PATH", `${binDir}:${origPath}`);
     try {
