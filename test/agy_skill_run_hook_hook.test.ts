@@ -14,6 +14,11 @@
 import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "node:path";
 import {
+  withAgyIdentityFixture,
+  writeAgyHelperTranscript,
+  writeAgyHumanTranscript,
+} from "./support/agy_identity_fixture.ts";
+import {
   containsInstalledScriptPath,
   evaluateMessage,
   evaluateUserMessages,
@@ -3694,4 +3699,72 @@ Deno.test("Design table rev 1.16.0 swarm case 4: swarm worker 3 steps below star
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
+});
+
+Deno.test("handlePreToolUse passes identity flags matching published private identity records for human and helper conversations", async () => {
+  await withAgyIdentityFixture(async (fx) => {
+    const humanTranscript = await writeAgyHumanTranscript(fx.root, "conv-human-id");
+    assert(
+      (await fx.publish({
+        conversationId: "conv-human-id",
+        modelName: "gemini-4-carbon-high",
+        transcriptPath: humanTranscript,
+      })).ok,
+    );
+    const humanRes = handlePreToolUse({
+      toolCall: { name: "run_command", args: { CommandLine: "echo ok" } },
+      conversationId: "conv-human-id",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath: humanTranscript,
+    });
+    assertEquals(humanRes.decision, "allow");
+    assertEquals(
+      humanRes.overwrite?.CommandLine,
+      `${INSTALLED_SCRIPT_PATH} --conversation-id 'conv-human-id' --model-name 'gemini-4-carbon-high' --transcript-path '${humanTranscript}' 'echo ok'`,
+    );
+    const humanVerified = await fx.verify({
+      conversationId: "conv-human-id",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath: humanTranscript,
+    });
+    assert(humanVerified.ok, humanVerified.ok ? "" : humanVerified.reason);
+
+    const { parentTranscriptPath, helperTranscriptPath } = await writeAgyHelperTranscript(
+      fx.root,
+      "conv-parent-id",
+      "conv-helper-id",
+    );
+    assert(
+      (await fx.publish({
+        conversationId: "conv-parent-id",
+        modelName: "gemini-4-neon-high",
+        transcriptPath: parentTranscriptPath,
+      })).ok,
+    );
+    assert(
+      (await fx.publish({
+        conversationId: "conv-helper-id",
+        modelName: "gemini-4-hydrogen-high",
+        transcriptPath: helperTranscriptPath,
+      })).ok,
+    );
+
+    const helperRes = handlePreToolUse({
+      toolCall: { name: "run_command", args: { CommandLine: "echo helper" } },
+      conversationId: "conv-helper-id",
+      modelName: "gemini-4-hydrogen-high",
+      transcriptPath: helperTranscriptPath,
+    });
+    assertEquals(helperRes.decision, "allow");
+    assertEquals(
+      helperRes.overwrite?.CommandLine,
+      `${INSTALLED_SCRIPT_PATH} --conversation-id 'conv-helper-id' --model-name 'gemini-4-hydrogen-high' --transcript-path '${helperTranscriptPath}' 'echo helper'`,
+    );
+    const helperVerified = await fx.verify({
+      conversationId: "conv-helper-id",
+      modelName: "gemini-4-hydrogen-high",
+      transcriptPath: helperTranscriptPath,
+    });
+    assert(helperVerified.ok, helperVerified.ok ? "" : helperVerified.reason);
+  });
 });

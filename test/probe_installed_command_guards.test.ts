@@ -45,6 +45,8 @@ async function fixture(
         "check_irreversible_operations.ts",
         "check_dangerous_git_deploy.ts",
         "agy_hook_shim.ts",
+        "agy_identity.ts",
+        "agy_session_reader.ts",
         "detect_credential_literal.ts",
         "run_hook.sh",
       ]
