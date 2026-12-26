@@ -10,7 +10,12 @@ import {
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { consumeAgyTransfer, type DirectorOptions, refuseAgyTransfer } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
-import { transferChecks, transferPrompt } from "./transfer.ts";
+import {
+  githubTransferSource,
+  sameTransferEvidence,
+  transferChecks,
+  transferPrompt,
+} from "./transfer.ts";
 import { DirectorRefusal, type RefusalReason } from "./identity.ts";
 import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
 import { resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
@@ -95,54 +100,36 @@ async function verifyLaunch(launch: AgyTransferLaunch, options: DirectorOptions)
   const checks = transferChecks(intent, previous, folder, { director: options });
   await checks.idle();
   await checks.checkout();
+  const home = (options.env ?? ((name: string) => Deno.env.get(name)))("HOME");
+  if (!home) throw new Error("HOME is unset");
+  const pickup = githubPickup(
+    home,
+    () => Promise.reject(new Error("capacity is checked by the coordinator")),
+  );
+  const { reviewer } = intent, contributors = [previous.worker.model];
+  const evidence = githubTransferSource(
+    pickup,
+    options,
+    undefined,
+    () => Promise.resolve({ contributors, reviewer }),
+  );
   const requireTarget = async () => {
     if (intent.pullRequest) {
-      const result = await new Deno.Command("gh", {
-        args: [
-          "pr",
-          "view",
-          String(intent.pullRequest),
-          "--repo",
-          current.repository,
-          "--json",
-          "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository",
-        ],
-        cwd,
-        stdout: "piped",
-        stderr: "null",
-      }).output();
-      if (!result.success || result.stdout.length > 1024 * 1024) {
+      const live = await evidence.snapshot(previous, intent.evidenceForm).catch(() => undefined);
+      if (live && live.baseCommit !== intent.baseCommit) {
+        throw changed("base commit", "base-changed");
+      }
+      // The same commit can still have a new review, a changed finding or a failed check.
+      if (!live || !sameTransferEvidence(live, intent)) {
         throw changed("pull request", "pull-request-changed");
       }
-      const pr = JSON.parse(new TextDecoder().decode(result.stdout));
-      if (
-        pr.number !== intent.pullRequest || pr.state !== "OPEN" || pr.baseRefName !== "dev" ||
-        pr.isCrossRepository !== false ||
-        pr.headRepository?.nameWithOwner?.toLowerCase() !== current.repository.toLowerCase()
-      ) throw changed("pull request", "pull-request-changed");
-      const metadata = {
-        number: pr.number,
-        state: pr.state,
-        head: pr.headRefName,
-        oid: pr.headRefOid,
-        base: pr.baseRefName,
-      };
-      if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) {
-        throw changed("pull request", "pull-request-changed");
+    } else {
+      const base = await git("ls-remote", "--exit-code", "origin", "refs/heads/dev");
+      if (base === undefined || remoteCommit(base, "refs/heads/dev") !== intent.baseCommit) {
+        throw changed("base commit", "base-changed");
       }
-    }
-    const base = await git("ls-remote", "--exit-code", "origin", "refs/heads/dev");
-    if (base === undefined || remoteCommit(base, "refs/heads/dev") !== intent.baseCommit) {
-      throw changed("base commit", "base-changed");
     }
     if (current.skill === "work-issue") {
-      const env = options.env ?? ((name: string) => Deno.env.get(name));
-      const home = env("HOME");
-      if (!home) throw new Error("HOME is unset");
-      const pickup = githubPickup(
-        home,
-        () => Promise.reject(new Error("capacity is checked by the coordinator")),
-      );
       const issue = await pickup.readIssue(current.repository, current.number);
       validateIssue(issue, current.repository, current.number);
       if (

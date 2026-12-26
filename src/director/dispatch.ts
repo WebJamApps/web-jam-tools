@@ -23,6 +23,7 @@ import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_se
 import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { nativeTaskName } from "./native_handoff.ts";
+import type { PickupSource } from "./routing.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
 import { type Allowance, inspectOperatorCapacity, operatorCapacity } from "./operator_capacity.ts";
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
@@ -247,23 +248,63 @@ export async function verifyRunCandidate(
   return [...candidate[0].labels];
 }
 
-/**
- * Read an assigned issue again just before its worker starts: it is open, unblocked and still in the
- * worker's lane. The locks are held by then, so the slow search for existing work is not repeated.
- */
-export const issueTarget =
-  (readiness: ReadinessSource) => async (record: RunRecord, key: string): Promise<void> => {
-    const item = activeAssignment(record, key);
-    const workerLabel = item && launchLabel(item.worker.tool, item.worker.model);
-    if (!item || !workerLabel) {
-      throw new DirectorRefusal("conflict", "The assigned issue cannot be checked again");
-    }
-    const decision = await checkReadiness(
-      { ...readiness, existingWork: () => Promise.resolve(false) },
-      { repo: item.repository, number: item.number, workerLabel, fableChosen: false },
-    );
-    if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+/** Read issues as `source` does, and remember how each one looked when it was selected. */
+export function selectedReadiness(
+  source: ReadinessSource,
+): ReadinessSource & { selected: (repo: string, number: number) => string | undefined } {
+  const last = new Map<string, string>();
+  const key = (repo: string, number: number) => `${repo}#${number}`.toLowerCase();
+  return {
+    ...source,
+    issue: async (repo, number) => {
+      const issue = await source.issue(repo, number);
+      last.set(key(repo, number), JSON.stringify({ ...issue, labels: issue?.labels?.toSorted() }));
+      return issue;
+    },
+    selected: (repo, number) => last.get(key(repo, number)),
   };
+}
+
+/**
+ * Read an assigned issue again just before its worker starts. It is still open, unblocked, without
+ * other work and exactly as it was selected. A corrected or rerouted issue is compared with the
+ * metadata that its intent saved. The plan behind the route is not read again: that takes the run's
+ * lock, which is held here, and both balances were just judged.
+ */
+export const issueTarget = (
+  { selected, ...readiness }: ReturnType<typeof selectedReadiness>,
+  pickup?: PickupSource,
+) =>
+async (record: RunRecord, key: string): Promise<void> => {
+  const item = activeAssignment(record, key), handoffId = item?.handoffs.at(-1)?.id;
+  const workerLabel = item && launchLabel(item.worker.tool, item.worker.model);
+  if (!item || !workerLabel) {
+    throw new DirectorRefusal("conflict", "The assigned issue cannot be checked again");
+  }
+  const { repository, number } = item, before = selected(repository, number);
+  const again = selectedReadiness(readiness);
+  const decision = await checkReadiness(
+    again,
+    { repo: repository, number, workerLabel, fableChosen: false },
+  );
+  if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+  const stale = record.staleIntents?.find((intent) => intent.handoffId === handoffId);
+  const routed = record.routingIntents?.find((intent) => intent.handoffId === handoffId);
+  const intent = stale ?? routed;
+  let same = before !== undefined && before === again.selected(repository, number);
+  if (same && intent) {
+    const { digest, normalized, validateIssue } = await import("./routing.ts");
+    const issue = await pickup?.readIssue(repository, number);
+    if (issue) validateIssue(issue, repository, number);
+    same = !!issue && await digest(normalized(issue, [
+          ...issue.labels.filter((label) => label !== intent.workerLabel),
+          stale?.oldLabel ?? "Opus",
+        ])) === intent.metadataDigest;
+  }
+  if (!same) {
+    throw new DirectorRefusal("conflict", "The issue changed after it was selected");
+  }
+};
 
 export function requireMatchingLabels(discovered: string[], live: string[]): void {
   const left = [...discovered].sort();

@@ -13,7 +13,6 @@ import {
   type CodexExecTurn,
   readCodexExecSession,
   type RecordedTurn,
-  requireVerifiedTurn,
   runCodexExecTurn,
   runConsumedTurn,
   sameFolder,
@@ -139,6 +138,8 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
   const { director } = options, { key, handoffId, launchId, model, effort, prompt } = prepared;
   if ((await verifyCoordinator(director)).tool !== "claude-code") return prepared;
   let { record } = await requireOwnedRun(runId, director);
+  const { generation } = record.coordinator;
+  let started: { cwd: string } | undefined;
   const start = async (): Promise<CodexExecOutcome> => {
     const transfer = record.transferIntents?.find((item) => item.nextHandoffId === handoffId);
     const folder = await Deno.realPath(transfer?.worktree ?? cwd).catch(() => {
@@ -149,6 +150,7 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
       throw new DirectorRefusal("conflict", "The transfer's evidence cannot be read again");
     }
     const promptDigest = await invocationDigest(prompt), prepared = record;
+    started = { cwd: folder };
     return await runConsumedTurn(
       {
         cwd: folder,
@@ -180,17 +182,20 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
     );
   };
   let outcome = await start().catch(async (error) => {
-    await settleUnusedLaunch(runId, key, handoffId, { model, effort, launchId }, director);
+    const worker = { model, effort, launchId, generation };
+    await settleUnusedLaunch(runId, key, handoffId, worker, director);
     throw error;
   });
   if (outcome.turn !== "unknown" && !outcome.evidence.notStarted) {
     const { sessionRef } = outcome.evidence;
-    /** Nothing uses the session any more, and it holds the launched turn alone. */
+    /** Nothing uses the session any more, and it holds only the turn that the command proved. */
     const settled = async () => {
       if (!await (options.isIdle ?? codexExecIdle)(sessionRef, handoffId)) return false;
       const { turns } = await readCodexExecSession(sessionRef!, environment(director));
-      outcome.evidence.turnId = turns[0]?.id;
-      return turns.length === 1 && turns[0].status === outcome.turn;
+      const [turn] = turns;
+      return turns.length === 1 && turn.id === outcome.evidence.turnId &&
+        turn.status === outcome.turn && turn.prompt === prompt && turn.model === model &&
+        turn.effort === effort && await sameFolder(turn.cwd, started!.cwd);
     };
     if (!await settled().catch(() => false)) {
       outcome = { evidence: outcome.evidence, turn: "unknown" };
@@ -226,6 +231,29 @@ async function givenInstruction(
       : undefined);
   return !!launch && typeof prompt === "string" &&
     await invocationDigest(prompt) === launch.promptDigest && await sameFolder(cwd, launch.cwd);
+}
+
+/**
+ * Require that the last turn of a saved session is one that Director verified. A turn that somebody
+ * else ran there stays in the way until the worker is reconciled, however often it is tried again.
+ */
+async function requireVerifiedTurn(
+  { turns }: CodexExecSession,
+  assignment: Assignment,
+): Promise<void> {
+  const verified = assignment.handoffs.at(-1)?.verifiedTurn;
+  // An older record names no turn. Before any continuation there can only be the launched one, and it
+  // must have run the saved instruction in the saved folder.
+  if (
+    verified
+      ? turns.at(-1)?.id === verified
+      : turns.length === 1 && !assignment.continuation?.outcome?.attempted &&
+        await givenInstruction(assignment, turns[0]).catch(() => false)
+  ) return;
+  throw new DirectorRefusal(
+    "conflict",
+    "The Codex session holds a turn that Director did not verify; reconcile the worker first",
+  );
 }
 
 /**
@@ -352,7 +380,7 @@ export async function resumeCodex(
       );
     },
   );
-  requireVerifiedTurn(prior, owned!);
+  await requireVerifiedTurn(prior, owned!);
   const repair = options.repairTarget
     ? undefined
     : await repairResumeEvidence(runId, key, director, options.repair);

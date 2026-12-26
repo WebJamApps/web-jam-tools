@@ -109,7 +109,15 @@ export interface AllowanceReservation {
   minimums?: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
   reservedAt: string;
   releasedAt?: string;
+  /** The allowances and amounts as they were claimed, to notice when one of them changes. */
+  claimed?: string;
 }
+
+/** Spell what a reservation holds, for `claimed`. */
+export const claimedAmounts = (
+  { allowances, minimums = {} }: Pick<AllowanceReservation, "allowances" | "minimums">,
+): string =>
+  allowances.map((name) => `${name}=${minimums[name] ?? "unsized"}`).toSorted().join(" ");
 
 export interface LaunchRefusal {
   recordedAt: string;
@@ -156,6 +164,8 @@ export interface Handoff {
   launchId?: string;
   /** The last turn that Director verified in the session of a Codex worker that the CLI started. */
   verifiedTurn?: string;
+  /** When a transfer's prepared launch was given up unused. Only a new launch may start its work. */
+  launchRetiredAt?: string;
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   previousVerifiedTargets?: VerifiedRepairTarget[];
@@ -933,6 +943,7 @@ function checkAllowanceReservation(value: unknown, where: string): void {
   }
   text(value.reservedAt, `${where}.reservedAt`);
   optionalText(value.releasedAt, `${where}.releasedAt`);
+  optionalText(value.claimed, `${where}.claimed`);
 }
 
 function checkVerifiedRepairTarget(
@@ -1066,6 +1077,7 @@ function checkHandoff(
   }
   optionalText(value.launchId, `${where}.launchId`);
   optionalText(value.verifiedTurn, `${where}.verifiedTurn`);
+  optionalText(value.launchRetiredAt, `${where}.launchRetiredAt`);
   if (value.cliLaunch !== undefined) {
     if (
       !isObj(value.cliLaunch) ||
@@ -1514,8 +1526,8 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     const linked = value.prAction.linkedIssues;
     if (
       value.prAction.inspectionDigest !== undefined &&
-      (!linked || !/^[0-9a-f]{64}$/.test(text(value.prAction.inspectionDigest, "inspectionDigest")))
-    ) fail(`${where}.prAction.inspectionDigest`, "requires a linked inspection fingerprint");
+      !/^[0-9a-f]{64}$/.test(text(value.prAction.inspectionDigest, "inspectionDigest"))
+    ) fail(`${where}.prAction.inspectionDigest`, "must be a SHA-256 digest");
     if (
       linked !== undefined && (!Array.isArray(linked) || !linked.length ||
         new Set(linked).size !== linked.length ||
@@ -2340,6 +2352,9 @@ export function addHandoffIntent(
               ? { minimums: { ...request.allowanceReservation.minimums } }
               : {}),
             reservedAt: request.allowanceReservation.reservedAt,
+            ...(request.allowanceReservation.claimed
+              ? { claimed: request.allowanceReservation.claimed }
+              : {}),
             ...(request.allowanceReservation.releasedAt
               ? { releasedAt: request.allowanceReservation.releasedAt }
               : {}),
@@ -2856,6 +2871,9 @@ export function beginContinuation(
             ? { minimums: { ...meta.allowanceReservation.minimums } }
             : {}),
           reservedAt: meta.allowanceReservation.reservedAt,
+          ...(meta.allowanceReservation.claimed
+            ? { claimed: meta.allowanceReservation.claimed }
+            : {}),
           ...(meta.allowanceReservation.releasedAt
             ? { releasedAt: meta.allowanceReservation.releasedAt }
             : {}),

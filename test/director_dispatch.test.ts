@@ -267,27 +267,40 @@ Deno.test("a question before a Codex launch leaves the public command ready to r
     record.pendingQuestions[0].answer = { text: "Left", answeredAt: new Date().toISOString() };
     await saveRecord(record, director);
     await assess();
-    // The issue is closed while the launch reads its balances, after every check of the claim.
-    let state = "OPEN";
-    const closing = {
-      ...options,
-      readiness: { ...ready, issue: async () => ({ ...(await ready.issue("", 0))!, state }) },
-      director: {
-        ...director,
-        readAllowanceBalances: async () => {
-          const saved = await readRun(runId, director);
-          if ("record" in saved && activeAssignment(saved.record, key)) state = "CLOSED";
-          return balances;
+    // Each of these happens while the launch reads its balances, after every check of the claim.
+    const changes: [Record<string, unknown>, boolean, string][] = [
+      [{ state: "CLOSED" }, false, "Issue is not open"],
+      [{ labels: ["Opus", "Sonnet"] }, false, ""],
+      [{ labels: ["Opus", "Urgent"] }, false, "The issue changed after it was selected"],
+      [{ body: "Another task" }, false, "The issue changed after it was selected"],
+      [{}, true, "Existing work must be reconciled"],
+    ];
+    for (const [change, exists, reason] of changes) {
+      let changed = false;
+      const changing = {
+        ...options,
+        readiness: {
+          ...ready,
+          issue: async () => ({ ...(await ready.issue("", 0))!, ...(changed ? change : {}) }),
+          existingWork: () => Promise.resolve(changed && exists),
         },
-      },
-    };
-    await assertRejects(
-      () => directorCommand([...command, "Fixture"], closing),
-      Error,
-      "Issue is not open",
-    );
-    assertEquals([await cli.calls(), (await held()).counts], [[], [0, 0]]);
-    await assess();
+        director: {
+          ...director,
+          readAllowanceBalances: async () => {
+            const saved = await readRun(runId, director);
+            changed ||= "record" in saved && !!activeAssignment(saved.record, key);
+            return balances;
+          },
+        },
+      };
+      await assertRejects(
+        () => directorCommand([...command, "Fixture"], changing),
+        Error,
+        reason,
+      );
+      assertEquals([changed, await cli.calls(), (await held()).counts], [true, [], [0, 0]]);
+      await assess();
+    }
     await directorCommand([...command, "Fixture"], options);
     assertEquals((await cli.calls()).length, 1);
     const after = await held();

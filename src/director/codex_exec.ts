@@ -7,7 +7,6 @@
  * new, where it ran, on which model and effort, with which instruction, and how it ended.
  */
 import type { Assignment, HandoffEvidence } from "./record.ts";
-import { DirectorRefusal } from "./identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { readCodexSessionWithMeta } from "../shared/codex_running_model.ts";
 
@@ -181,36 +180,21 @@ export function requireWorkerSettings(
 }
 
 /**
- * Require that the last turn of a saved session is one that Director verified. A turn that somebody
- * else ran there stays in the way until the worker is reconciled, however often it is tried again.
+ * Read a saved session once, and tell who started it: `codex exec`, then with its turns, or another
+ * Codex session as its native child. One that cannot be read throws.
  */
-export function requireVerifiedTurn(
-  session: CodexExecSession,
-  { handoffs, continuation }: Pick<Assignment, "handoffs" | "continuation">,
-): void {
-  const verified = handoffs.at(-1)?.verifiedTurn, { turns } = session;
-  // An older record names no turn. Before any continuation there can only be the launched one.
-  if (
-    verified
-      ? turns.at(-1)?.id !== verified
-      : turns.length !== 1 || continuation?.outcome?.attempted
-  ) {
-    throw new DirectorRefusal(
-      "conflict",
-      "The Codex session holds a turn that Director did not verify; reconcile the worker first",
-    );
-  }
-}
-
-/** Read a saved session once: with its turns when `codex exec` started it, or as undefined. */
-export async function codexExecSnapshot(
+export async function codexSessionOrigin(
   id: string,
   env: Env = (name) => Deno.env.get(name),
-): Promise<CodexExecSession | undefined> {
+): Promise<{ exec: CodexExecSession } | { parent?: string }> {
   const found = await readCodexSessionWithMeta({
     env: (name) => name === "CODEX_THREAD_ID" ? id : env(name),
   });
-  return found.sessionMeta.source === "exec" ? execSession(id, found) : undefined;
+  const { source, parent_thread_id: direct } = found.sessionMeta;
+  if (source === "exec") return { exec: execSession(id, found) };
+  const spawn = isObject(source) && isObject(source.subagent) && source.subagent.thread_spawn;
+  const parent = isObject(spawn) ? spawn.parent_thread_id : undefined;
+  return typeof parent === "string" && (direct == null || direct === parent) ? { parent } : {};
 }
 
 /** Whether `codex exec` started this saved session. A session that cannot be read throws. */

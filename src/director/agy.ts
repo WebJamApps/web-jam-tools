@@ -22,6 +22,25 @@ export interface AgyOutcome {
   refusal?: string;
 }
 
+const DIAGNOSTIC_LIMIT = 2048;
+
+/** Note each complete line of a command's diagnostics, and its last one once the stream ends. */
+export async function noteDiagnostics(
+  stream: ReadableStream<Uint8Array>,
+  observed: Pick<AgyEvidence, "noteDiagnostic">,
+): Promise<void> {
+  let line = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of stream) {
+    const lines = (line + decoder.decode(chunk, { stream: true })).split("\n");
+    line = lines.pop()!;
+    for (const text of lines) observed.noteDiagnostic(text);
+    // The rest of a long line is far longer than a refusal, so it cannot look like one.
+    line = line.slice(-DIAGNOSTIC_LIMIT);
+  }
+  observed.noteDiagnostic(line + decoder.decode());
+}
+
 export class AgyEvidence {
   private session?: string;
   private model?: string;
@@ -218,13 +237,7 @@ async function collectAgyTurn(
         }
         if (pending.trim()) observed.accept(pending);
       })(),
-      (async () => {
-        let tail = "";
-        for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
-          tail = (tail + chunk).slice(-2048);
-          observed.noteDiagnostic(tail);
-        }
-      })(),
+      noteDiagnostics(child.stderr, observed),
     ]);
   } catch {
     try {

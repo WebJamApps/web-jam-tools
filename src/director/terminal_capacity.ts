@@ -15,6 +15,7 @@ import {
   type Assignment,
   assignmentAllowances,
   assignmentKey,
+  claimedAmounts,
   isActive,
   reviewerAllowances,
   routedReviewer,
@@ -1920,7 +1921,8 @@ export const latestReservation = ({ continuation, handoffs }: Assignment) =>
  * and only a newly checked launch may start it.
  */
 const launchRetired = (assignment: Assignment): boolean =>
-  assignment.status === "intended" && !!latestReservation(assignment)?.releasedAt;
+  assignment.status === "intended" &&
+  !!(latestReservation(assignment)?.releasedAt ?? assignment.handoffs.at(-1)?.launchRetiredAt);
 
 /** A reading with the moments between which it was made. */
 interface TimedReading extends PullRequestReading {
@@ -2555,9 +2557,9 @@ export function buildAllowanceReservation(
       }
     }
   }
-  return {
+  const held = {
     allowances: [...allowances],
     ...(Object.keys(filteredMinimums).length ? { minimums: filteredMinimums } : {}),
-    reservedAt: now,
   };
+  return { ...held, reservedAt: now, claimed: claimedAmounts(held) };
 }

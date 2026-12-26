@@ -9,6 +9,7 @@ import {
   prepareCodexHandoff,
   resumeAgy,
   resumeClaude,
+  selectedReadiness,
 } from "../src/director/dispatch.ts";
 import {
   type LaunchCodex,
@@ -811,7 +812,8 @@ export async function directorCommand(
       githubReadiness(
         githubExistingWorkWithHistory(
           repoDir,
-          (repo) => (activePass?.history ?? createPrHistoryReader()).read(repo),
+          // Existing work means a branch or an open pull request, so one check reads only those.
+          (repo) => (activePass?.history ?? openPrHistory()).read(repo),
         ),
       );
   const rawDiscovery: DiscoveryProducer | undefined = options.discover ??
@@ -1469,7 +1471,7 @@ export async function directorCommand(
         pending?: PendingReservationRef,
       ) => policy(runId, repository, number, worker)(pending),
       withPass: withPlanningPass,
-      readiness: passReadiness(repoDir),
+      readiness: selectedReadiness(passReadiness(repoDir)),
     };
     if (command === "reconcile-stale") {
       await withPlanningPass(() => reconcileStaleCorrection(runId, subject, settings));
@@ -1489,7 +1491,7 @@ export async function directorCommand(
     });
     return await startReturnedHandoff(runId, launched, repoDir, {
       ...codexStart,
-      target: issueTarget(settings.readiness),
+      target: issueTarget(settings.readiness, pickup),
     });
   }
   if (
@@ -1870,7 +1872,7 @@ export async function directorCommand(
         )
       );
     }
-    const readiness = passReadiness(repoDir);
+    const readiness = selectedReadiness(passReadiness(repoDir));
     const settings = {
       readiness,
       discover: discovery,
@@ -1899,7 +1901,7 @@ export async function directorCommand(
     });
     return await startReturnedHandoff(runId, launched, repoDir, {
       ...codexStart,
-      target: issueTarget(readiness),
+      target: issueTarget(readiness, pickup),
     });
   }
   if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
@@ -1954,7 +1956,7 @@ export async function directorCommand(
     const selection = selectEffort(effortToken, levels);
     const effort = selection.effort;
     const number = issueNumber(numberText);
-    const readiness = passReadiness(repoDir);
+    const readiness = selectedReadiness(passReadiness(repoDir));
     if (command === "dispatch-claude") {
       const result = await dispatchClaude(
         runId,

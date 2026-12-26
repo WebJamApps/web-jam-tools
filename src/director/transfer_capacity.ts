@@ -45,7 +45,7 @@ export async function challengeTransfer(
   const pending =
     record.transferIntents?.filter((item) =>
       item.assignment.toLowerCase() === key.toLowerCase() &&
-      ["intended", "verified"].includes(item.status)
+      ["intended", "verified", "launching"].includes(item.status)
     ) ?? [];
   if (pending.length > 1) throw new Error("Transfer ownership is ambiguous");
   const intent = pending[0];

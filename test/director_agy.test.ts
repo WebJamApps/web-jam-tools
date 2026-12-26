@@ -1,5 +1,5 @@
 import { assertEquals } from "@std/assert";
-import { AgyEvidence } from "../src/director/agy.ts";
+import { AgyEvidence, noteDiagnostics } from "../src/director/agy.ts";
 
 Deno.test("agy stream ties every event to one conversation with normal permission mode", () => {
   const stream = new AgyEvidence();
@@ -59,6 +59,22 @@ Deno.test("a launch that the wrapper refused keeps only the short reason that it
     ]
   ) assertEquals(refused(text), outcome, text);
   assertEquals(refused(`Setup\n${line} (allowance).\nEnd\n`), { ...outcome, refusal: "allowance" });
+});
+
+Deno.test("a diagnostic line counts once it is complete", async () => {
+  const line = "ERROR: Director transfer evidence could not be verified (allowance).";
+  const noted = async (...chunks: string[]) => {
+    const stream = new AgyEvidence();
+    await noteDiagnostics(
+      ReadableStream.from(chunks.map((chunk) => new TextEncoder().encode(chunk))),
+      stream,
+    );
+    return stream.outcome(1).refusal;
+  };
+  assertEquals(await noted(line, " Something else\n"), undefined);
+  assertEquals(await noted("x".repeat(5_000), line, "\n"), undefined);
+  assertEquals(await noted(line.slice(0, 20), line.slice(20)), "allowance");
+  assertEquals(await noted(`Setup\n${line}`, "\nEnd"), "allowance");
 });
 
 Deno.test("agy rejects mismatched conversations, missing result and automatic mode", () => {

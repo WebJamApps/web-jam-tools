@@ -4,12 +4,14 @@ import { join } from "@std/path";
 import {
   launchPrHandoff,
   preparePrHandoff,
+  type PrHandoffSource,
   verifyPrRepairTarget,
 } from "../src/director/pr_handoff.ts";
 import {
   claimContinuation,
   recordPrLaunchRefusal,
   recordQuestion,
+  settleUnusedLaunch,
   startRun,
 } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
@@ -21,6 +23,7 @@ import {
   locksHeld,
   SESSION_A,
   SESSION_B,
+  SESSION_C,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 import {
@@ -187,6 +190,20 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
     assertEquals(saved.record.assignments[0].handoffs.at(-1)?.allowanceReservation?.minimums, {
       codex: 0.1,
     });
+    // This coordinator may have spawned its worker already, so no refusal gives the claim up.
+    const changed = { ...source, checkout: () => Promise.resolve("9".repeat(64)) };
+    await assertRejects(
+      () =>
+        launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, changed, {
+          director: options,
+        }),
+      Error,
+      "native agent tool",
+    );
+    // Neither does a command that owns the run in a later generation.
+    const later = { ...target.worker, generation: 2 };
+    await settleUnusedLaunch(run.runId, handoff.key, handoff.handoffId, later, options);
+    assertEquals(await readRun(run.runId, options), saved);
     await assertRejects(() => preparePrHandoff(run.runId, target, source, options));
   }));
 
@@ -1123,6 +1140,22 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         await Deno.writeTextFile(join(worktree, "pr.txt"), `pr ${prNumber}\n`);
       }
 
+      if (surface === "codex") {
+        // The worker's session names another parent, so nothing shows that this one started it.
+        const path = fixture.sessionPath(workerSession), text = await Deno.readTextFile(path);
+        await Deno.writeTextFile(path, text.replaceAll(SESSION_A, SESSION_C));
+        await assertRejects(
+          () =>
+            directorCommand(
+              ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
+              { director: options, resolveRepairDeps: resolveDeps },
+            ),
+          Error,
+          "Only the Codex session that started this native worker",
+        );
+        await Deno.writeTextFile(path, text);
+      }
+
       // Step 4: Permitted delivery -> target is bound in run record and returned ONLY to the observed worker before edits.
       const delivered = await directorCommand(
         ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
@@ -1280,7 +1313,9 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       baseBranch: "dev",
     };
     const refs = { head: headSha, baseTip: baseSha };
-    let found = digest, shown = pr;
+    let found = digest, shown = pr, contributors = ["Sonnet"], eligible = true;
+    /** Which of the selections may save a question in the run. */
+    const selections: boolean[] = [];
     const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
     const source = {
       pullRequests: {
@@ -1308,17 +1343,19 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
             mergeable: "clean" as const,
           },
         }),
-      select: () =>
-        Promise.resolve({
-          eligible: true,
+      select: (...[, , , , , readOnly = false]: Parameters<PrHandoffSource["select"]>) => {
+        selections.push(!readOnly);
+        return Promise.resolve({
+          eligible,
           workerSettingsVerified: true,
-          contributors: ["Sonnet"],
+          contributors,
           model: worker.model,
           skill: "fix-pr" as const,
           action: "repair-base" as const,
           reviewer: "Astra",
           reason: "Behind dev",
-        }),
+        });
+      },
       checkout: () => Promise.resolve(found),
       stopped: () => Promise.resolve(true),
     };
@@ -1388,14 +1425,21 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       [() => atLaunch = () => Promise.resolve(void (found = "9".repeat(64))), "checkout or worker"],
       // The branch moves while the balances are read, and the checkout changes during the save.
       [() => atRead = () => shown = { ...pr, head: "9".repeat(40) }, "The PR, findings"],
+      // The same commit can come from another repository, or gain a contributor.
+      [() => atRead = () => shown = { ...pr, headRepository: "other/fork" }, "The PR, findings"],
+      [() => atRead = () => contributors = ["Sonnet", "Luna"], "The PR, findings"],
+      // The selection under the locks saves no question. One made after them does.
+      [() => atRead = () => eligible = false, "The PR, findings"],
       [() => atSave = () => found = "9".repeat(64), "PR checkout changed"],
     ];
     for (const [change, reason] of changes) {
       change();
+      selections.length = 0;
       await assertRejects(launch, Error, reason);
       assertEquals(await cli.calls(), []);
+      if (!eligible) assertEquals(selections, [true, false, true]);
       [atRead, atSave, atLaunch] = [() => {}, () => {}, () => Promise.resolve()];
-      [found, shown] = [digest, pr];
+      [found, shown, contributors, eligible] = [digest, pr, ["Sonnet"], true];
       ({ key, handoffId, prompt } = await prepare());
     }
     const launched = await launch() as { turn: string; evidence: { sessionRef: string } };
@@ -1422,6 +1466,9 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     // Trying again does not make that turn the worker's own.
     await assertRejects(deliver, Error, "a turn that Director did not verify");
     assertEquals((await cli.calls()).length, 2);
+    // Turns that repeat make the session unreadable, which does not make it a native child.
+    await Deno.writeTextFile(path, before + before.slice(before.indexOf("\n") + 1));
+    await assertRejects(deliver, Error, "session cannot be verified");
     await Deno.writeTextFile(path, before);
     const delivered = await deliver() as Record<string, unknown>;
     assertEquals(

@@ -331,11 +331,18 @@ Deno.test(
 Deno.test(
   "a Codex launch whose own reservation is gone starts nothing and is prepared again",
   world(async ({ fx, cli, runId, options, prepare, assignment }) => {
-    type Reserved = { allowanceReservation?: { releasedAt?: string; allowances: string[] } };
+    type Reserved = {
+      allowanceReservation?: {
+        releasedAt?: string;
+        allowances: string[];
+        minimums?: Record<string, number>;
+      };
+    };
     const breaks: ((handoff: Reserved) => void)[] = [
       (handoff) => delete handoff.allowanceReservation,
       (handoff) => handoff.allowanceReservation!.releasedAt = new Date().toISOString(),
       (handoff) => handoff.allowanceReservation!.allowances = ["claude-code"],
+      (handoff) => handoff.allowanceReservation!.minimums = { codex: 0.01 },
     ];
     for (const change of breaks) {
       const prepared = await prepare();
@@ -352,6 +359,127 @@ Deno.test(
     assertEquals(await cli.calls(), []);
     await startCodexHandoff(runId, await prepare(), fx.root, { director: options });
     assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
+  }),
+);
+
+Deno.test(
+  "a claimed continuation whose reservation was released or changed is not sent",
+  world(async (at) => {
+    const { cli, runId, options } = at, { resume } = await finished(at);
+    const digest = (await at.assignment()).worktreeDigest!;
+    type Claim = NonNullable<ReturnType<typeof activeAssignment>>["continuation"];
+    const breaks: ((claim: NonNullable<Claim>) => void)[] = [
+      (claim) => claim.allowanceReservation!.releasedAt = new Date().toISOString(),
+      (claim) => claim.allowanceReservation!.minimums = { codex: 0.01 },
+      (claim) => delete claim.allowanceReservation,
+    ];
+    for (const change of breaks) {
+      let prints = 0;
+      // The claim is saved by then, and nothing holds the locks.
+      const fingerprint = async () => {
+        if (++prints === 1) {
+          const saved = await readRun(runId, options);
+          assert("record" in saved);
+          change(activeAssignment(saved.record, KEY)!.continuation!);
+          await saveRecord(saved.record, options);
+        }
+        return digest;
+      };
+      await assertRejects(() => resume({ fingerprint }), Error, "no longer holds its allowance");
+      assertEquals((await at.assignment()).continuation?.outcome?.attempted, false);
+    }
+    assertEquals((await cli.calls()).length, 1);
+    assertEquals((await resume()).turn, "finished");
+  }),
+);
+
+Deno.test(
+  "a turn that replaces the launched one while its process is looked for proves nothing",
+  world(async ({ fx, runId, options, prepare, assignment }) => {
+    for (const part of ["id", "prompt"] as const) {
+      const prepared = await prepare();
+      let session = "";
+      await startCodexHandoff(runId, prepared, fx.root, {
+        director: options,
+        isIdle: async (id) => {
+          session = id!;
+          const { path, text, turns: [turn] } = await readCodexExecSession(session, options.env);
+          const quoted = (value: string) => JSON.stringify(value).slice(1, -1);
+          await Deno.writeTextFile(
+            path,
+            part === "id"
+              ? text.replaceAll(turn.id, crypto.randomUUID())
+              : text.replaceAll(quoted(prepared.prompt), "Something else"),
+          );
+          return true;
+        },
+      });
+      const saved = await assignment();
+      assertEquals([outcome(saved), saved.handoffs[0].verifiedTurn], [
+        ["dispatched", undefined],
+        undefined,
+      ]);
+      const run = await readRun(runId, options);
+      assert("record" in run);
+      await saveRecord({ ...run.record, assignments: [] }, options);
+    }
+  }),
+);
+
+Deno.test(
+  "a record that names no verified turn continues only the instruction that it launched",
+  world(async (at) => {
+    const { cli, runId, options } = at, { resume } = await finished(at);
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    const [handoff] = activeAssignment(saved.record, KEY)!.handoffs, { cliLaunch } = handoff;
+    delete handoff.verifiedTurn;
+    handoff.cliLaunch = { ...cliLaunch!, promptDigest: "9".repeat(64) };
+    await saveRecord(saved.record, options);
+    await assertRejects(() => resume(), Error, "a turn that Director did not verify");
+    assertEquals((await cli.calls()).length, 1);
+    handoff.cliLaunch = cliLaunch;
+    await saveRecord(saved.record, options);
+    assertEquals((await resume()).turn, "finished");
+  }),
+);
+
+Deno.test(
+  "a finished worker that runs again while the balances are read counts against the allowance",
+  world(async (at) => {
+    const { fx, cli, runId, prepare } = at, { director: limits } = withGemini(at.options);
+    const jobs: { id: string; tool: "codex"; sessionRef: string }[] = [];
+    let reading = () => {};
+    const director: DirectorOptions = {
+      ...limits,
+      allowanceMinimums: { "agy-gemini": 0.1 },
+      readExternalJobs: () => Promise.resolve([...jobs]),
+      readAllowanceBalances: () => {
+        reading();
+        return limits.readAllowanceBalances!();
+      },
+    };
+    await finished(at, {
+      options: { ...director, allowanceMinimums: limits.allowanceMinimums },
+      request: NEON,
+    });
+    const { worker } = await at.assignment();
+    // Its own share has no estimate.
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const held = activeAssignment(saved.record, KEY)!.handoffs[0].allowanceReservation!;
+    held.minimums = { "agy-gemini": 0.1 };
+    await saveRecord(saved.record, director);
+    const next = { ...director, allowanceMinimums: limits.allowanceMinimums };
+    const prepared = await prepare({ number: 2358, ...NEON } as typeof NEON, next);
+    const appear = () => jobs.push({ id: "pid:1", tool: "codex", sessionRef: worker.sessionRef! });
+    reading = appear;
+    await assertRejects(
+      () => startCodexHandoff(runId, prepared, fx.root, { director: next }),
+      Error,
+      "codex reservations",
+    );
+    assertEquals([jobs.length > 0, (await cli.calls()).length], [true, 1]);
   }),
 );
 
@@ -805,7 +933,7 @@ Deno.test(
     await refused(() => {
       late = 5 * 60_000 + 1_000;
       return Promise.resolve();
-    }, "capacity evidence expired");
+    }, "Missing current agy-gemini capacity evidence");
     balances["agy-gemini"] = [0.9, 0.9];
     /** Run `during` once, while the worktree is read before the last step takes the locks. */
     const prepared = (during: () => Promise<void>, last = () => Promise.resolve()) => {

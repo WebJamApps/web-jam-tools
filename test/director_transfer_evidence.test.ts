@@ -11,7 +11,7 @@ import {
   challengeOperatorLimit,
 } from "../src/director/operator_capacity.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
-import { activeAssignment } from "../src/director/record.ts";
+import { activeAssignment, type Assignment } from "../src/director/record.ts";
 import { reconcileHeldAssignment } from "../src/director/recovery.ts";
 import type { CapacityReport, IssueMetadata, PickupSource } from "../src/director/routing.ts";
 import {
@@ -26,10 +26,20 @@ import {
 import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
 import { runCodexExecTurn } from "../src/director/codex_exec.ts";
 import { startReturnedHandoff } from "../src/director/codex_worker.ts";
-import type { ExternalLocalJob } from "../src/director/terminal_capacity.ts";
+import {
+  activeAllowanceReservations,
+  countTerminalLiveJobs,
+  type ExternalLocalJob,
+} from "../src/director/terminal_capacity.ts";
+import {
+  assessedTransferCapacity,
+  attestTransfer,
+  challengeTransfer,
+} from "../src/director/transfer_capacity.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { CodexCli } from "./support/codex_exec_fixture.ts";
 import {
+  githubTransferSource,
   launchOpusTransfer,
   prepareOpusTransfer,
   reconcileOpusTransfer,
@@ -99,8 +109,12 @@ async function stoppedOpus(
     reviewer: "Astra",
     ...given.evidence,
   };
-  const { worktree, worktreeDigest } = snapshot;
-  await recordAssignmentProgress(runId, key, handoffId, { worktree, worktreeDigest }, director);
+  const { worktree, worktreeDigest, pullRequest: number } = snapshot;
+  await recordAssignmentProgress(runId, key, handoffId, {
+    worktree,
+    worktreeDigest,
+    ...(number ? { pullRequest: { number, review: "findings", merge: "open" } } : {}),
+  }, director);
   const issue: IssueMetadata = {
     repository: REPO,
     number: 2355,
@@ -277,6 +291,8 @@ async function verifiedTransfer(
   fx: DirectorFixture,
   extra: Partial<DirectorOptions> = {},
   claude?: ClaudeSession,
+  /** The number of its pull request, which `show` then changes on GitHub. */
+  pullRequest?: number,
 ) {
   const checkout = `${fx.root}/checkout`, bin = `${fx.root}/bin`, asked = `${fx.root}/asked`;
   const path = Deno.env.get("PATH") ?? "";
@@ -306,12 +322,56 @@ async function verifiedTransfer(
       },
     ].map((line) => JSON.stringify(line)).join("\n") + "\n",
   );
+  const oid = await git("rev-parse", "HEAD");
+  const show = async (change: Record<string, unknown> = {}, inline: unknown[] = []) => {
+    const pr = {
+      number: pullRequest,
+      state: "OPEN",
+      headRefName: "agy/2355-test",
+      headRefOid: oid,
+      baseRefName: "dev",
+      headRepository: { nameWithOwner: REPO },
+      isCrossRepository: false,
+      reviews: [{ id: "R1", body: "Fix this", state: "COMMENTED" }],
+      comments: [],
+      statusCheckRollup: [{ context: "gate", state: "SUCCESS" }],
+      ...change,
+    };
+    await Deno.writeTextFile(`${fx.root}/pr`, JSON.stringify(pr));
+    await Deno.writeTextFile(`${fx.root}/inline`, JSON.stringify([inline]));
+  };
+  await show();
+  /** What the coordinator's own reader finds there, with the remote answered from the same files. */
+  const evidence = pullRequest
+    ? await githubTransferSource(
+      { capacity: () => Promise.reject(new Error("unused")) } as unknown as PickupSource,
+      undefined,
+      {
+        read: async (command, args) =>
+          command === "gh"
+            ? await Deno.readTextFile(`${fx.root}/${args[0] === "pr" ? "pr" : "inline"}`)
+            : args[0] === "ls-remote"
+            ? `${BASE}\trefs/heads/dev\n`
+            : await git(...args),
+        fingerprint: worktreeFingerprint,
+      },
+      () => Promise.resolve({ contributors: ["Opus"], reviewer: "Astra" }),
+    ).snapshot({
+      repository: REPO,
+      number: 2355,
+      skill: "work-issue",
+      worktree: checkout,
+      worker: { sessionRef: "opus-session" },
+      pullRequest: { number: pullRequest },
+    } as Assignment, "any-order")
+    : {};
   const at = await stoppedOpus(fx, {
     minutes: 10,
     extra: { env: (name) => env[name], readAgyProcesses: () => Promise.resolve([]), ...extra },
     evidence: {
+      ...evidence,
       worktree: checkout,
-      branchHead: await git("rev-parse", "HEAD"),
+      branchHead: oid,
       worktreeDigest: await worktreeFingerprint(checkout),
     },
     claude,
@@ -321,7 +381,11 @@ async function verifiedTransfer(
     pgrep: "exit 1",
     git: `if [ "$1" = ls-remote ]; then printf '${BASE}\\trefs/heads/dev\\n'
 else PATH='${path}' exec git "$@"; fi`,
-    gh: `touch '${asked}'; cat '${fx.root}/issue'`,
+    gh: `case "$*" in
+"pr view"*) cat '${fx.root}/pr' ;;
+*/pulls/*) cat '${fx.root}/inline' ;;
+*) touch '${asked}'; cat '${fx.root}/issue' ;;
+esac`,
   };
   for (const [name, body] of Object.entries(scripts)) {
     await Deno.writeTextFile(`${bin}/${name}`, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
@@ -390,7 +454,7 @@ else PATH='${path}' exec git "$@"; fi`,
     });
     return { found, outcome };
   };
-  return { ...at, bin, checkout, env, git, launch, transferId, verify };
+  return { ...at, bin, checkout, env, git, launch, show, transferId, verify };
 }
 
 const KEY = `${REPO}#2355`;
@@ -747,6 +811,109 @@ Deno.test("a transfer to Terra starts only in the checkout that it was given, un
     });
     assertEquals(held, [true, true]);
     assertEquals([(await cli.calls()).length, (await saved()).status], [1, "completed"]);
+  }));
+
+Deno.test("a transfer to Terra passes its whole assessment again when it starts", () =>
+  withDirectorFixture(async (fx) => {
+    const cli = await CodexCli.install(fx), claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start("epic 2352");
+    const env = cli.env(SESSION_A, claude.env());
+    const at = await verifiedTransfer(fx, { env }, claude);
+    const { director, runId, saved, transferId } = at;
+    const source = {
+      snapshot: async () => ({ ...(await at.settings.source.snapshot()), contributors: ["opus"] }),
+    };
+    let codex: "available" | "exhausted" = "available";
+    const exhausted = { status: "exhausted" as const, remaining: [0, 0.5] };
+    const sources = {
+      snapshot: source,
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: codex, remaining: [0.9] },
+          "claude-code": exhausted,
+          "agy-gemini": exhausted,
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+      ranks: () => Promise.resolve({ opus: 1, neon: 2, terra: 2, astra: 3 }),
+    };
+    // Nothing here stands in for the reader of the assessment.
+    const pickup: PickupSource = {
+      ...at.settings.pickup,
+      capacity: () => assessedTransferCapacity(runId, KEY, pickup, director, sources),
+    };
+    const { digest } = await challengeTransfer(runId, KEY, pickup, director, sources);
+    const terra = { neon: false, fitsNeon: false, terra: true, fitsTerra: true, fitsReview: true };
+    await attestTransfer(
+      runId,
+      KEY,
+      { ...terra, digest, minimums: { codex: 0.05 } },
+      pickup,
+      director,
+      sources,
+    );
+    const start = async (before: () => unknown = () => {}) => {
+      const native = await launchOpusTransfer(runId, transferId, { source, pickup, director });
+      const { launchId } = native as { launchId: string };
+      await before();
+      const target = transferTarget({ source, pickup, director });
+      await startReturnedHandoff(runId, native, "", { director, target });
+      return launchId;
+    };
+    await assertRejects(() => start(() => codex = "exhausted"), Error, "Transfer evidence changed");
+    codex = "available";
+    assertEquals([await cli.calls(), (await saved()).status], [[], "verified"]);
+    // Its reservation is lost, so nothing is left to release. It still gives up its place and share.
+    let earlier: string | undefined;
+    const lose = async () => {
+      const { record } = await saved();
+      const [handoff] = activeAssignment(record, KEY)!.handoffs.slice(-1);
+      earlier = handoff.launchId;
+      delete handoff.allowanceReservation;
+      await saveRecord(record, director);
+    };
+    await assertRejects(() => start(lose), Error, "no longer holds its allowance");
+    const { record, status } = await saved();
+    assertEquals([await cli.calls(), status], [[], "verified"]);
+    assertEquals(activeAllowanceReservations([record]).counts.codex, 0);
+    const { jobs } = await countTerminalLiveJobs({
+      coordinatorSessionId: SESSION_A,
+      runs: [record],
+      nativeListing: { "/root": "running" },
+      externalJobs: [],
+    });
+    assertEquals(jobs, []);
+    // The new launch holds its share again before it starts.
+    const relaunched = await start(async () => {
+      const { record } = await saved();
+      assertEquals(activeAllowanceReservations([record]).counts.codex, 1);
+    });
+    assert(relaunched !== earlier);
+    assertEquals([(await cli.calls()).length, (await saved()).status], [1, "completed"]);
+  }));
+
+Deno.test("a transfer to Antigravity is refused when its pull request changes at the same commit", () =>
+  withDirectorFixture(async (fx) => {
+    const { launch, saved, show, verify } = await verifiedTransfer(fx, {}, undefined, 77);
+    const changes: [Record<string, unknown>, unknown[]?][] = [
+      [{ reviews: [{ id: "R2", body: "Another finding", state: "CHANGES_REQUESTED" }] }],
+      [{}, [{ id: 1, body: "A finding on a line" }]],
+      [{ statusCheckRollup: [{ context: "gate", state: "FAILURE" }] }],
+    ];
+    for (const [change, inline] of changes) {
+      // It happens before the guard starts, or after its first reading and before its locks.
+      const early = await launch(async (input) => {
+        await show(change, inline);
+        return await verify(input);
+      });
+      await show();
+      const late = await launch((input) => verify(input, () => show(change, inline)));
+      await show();
+      for (const { found } of [early, late]) {
+        assertStringIncludes(`${found}`, "pull request of the transfer changed");
+      }
+      assertEquals((await saved()).status, "verified");
+    }
+    assertEquals((await launch((input) => verify(input))).found, true);
   }));
 
 Deno.test("a transfer to Antigravity starts once, with exactly its own instruction", () =>

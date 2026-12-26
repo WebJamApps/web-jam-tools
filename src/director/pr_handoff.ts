@@ -1,6 +1,6 @@
 import {
   type CodexExecOutcome,
-  codexExecSnapshot,
+  codexSessionOrigin,
   requireWorkerSettings,
   runCodexExecTurn,
   runConsumedTurn,
@@ -99,6 +99,8 @@ export interface PrHandoffSource extends QueueSource {
     worker: WorkerRef,
     skill: PrSelection["skill"],
     directReview?: boolean,
+    /** Change nothing in the run, because the caller holds its lock. */
+    readOnly?: boolean,
   ): Promise<PrSelection>;
   /** Verify repository identity and worktree safety, returning a current SHA-256 fingerprint. */
   checkout(
@@ -505,14 +507,14 @@ function inspectionDigest(
   run: RunRecord,
   consumingCheckout = false,
 ) {
-  const { repository, number } = pullRequest;
+  const { repository, number } = pullRequest, link = savedLink(run, repository, number);
   // A repair handoff consumes the created checkout. Its identity and contents stay fixed.
   const checkouts = prCheckouts(run, repository, number).map((claim) =>
     consumingCheckout && claim.status === "created" ? { ...claim, status: "consumed" } : claim
   );
   return invocationDigest(spelled([
-    run.coordinator.generation,
-    savedLink(run, repository, number)?.issues.map(issueKey).sort(),
+    link && run.coordinator.generation,
+    link?.issues.map(issueKey).sort(),
     checkouts,
     readPullRequest(pullRequest),
     rest,
@@ -642,18 +644,14 @@ export async function preparePrHandoff(
     );
   const expected = reservedInspection(initial.item, link ? runId : undefined, consuming);
   const action = {
-    ...(link
-      ? {
-        linkedIssues: link.issues.map(issueKey).sort(),
-        inspectionDigest: await inspectionDigest(
-          expected,
-          initial.selection,
-          worker,
-          run.record,
-          consuming,
-        ),
-      }
-      : {}),
+    ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
+    inspectionDigest: await inspectionDigest(
+      expected,
+      initial.selection,
+      worker,
+      run.record,
+      consuming,
+    ),
     head: initial.item.pullRequest.head,
     headBranch: initial.item.pullRequest.headBranch,
     baseBranch: initial.item.pullRequest.baseBranch,
@@ -749,15 +747,28 @@ export async function launchPrHandoff(
     throw new DirectorRefusal("conflict", "The prepared PR handoff is unavailable");
   }
   const skill = assignment.skill as PrSelection["skill"], { worker } = assignment;
+  // Nothing may free a claim whose coordinator starts native workers: one may already run.
+  if (
+    worker.tool === "codex" && (await verifyCoordinator(options.director)).tool !== "claude-code"
+  ) {
+    throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
+  }
+  let unselected = false;
   /** A refused Codex launch is saved as unused, so that the repair or review can be prepared again. */
   const unused = async (error: unknown): Promise<never> => {
     if (worker.tool === "codex") {
-      await settleUnusedLaunch(runId, key, handoffId, worker, options.director);
+      const { generation } = saved.record.coordinator;
+      await settleUnusedLaunch(runId, key, handoffId, { ...worker, generation }, options.director);
+      if (unselected) {
+        // Selecting again without the locks saves the question that the refusal leaves open.
+        await source.select(assignment.repository, assignment.number, worker, skill)
+          .catch(() => {});
+      }
     }
     throw error;
   };
   /** Require the live pull request, its findings, the checkout and the selection as prepared. */
-  const requireTarget = async () => {
+  const requireTarget = async (locked = false) => {
     let item: QueueItemEvidence;
     let selection: PrSelection;
     let fingerprint: string;
@@ -768,7 +779,10 @@ export async function launchPrHandoff(
         assignment.number,
         assignment.worker,
         skill,
+        undefined,
+        locked,
       );
+      unselected = locked && selection?.eligible !== true;
       fingerprint = await source.checkout(
         assignment.repository,
         action.worktree,
@@ -788,9 +802,8 @@ export async function launchPrHandoff(
       decision.action !== action.action || !selection || selection.eligible !== true ||
       selection.workerSettingsVerified !== true ||
       !independentSelection(assignment.worker, selection) ||
-      (action.linkedIssues &&
-        action.inspectionDigest !==
-          await inspectionDigest(item, selection, assignment.worker, saved.record)) ||
+      action.inspectionDigest !==
+        await inspectionDigest(item, selection, assignment.worker, saved.record) ||
       selection.model !== assignment.worker.model || selection.skill !== skill ||
       selection.action !== action.action || selection.reviewer !== action.reviewer ||
       action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
@@ -809,11 +822,6 @@ export async function launchPrHandoff(
     (worker.tool === "agy" && worker.effort !== "high")
   ) {
     throw new DirectorRefusal("conflict", "The prepared worker selection is unavailable");
-  }
-  if (
-    worker.tool === "codex" && (await verifyCoordinator(options.director)).tool !== "claude-code"
-  ) {
-    throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
   }
   let outcome: ClaudeOutcome | AgyOutcome | CodexExecOutcome;
   if (worker.tool === "codex") {
@@ -847,7 +855,7 @@ export async function launchPrHandoff(
           options.director,
           saved.record,
           {
-            target: requireTarget,
+            target: () => requireTarget(true),
             checkout: async () => {
               const digest = await source.checkout(
                 assignment.repository,
@@ -1283,9 +1291,12 @@ export async function deliverPrRepairTarget(
   // One reading tells who started the session and which turn it ended with. The target is resolved for
   // the session as it is here, and only that session may receive it. Resuming it requires that its
   // last turn was verified.
-  const prior = tool === "codex" && session !== undefined
-    ? await codexExecSnapshot(session, director?.env).catch(() => undefined)
+  const origin = tool === "codex" && session !== undefined
+    ? await codexSessionOrigin(session, director?.env).catch(() => {
+      throw new DirectorRefusal("unreadable", "The Codex worker's session cannot be verified");
+    })
     : undefined;
+  const prior = origin && "exec" in origin ? origin.exec : undefined;
   if (prior && assignment) {
     try {
       requireWorkerSettings(prior, model, effort);
@@ -1293,14 +1304,18 @@ export async function deliverPrRepairTarget(
       throw new DirectorRefusal("conflict", (error as Error).message);
     }
   }
-  if (
-    assignment?.worker.tool === "codex" && !prior &&
-    (await verifyCoordinator(director)).tool === "claude-code"
-  ) {
-    throw new DirectorRefusal(
-      "conflict",
-      "Only the Codex session that started this native worker can send it a target",
-    );
+  if (tool === "codex" && !prior) {
+    const coordinator = await verifyCoordinator(director);
+    // Without a session there is no worker yet, and resolving the target says so.
+    if (
+      coordinator.tool !== "codex" ||
+      origin && !("exec" in origin) && origin.parent !== coordinator.sessionId
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Only the Codex session that started this native worker can send it a target",
+      );
+    }
   }
   const verified = await verifyPrRepairTarget(runId, key, handoffId, options);
   if (prior) {

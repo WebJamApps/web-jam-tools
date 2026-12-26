@@ -627,6 +627,11 @@ export const transferredFrom = (
     item.handoffs.at(-1)?.id === intent.previousHandoffId
   );
 
+/** Whether the live base, pull request, findings and checks are still what a transfer was given. */
+export const sameTransferEvidence = (live: TransferSnapshot, intent: TransferIntent): boolean =>
+  live.baseCommit === intent.baseCommit && live.findingsDigest === intent.findingsDigest &&
+  live.checksDigest === intent.checksDigest && live.metadataDigest === intent.pullRequestDigest;
+
 /** Where the live evidence of a transfer is read. */
 export interface TransferTargetSources extends TransferCheckoutReaders {
   source: TransferSource;
@@ -656,10 +661,8 @@ async function requireTransferTarget(
     if (
       !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
       snapshot.worktreeDigest !== intent.worktreeDigest ||
-      snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
-      snapshot.findingsDigest !== intent.findingsDigest ||
-      snapshot.checksDigest !== intent.checksDigest || snapshot.reviewer !== intent.reviewer ||
-      snapshot.metadataDigest !== intent.pullRequestDigest ||
+      snapshot.localBranch !== intent.localBranch || !sameTransferEvidence(snapshot, intent) ||
+      snapshot.reviewer !== intent.reviewer ||
       await fingerprint(intent.worktree) !== intent.worktreeDigest ||
       !await (options.stopped ??
         ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous)

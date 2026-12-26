@@ -50,6 +50,7 @@ import {
   assignmentKey,
   type AssignmentProgress,
   beginContinuation,
+  claimedAmounts,
   consumeApproval,
   continuationHold,
   type CoordinatorRecord,
@@ -556,7 +557,10 @@ async function reserveTerminalAndAllowance(input: {
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
   approval: CapacityApproval;
-  /** Count the local work again, without this attempt. Other work starts without these locks. */
+  /**
+   * Read the local work again, without this attempt, and judge the places and the same balances by
+   * it. Other work starts without these locks.
+   */
   requirePlace: () => Promise<void>;
 }> {
   const approval: CapacityApproval = {
@@ -614,7 +618,7 @@ async function reserveTerminalAndAllowance(input: {
     }
     return { externalJobs, nativeListing };
   };
-  const { externalJobs, nativeListing } = await readPlace();
+  const place = await readPlace();
   // Checking a saved worker again keeps each estimate it holds until a new one replaces it.
   const held = input.record.assignments.find((item) => item === input.assignment);
   const given = input.requestMinimums ?? input.options.allowanceMinimums;
@@ -630,6 +634,9 @@ async function reserveTerminalAndAllowance(input: {
     input.reviewerOverride,
     input.reviewerTool,
   );
+  let judgeAllowances:
+    | ((place: Awaited<ReturnType<typeof readPlace>>) => Promise<void>)
+    | undefined;
   if (allowanceReservation) {
     let reading = input.reading;
     try {
@@ -644,134 +651,137 @@ async function reserveTerminalAndAllowance(input: {
     const { balances, windowLabels } = reading;
     approval.reading = reading;
     approval.validUntil = Math.min(approval.validUntil, reading.validUntil);
-    const activity = await countTerminalLiveJobs({
-      coordinatorSessionId: input.identity.sessionId,
-      runs: input.runs,
-      nativeListing,
-      externalJobs,
-      exclude: input.exclude,
-    });
-    const observedLive = new Set(
-      activity.jobs.flatMap((job) =>
-        job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
-      ),
-    );
-    const active = await launchReservations(
-      input.record,
-      input.options,
-      input.runs,
-      input.exclude,
-      observedLive,
-    );
-    /**
-     * Judge provider windows and operator reports together, by the rules that every tool uses. A
-     * reported outage always stops the work. Missing evidence does so only where it is required.
-     */
-    const requireCurrent = async (allowance: DirectorAllowance, provider: Capacity) => {
-      const { inspectToolCapacity } = await import("./tool_capacity.ts");
-      const { status, operator } = await inspectToolCapacity(
-        input.record.runId,
-        allowance,
-        input.options,
-        { provider: () => Promise.resolve({ status: provider }) },
+    judgeAllowances = async ({ nativeListing, externalJobs }) => {
+      const activity = await countTerminalLiveJobs({
+        coordinatorSessionId: input.identity.sessionId,
+        runs: input.runs,
+        nativeListing,
+        externalJobs,
+        exclude: input.exclude,
+      });
+      const observedLive = new Set(
+        activity.jobs.flatMap((job) =>
+          job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
+        ),
       );
-      if (provider !== "available" && operator.validUntil) {
-        approval.validUntil = Math.min(approval.validUntil, Date.parse(operator.validUntil));
-      }
-      if (status === "exhausted") {
-        throw new DirectorRefusal(
-          "conflict",
-          `The ${allowance} allowance is reported unavailable`,
-          "allowance-reported-out",
+      const active = await launchReservations(
+        input.record,
+        input.options,
+        input.runs,
+        input.exclude,
+        observedLive,
+      );
+      /**
+       * Judge provider windows and operator reports together, by the rules that every tool uses. A
+       * reported outage always stops the work. Missing evidence does so only where it is required.
+       */
+      const requireCurrent = async (allowance: DirectorAllowance, provider: Capacity) => {
+        const { inspectToolCapacity } = await import("./tool_capacity.ts");
+        const { status, operator } = await inspectToolCapacity(
+          input.record.runId,
+          allowance,
+          input.options,
+          { provider: () => Promise.resolve({ status: provider }) },
         );
-      }
-      // A report that can no longer be verified may still be true, whatever the balance says.
-      if (operator.invalid) {
-        throw new DirectorRefusal(
-          "unreadable",
-          `The saved report about the ${allowance} allowance cannot be verified`,
-          "outage-report-unverified",
-        );
-      }
-      if (status !== "available" && input.currentCapacity) {
-        throw new DirectorRefusal(
-          "unreadable",
-          `Missing current ${allowance} capacity evidence for this launch`,
-          "allowance",
-        );
-      }
-    };
-    const unsized: DirectorAllowance[] = [];
-    for (const allowance of allowanceReservation.allowances) {
-      const remaining = balances[allowance];
-      const required = allowanceReservation.minimums?.[allowance];
-      if (allowance === "claude-code" && required && !remaining?.length) {
-        throw new DirectorRefusal(
-          "unreadable",
-          CLAUDE_WINDOWS_REQUIRED,
-          "allowance",
-        );
-      }
-      if (allowance === "agy-claude-gpt" && remaining?.length !== 2) {
-        throw new DirectorRefusal(
-          "unreadable",
-          "Both agy Claude allowance windows are required",
-          "allowance",
-        );
-      }
-      if (!remaining || remaining.length === 0) {
-        if (active.counts[allowance] > 0) {
+        if (provider !== "available" && operator.validUntil) {
+          approval.validUntil = Math.min(approval.validUntil, Date.parse(operator.validUntil));
+        }
+        if (status === "exhausted") {
+          throw new DirectorRefusal(
+            "conflict",
+            `The ${allowance} allowance is reported unavailable`,
+            "allowance-reported-out",
+          );
+        }
+        // A report that can no longer be verified may still be true, whatever the balance says.
+        if (operator.invalid) {
           throw new DirectorRefusal(
             "unreadable",
-            active.unsized[allowance] > 0
-              ? `Missing estimate for competing ${allowance} reservations; cannot verify remaining balance`
-              : `Cannot size overlapping ${allowance} reservations against a current balance`,
+            `The saved report about the ${allowance} allowance cannot be verified`,
+            "outage-report-unverified",
+          );
+        }
+        if (status !== "available" && input.currentCapacity) {
+          throw new DirectorRefusal(
+            "unreadable",
+            `Missing current ${allowance} capacity evidence for this launch`,
             "allowance",
           );
         }
-        await requireCurrent(allowance, "unknown");
-        continue;
-      }
-      const fit = evaluateAllowanceFit({
-        allowance,
-        remaining,
-        windowLabels: windowLabels[allowance],
-        activeReserved: active.minimums[allowance],
-        activeCount: active.counts[allowance],
-        unsized: active.unsized[allowance],
-        required: required ?? (active.counts[allowance] > 0 ? undefined : 0),
-      });
-      if (!fit.fits) {
-        if (fit.reason === "missing-evidence" && required === undefined) {
-          // Without an estimate, only a balance that is already committed settles the question.
-          if (remaining.every((amount) => amount - active.minimums[allowance] > 1e-9)) {
-            unsized.push(allowance);
-            continue;
+      };
+      const unsized: DirectorAllowance[] = [];
+      for (const allowance of allowanceReservation.allowances) {
+        const remaining = balances[allowance];
+        const required = allowanceReservation.minimums?.[allowance];
+        if (allowance === "claude-code" && required && !remaining?.length) {
+          throw new DirectorRefusal(
+            "unreadable",
+            CLAUDE_WINDOWS_REQUIRED,
+            "allowance",
+          );
+        }
+        if (allowance === "agy-claude-gpt" && remaining?.length !== 2) {
+          throw new DirectorRefusal(
+            "unreadable",
+            "Both agy Claude allowance windows are required",
+            "allowance",
+          );
+        }
+        if (!remaining || remaining.length === 0) {
+          if (active.counts[allowance] > 0) {
+            throw new DirectorRefusal(
+              "unreadable",
+              active.unsized[allowance] > 0
+                ? `Missing estimate for competing ${allowance} reservations; cannot verify remaining balance`
+                : `Cannot size overlapping ${allowance} reservations against a current balance`,
+              "allowance",
+            );
+          }
+          await requireCurrent(allowance, "unknown");
+          continue;
+        }
+        const fit = evaluateAllowanceFit({
+          allowance,
+          remaining,
+          windowLabels: windowLabels[allowance],
+          activeReserved: active.minimums[allowance],
+          activeCount: active.counts[allowance],
+          unsized: active.unsized[allowance],
+          required: required ?? (active.counts[allowance] > 0 ? undefined : 0),
+        });
+        if (!fit.fits) {
+          if (fit.reason === "missing-evidence" && required === undefined) {
+            // Without an estimate, only a balance that is already committed settles the question.
+            if (remaining.every((amount) => amount - active.minimums[allowance] > 1e-9)) {
+              unsized.push(allowance);
+              continue;
+            }
+            throw new DirectorRefusal(
+              "conflict",
+              `Active reservations already commit the remaining ${allowance} allowance`,
+              "allowance",
+            );
+          }
+          if (fit.reason === "unsized-reservation" || fit.reason === "missing-evidence") {
+            throw new DirectorRefusal(
+              "unreadable",
+              fit.detail ??
+                `Cannot size overlapping ${allowance} reservations against a current balance`,
+              "allowance",
+            );
           }
           throw new DirectorRefusal(
             "conflict",
-            `Active reservations already commit the remaining ${allowance} allowance`,
-            "allowance",
-          );
-        }
-        if (fit.reason === "unsized-reservation" || fit.reason === "missing-evidence") {
-          throw new DirectorRefusal(
-            "unreadable",
             fit.detail ??
-              `Cannot size overlapping ${allowance} reservations against a current balance`,
+              `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
             "allowance",
           );
         }
-        throw new DirectorRefusal(
-          "conflict",
-          fit.detail ??
-            `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
-          "allowance",
-        );
+        await requireCurrent(allowance, "available");
       }
-      await requireCurrent(allowance, "available");
-    }
-    if (unsized.length) throw new UnsizedLaunch(unsized);
+      if (unsized.length) throw new UnsizedLaunch(unsized);
+    };
+    await judgeAllowances(place);
     requireUnexpired(approval, input.options);
   }
   return {
@@ -779,7 +789,8 @@ async function reserveTerminalAndAllowance(input: {
     ...(allowanceReservation ? { allowanceReservation } : {}),
     approval,
     requirePlace: async () => {
-      if (!input.directReview) await readPlace();
+      const latest = await readPlace();
+      await judgeAllowances?.(latest);
     },
   };
 }
@@ -2886,8 +2897,11 @@ function releaseUnusedLaunch(
   if (transfer) {
     transfer.status = "verified";
     const handoff = activeAssignment(next, key)?.handoffs.at(-1);
-    delete handoff?.cliLaunch;
-    if (handoff?.allowanceReservation) handoff.allowanceReservation.releasedAt = now;
+    if (handoff) {
+      delete handoff.cliLaunch;
+      handoff.launchRetiredAt = now;
+      if (handoff.allowanceReservation) handoff.allowanceReservation.releasedAt = now;
+    }
     return next;
   }
   const checkout = next.repairCheckouts?.findLast((item) =>
@@ -2915,26 +2929,34 @@ export interface LaunchGate extends LaunchChecks {
   start?: (saved: RunRecord) => void;
 }
 
-/** Whether a claimed launch still holds what its worker and reviewer need. */
-function holdsAllowances(
-  { allowanceReservation: held }: LaunchedHandoff,
+/** Require that a claimed turn still holds exactly what was claimed for its worker and reviewer. */
+function requireClaim(
+  held: AllowanceReservation | undefined,
   needed: readonly DirectorAllowance[] = [],
-): boolean {
-  return !needed.length ||
-    !!held && held.releasedAt === undefined &&
-      needed.every((name) => held.allowances.includes(name));
+): void {
+  if (
+    !needed.length ||
+    held && held.releasedAt === undefined && held.claimed === claimedAmounts(held) &&
+      needed.every((name) => held.allowances.includes(name))
+  ) return;
+  throw new DirectorRefusal(
+    "conflict",
+    "The prepared turn no longer holds its allowance; prepare it again",
+    "launch-stale",
+  );
 }
 
 /**
  * Save that a prepared Codex launch was refused before it was used, so that its work can be prepared
  * again. Its command authenticated the request when it began, and a newer request does not change
- * that nothing started. A launch that was used, replaced or put on hold is left as it is.
+ * that nothing started. A launch that was used, replaced or put on hold is left as it is, and so is
+ * one that was prepared under another `generation`: its coordinator may have spawned a native worker.
  */
 export function settleUnusedLaunch(
   runId: string,
   key: string,
   handoffId: string,
-  worker: { model: string; effort?: string; launchId?: string },
+  worker: { model: string; effort?: string; launchId?: string; generation: number },
   options: DirectorOptions = {},
 ): Promise<void> {
   return refusing(() =>
@@ -2948,6 +2970,7 @@ export function settleUnusedLaunch(
         !item || !last || item.status !== "intended" || item.worker.tool !== "codex" ||
         item.worker.model !== worker.model || item.worker.effort !== worker.effort ||
         last.id !== handoffId || last.launchId !== worker.launchId || last.cliLaunch ||
+        last.coordinatorGeneration !== worker.generation ||
         last.started || last.outcome || last.launchRefusal || item.prAction?.launchConsumed ||
         on(record.recoveryHolds) || record.recoveryPending ||
         // A transfer that is not launching was released already, and keeps its work.
@@ -3031,14 +3054,9 @@ function consumeLaunch(
           if (hasBlockingQuestion(record, key, assignmentAllowances(item, reviewerOverride))) {
             throw new DirectorRefusal("conflict", `${key} has a pending question`);
           }
-          if (
-            releasable && !holdsAllowances(handoff, assignmentAllowances(item, reviewerOverride))
-          ) {
-            throw new DirectorRefusal(
-              "conflict",
-              "The launch no longer holds its allowance; prepare it again",
-              "launch-stale",
-            );
+          if (releasable) {
+            const needed = assignmentAllowances(item, reviewerOverride);
+            requireClaim(handoff.allowanceReservation, needed);
           }
           return await reserveTerminalAndAllowance({
             identity,
@@ -3811,6 +3829,11 @@ async function judgeContinuation(
       ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
       const hold = continuationHold(record, assignment);
       if (hold) throw new DirectorRefusal("conflict", hold);
+      const reviewerOverride = routedReviewer(record, assignment);
+      requireClaim(
+        pending.allowanceReservation,
+        assignmentAllowances(assignment, reviewerOverride),
+      );
       // Neither the checkout nor other live work waits for these locks, and checking either one takes
       // time. So the capacity is judged after the checkout was checked, and then it is checked again.
       await delivery?.checkout();
@@ -3825,7 +3848,7 @@ async function judgeContinuation(
         runs,
         assignment,
         usePlanBudget: record.scope.kind !== "prs",
-        reviewerOverride: routedReviewer(record, assignment),
+        reviewerOverride,
         requestMinimums: pending.allowanceReservation?.minimums,
         currentCapacity: "all",
         exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
@@ -4553,6 +4576,7 @@ export function advanceTransferIntent(
         const reserve = (target: RunRecord) => {
           const handoff = activeAssignment(target, intent.assignment)!.handoffs.at(-1)!;
           handoff.coordinatorGeneration = target.coordinator.generation;
+          delete handoff.launchRetiredAt;
           if (reserved.terminalOrigin) handoff.terminalOrigin = reserved.terminalOrigin;
           if (reserved.allowanceReservation) {
             handoff.allowanceReservation = reserved.allowanceReservation;

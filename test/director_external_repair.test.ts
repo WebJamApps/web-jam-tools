@@ -4,6 +4,7 @@ import { directorCommand } from "../scripts/director.ts";
 import { resumeAgy, resumeClaude } from "../src/director/dispatch.ts";
 import { runCodexExecTurn } from "../src/director/codex_exec.ts";
 import { resumeCodex } from "../src/director/codex_worker.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import {
   advanceRepairCheckout,
   claimPullRequestAction,
@@ -118,7 +119,7 @@ for (const tool of ["claude-code", "agy", "codex"] as const) {
               head,
               baseBranch: "dev",
               baseTip: oldTip,
-              promptDigest: "9".repeat(64),
+              promptDigest: await invocationDigest("Wait for the target."),
               worktree: checkout.path,
               worktreeDigest: startDigest,
               action: "repair-base",

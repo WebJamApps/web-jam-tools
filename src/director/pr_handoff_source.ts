@@ -723,6 +723,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       worker,
       skill,
       directReview,
+      readOnly = false,
     ): Promise<PrSelection> {
       const { identity, record } = await requireOwnedRun(runId, options);
       const runs = await readRuns();
@@ -808,7 +809,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           resolvedAllowances.push(separateReview);
         }
         const read = { readUnder: record.coordinator, ...options };
-        if (resolvedAllowances.length) {
+        if (resolvedAllowances.length && !readOnly) {
           await retireCapacityQuestions(
             runId,
             resolvedAllowances,
@@ -821,7 +822,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
             read,
           );
         }
-        if (eligible && supported) {
+        if (eligible && supported && !readOnly) {
           if (
             workerAllowance && workerCheck.status === "unknown" &&
             reviewCheck.status !== "exhausted"
