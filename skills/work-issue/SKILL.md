@@ -81,7 +81,7 @@ An issue `<Repo>#<num>` is **startable** when it passes all four checks:
      - **Outcome 2 (One or more acceptance criteria fail validation):** the agent refuses to check off the failing criterion (`- [ ]` remains unchecked), reports it with the receipts in chat, and stops without closing the issue.
      - **Outcome 3 (Unable to determine whether an acceptance criterion holds):** a check errors, times out, or cannot read the state. The agent **refuses** (fails closed on validation): leaves that criterion's checkbox unchecked (`- [ ]`), reports what could not be verified, and does not claim validation passed.
    - **Hard safety bounds on completion detection**:
-     - **Never close an issue autonomously:** Agents are strictly forbidden from running `gh issue close` autonomously without Josh's explicit authorization in chat naming the specific issue (human-gated per `docs/cross-ai-rules.md`).
+     - **Never close an issue autonomously:** Agents are strictly forbidden from running `gh issue close` autonomously without Josh's explicit authorization in chat naming the specific issue (human-gated per `~/WebJamApps/web-jam-tools/docs/cross-ai-rules.md`).
      - **No label or worklist edits:** the agent never edits labels (`gh issue edit --add-label` / `--remove-label`) and never writes to `haiku-issues.md` (or any other worklist file) during completion detection.
 
 ## No-argument mode — auto-pick worklist based on agent surface
@@ -91,7 +91,7 @@ Use this when Josh types `/work-issue` with no argument and names no issue. The 
 - **Antigravity (Flash / agy session)**: There is no worklist. Stop and tell Josh: "Name an issue: `/work-issue <Repo>#<issue-num>`."
 - **Codex ($work-issue session)**: There is no Codex worklist. Stop and tell Josh: "There is no Codex worklist file. Name an issue directly: `$work-issue <Repo>#<number>`." (do not attempt to read `haiku-issues.md` or `flash-issues.md`).
 
-Never improvise a substitute list. This mode is **read-only** against the worklist file: it only resolves a concrete `Repo#num`, then continues at step 1 of "## Steps".
+Never improvise a substitute list. This mode is **read-only** against the worklist file: it only resolves a concrete `Repo#num`, then runs Blocked-drift and Design-sync pre-checks and step 1 of "## Steps".
 
 ### Resolution steps
 
@@ -165,7 +165,7 @@ When an issue's deliverables are strictly external documents (such as manual ver
    - Before starting, leave only the working model's label on the issue (no setup runs on this path; "Model Label Check & Approval" above still decides eligibility): one `deno task edit-issue --repo WebJamApps/<Repo> --issue <num>` call, `--remove-label` for each other model label and `--add-label` for the working model's own label if absent; keep non-model labels. Read back with `gh issue view <num> --repo WebJamApps/<Repo> --json labels --jq '[.labels[].name]'` and STOP if the working model's label is missing or another model label remains.
    - Before starting, set Workflow Status to `In progress` (below).
    - Author the document at its target path (e.g. `~/Dropbox/web-jam-llms/Token_Savings/design-issue-runbook.md`), then run its validators (`deno task design:lint-runbook <path>` or `deno task design:lint-doc <path>`).
-   - Record the work on the issue: check off each verified criterion and post a comment using the two commands of Outcome 1 above, giving the deliverable path, what it covers, the checks run and their results, and what is not verified or not done; leave an unverified criterion unchecked; then set Workflow Status to `In review`.
+   - Record the work on the issue: check off each verified criterion (numbered becomes `- [x]`) and post a comment using the two commands of Outcome 1 above, giving the deliverable path, what it covers, the checks run and their results, and what is not verified or not done; leave an unverified criterion unchecked; then set Workflow Status to `In review`.
    - If the work stops early, post a comment saying where and why.
    - Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure. Never close the issue.
 
@@ -239,7 +239,7 @@ When an issue's deliverables are strictly external documents (such as manual ver
      --part-of   # include ONLY if the issue must stay open (partial PR / run-log / epic)
    ```
 
-   The script **refuses an empty or placeholder description**, so all three of `--summary`, `--test-plan` and `--test-evidence` are required. By default the PR closes the issue on merge (`Closes #N`); `--part-of` makes it `Part of #N`. Never run `gh pr create` directly. Leave the PR in draft and follow [draft-pr](../draft-pr/SKILL.md) for who handles readiness.
+   The script **refuses an empty or placeholder description**, so all three of `--summary`, `--test-plan` and `--test-evidence` are required. By default the PR closes the issue on merge (`Closes #N`); `--part-of` makes it `Part of #N`. Never run `gh pr create` directly. Leave the PR in draft and follow [draft-pr](~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md) for who handles readiness.
 
 ## Unattended Codex launches
 

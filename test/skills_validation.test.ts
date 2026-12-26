@@ -1640,6 +1640,15 @@ Deno.test("skills/work-issue/SKILL.md keeps the unmet-blocker and Codex author s
     text,
     "Never pass a raw API slug or substitute another model if the probe refuses it.",
   );
+  assertStringIncludes(
+    text,
+    'then runs Blocked-drift and Design-sync pre-checks and step 1 of "## Steps".',
+  );
+  assertStringIncludes(text, "`~/WebJamApps/web-jam-tools/docs/cross-ai-rules.md`");
+  assertStringIncludes(text, "[draft-pr](~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md)");
+  assertFalse(text.includes("`docs/cross-ai-rules.md`"));
+  assertFalse(text.includes("](../draft-pr/SKILL.md)"));
+  assertStringIncludes(text, "(numbered becomes `- [x]`)");
 });
 
 // --- Tier-order pin (web-jam-tools#922) ---
