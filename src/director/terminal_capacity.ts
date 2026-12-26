@@ -254,26 +254,22 @@ collect_descendants() {
     done
   done
 }
+# A stopped process starts nothing, so stop each one before its children are listed. Otherwise one
+# that starts between the listing and the kill loses its parent and is never found again.
 declare -A recorded_start=()
-if read_start_ticks "$root"; then
-  recorded_start["$root"]=$proc_start_ticks
-fi
-collect_descendants
-for p in "\${descendants[@]}"; do
-  if read_start_ticks "$p"; then
-    recorded_start["$p"]=$proc_start_ticks
-  fi
-done
-for (( i=\${#descendants[@]}-1; i>=0; i-- )); do
-  kill -TERM "\${descendants[$i]}" 2>/dev/null || true
-done
-kill -TERM "$root" 2>/dev/null || true
-sleep 0.05
-collect_descendants
-for p in "\${descendants[@]}"; do
-  if [[ -z "\${recorded_start[$p]:-}" ]] && read_start_ticks "$p"; then
-    recorded_start["$p"]=$proc_start_ticks
-  fi
+stop_once() {
+  [[ -z "\${recorded_start[$1]:-}" ]] && read_start_ticks "$1" || return 1
+  recorded_start["$1"]=$proc_start_ticks
+  kill -STOP "$1" 2>/dev/null
+}
+stop_once "$root"
+found=1
+while (( found )); do
+  found=0
+  collect_descendants
+  for p in "\${descendants[@]}"; do
+    if stop_once "$p"; then found=1; fi
+  done
 done
 for p in "\${!recorded_start[@]}"; do
   if read_start_ticks "$p" && [[ "$proc_start_ticks" == "\${recorded_start[$p]}" ]]; then
