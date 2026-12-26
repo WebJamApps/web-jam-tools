@@ -156,7 +156,7 @@ export async function runAgyPrAction(input: {
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
   try {
-    child = new Deno.Command("bash", {
+    child = new Deno.Command("/bin/bash", {
       args: [
         wrapper,
         "--director-pr-action",
