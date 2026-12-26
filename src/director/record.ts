@@ -149,6 +149,8 @@ export interface Handoff {
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
+  /** The verified launch-pr process. The one-use challenge itself travels only over stdin. */
+  agyPrRoute?: { pid: number; parent: number; challengeDigest: string };
   launchRefusal?: LaunchRefusal;
   verifiedTarget?: VerifiedRepairTarget;
   previousVerifiedTargets?: VerifiedRepairTarget[];
@@ -1033,6 +1035,18 @@ function checkHandoff(
   }
   if (value.allowanceReservation !== undefined) {
     checkAllowanceReservation(value.allowanceReservation, `${where}.allowanceReservation`);
+  }
+  if (value.agyPrRoute !== undefined) {
+    const route = value.agyPrRoute;
+    if (
+      !isObj(route) || !context?.prAction || context.worker.tool !== "agy" ||
+      !["pr-review", "fix-pr"].includes(context.skill) ||
+      typeof route.challengeDigest !== "string" || !/^[a-f0-9]{64}$/.test(route.challengeDigest)
+    ) {
+      fail(`${where}.agyPrRoute`, "invalid Antigravity PR launch binding");
+    }
+    positiveInt(route.pid, `${where}.agyPrRoute.pid`);
+    positiveInt(route.parent, `${where}.agyPrRoute.parent`);
   }
   let startedSession: string | undefined;
   if (value.started !== undefined) {

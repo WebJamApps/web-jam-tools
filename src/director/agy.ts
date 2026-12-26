@@ -3,12 +3,16 @@ import type { HandoffEvidence } from "./record.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 
+/** A diagnostic only. A provider can also exit with this status. */
+export const PR_CALLER_REFUSED = 77;
+
 export interface AgyOutcome {
   evidence: HandoffEvidence;
   turn: "finished" | "blocked" | "failed" | "unknown";
   worktree?: string;
   followUp?: "ask-obstacle";
   progressUnavailable?: boolean;
+  launchRefusal?: string;
 }
 
 export class AgyEvidence {
@@ -140,6 +144,7 @@ export async function runAgyPrAction(input: {
   runId: string;
   key: string;
   handoffId: string;
+  challenge?: string;
   model: string;
   cwd: string;
   prompt: string;
@@ -151,7 +156,7 @@ export async function runAgyPrAction(input: {
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
   try {
-    child = new Deno.Command("bash", {
+    child = new Deno.Command("/bin/bash", {
       args: [
         wrapper,
         "--director-pr-action",
@@ -162,12 +167,20 @@ export async function runAgyPrAction(input: {
         input.prompt,
       ],
       cwd: input.cwd,
-      stdin: "null",
+      stdin: input.challenge ? "piped" : "null",
       stdout: "piped",
       stderr: "piped",
     }).spawn();
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
+  }
+  if (input.challenge) {
+    const writer = child.stdin.getWriter();
+    // Preflight can close the pipe early. Always reap the wrapper and check the saved record.
+    try {
+      await writer.write(new TextEncoder().encode(input.challenge));
+    } catch { /* The guard cannot use an incomplete challenge. */ }
+    await writer.close().catch(() => {});
   }
   return await collectAgyTurn(child, undefined, input.onStart);
 }

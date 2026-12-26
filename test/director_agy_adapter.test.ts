@@ -168,3 +168,42 @@ Deno.test("agy session verification requires one transcript and the matching all
     );
     assertEquals(await verifyAgySession("saved-session", model, record), false);
   }));
+
+Deno.test("runAgyPrAction spawns /bin/bash instead of a bash earlier on PATH", () =>
+  withDirectorFixture(async ({ root }) => {
+    const bin = `${root}/bin`, decoy = `${root}/decoy-hit`, capture = `${root}/arguments`;
+    await Deno.mkdir(bin, { recursive: true });
+    await Deno.writeTextFile(
+      `${bin}/bash`,
+      `#!/bin/sh\necho hit > '${decoy}'\nexit 99\n`,
+      { mode: 0o755 },
+    );
+    await wrapper(
+      root,
+      `printf '%s\\n' "$@" > '${capture}'\nprintf '%s\\n' '${init}' '${result}'\n`,
+    );
+    const previousPath = Deno.env.get("PATH");
+    Deno.env.set("PATH", previousPath ? `${bin}:${previousPath}` : bin);
+    try {
+      const outcome = await runAgyPrAction({
+        home: root,
+        runId: "run",
+        key: "repo#7",
+        handoffId: "handoff",
+        model,
+        cwd: root,
+        prompt: "work",
+      });
+      assertEquals(outcome.turn, "finished");
+      assertEquals(
+        await Deno.stat(decoy).then(() => true, (e) => {
+          if (e instanceof Deno.errors.NotFound) return false;
+          throw e;
+        }),
+        false,
+      );
+    } finally {
+      if (previousPath === undefined) Deno.env.delete("PATH");
+      else Deno.env.set("PATH", previousPath);
+    }
+  }));

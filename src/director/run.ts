@@ -2715,6 +2715,25 @@ export function finishPrPreparation(
     : changePrReservation(before, activeAssignment(before, key)!, change, options);
 }
 
+/** Only one verified Director can bind the pending handoff to its live wrapper. */
+export function bindAgyPrLaunch(
+  before: RunRecord,
+  key: string,
+  handoffId: string,
+  challengeDigest: string,
+  options: DirectorOptions,
+) {
+  return changePrReservation(before, activeAssignment(before, key)!, (record) => {
+    const item = requirePendingPr(record, key, handoffId, before);
+    const handoff = item.handoffs.at(-1)!;
+    if (item.worker.tool !== "agy" || handoff.agyPrRoute) {
+      throw new DirectorRefusal("conflict", "This PR launch already has a launcher");
+    }
+    handoff.agyPrRoute = { pid: Deno.pid, parent: Deno.ppid, challengeDigest };
+    return record;
+  }, options);
+}
+
 /** Atomically consume the exact prepared Antigravity PR handoff immediately before launch. */
 export function consumeAgyPrLaunch(
   runId: string,
@@ -2792,25 +2811,31 @@ export function recordPrLaunchRefusal(
   tool: "agy" | "claude-code",
   reason: string,
   options: DirectorOptions = {},
+  bound?: RunRecord,
 ): Promise<RunRecord> {
-  return changeRun(
-    runId,
-    (record) => {
-      requireRecovered(record, key);
-      const next = recordLaunchRefusal(record, key, handoffId, {
-        recordedAt: nowIso(options),
-        tool,
-        reason,
-        coordinatorGeneration: record.coordinator.generation,
-      });
-      next.recoveryHolds = [
-        ...new Set([...(next.recoveryHolds ?? []), key].map((item) => item.toLowerCase())),
-      ];
-      return next;
-    },
-    true,
-    options,
-  );
+  const change = (record: RunRecord) => {
+    requireRecovered(record, key);
+    if (bound) {
+      const item = requirePendingPr(record, key, handoffId, bound);
+      const route = item.handoffs.at(-1)?.agyPrRoute;
+      if (tool !== "agy" || route?.pid !== Deno.pid || route.parent !== Deno.ppid) {
+        throw new DirectorRefusal("conflict", "The Antigravity launcher changed");
+      }
+    }
+    const next = recordLaunchRefusal(record, key, handoffId, {
+      recordedAt: nowIso(options),
+      tool,
+      reason,
+      coordinatorGeneration: record.coordinator.generation,
+    });
+    next.recoveryHolds = [
+      ...new Set([...(next.recoveryHolds ?? []), key].map((item) => item.toLowerCase())),
+    ];
+    return next;
+  };
+  return bound
+    ? changePrReservation(bound, activeAssignment(bound, key)!, change, options)
+    : changeRun(runId, change, true, options);
 }
 
 /**

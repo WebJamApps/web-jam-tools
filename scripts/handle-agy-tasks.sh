@@ -210,14 +210,15 @@ if [ "${1:-}" = "--director-pr-action" ]; then
   director_run="$2" director_key="$3" director_handoff="$4" director_model="$5" director_prompt="$6"
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux,agy,codex "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
-    "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt"; then
+  deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,gh,pgrep,tmux,agy,codex "$SCRIPT_DIR/../src/director/agy_pr_guard.ts" \
+    "$director_run" "$director_key" "$director_handoff" "$director_model" "$director_prompt" || {
+    guard_status=$?
     echo "ERROR: Director PR handoff evidence could not be verified." >&2
-    exit 1
-  fi
+    exit "$guard_status"
+  }
   agy_env_args
   exec env -i "${AGY_ENV_ARGS[@]}" "$AGY" --model "$director_model" \
-    --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt"
+    --mode default --output-format stream-json --print-timeout 60m -p "$director_prompt" < /dev/null
 fi
 
 # A transfer runs only after the saved owner, checkout, and reservation are rechecked.

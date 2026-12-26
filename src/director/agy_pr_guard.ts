@@ -1,6 +1,7 @@
 /** Consume a reserved PR handoff only after rereading its target and checkout. */
 import { ConfirmedSource } from "./confirmed_source.ts";
-import { verifyCoordinator } from "./identity.ts";
+import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { PR_CALLER_REFUSED } from "./agy.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import {
   activeAssignment,
@@ -256,35 +257,51 @@ export async function verifyAndConsumeAgyPr(
   return true;
 }
 
+/** Only the reserved wrapper receives this one-use value on its private stdin pipe. */
+async function installedGuard(
+  runId: string,
+  key: string,
+  handoffId: string,
+): Promise<AgyPrGuardOptions> {
+  const bytes = new Uint8Array(37);
+  let used = 0;
+  while (used < bytes.length) {
+    const n = await Deno.stdin.read(bytes.subarray(used));
+    if (n === null) break;
+    used += n;
+  }
+  if (used !== 36) throw new Error("Missing Director launch challenge");
+  const digest = await invocationDigest(new TextDecoder().decode(bytes.subarray(0, used)));
+  const wrapper = Deno.ppid;
+  return {
+    recordRefusal: true,
+    readPrLauncher: async () => {
+      const saved = await readRun(runId);
+      if (!("record" in saved)) return undefined;
+      const item = activeAssignment(saved.record, key);
+      const handoff = item?.handoffs.at(-1), route = handoff?.agyPrRoute;
+      if (
+        !route || handoff.id !== handoffId || !item?.prAction || item.prAction.launchConsumed ||
+        handoff.launchRefusal || handoff.started || handoff.outcome ||
+        handoff.coordinatorGeneration !== saved.record.coordinator.generation ||
+        route.challengeDigest !== digest || Deno.ppid !== wrapper
+      ) return undefined;
+
+      return { wrapper, pid: route.pid, parent: route.parent };
+    },
+  };
+}
+
 if (import.meta.main) {
   try {
-    if (Deno.args.length === 7 && Deno.args[0] === "--refuse") {
-      if (
-        !await recordAgyPrRefusal(
-          Deno.args[2],
-          Deno.args[3],
-          Deno.args[4],
-          Deno.args[5],
-          Deno.args[6],
-          Deno.cwd(),
-          Deno.args[1],
-        )
-      ) Deno.exit(1);
-    } else if (
-      Deno.args.length !== 5 ||
-      !await verifyAndConsumeAgyPr(
-        Deno.args[0],
-        Deno.args[1],
-        Deno.args[2],
-        Deno.args[3],
-        Deno.args[4],
-        Deno.cwd(),
-        { recordRefusal: true },
-      )
-    ) {
+    if (Deno.args.length !== 5 || Deno.stdin.isTerminal()) Deno.exit(1);
+    const [runId, key, handoffId, model, prompt] = Deno.args;
+    const options = await installedGuard(runId, key, handoffId);
+    if (!await verifyAndConsumeAgyPr(runId, key, handoffId, model, prompt, Deno.cwd(), options)) {
       Deno.exit(1);
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof DirectorRefusal) Deno.exit(PR_CALLER_REFUSED);
     Deno.exit(1);
   }
 }
