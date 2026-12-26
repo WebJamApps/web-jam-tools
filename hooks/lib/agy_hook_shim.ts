@@ -49,6 +49,7 @@ import {
   looksSynthetic,
   SPECIFIC_PATTERNS,
 } from "./detect_credential_literal.ts";
+import { publishAgyIdentity, type PublishAgyIdentityOptions } from "./agy_identity.ts";
 
 export interface AgyToolCall {
   name?: string;
@@ -596,14 +597,20 @@ async function readAllStdin(): Promise<string> {
   return text;
 }
 
+export function isAgyModelGuardHook(targetHookPath: string): boolean {
+  return targetHookPath === "agy-model-guard.sh" || targetHookPath.endsWith("/agy-model-guard.sh");
+}
+
 export async function runShim(
   event: "PreToolUse" | "PostToolUse",
   matcher: string,
   targetHookPath: string,
   rawInput: string,
   recordPath?: string,
+  identityOptions?: Omit<PublishAgyIdentityOptions, "recordPath">,
 ): Promise<AgyVerdict> {
   const gmailFence = targetHookPath.endsWith("/block-agy-gmail-send-delete.sh");
+  const modelGuard = event === "PreToolUse" && isAgyModelGuardHook(targetHookPath);
   let payload: AgyPayload = {};
   let parsedRaw: unknown = undefined;
   try {
@@ -615,6 +622,29 @@ export async function runShim(
     // Unparseable payload: nothing to match or normalize. Allow — matches
     // the fail-open convention of the other cost/reminder guards when their
     // input can't be evaluated at all (see hooks/block-agy-non-flash-model.sh).
+  }
+
+  // web-jam-tools#2325: Publish private per-conversation identity only on the
+  // existing PreToolUse agy-model-guard.sh registration using original top-level
+  // payload fields. Kept outside diagnostic logging so neither can block the other
+  // or change the model guard's verdict.
+  if (modelGuard && parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)) {
+    const rawObj = parsedRaw as Record<string, unknown>;
+    try {
+      await publishAgyIdentity(
+        {
+          conversationId: rawObj.conversationId,
+          modelName: rawObj.modelName,
+          transcriptPath: rawObj.transcriptPath,
+        },
+        {
+          ...identityOptions,
+          ...(recordPath !== undefined ? { recordPath } : {}),
+        },
+      );
+    } catch {
+      // Fail-safe: identity publication must never change the hook verdict.
+    }
   }
 
   // web-jam-tools#816: Record all invocation fields sent by the surface before evaluating matchers

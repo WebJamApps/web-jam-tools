@@ -1,4 +1,5 @@
 import { basename, join } from "@std/path";
+import { identityDirForRecordPath } from "../../hooks/lib/agy_identity.ts";
 
 /** Nonexistent workflow-switch sentinel paths matching deno.json whole-suite tasks. */
 export const WORKFLOW_SWITCH_TEST_PATH = "/nonexistent/workflow-switch.json";
@@ -170,29 +171,80 @@ export function buildWorkerEnv(
   };
 }
 
+async function inspectSentinelIdentityDir(
+  sentinelPath: string,
+  workerNum: number,
+): Promise<string[]> {
+  const identityDir = identityDirForRecordPath(sentinelPath);
+  let stat: Deno.FileInfo;
+  try {
+    stat = await Deno.lstat(identityDir);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return [];
+    return [
+      `[coverage] FAIL: worker ${workerNum} wrote to its sentinel identity directory: unreadable directory`,
+    ];
+  }
+
+  if (!stat.isDirectory || stat.isSymlink) {
+    return [
+      `[coverage] FAIL: worker ${workerNum} wrote to its sentinel identity directory: unexpected entry`,
+    ];
+  }
+
+  try {
+    const names: string[] = [];
+    for await (const entry of Deno.readDir(identityDir)) {
+      names.push(entry.name);
+    }
+    names.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (names.length === 0) {
+      return [
+        `[coverage] FAIL: worker ${workerNum} wrote to its sentinel identity directory: empty directory created`,
+      ];
+    }
+    return names.map((name) =>
+      `[coverage] FAIL: worker ${workerNum} wrote to its sentinel identity directory: ${name}`
+    );
+  } catch {
+    return [
+      `[coverage] FAIL: worker ${workerNum} wrote to its sentinel identity directory: unreadable directory`,
+    ];
+  }
+}
+
 /**
- * Inspect a worker's sentinel record after execution and return formatted failure lines if modified.
- * Prints only `event` and `targetHookPath` for JSON rows (or `unreadable row`), never `rawInput`/`toolCall`.
+ * Inspect a worker's sentinel record and adjacent `.identities` directory after execution and
+ * return formatted failure lines if modified. Prints only `event` and `targetHookPath` for JSON
+ * rows (or `unreadable row`) and identity entry filenames, never `rawInput`/`toolCall` or file contents.
  */
 export async function inspectSentinelFile(
   sentinelPath: string,
   workerNum: number,
 ): Promise<string[]> {
+  const identityFailures = await inspectSentinelIdentityDir(sentinelPath, workerNum);
+
   let content: string;
   try {
     content = await Deno.readTextFile(sentinelPath);
   } catch {
-    return [`[coverage] FAIL: worker ${workerNum} wrote to its sentinel record: unreadable row`];
+    return [
+      `[coverage] FAIL: worker ${workerNum} wrote to its sentinel record: unreadable row`,
+      ...identityFailures,
+    ];
   }
 
-  if (content === SENTINEL_CONTENT) return [];
+  if (content === SENTINEL_CONTENT) return identityFailures;
 
   const tail = content.startsWith(SENTINEL_CONTENT)
     ? content.slice(SENTINEL_CONTENT.length)
     : content;
   const addedLines = tail.split(/\r?\n/).filter((line) => line.trim().length > 0);
   if (addedLines.length === 0) {
-    return [`[coverage] FAIL: worker ${workerNum} wrote to its sentinel record: unreadable row`];
+    return [
+      `[coverage] FAIL: worker ${workerNum} wrote to its sentinel record: unreadable row`,
+      ...identityFailures,
+    ];
   }
 
   const failures: string[] = [];
@@ -221,7 +273,7 @@ export async function inspectSentinelFile(
       );
     }
   }
-  return failures;
+  return [...failures, ...identityFailures];
 }
 
 async function defaultExecuteWorker(
