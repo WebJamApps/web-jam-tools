@@ -109,6 +109,8 @@ export interface CoordinatorCheckOptions extends RunningModelOptions {
   permitted?: readonly string[];
   /** Supplies process names nearest first; used by isolated process fixtures. */
   readCallerAncestry?: () => Promise<string[]>;
+  /** Only the installed PR guard sets this, after reading the private launch pipe. */
+  verifyPrWrapper?: () => Promise<boolean>;
   /** Supplies this command's Claude Code shell, then others launched with it; used by fixtures. */
   readCallShells?: () => Promise<CallShell[]>;
 }
@@ -196,6 +198,16 @@ async function verifyCaller(
     else ({ names, verifiedPair } = await callerAncestry());
   } catch {
     throw new DirectorRefusal("missing", "The calling process ancestry cannot be read");
+  }
+  if (options.verifyPrWrapper) {
+    if (names[0] !== "bash" || names[1] !== "deno" || !await options.verifyPrWrapper()) {
+      throw new DirectorRefusal(
+        "ineligible",
+        "The reserved Director PR wrapper cannot be verified",
+      );
+    }
+    // Apply the normal direct caller and paired-client checks above the verified launcher.
+    names = names.slice(2);
   }
   const host = tool === "codex" ? "codex" : "claude";
   // A Claude Code worker keeps no record of the tool that launched it, so none may stand above it.

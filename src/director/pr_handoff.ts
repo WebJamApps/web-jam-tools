@@ -3,6 +3,7 @@ import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, refreshForStart } from "./queue_run.ts";
 import { decideReview } from "./review_decision.ts";
 import {
+  bindAgyPrLaunch,
   claimPullRequestAction,
   consumePrLaunch,
   type DirectorOptions,
@@ -34,7 +35,7 @@ import { DirectorRefusal, sameCoordinatorIdentity, verifyCoordinator } from "./i
 import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
-import { type AgyOutcome, runAgyPrAction } from "./agy.ts";
+import { type AgyOutcome, PR_CALLER_REFUSED, runAgyPrAction } from "./agy.ts";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
@@ -727,6 +728,7 @@ export async function launchPrHandoff(
     !("record" in saved) || !assignment || !action || action.launchConsumed ||
     assignment.status !== "intended" ||
     assignment.handoffs.at(-1)?.id !== handoffId || assignment.handoffs.at(-1)?.launchRefusal ||
+    assignment.handoffs.at(-1)?.agyPrRoute ||
     !assignment.pullRequest ||
     !["fix-pr", "pr-review"].includes(assignment.skill) ||
     await invocationDigest(prompt) !== action.promptDigest ||
@@ -839,14 +841,25 @@ export async function launchPrHandoff(
   } else {
     const home = (options.director?.env ?? ((name) => Deno.env.get(name)))("HOME");
     if (!home) throw new DirectorRefusal("unreadable", "HOME is unavailable");
-    await finishPrPreparation(
-      { record: saved.record, key, handoffId },
-      false,
+    // Never pair a new launcher with another checkout's older guard.
+    if (
+      !options.launchAgy && await Deno.realPath(new URL("./agy_pr_guard.ts", import.meta.url)) !==
+        await Deno.realPath(`${home}/WebJamApps/web-jam-tools/src/director/agy_pr_guard.ts`)
+    ) {
+      throw new DirectorRefusal("conflict", "Run launch-pr from the installed Director checkout");
+    }
+    const challenge = crypto.randomUUID();
+    const bound = await bindAgyPrLaunch(
+      saved.record,
+      key,
+      handoffId,
+      await invocationDigest(challenge),
       options.director ?? {},
     );
     try {
       outcome = await (options.launchAgy ?? runAgyPrAction)({
         home,
+        challenge,
         runId,
         key,
         handoffId,
@@ -883,11 +896,24 @@ export async function launchPrHandoff(
     const current = "record" in afterAgy ? activeAssignment(afterAgy.record, key) : undefined;
     const latest = current?.handoffs.at(-1);
     if (
-      current && latest?.id === handoffId && latest.launchRefusal &&
-      !current.prAction?.launchConsumed && !latest.started &&
+      current && latest?.id === handoffId && !current.prAction?.launchConsumed && !latest.started &&
       !outcome.evidence.sessionRef && !outcome.evidence.reportedModel
     ) {
-      return outcome;
+      if (latest.launchRefusal) return { ...outcome, launchRefusal: latest.launchRefusal.reason };
+      // Only the installed adapter guarantees that every provider entry consumes this binding.
+      // Wait for the wrapper's exit, then compare the entire unspent reservation under lock.
+      if (
+        !options.launchAgy &&
+        (outcome.evidence.exitCode !== undefined || outcome.evidence.notStarted)
+      ) {
+        const reason = outcome.evidence.notStarted
+          ? "The Antigravity PR wrapper could not start"
+          : outcome.evidence.exitCode === PR_CALLER_REFUSED
+          ? "The Antigravity PR guard could not verify the Director caller for this handoff"
+          : "The Antigravity PR wrapper stopped before the launch guard authorized provider entry";
+        await recordPrLaunchRefusal(runId, key, handoffId, "agy", reason, options.director, bound);
+        return { ...outcome, launchRefusal: reason };
+      }
     }
   }
   const evidence = {
