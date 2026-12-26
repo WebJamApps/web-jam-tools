@@ -123,15 +123,41 @@ labels:
     repos: all
     modelTier: true
 
-  # --- Status — all 8 repos ---
+  # --- Personnel — all 8 repos ---
+  # `personnel: true` marks human-ownership labels separately from AI model
+  # tiers (`modelTier: true`). Regenerate skills/fix-labels/personnel-labels.json
+  # with `deno task fix-labels:generate-personnel-labels` after editing.
   - name: Josh
     hex: "795548"
     description: "Manual step requiring Josh (credential creation, vendor dashboard action, or physical step)"
     repos: all
+    personnel: true
     # Marks an issue whose work only Josh can do — a manual step no agent can
     # perform (generating a credential, clicking through a vendor console, a
     # purchase, a physical action). Its purpose is to make his manual to-dos
     # findable in GitHub instead of being lost as a footnote in a chat session.
+  - name: Maria
+    hex: "795548"
+    description: "Manual action required from Maria"
+    repos: all
+    personnel: true
+  - name: Tim
+    hex: "795548"
+    description: "Manual action required from Tim"
+    repos: all
+    personnel: true
+  - name: Kat
+    hex: "795548"
+    description: "Manual action required from Kat"
+    repos: all
+    personnel: true
+  - name: Andrew
+    hex: "795548"
+    description: "Manual action required from Andrew"
+    repos: all
+    personnel: true
+
+  # --- Status — all 8 repos ---
   - name: Blocked
     hex: "B60205"
     description: "Issue unworkable due to an external blocker (credential, vendor, asset, or non-GitHub prerequisite)"
