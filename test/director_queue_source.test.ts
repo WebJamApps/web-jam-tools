@@ -379,7 +379,7 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
 
     let checkoutDigestValid = true;
     let stoppedValid = true;
-    let settled: ReadonlyArray<{ path: string; head: string }> | undefined;
+    let settled: ReadonlyArray<{ path: string; head: string; unused?: true }> | undefined;
     const observedStoppedRepairs: Record<number, string | undefined> = {};
     const postRelease = githubQueueSource(
       run.runId,
@@ -440,7 +440,7 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
     );
     const queue = await refreshReviewQueue(run.runId, postRelease, undefined, options);
     assertEquals(observedStoppedRepairs[7], "/tmp/fix-pr-7");
-    assertEquals(settled, [{ path: "/tmp/fix-pr-7", head: oldHead }]);
+    assertEquals(settled, [{ path: "/tmp/fix-pr-7", head: oldHead, unused: true }]);
     assertEquals(
       queue.items.map((item) => [item.number, item.action]),
       [[6, "review"], [7, "review"], [8, "review"]],

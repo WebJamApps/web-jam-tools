@@ -26,6 +26,8 @@ export interface CheckoutPublicationProof {
   localHead: string;
   liveHead: string;
   number: number;
+  /** The guarded release established that the worker never used this exact checkout. */
+  unused?: true;
   /** The caller verified the stopped owner, all competing claims, and possible writes. */
   ownerAndWritesSettled: true;
   /** The caller checked the complete registered separate-patch inventory. */
@@ -73,6 +75,9 @@ export async function checkoutPublicationHold(
         return "A pending repair artifact requires reconciliation";
       }
     }
+    // An unused reservation preserves a previously published SHA. A later edit by
+    // the PR author need not reproduce that earlier commit's patch.
+    if (proof.unused) return await state();
     const replacements = await git(["replace", "-l"]);
     if (replacements.code !== 0 || replacements.stdout.trim()) {
       return "Repository replacement history requires reconciliation";

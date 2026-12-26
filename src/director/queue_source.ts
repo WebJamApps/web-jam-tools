@@ -391,7 +391,7 @@ export function githubQueueSource(
         }
         // Publication evidence is valid only after every run's competing ownership and pending
         // writes have been checked. A preserved checkout alone is never a release receipt.
-        const settledCheckouts: Array<{ path: string; head: string }> = [];
+        const settledCheckouts: Array<{ path: string; head: string; unused?: true }> = [];
         let settlementHold: string | undefined;
         if (
           !pullRequest.draft && !owned &&
@@ -444,7 +444,13 @@ export function githubQueueSource(
               if (previous && previous.head !== head) {
                 throw new CheckoutHold("Checkout evidence conflicts");
               }
-              if (!previous) settledCheckouts.push({ path: canonical, head });
+              if (!previous) {
+                settledCheckouts.push({
+                  path: canonical,
+                  head,
+                  ...(expectedHead ? { unused: true as const } : {}),
+                });
+              }
             };
             for (const former of [...completedAuthors, ...completedRepairs]) {
               const observed = await inspectWorker(former);
