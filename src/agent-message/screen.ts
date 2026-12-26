@@ -8,7 +8,10 @@ export interface Screen {
   height: number;
   viewers: string;
   cursorVisible?: boolean;
+  dimHint?: boolean;
 }
+
+export const codexHint = "Ask Codex to do anything";
 
 const prompts =
   /do you want to proceed|press enter to confirm|tab\s+amend|enter\s+(?:to\s+)?(?:confirm|select)|permission required|allow (?:once|always)|\(y\/n\)|approve (?:this|command)|would you like to|choose (?:an option|one)|↑.*↓/i;
@@ -24,15 +27,21 @@ export function inspect(s: Screen, tool: Tool, draft = "") {
   const marker = { claude: "❯", codex: "›", agy: ">" }[tool];
   let start = s.y;
   while (start >= 0 && !s.lines[start].startsWith(marker)) start--;
-  const visible = s.lines.join("\n");
+  // Status can sit just above the composer or in its footer. Without a
+  // visible composer a dialog can occupy the whole pane.
+  const top = start < 0 || s.cursorVisible === false ? 0 : Math.max(0, start - 2);
+  const visible = s.lines.slice(top).join("\n");
   if (prompts.test(visible)) return "prompt";
   if (activity.test(visible)) return "busy";
   if (s.cursorVisible === false) return "unknown";
   if (start < 0) return "unknown";
   const rows = s.lines.slice(start, s.y + 1);
-  const prefix = rows[0] === marker ? marker + " " : rows[0].slice(0, 2);
-  if (prefix !== marker + " ") return "unknown";
-  if (!draft) return start === s.y && s.x === 2 && rows[0] === marker ? "empty" : "draft";
+  const line = rows[0];
+  const gap = line[1];
+  if (gap && gap !== " " && !(tool === "claude" && gap === "\u00a0")) return "unknown";
+  const hint = tool === "codex" && s.dimHint && line === marker + " " + codexHint;
+  if (start === s.y && s.x === 2 && (line.length <= 2 || hint)) return "empty";
+  if (!draft) return "draft";
   // tmux trims trailing cells. Accept only a fully visible hard wrap, with no
   // guessed spaces, paste previews, hidden lines, or ambiguous display widths.
   if (!readable(draft)) return "draft";
@@ -41,7 +50,9 @@ export function inspect(s: Screen, tool: Tool, draft = "") {
     if (i < rows.length - 1 && line.length !== s.width) return "draft";
     read += i === 0 ? line.slice(2) : line;
   }
-  return read === draft && s.x === rows.at(-1)!.length ? "exact" : "draft";
+  if (!read || s.x !== rows.at(-1)!.length) return "draft";
+  if (read === draft) return "exact";
+  return draft.startsWith(read) ? "partial" : "draft";
 }
 
 // ASCII and ordinary Latin letters are one terminal cell each. Combining

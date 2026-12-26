@@ -195,7 +195,7 @@ export class Messenger {
       d.typing = t.now();
       list.deliveries.push(d);
     }, t.now());
-    const ready = async (draft: string) => {
+    const check = async (draft: string) => {
       const current = await this.verify(from, true);
       await this.verify(to);
       if (current.tab !== from.tab || (ref && (await t.read(current)).turns.at(-1)?.ref !== ref)) {
@@ -208,12 +208,14 @@ export class Messenger {
       // unsent text below it. Do not submit if the surrounding rows changed.
       const footer = s.lines.slice(s.y + 1).filter((line) => line.length);
       const prior = initial.lines.slice(initial.y + 1).filter((line) => line.length);
-      return JSON.stringify(footer) === JSON.stringify(prior) &&
-        s.width === initial.width && s.height === initial.height &&
-        s.viewers === initial.viewers &&
-        inspect(s, to.tool, draft) === (draft ? "exact" : "empty");
+      if (
+        JSON.stringify(footer) !== JSON.stringify(prior) ||
+        s.width !== initial.width || s.height !== initial.height ||
+        s.viewers !== initial.viewers
+      ) return false;
+      return inspect(s, to.tool, draft);
     };
-    if (!await ready("").catch(() => false)) {
+    if (await check("").catch(() => false) !== "empty") {
       await this.edit(d, { outcome: "not typed" });
       throw new Error("Tab " + to.tab + " changed before typing");
     }
@@ -223,7 +225,18 @@ export class Messenger {
       await t.type(to, text);
       typed = true;
       await this.edit(d, { enter: t.now() });
-      if (!await ready(text)) throw new Error("Changed draft");
+      // send-keys returns before the TUI has necessarily painted its input.
+      // Only tolerate an empty box or an exact prefix while it catches up.
+      const deadline = t.now() + 1000;
+      for (let n = 0;; n++) {
+        const state = await check(text);
+        if (t.now() > deadline) throw new Error("Redraw timed out");
+        if (state === "exact") break;
+        if (n >= 20 || (state !== "empty" && state !== "partial")) {
+          throw new Error("Changed draft");
+        }
+        await t.sleep(25);
+      }
       entering = true;
       await t.type(to);
       return d;

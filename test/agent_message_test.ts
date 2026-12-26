@@ -278,6 +278,65 @@ Deno.test("prompt or menu always wins over busy text and empty marker", () => {
   assertEquals(inspect(s, "agy"), "unknown");
 });
 
+Deno.test("old conversation text cannot mask an idle composer or a current prompt", () => {
+  const s = view("codex");
+  s.y = 8;
+  s.lines[0] = "The tool asked (y/n) or choose one.";
+  s.lines[4] = "Working (usage limit, esc to interrupt)";
+  s.lines[8] = "›";
+  assertEquals(inspect(s, "codex"), "empty");
+  s.lines[6] = "Working (2s • esc to interrupt)";
+  assertEquals(inspect(s, "codex"), "busy");
+  s.lines[9] = "Press enter to confirm";
+  assertEquals(inspect(s, "codex"), "prompt");
+  s.lines[9] = "";
+  s.cursorVisible = false;
+  assertEquals(inspect(s, "codex"), "prompt");
+});
+
+Deno.test("a delayed empty box and prefix can settle into the exact draft before Enter", () =>
+  exercise(async (f, m) => {
+    f.afterText = () => {
+      f.mutate = (s) => {
+        if (f.time === 1000) Object.assign(s, view("codex"));
+        if (f.time === 1025) Object.assign(s, view("codex", f.draft.slice(0, 8)));
+      };
+    };
+    await m.send(2, "hello");
+    assertEquals(f.time, 1050);
+    assertEquals(f.keys, [labelled(from, "hello"), "Enter"]);
+  }));
+
+for (
+  const danger of ["timeout", "prompt", "session", "transcript", "viewer", "size", "draft", "busy"]
+) {
+  Deno.test(
+    "redraw aborts on " + danger + " without a second typing attempt",
+    () =>
+      exercise(async (f, m) => {
+        f.afterText = () => {
+          f.mutate = (s) => {
+            if (f.time === 1000 || danger === "timeout") {
+              Object.assign(s, view("codex"));
+              if (danger === "session") f.dest.pid++;
+              if (danger === "transcript") f.raw += json(row("codex", "another turn", f.time));
+            } else {
+              if (danger === "viewer") s.viewers = "2";
+              if (danger === "size") s.width++;
+              if (danger === "prompt") s.lines[1] = "Allow once";
+              if (danger === "busy") s.lines[1] = "esc to cancel";
+              if (danger === "draft") s.lines[0] = "› changed";
+            }
+          };
+        };
+        await assertRejects(() => m.send(2, "hello"), Error, "Enter withheld");
+        assertEquals(f.time, danger === "timeout" ? 1500 : 1025);
+        assertEquals(f.keys, [labelled(from, "hello")]);
+        assertEquals((await m.records.read()).deliveries[0].outcome, "typed, not entered");
+      }),
+  );
+}
+
 Deno.test("prompt after reservation before first key proves no input", () =>
   exercise(async (f, m) => {
     f.mutate = (s) => {

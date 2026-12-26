@@ -2,6 +2,7 @@ import type { Tmux } from "../agents-web/server.ts";
 import type { Terminal } from "./deliver.ts";
 import type { Owners, Pane } from "./owner.ts";
 import { type Endpoint, sameOwner, type Tool } from "./record.ts";
+import { codexHint } from "./screen.ts";
 
 export class TmuxTerminal implements Terminal {
   constructor(
@@ -18,18 +19,18 @@ export class TmuxTerminal implements Terminal {
 
   private async resolve(target: number | Endpoint, caller: boolean) {
     const format =
-      "#{pid}\t#{pane_id}\t#{window_index}\t#{window_name}\t#{pane_tty}\t#{pane_pid}\t#{pane_dead}\t#{pane_current_command}";
+      "#{pid}\t#{pane_id}\t#{window_index}\t#{window_name}\t#{pane_tty}\t#{pane_pid}\t#{pane_dead}";
     const data = await this.tmux(["list-panes", "-s", "-t", "=agents", "-F", format]);
     const panes: Pane[] = [];
     const tabs = new Set<number>();
     for (const line of data.stdout.trimEnd().split("\n")) {
-      const [server, id, index, tool, tty, root, dead, command] = line.split("\t");
+      const [server, id, index, tool, tty, root, dead] = line.split("\t");
       if (!/^\d+$/.test(index)) continue;
       tabs.add(Number(index));
       if (
         !/^[1-9]\d*$/.test(server) || !/^%\d+$/.test(id) || !/^[1-9]\d*$/.test(root) ||
         !/^\/dev\/pts\/\d+$/.test(tty) || !["codex", "claude", "agy"].includes(tool) ||
-        dead !== "0" || command !== tool
+        dead !== "0"
       ) continue;
       panes.push({
         server: Number(server),
@@ -55,6 +56,8 @@ export class TmuxTerminal implements Terminal {
       );
     }
     try {
+      // agents.sh keeps the launching shell alive. Verify the foreground
+      // descendant on this tty instead of relying on tmux's command name.
       const owner = await this.owners.identify(candidates[0], caller);
       if (typeof target !== "number" && !sameOwner(owner, target)) throw new Error();
       return owner;
@@ -72,10 +75,10 @@ export class TmuxTerminal implements Terminal {
       "-p",
       "-t",
       id,
-      "#{pid} #{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode} #{window_active} #{session_attached} #{pane_tty} #{pane_current_command} #{window_name}",
+      "#{pid} #{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{pane_in_mode} #{window_active} #{session_attached} #{pane_tty} #{pane_dead} #{window_name}",
     ];
     const before = await this.tmux(args);
-    const pane = await this.tmux(["capture-pane", "-p", "-t", id]);
+    const pane = await this.tmux(["capture-pane", "-p", "-e", "-t", id]);
     const after = await this.tmux(args);
     const [
       server,
@@ -89,17 +92,22 @@ export class TmuxTerminal implements Terminal {
       active,
       attached,
       tty,
-      command,
+      dead,
       name,
     ] = after.stdout
       .trim().split(" ");
     if (
       before.code || pane.code || after.code || before.stdout !== after.stdout ||
-      Number(server) !== owner.server || tty !== owner.tty || command !== owner.tool ||
+      Number(server) !== owner.server || tty !== owner.tty || dead !== "0" ||
       name !== owner.tool ||
       paneId !== id || mode !== "0" || !/^[01]$/.test(active) || !/^\d+$/.test(attached)
     ) throw new Error("Pane changed");
-    const lines = pane.stdout.replace(/\n$/, "").split("\n");
+    const styled = pane.stdout.replace(/\n$/, "").split("\n");
+    // Keep evidence of the dim hint. A real draft may have the same text
+    // and the cursor at Home. Strip only tmux's SGR colour/style sequences.
+    // deno-lint-ignore no-control-regex
+    const lines = styled.map((line) => line.replaceAll(/\x1b\[[0-9;:]*m/g, ""));
+    const dimHint = styled[Number(y)]?.includes("\x1b[2m" + codexHint + "\x1b[0m");
     const clients = active === "1" && attached !== "0"
       ? await this.tmux(["list-clients", "-t", "=agents", "-F", "#{client_pid}"])
       : undefined;
@@ -108,6 +116,7 @@ export class TmuxTerminal implements Terminal {
     }
     return {
       lines,
+      dimHint,
       width: Number(width),
       height: Number(height),
       cursorVisible: cursor === "1",

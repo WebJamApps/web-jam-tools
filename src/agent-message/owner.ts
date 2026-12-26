@@ -2,7 +2,7 @@ import { findSessionFiles } from "../../hooks/lib/codex_session_reader.ts";
 import { resolveAntigravityTokenOwnerSync } from "../../hooks/lib/agy_session_reader.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import { callByShell, callShells, readClaudeRecord } from "../director/claude_session.ts";
-import { readAgyProcesses, resolveTerminalOriginDetail } from "../director/terminal_capacity.ts";
+import { resolveTerminalOriginDetail } from "../director/terminal_capacity.ts";
 import type { Endpoint, Tool } from "./record.ts";
 import { transcript } from "./transcript.ts";
 
@@ -54,6 +54,42 @@ function single(ids: string[]) {
     throw new Error("No unique conversation");
   }
   return ids[0];
+}
+
+// Interactive agy has no --conversation argument. Its live conversation
+// owns an exclusive presence lock. Check the kernel's holder PID and start
+// ticks, and verify that the descriptor still names the original file.
+const PRESENCE = `set -eu
+check_start() {
+  IFS= read -r stat < "/proc/$1/stat"
+  read -ra fields <<< "\${stat##*) }"
+  [[ \${fields[19]} == "$2" ]]
+}
+check_start "$1" "$2"
+for info in /proc/"$1"/fdinfo/*; do
+  fd="/proc/$1/fd/\${info##*/}"
+  [[ -f $fd ]] || continue
+  while read -r key number type mode access holder rest; do
+    [[ $key == lock: && $type == FLOCK && $mode == ADVISORY &&
+       $access == WRITE && $holder == "$1" ]] || continue
+    path=$(readlink -- "$fd")
+    [[ $path == "$3/"* ]] || continue
+    [[ $path == "$3/"*.lock && -O $path && ! -L $path && $path -ef $fd ]] || exit 1
+    name=\${path#"$3/"}
+    [[ $name =~ ^[a-zA-Z0-9_-]+\\.lock$ ]] || exit 1
+    printf '%s\\n' "\${name%.lock}"
+  done < "$info"
+done
+check_start "$1" "$2"`;
+
+export async function agyId(home: string, pid: number, start: string) {
+  const dir = home + "/.gemini/antigravity-cli/presence";
+  const result = await new Deno.Command("/bin/bash", {
+    args: ["-c", PRESENCE, "presence", String(pid), start, dir],
+    stderr: "null",
+  }).output();
+  if (!result.success) throw new Error("Unverified agy presence");
+  return single(new TextDecoder().decode(result.stdout).trimEnd().split("\n"));
 }
 
 export async function claudeId(home: string, pid: number, start: string) {
@@ -126,11 +162,7 @@ export class Owners {
       ? await claudeId(this.home, pid, start)
       : p.tool === "codex"
       ? await codexId(this.home, this.tmux, p.pane, start)
-      : single(
-        (await readAgyProcesses()).filter((proc) => proc.pid === pid).map((proc) =>
-          proc.conversationId ?? ""
-        ),
-      );
+      : await agyId(this.home, pid, start);
     const owner = { ...p, pid, start, session };
     if (caller) {
       const names = {
