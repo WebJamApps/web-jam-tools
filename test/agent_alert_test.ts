@@ -199,6 +199,20 @@ Deno.test("alerts for session 'agents' + tab 'codex' + argument 'codex' + moment
     const args = await Deno.readTextFile(curlArgsOut);
     assert(args.includes("-H Priority: high"), "curl should include Priority: high header");
 
+    const warningPath = tmpDir + "/warning.txt";
+    await run("bash", [ALERT_SCRIPT, "codex", "prompt", "possible-answer"], {
+      TMUX_PANE: paneId,
+      TMUX_SOCKET: socketName,
+      TMUX_TMPDIR: tmpDir,
+      PATH: fakeBinDir + ":" + (Deno.env.get("PATH") ?? ""),
+      CURL_OUT: warningPath,
+      CURL_ARGS_OUT: curlArgsOut,
+      HOME: tmpDir,
+    });
+    assertEquals(
+      (await Deno.readTextFile(warningPath)).trim(),
+      "Check Codex now. An agent may have entered an answer.",
+    );
     // The generated ntfy topic file is private to the user.
     const topicInfo = await Deno.stat(`${tmpDir}/.config/agent-alerts/ntfy-topic`);
     assertEquals(

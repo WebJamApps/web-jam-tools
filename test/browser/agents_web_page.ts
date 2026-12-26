@@ -38,6 +38,7 @@ const never = () => new Promise<Answer>(() => {});
 async function openPage(
   browser: Browser,
   paneFor: (tab: string, nth: number) => Promise<Answer>,
+  postStatus = 200,
 ): Promise<{ page: Page; posted: Posted[]; asked: () => number }> {
   const page = await browser.newPage();
   const posted: Posted[] = [];
@@ -72,7 +73,11 @@ async function openPage(
       });
     }
     posted.push({ path: url.pathname, body: JSON.parse(route.request().postData() ?? "{}") });
-    return await route.fulfill({ contentType: "application/json", body: '{"ok":true}' });
+    return await route.fulfill({
+      status: postStatus,
+      contentType: "application/json",
+      body: '{"ok":true}',
+    });
   });
   await page.goto(`${ORIGIN}/`);
   return { page, posted, asked: () => asked };
@@ -83,6 +88,26 @@ const tabButton = (page: Page, tab: string) => page.locator(`#tabs button[data-t
 
 Deno.test("the phone page keeps the pane on screen and its controls on the same tab", async (t) => {
   const browser = await chromium.launch();
+  await t.step("a conflict keeps the draft, refreshes the tab and never retries", async () => {
+    const { page, posted, asked } = await openPage(
+      browser,
+      (_tab, n) => Promise.resolve("Pane " + n),
+      409,
+    );
+    try {
+      await page.locator("textarea").fill("keep me");
+      await page.locator("#send").click();
+      await page.getByText(/Check the .* tab before retrying/).waitFor();
+      assert(asked() > 1);
+      assertEquals(await page.locator("textarea").inputValue(), "keep me");
+      await keyButton(page, "Enter").click();
+      await page.waitForTimeout(2200);
+      assertEquals(posted.map((p) => p.path), ["/api/send", "/api/key"]);
+      assertEquals(await page.locator("textarea").inputValue(), "keep me");
+    } finally {
+      await page.close();
+    }
+  });
   try {
     await t.step("a late answer for the old tab never replaces the new tab's pane", async () => {
       const firstClaude = held();

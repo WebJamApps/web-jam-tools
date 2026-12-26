@@ -1348,7 +1348,9 @@ async function connectOnce() {
 if (mode === "connect") {
   conn = await connectOnce();
 }
-await Deno.writeTextFile(readyFile, String(Deno.pid));
+// The replacement client reader uses the PID as soon as this path exists.
+await Deno.writeTextFile(readyFile + ".tmp", String(Deno.pid));
+await Deno.rename(readyFile + ".tmp", readyFile);
 let didReconnect = false;
 for (;;) {
   if (mode === "connect" && reconnectFile && reconnectedFile && !didReconnect) {
@@ -1435,30 +1437,37 @@ for (let index = 0;;) {
     break;
   } catch { /* continue */ }
   const reqPath = reqDir + "/req-" + index + ".json";
+  let request;
   try {
-    const req = JSON.parse(await Deno.readTextFile(reqPath));
-    const child = await new Deno.Command(denoBin, {
-      args: ["run", "--config", repoDir + "/deno.json", "-A", probePath, ...(req.extraArgs ?? [])],
-      cwd: repoDir,
-      clearEnv: true,
-      env: req.env,
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    await Deno.writeTextFile(
-      reqDir + "/res-" + index + ".json",
-      JSON.stringify({
-        code: child.code,
-        stdout: new TextDecoder().decode(child.stdout),
-        stderr: new TextDecoder().decode(child.stderr),
-      }),
-    );
-    index++;
+    request = await Deno.readTextFile(reqPath);
   } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) throw error;
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
     await new Promise((resolve) => setTimeout(resolve, 20));
+    continue;
   }
+  const req = JSON.parse(request);
+  const child = await new Deno.Command(denoBin, {
+    args: ["run", "--config", repoDir + "/deno.json", "-A", probePath, ...(req.extraArgs ?? [])],
+    cwd: repoDir,
+    clearEnv: true,
+    env: req.env,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  // The final filename signals completion to the other process. Publish
+  // each JSON message by same-directory rename only after the write closes.
+  const resPath = reqDir + "/res-" + index + ".json";
+  await Deno.writeTextFile(
+    resPath + ".tmp",
+    JSON.stringify({
+      code: child.code,
+      stdout: new TextDecoder().decode(child.stdout),
+      stderr: new TextDecoder().decode(child.stderr),
+    }),
+  );
+  await Deno.rename(resPath + ".tmp", resPath);
+  index++;
 }
 clearInterval(releaseWatcher);
 for (const conn of conns) {
@@ -1476,7 +1485,8 @@ try { listener.close(); } catch { /* ignore */ }
     for (let i = 0; i < 150; i++) {
       try {
         return await Deno.readTextFile(path);
-      } catch {
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
     }
@@ -1755,10 +1765,12 @@ sleep 120`,
         if (v === undefined) delete env[k];
         else env[k] = v;
       }
+      const reqPath = join(root, `req-${id}.json`);
       await Deno.writeTextFile(
-        join(root, `req-${id}.json`),
+        reqPath + ".tmp",
         JSON.stringify({ env, extraArgs: [canarySecretArg] }),
       );
+      await Deno.rename(reqPath + ".tmp", reqPath);
       const raw = JSON.parse(await waitForFile(join(root, `res-${id}.json`))) as {
         code: number;
         stdout: string;
