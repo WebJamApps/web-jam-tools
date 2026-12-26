@@ -1068,6 +1068,10 @@ Deno.test("Claude queued prompt has its own UUID and notifications carry no auth
   if (history.kind !== "read") throw new Error(history.reason);
   assertEquals(history.turns.map((t) => [t.kind, t.ref]), [["agent", "ref2"]]);
   assertEquals(isUserTurnBoundary(f.input(d.text)), true);
+  for (const missing of [{ uuid: undefined }, { sessionId: undefined }, { timestamp: undefined }]) {
+    assertEquals((await f.read(notification, { ...queued, ...missing })).kind, "uncertain");
+    assertEquals((await f.read({ ...f.input("1"), ...missing })).kind, "uncertain");
+  }
 });
 
 Deno.test("missing, damaged or pruned evidence never becomes an empty delivery list", async () => {

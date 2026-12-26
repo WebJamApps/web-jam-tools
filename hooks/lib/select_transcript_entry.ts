@@ -435,7 +435,16 @@ export function isHumanPrompt(entry: TranscriptEntry | null | undefined): boolea
     (origin as { kind?: unknown }).kind === "human";
 }
 
-/** Selects the most recent prompt a person actually sent (see isHumanPrompt), or null. */
+/** Claude stores a prompt entered while busy on the attachment, including its origin. */
+export function queuedClaudePrompt(row: TranscriptEntry) {
+  const attachment = row.attachment as Record<string, unknown> | undefined;
+  return row.type === "attachment" && attachment?.type === "queued_command" &&
+      attachment.commandMode === "prompt"
+    ? attachment
+    : undefined;
+}
+
+/** Selects the most recent tool-marked prompt (see isHumanPrompt), or null. */
 export function selectLastHumanPromptEntry(
   entries: readonly TranscriptEntry[],
 ): TranscriptEntry | null {
