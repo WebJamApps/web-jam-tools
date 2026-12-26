@@ -23,6 +23,7 @@ import {
 import { directorCommand } from "../scripts/director.ts";
 import { assessedTransferCapacity } from "../src/director/transfer_capacity.ts";
 import {
+  advanceTransferIntent,
   claimPullRequestAction,
   consumeCodexLaunch,
   recordAssignmentProgress,
@@ -1499,3 +1500,194 @@ Deno.test("paused repair preserves its issue label and verified PR checkout", ()
     assertEquals(activeAssignment(saved.record, claim.key)?.pullRequest?.number, 50);
     assertEquals(activeAssignment(saved.record, claim.key)?.worker.sessionRef, "repair-neon");
   }));
+
+for (const worker of ["Neon", "Terra"] as const) {
+  Deno.test(`transfer requires reservation+claim and rechecks unknown reset (${worker})`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const director = fx.options(SESSION_A, {
+        readAllowanceBalances: () =>
+          Promise.resolve({ "agy-gemini": [0.9, 0.9], codex: [0.9, 0.9] }),
+      });
+      await fx.invocation(SESSION_A, "prs web-jam-tools");
+      const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+      const head = "a".repeat(40), baseSha = "f".repeat(40), fingerprint = "b".repeat(64);
+      const pr = {
+        repository: repo,
+        number: 50,
+        title: "PR",
+        state: "open" as const,
+        draft: false,
+        owner: "author",
+        headRepository: repo,
+        headBranch: "fix-pr/50",
+        head,
+        base: baseSha,
+        baseBranch: "dev",
+      };
+      await refreshPullRequestRun(
+        run.runId,
+        {
+          open: () => Promise.resolve([pr]),
+          read: () => Promise.resolve(pr),
+          baseTip: () => Promise.resolve(baseSha),
+        },
+        director,
+      );
+      const handoffId = crypto.randomUUID();
+      const claim = await claimPullRequestAction(
+        run.runId,
+        {
+          repository: repo,
+          number: 50,
+          targetKind: "pr",
+          pullRequest: { number: 50 },
+          skill: "fix-pr",
+          worker: {
+            tool: "claude-code",
+            model: "claude-opus-5-6",
+            effort: "high",
+            ultracode: false,
+          },
+          prAction: {
+            head,
+            baseTip: baseSha,
+            baseBranch: "dev",
+            worktree: fx.root,
+            worktreeDigest: fingerprint,
+            action: "fix-implementer",
+            reviewer: "Astra",
+            promptDigest: "2".repeat(64),
+          },
+        },
+        handoffId,
+        director,
+      );
+      await recordOutcome(run.runId, claim.key, handoffId, {
+        sessionRef: "repair-opus",
+        reportedModel: "claude-opus-5-6",
+        observedEffort: "high",
+        observedUltracode: "unknown",
+        turnStatus: "blocked",
+      }, director);
+      await recordAssignmentProgress(run.runId, claim.key, handoffId, {
+        worktree: fx.root,
+        worktreeDigest: "b".repeat(64),
+      }, director);
+      let opusStatus: "exhausted" | "available" = "exhausted";
+      const report = (): CapacityReport => ({
+        evidence: {
+          opus: opusStatus,
+          neon: worker === "Neon" ? "available" : "exhausted",
+          codex: "available",
+          reviewer: { model: "Astra", capacity: "available", eligible: true },
+          contributors: ["Opus"],
+          allowedModels: ["Opus", "Neon", "Terra"],
+        },
+        sourceRef: "transfer-report",
+        observedAt: new Date(Date.now() - 1_000).toISOString(),
+        validUntil: new Date(Date.now() + 60_000).toISOString(),
+        endUnknown: true,
+      });
+      const pickup: PickupSource = {
+        capacity: () => Promise.resolve(report()),
+        recheck: () => Promise.resolve(report()),
+        readIssue: () => Promise.reject(new Error("unused")),
+        editLabels: () => Promise.resolve(),
+      };
+      const snapshot: TransferSnapshot = {
+        repository: repo,
+        number: 50,
+        workerSession: "repair-opus",
+        worktree: fx.root,
+        pullRequest: 50,
+        branchHead: "a".repeat(40),
+        localBranch: "fix-pr/50",
+        baseCommit: "f".repeat(40),
+        worktreeDigest: "b".repeat(64),
+        findingsDigest: "c".repeat(64),
+        checksDigest: "d".repeat(64),
+        metadataDigest: "e".repeat(64),
+        contributors: ["Opus"],
+        reviewer: "Astra",
+      };
+      const base = {
+        director,
+        pickup,
+        source: { snapshot: () => Promise.resolve(structuredClone(snapshot)) },
+        stopped: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+      };
+      const transfer = await prepareOpusTransfer(run.runId, claim.key, base);
+      // 1) Removing both reservation and claim stops transfer launch renewal.
+      const saved = await readRun(run.runId, director);
+      assert("record" in saved);
+      const handoff = activeAssignment(saved.record, claim.key)!.handoffs.at(-1)!;
+      const origRes = structuredClone(handoff.allowanceReservation);
+      const origClaim = handoff.allowanceClaim;
+      delete handoff.allowanceReservation;
+      delete handoff.allowanceClaim;
+      await saveRecord(saved.record, director);
+      await assertRejects(
+        () =>
+          advanceTransferIntent(run.runId, transfer.transferId, "verified", "launching", director),
+        Error,
+        "no longer holds its allowance",
+      );
+      // Released reservation without matching launchRetiredAt is also rejected.
+      handoff.allowanceReservation = { ...origRes!, releasedAt: new Date().toISOString() };
+      handoff.allowanceClaim = origClaim;
+      await saveRecord(saved.record, director);
+      await assertRejects(
+        () =>
+          advanceTransferIntent(run.runId, transfer.transferId, "verified", "launching", director),
+        Error,
+        "no longer holds its allowance",
+      );
+      // Restore valid active claim.
+      handoff.allowanceReservation = origRes;
+      await saveRecord(saved.record, director);
+
+      // 2) Unannounced Opus reset during save stops both Neon wrapper and Terra native transfer launch.
+      let agyCalls = 0;
+      const racingPickup: PickupSource = {
+        ...pickup,
+        recheck: () => {
+          opusStatus = "available";
+          return Promise.resolve(report());
+        },
+      };
+      await assertRejects(
+        () =>
+          launchOpusTransfer(run.runId, transfer.transferId, {
+            ...base,
+            pickup: racingPickup,
+            launchAgy: () => {
+              agyCalls++;
+              return Promise.resolve({ evidence: {}, turn: "finished" });
+            },
+          }),
+        Error,
+        "Capacity or independent reviewer changed before transfer",
+      );
+      assertEquals(agyCalls, 0);
+      const after = await readRun(run.runId, director);
+      assert("record" in after);
+      assertEquals(
+        after.record.transferIntents!.find((item) => item.id === transfer.transferId)?.status,
+        "verified",
+      );
+      // After the refused launch released the pair with matching launchRetiredAt, retrying succeeds once Opus is exhausted again.
+      opusStatus = "exhausted";
+      const retried = await launchOpusTransfer(run.runId, transfer.transferId, {
+        ...base,
+        launchAgy: (input) =>
+          Promise.resolve({
+            evidence: { reportedModel: input.model, sessionRef: "repair-neon-retry" },
+            turn: "finished",
+            worktree: fx.root,
+          }),
+      });
+      assert(retried);
+    }));
+}

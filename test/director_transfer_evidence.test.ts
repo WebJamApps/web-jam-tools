@@ -878,7 +878,9 @@ Deno.test("a transfer to Terra passes its whole assessment again when it starts"
     await assertRejects(() => start(() => codex = "exhausted"), Error, "Transfer evidence changed");
     codex = "available";
     assertEquals([await cli.calls(), (await saved()).status], [[], "verified"]);
-    // Its reservation is lost, so nothing is left to release. It still gives up its place and share.
+    // Its reservation is lost, so nothing is left to release. It still gives up its place and share,
+    // and cannot renew a transfer while the reservation is missing.
+    const { record: beforeLose } = await saved();
     let earlier: string | undefined;
     const lose = async () => {
       const { record } = await saved();
@@ -898,6 +900,8 @@ Deno.test("a transfer to Terra passes its whole assessment again when it starts"
       externalJobs: [],
     });
     assertEquals(jobs, []);
+    await assertRejects(() => start(), Error, "no longer holds its allowance");
+    await saveRecord(beforeLose, director);
     // A refused launch keeps its handoff, but what an earlier one claimed for less does not serve the
     // next one, and neither does less than its own assessment asks for.
     type Handoff = Assignment["handoffs"][number];

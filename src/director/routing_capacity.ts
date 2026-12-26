@@ -112,18 +112,11 @@ export async function routingCapacity(
   }, readings.slice(0, 2));
 }
 
-/**
- * The same report by the allowances as they are now. The assessed plan behind it has to be the saved
- * one still, and a worker or reviewer that it found unusable stays so. It never lasts longer.
- */
-export async function currentRoutingCapacity(
+/** Re-read only the live allowances for a saved report without repeating full planning or locks. */
+export async function refreshReportAllowances(
   { endUnknown: _, ...report }: CapacityReport,
-  { coordinator, planJudgments }: RunRecord,
   read: (allowance: Allowance) => Promise<CapacityReading>,
 ): Promise<CapacityReport> {
-  if (report.sourceRef !== await planRef(coordinator.sessionId, planJudgments)) {
-    throw new DirectorRefusal("conflict", "The plan behind the fallback route changed");
-  }
   const readings = await Promise.all([read("claude-code"), read("agy-gemini"), read("codex")]);
   const [opus, gemini, codex] = readings.map(({ status }) => status);
   const usable = (now: Capacity, before: Capacity): Capacity =>
@@ -138,4 +131,19 @@ export async function currentRoutingCapacity(
       codex: usable(codex, codexBefore),
     },
   }, readings.slice(0, 2));
+}
+
+/**
+ * The same report by the allowances as they are now. The assessed plan behind it has to be the saved
+ * one still, and a worker or reviewer that it found unusable stays so. It never lasts longer.
+ */
+export async function currentRoutingCapacity(
+  report: CapacityReport,
+  { coordinator, planJudgments }: RunRecord,
+  read: (allowance: Allowance) => Promise<CapacityReading>,
+): Promise<CapacityReport> {
+  if (report.sourceRef !== await planRef(coordinator.sessionId, planJudgments)) {
+    throw new DirectorRefusal("conflict", "The plan behind the fallback route changed");
+  }
+  return await refreshReportAllowances(report, read);
 }

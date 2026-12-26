@@ -1,14 +1,22 @@
 /** Fresh, scoped capacity judgment for an already-owned Opus-chain checkout. */
 import { requireOwnedRun } from "./authority.ts";
+import { DirectorRefusal } from "./identity.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
+import type { Allowance, CapacityReading } from "./operator_capacity.ts";
 import { type PlanningCapacities, planningCapacities } from "./plan_assessment.ts";
 import { assessedPrContributors, type PrAttributionSource } from "./pr_attribution.ts";
-import { activeAssignment, type Assignment } from "./record.ts";
+import { activeAssignment, type Assignment, type RunRecord } from "./record.ts";
 import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
-import { digest, normalized, type PickupSource, validateIssue } from "./routing.ts";
-import { limitReport } from "./routing_capacity.ts";
+import {
+  type CapacityReport,
+  digest,
+  normalized,
+  type PickupSource,
+  validateIssue,
+} from "./routing.ts";
+import { limitReport, refreshReportAllowances } from "./routing_capacity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { githubTransferSource, opusOrigin, type TransferSource } from "./transfer.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
@@ -274,4 +282,19 @@ export async function assessedTransferCapacity(
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 60_000).toISOString(),
   }, [current.capacities["claude-code"], current.capacities["agy-gemini"]]);
+}
+
+/** Re-read live allowances for a transfer report after the launch was saved, without taking locks. */
+export async function currentTransferCapacity(
+  report: CapacityReport,
+  record: RunRecord,
+  read: (allowance: Allowance) => Promise<CapacityReading>,
+): Promise<CapacityReport> {
+  const receipt = record.transferAssessment as Receipt | undefined;
+  if (
+    !receipt || report.sourceRef !== `transfer:${record.coordinator.sessionId}:${receipt.digest}`
+  ) {
+    throw new DirectorRefusal("conflict", "The assessment behind the transfer changed");
+  }
+  return await refreshReportAllowances(report, read);
 }
