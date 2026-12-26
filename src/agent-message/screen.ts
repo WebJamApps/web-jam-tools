@@ -45,14 +45,67 @@ export function inspect(s: Screen, tool: Tool, draft = "") {
   // tmux trims trailing cells. Accept only a fully visible hard wrap, with no
   // guessed spaces, paste previews, hidden lines, or ambiguous display widths.
   if (!readable(draft)) return "draft";
-  let read = "";
-  for (const [i, line] of rows.entries()) {
-    if (i < rows.length - 1 && line.length !== s.width) return "draft";
-    read += i === 0 ? line.slice(2) : line;
+  if (s.x !== rows.at(-1)!.length) return "draft";
+  let hard = "";
+  let hardWrap = true;
+  for (const [i, row] of rows.entries()) {
+    if (i < rows.length - 1 && row.length !== s.width) {
+      hardWrap = false;
+      break;
+    }
+    hard += i === 0 ? row.slice(2) : row;
   }
-  if (!read || s.x !== rows.at(-1)!.length) return "draft";
-  if (read === draft) return "exact";
-  return draft.startsWith(read) ? "partial" : "draft";
+  if (hardWrap && hard) {
+    if (hard === draft) return "exact";
+    if (draft.startsWith(hard)) return "partial";
+  }
+  if (tool === "codex" && rows.length > 1) {
+    // Codex indents wrapped composer lines by two spaces and wraps on word
+    // boundaries. Require every break to match a true wrap at the viewport edge.
+    let pos = 0;
+    let ok = true;
+    for (const [i, row] of rows.entries()) {
+      if (i > 0 && !row.startsWith("  ")) {
+        ok = false;
+        break;
+      }
+      const chunk = row.slice(2);
+      if (i > 0) {
+        const prev = rows[i - 1];
+        const nextWord = /^(\S*)/.exec(chunk)![1].length;
+        if (draft[pos] === " ") {
+          if (prev.length + 1 + nextWord <= s.width) {
+            ok = false;
+            break;
+          }
+          pos++;
+        } else if (prev.length !== s.width) {
+          ok = false;
+          break;
+        }
+      }
+      if (!draft.startsWith(chunk, pos)) {
+        ok = false;
+        break;
+      }
+      pos += chunk.length;
+    }
+    if (ok && pos > 0) return pos === draft.length ? "exact" : "partial";
+  }
+  return "draft";
+}
+
+// Codex hides its idle shortcut hint from the bottom status line once text is
+// entered in the composer. Normalize only that exact prefix when comparing
+// footer rows so unrelated footer changes or extra lines still abort Enter.
+const codexShortcutHint = /^ {2}(?:← for agents · )?\? for shortcuts(?=$|\s)/;
+
+export function footerRows(s: Screen, tool: Tool): string[] {
+  const rows = s.lines.slice(s.y + 1);
+  if (tool !== "codex") return rows.filter((line) => line.length);
+  return rows
+    .map((line) => line.replace(codexShortcutHint, (match) => " ".repeat(match.length)))
+    .filter((line) => line.trim().length);
 }
 
 // ASCII and ordinary Latin letters are one terminal cell each. Combining

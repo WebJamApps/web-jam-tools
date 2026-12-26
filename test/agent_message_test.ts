@@ -584,6 +584,65 @@ Deno.test("a verified new owner releases the pane but keeps uncertain history", 
     assertEquals(second.outcome, "sent");
   }));
 
+Deno.test("Codex word-wrapped drafts with two-space indent and hidden shortcut hints submit cleanly", () =>
+  exercise(async (f, m) => {
+    const width = 60;
+    const renderCodex = (text: string): Screen => {
+      const lines: string[] = [];
+      if (!text) {
+        lines.push("› ");
+      } else {
+        const words = text.split(" ");
+        let current = "› ";
+        for (const word of words) {
+          const sep = current.length > 2 ? " " : "";
+          if (current.length > 2 && current.length + sep.length + word.length > width) {
+            lines.push(current);
+            current = "  " + word;
+          } else {
+            current += sep + word;
+          }
+        }
+        lines.push(current);
+      }
+      const y = lines.length - 1;
+      const x = lines[y].length;
+      lines.push("");
+      lines.push("  GPT-6.3 Astra high · ~ · Main [default]");
+      lines.push(
+        text
+          ? "                                      ⚠ 1 warning"
+          : "  ← for agents · ? for shortcuts      ⚠ 1 warning",
+      );
+      while (lines.length < 12) lines.push("");
+      return { lines, width, height: 12, x, y, viewers: "0" };
+    };
+    f.screen = () => Promise.resolve(renderCodex(f.draft));
+    const body = "Please review this pull request when you have a free turn.";
+    const sent = await m.send(2, body);
+    assertEquals(sent.outcome, "sent");
+    assertEquals(f.keys, [labelled(from, body), "Enter"]);
+
+    // Early line break (not a viewport wrap) or missing 2-space indent is still rejected.
+    const full = labelled(from, "short words here");
+    const earlyBreak: Screen = {
+      lines: [
+        "› " + full.slice(0, 20),
+        "  " + full.slice(21),
+        ...Array(10).fill(""),
+      ],
+      width: 110,
+      height: 12,
+      x: 2 + full.slice(21).length,
+      y: 1,
+      viewers: "0",
+    };
+    assertEquals(inspect(earlyBreak, "codex", full), "draft");
+    const wrapped = renderCodex(labelled(from, body));
+    wrapped.lines[1] = wrapped.lines[1].slice(2);
+    assertEquals(inspect(wrapped, "codex", labelled(from, body)), "draft");
+  }));
+
 Deno.test("the command rejects invalid UTF-8 before looking for a terminal", async () => {
   const root = await Deno.makeTempDir();
   try {

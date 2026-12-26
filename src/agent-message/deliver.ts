@@ -9,7 +9,7 @@ import {
   sameSession,
 } from "./record.ts";
 import { boundary, matches, reconcile, type Transcript } from "./transcript.ts";
-import { fits, inspect, type Screen } from "./screen.ts";
+import { fits, footerRows, inspect, type Screen } from "./screen.ts";
 import { inputLock } from "./input.ts";
 
 export interface Terminal {
@@ -206,8 +206,8 @@ export class Messenger {
       const s = await t.screen(to);
       // A cursor at the expected column can still hide a second line of
       // unsent text below it. Do not submit if the surrounding rows changed.
-      const footer = s.lines.slice(s.y + 1).filter((line) => line.length);
-      const prior = initial.lines.slice(initial.y + 1).filter((line) => line.length);
+      const footer = footerRows(s, to.tool);
+      const prior = footerRows(initial, to.tool);
       if (
         JSON.stringify(footer) !== JSON.stringify(prior) ||
         s.width !== initial.width || s.height !== initial.height ||
