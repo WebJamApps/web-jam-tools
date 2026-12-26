@@ -77,6 +77,37 @@ Deno.test("a diagnostic line counts once it is complete", async () => {
   assertEquals(await noted(`Setup\n${line}`, "\nEnd"), "allowance");
 });
 
+Deno.test("a denial counts wherever a long diagnostic line is split", async () => {
+  const turn = async (...chunks: string[]) => {
+    const stream = new AgyEvidence();
+    for (
+      const event of [
+        {
+          event: "init",
+          conversation_id: "s",
+          init: { cwd: "/tmp/x", model: "m", permission_mode: "request-review" },
+        },
+        { event: "result", result: { conversation_id: "s", status: "SUCCESS" } },
+      ]
+    ) stream.accept(JSON.stringify(event));
+    await noteDiagnostics(
+      ReadableStream.from(chunks.map((chunk) => new TextEncoder().encode(chunk))),
+      stream,
+    );
+    return stream.outcome(0).turn;
+  };
+  const long = "x".repeat(3_000);
+  assertEquals(await turn(`permission denied ${long}\n`), "blocked");
+  assertEquals(await turn("permission denied ", long, "\n"), "blocked");
+  assertEquals(await turn(long, " permission den", "ied", "\n"), "blocked");
+  assertEquals(await turn(`${long} permission den`, `ied ${long}`, "\n"), "blocked");
+  assertEquals(await turn(`${long} needs permission`, " after a review\n"), "blocked");
+  // Half a word is not the word.
+  assertEquals(await turn(`${long} denied`, "ly\n"), "finished");
+  assertEquals(await turn(`${long} un`, "denied\n"), "finished");
+  assertEquals(await turn(`${long} undenied ${"y".repeat(249)}`, "\n"), "finished");
+});
+
 Deno.test("agy rejects mismatched conversations, missing result and automatic mode", () => {
   for (
     const event of [

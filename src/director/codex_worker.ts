@@ -18,6 +18,7 @@ import {
   sameFolder,
   sameSession,
   startedByCodexExec,
+  turnDigest,
   verifyCodexExecSession,
 } from "./codex_exec.ts";
 import {
@@ -139,7 +140,6 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
   if ((await verifyCoordinator(director)).tool !== "claude-code") return prepared;
   let { record } = await requireOwnedRun(runId, director);
   const { generation } = record.coordinator;
-  let started: { cwd: string } | undefined;
   const start = async (): Promise<CodexExecOutcome> => {
     const transfer = record.transferIntents?.find((item) => item.nextHandoffId === handoffId);
     const folder = await Deno.realPath(transfer?.worktree ?? cwd).catch(() => {
@@ -149,8 +149,7 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
     if (transfer && !(previous && options.target)) {
       throw new DirectorRefusal("conflict", "The transfer's evidence cannot be read again");
     }
-    const promptDigest = await invocationDigest(prompt), prepared = record;
-    started = { cwd: folder };
+    const promptDigest = await invocationDigest(prompt);
     return await runConsumedTurn(
       {
         cwd: folder,
@@ -171,7 +170,8 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
           { promptDigest, cwd: folder },
           director,
           {
-            target: () => options.target?.(prepared, key) ?? Promise.resolve(),
+            // The run as it is under the lock, which can hold more than when this start was prepared.
+            target: (live) => options.target?.(live, key) ?? Promise.resolve(),
             ...(transfer ? transferChecks(transfer, previous!, folder, options) : {}),
             start: (used) => {
               record = used;
@@ -193,9 +193,8 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
       if (!await (options.isIdle ?? codexExecIdle)(sessionRef, handoffId)) return false;
       const { turns } = await readCodexExecSession(sessionRef!, environment(director));
       const [turn] = turns;
-      return turns.length === 1 && turn.id === outcome.evidence.turnId &&
-        turn.status === outcome.turn && turn.prompt === prompt && turn.model === model &&
-        turn.effort === effort && await sameFolder(turn.cwd, started!.cwd);
+      return turns.length === 1 && turn.status === outcome.turn &&
+        await turnDigest(turn) === outcome.evidence.verifiedTurn;
     };
     if (!await settled().catch(() => false)) {
       outcome = { evidence: outcome.evidence, turn: "unknown" };
@@ -234,19 +233,20 @@ async function givenInstruction(
 }
 
 /**
- * Require that the last turn of a saved session is one that Director verified. A turn that somebody
- * else ran there stays in the way until the worker is reconciled, however often it is tried again.
+ * Require that the last turn of a saved session is one that Director verified, and that nothing in it
+ * changed. A turn that somebody else ran there stays in the way until the worker is reconciled,
+ * however often it is tried again.
  */
 async function requireVerifiedTurn(
   { turns }: CodexExecSession,
   assignment: Assignment,
 ): Promise<void> {
-  const verified = assignment.handoffs.at(-1)?.verifiedTurn;
+  const verified = assignment.handoffs.at(-1)?.verifiedTurn, last = turns.at(-1);
   // An older record names no turn. Before any continuation there can only be the launched one, and it
   // must have run the saved instruction in the saved folder.
   if (
     verified
-      ? turns.at(-1)?.id === verified
+      ? !!last && await turnDigest(last) === verified
       : turns.length === 1 && !assignment.continuation?.outcome?.attempted &&
         await givenInstruction(assignment, turns[0]).catch(() => false)
   ) return;
@@ -301,7 +301,15 @@ export async function observeCodexExecHandoff(
     );
   }
   if (assignment.status === "dispatched") {
-    await recordCodexTerminal(runId, key, handoffId, sessionId, turn.status, options, turn.id);
+    await recordCodexTerminal(
+      runId,
+      key,
+      handoffId,
+      sessionId,
+      turn.status,
+      options,
+      await turnDigest(turn),
+    );
     return;
   }
   await saveResult(runId, record, { key, handoffId }, {
@@ -310,7 +318,7 @@ export async function observeCodexExecHandoff(
     observedEffort: turn.effort,
     observedUltracode: "unknown",
     turnStatus: turn.status,
-    turnId: turn.id,
+    verifiedTurn: await turnDigest(turn),
   }, options);
 }
 
@@ -536,10 +544,10 @@ export async function resumeCodex(
       if (!await idle(sessionRef)) throw new Error("The continued Codex session is still running");
       // Read last: a turn that ran while the worktree was read could have changed it.
       const ended = await codexContinuationTurn(receipt, turn.prompt);
-      if (ended.status !== outcome.turn) {
-        throw new Error("The continued Codex session is unverified");
-      }
-      outcome.evidence.turnId = ended.id;
+      if (
+        ended.status !== outcome.turn ||
+        await turnDigest(ended) !== outcome.evidence.verifiedTurn
+      ) throw new Error("The continued Codex session is unverified");
       if (repair) {
         if (!after) throw new Error("The continued worktree cannot be read");
         await recheckContinuedRepair(

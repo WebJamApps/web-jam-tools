@@ -8,6 +8,7 @@
  */
 import type { Assignment, HandoffEvidence } from "./record.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
+import { invocationDigest } from "./invocation.ts";
 import { readCodexSessionWithMeta } from "../shared/codex_running_model.ts";
 
 type Env = (name: string) => string | undefined;
@@ -143,6 +144,11 @@ function execSession(
   return { id, path, text, turns: recordedTurns(text) };
 }
 
+/** Everything that a saved turn says about itself, as one digest. */
+export const turnDigest = (
+  { id, status, prompt, model, effort, cwd }: RecordedTurn,
+): Promise<string> => invocationDigest(JSON.stringify([id, status, prompt, model, effort, cwd]));
+
 /** The last turn of a saved worker session when nothing in it is running, whatever ran before. */
 export function lastEndedTurn(session: Pick<CodexExecSession, "turns">): RecordedTurn {
   const last = session.turns.at(-1);
@@ -180,21 +186,17 @@ export function requireWorkerSettings(
 }
 
 /**
- * Read a saved session once, and tell who started it: `codex exec`, then with its turns, or another
- * Codex session as its native child. One that cannot be read throws.
+ * Read a saved session once, with its turns when `codex exec` started it. Nothing is returned for a
+ * session that Codex started in another way, and one that cannot be read throws.
  */
-export async function codexSessionOrigin(
+export async function startedExecSession(
   id: string,
   env: Env = (name) => Deno.env.get(name),
-): Promise<{ exec: CodexExecSession } | { parent?: string }> {
+): Promise<CodexExecSession | undefined> {
   const found = await readCodexSessionWithMeta({
     env: (name) => name === "CODEX_THREAD_ID" ? id : env(name),
   });
-  const { source, parent_thread_id: direct } = found.sessionMeta;
-  if (source === "exec") return { exec: execSession(id, found) };
-  const spawn = isObject(source) && isObject(source.subagent) && source.subagent.thread_spawn;
-  const parent = isObject(spawn) ? spawn.parent_thread_id : undefined;
-  return typeof parent === "string" && (direct == null || direct === parent) ? { parent } : {};
+  return found.sessionMeta.source === "exec" ? execSession(id, found) : undefined;
 }
 
 /** Whether `codex exec` started this saved session. A session that cannot be read throws. */
@@ -413,7 +415,7 @@ export async function runCodexExecTurn(
     return { evidence, turn: "unknown" };
   }
   return {
-    evidence: { ...evidence, turnId: ended.id },
+    evidence: { ...evidence, verifiedTurn: await turnDigest(ended) },
     turn: exitCode === 0 ? ended.status : "failed",
     ...(ended.error ? { error: ended.error } : {}),
   };

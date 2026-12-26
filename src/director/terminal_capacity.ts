@@ -15,7 +15,6 @@ import {
   type Assignment,
   assignmentAllowances,
   assignmentKey,
-  claimedAmounts,
   isActive,
   reviewerAllowances,
   routedReviewer,
@@ -175,6 +174,8 @@ export interface TerminalCapacityReport {
   jobs: CountedLiveJob[];
   elsewhereCount: number;
   finishedClaimCount: number;
+  /** The assignments that may still spend, wherever they run and however their places are counted. */
+  observed: ReadonlySet<string>;
   waitReason?: string;
 }
 
@@ -215,9 +216,15 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   verification_changed: "interactive Codex client verification changed during check",
 };
 
-async function killProcessTree(rootPid: number): Promise<void> {
+/**
+ * End a command that leads its own session, and everything it started. A member that lost its parent
+ * is still in that session, and one that left the session is found through its parent. Once the
+ * command has `exited`, its number alone names nothing, because another process may have it.
+ */
+async function killSession(rootPid: number, exited: boolean): Promise<void> {
   if (!Number.isSafeInteger(rootPid) || rootPid <= 1) return;
   const script = `root=$1
+exited=$2
 read_start_ticks() {
   local stat_snap rest
   local -a fields
@@ -227,31 +234,30 @@ read_start_ticks() {
   [[ "\${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
   proc_start_ticks=\${fields[19]}
 }
-collect_descendants() {
-  local -A children=()
-  local dir pid snapshot line ppid
+collect_members() {
+  local -A children=() seen=()
+  local dir pid snapshot
+  local -a fields
+  members=()
   for dir in /proc/[0-9]*; do
     pid=\${dir##*/}
-    snapshot=$(<"$dir/status") 2>/dev/null || continue
-    ppid=
-    while IFS= read -r line; do
-      case "$line" in PPid:*) ppid=\${line#PPid:}; break;; esac
-    done <<< "$snapshot"
-    [[ "$ppid" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || continue
-    ppid=$((ppid))
-    children[$ppid]+=" $pid"
+    snapshot=$(<"$dir/stat") 2>/dev/null || continue
+    read -ra fields <<< "\${snapshot##*)}"
+    [[ "\${fields[1]:-}" =~ ^[0-9]+$ ]] || continue
+    children[\${fields[1]}]+=" $pid"
+    if [[ "\${fields[3]:-}" == "$root" || "$pid" == "$root" && -z "$exited" ]]; then
+      members+=("$pid")
+      seen[$pid]=1
+    fi
   done
-  local queue=("$root")
-  local idx=0
-  local cur child
-  descendants=()
-  while (( idx < \${#queue[@]} )); do
-    cur=\${queue[$idx]}
-    (( idx += 1 ))
-    for child in \${children[$cur]:-}; do
-      queue+=("$child")
-      descendants+=("$child")
+  local idx=0 child
+  while (( idx < \${#members[@]} )); do
+    for child in \${children[\${members[$idx]}]:-}; do
+      [[ -z "\${seen[$child]:-}" ]] || continue
+      seen[$child]=1
+      members+=("$child")
     done
+    (( idx += 1 ))
   done
 }
 # A stopped process starts nothing, so stop each one before its children are listed. Otherwise one
@@ -262,12 +268,11 @@ stop_once() {
   recorded_start["$1"]=$proc_start_ticks
   kill -STOP "$1" 2>/dev/null
 }
-stop_once "$root"
 found=1
 while (( found )); do
   found=0
-  collect_descendants
-  for p in "\${descendants[@]}"; do
+  collect_members
+  for p in "\${members[@]}"; do
     if stop_once "$p"; then found=1; fi
   done
 done
@@ -279,7 +284,7 @@ done
 `;
   try {
     await new Deno.Command("/bin/bash", {
-      args: ["-c", script, "kill-probe-tree", String(rootPid)],
+      args: ["-c", script, "kill-probe-session", String(rootPid), exited ? "1" : ""],
       stdin: "null",
       stdout: "null",
       stderr: "null",
@@ -301,7 +306,11 @@ async function runBoundedCommand(
     stdin: "null",
     stdout: "piped",
     stderr: "null",
+    // Leading its own session keeps everything it starts findable, whatever ends first.
+    detached: true,
   }).spawn();
+  let exited = false;
+  const status = child.status.finally(() => exited = true);
   const reader = child.stdout.getReader();
   const chunks: Uint8Array[] = [];
   let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -328,17 +337,16 @@ async function runBoundedCommand(
 
   try {
     const outcome = await Promise.race([
-      Promise.all([child.status, readAll]).then(([status]) => status),
+      Promise.all([status, readAll]).then(([ended]) => ended),
       timeoutPromise,
     ]);
     if (outcome === "timeout") {
-      // Collect and terminate the entire descendant tree BEFORE the parent exits and orphans them.
-      await killProcessTree(child.pid);
+      await killSession(child.pid, exited);
       try {
         child.kill("SIGKILL");
       } catch { /* already exited */ }
       await reader.cancel().catch(() => {});
-      await child.status.catch(() => {});
+      await status.catch(() => {});
       await readAll.catch(() => {});
       return { success: false, stdout: "", timedOut: true };
     }
@@ -1681,6 +1689,7 @@ export async function countTerminalLiveJobs(
     if (candidates.length === 1) anonymousMatches.set(i, candidates[0]);
   }
   let elsewhereCount = 0;
+  const observed = new Set<string>();
   let finishedClaimCount = 0;
 
   for (const run of input.runs) {
@@ -1793,6 +1802,8 @@ export async function countTerminalLiveJobs(
         assignment.status === "identity-mismatch" ||
         assignment.continuation?.outcome?.status === "uncertain";
 
+      // Whichever of several processes is the worker, one of them says that it still spends.
+      if (nativeStatus === "running" || named.length) observed.add(attemptKey(run, assignment));
       const contradictedByLiveProcess = nativeStatus === "running" || externalMatchesRunning;
       const verifiedFinished = !contradictedByLiveProcess && (launchRetired(assignment) ||
         (!pendingLaunch && !uncertain && verifiedTurn !== undefined));
@@ -1802,6 +1813,7 @@ export async function countTerminalLiveJobs(
         continue;
       }
 
+      observed.add(attemptKey(run, assignment));
       // This job is live, pending launch, or uncertain. Check terminal origin.
       const origin = assignmentOrigin(assignment);
       const relation = sameTerminalOrigin(origin, input.currentTerminal);
@@ -1895,11 +1907,15 @@ export async function countTerminalLiveJobs(
     jobs,
     elsewhereCount,
     finishedClaimCount,
+    observed,
     ...(waitReason ? { waitReason } : {}),
   };
 }
 
 const lower = (key: string) => key.toLowerCase();
+
+/** Names one run's assignment in the set of those that were observed to be live. */
+const attemptKey = ({ runId }: RunRecord, { key }: Assignment) => `${runId}\0${lower(key)}`;
 
 /** The `pr:` key of the pull request that an assignment works on, once it has one. */
 function pullRequestKey(item: Assignment): string | undefined {
@@ -2098,7 +2114,7 @@ export function activeAllowanceReservations(
     continuationId?: string;
     onlyIntended?: boolean;
   },
-  observedLive = new Set<string>(),
+  observed: ReadonlySet<string> = new Set(),
 ): {
   counts: Record<DirectorAllowance, number>;
   minimums: Record<DirectorAllowance, number>;
@@ -2142,7 +2158,7 @@ export function activeAllowanceReservations(
       const uncertainCont = assignment.continuation?.outcome?.status === "uncertain";
       if (
         assignment.status === "dispatched" && verifiedTurn !== undefined && !pendingCont &&
-        !uncertainCont && !observedLive.has(`${run.runId}\0${assignment.key.toLowerCase()}`)
+        !uncertainCont && !observed.has(attemptKey(run, assignment))
       ) {
         finished(run, assignment);
         continue;
@@ -2553,9 +2569,9 @@ export function buildAllowanceReservation(
       }
     }
   }
-  const held = {
+  return {
     allowances: [...allowances],
     ...(Object.keys(filteredMinimums).length ? { minimums: filteredMinimums } : {}),
+    reservedAt: now,
   };
-  return { ...held, reservedAt: now, claimed: claimedAmounts(held) };
 }

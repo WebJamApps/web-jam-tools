@@ -954,8 +954,8 @@ Deno.test("a transfer to Antigravity starts once, with exactly its own instructi
 Deno.test("the wrapper starts Antigravity once for a valid transfer, and never for a refused one", () =>
   withDirectorFixture(async (fx) => {
     const stateDir = `${fx.root}/home/.local/state/web-jam-tools/director`;
-    const at = await verifiedTransfer(fx, { stateDir });
-    const { bin, checkout, clock, director, env, launch, runId, saved } = at;
+    const at = await verifiedTransfer(fx, { stateDir }, undefined, 77);
+    const { bin, checkout, clock, director, env, launch, runId, saved, show } = at;
     const started = `${fx.root}/started`, repo = new URL("..", import.meta.url).pathname;
     const starts = async () => (await Deno.readTextFile(started).catch(() => "")).length;
     // Only a turn that it starts counts. The question for its balances gets no answer.
@@ -1087,6 +1087,20 @@ await Deno.rename(ended + ".new", ended);
       const provider = () => Promise.resolve({ status: "unknown" as const });
       await attestOperatorAvailability(runId, allowance, digest, true, director, provider);
     }
+    // Its pull request changes at the same commit: a review, a comment on a line, or a check.
+    for (
+      const [change, inline] of [
+        [{ reviews: [{ id: "R2", body: "Another finding", state: "CHANGES_REQUESTED" }] }],
+        [{}, [{ id: 1, body: "A finding on a line" }]],
+        [{ statusCheckRollup: [{ context: "gate", state: "FAILURE" }] }],
+      ] as [Record<string, unknown>, unknown[]?][]
+    ) {
+      await show(change, inline);
+      const changed = await launch(wrapper);
+      assertStringIncludes(`${changed.found}`, "could not be verified (pull-request-changed).");
+      assertEquals([await starts(), (await saved()).status], [0, "verified"]);
+    }
+    await show();
     const { found } = await launch(async (input) => [await wrapper(input), await wrapper(input)]);
     const [first, second] = found as string[];
     assertEquals(first, "0 ");

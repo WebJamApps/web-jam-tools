@@ -1,8 +1,10 @@
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { attestPlan, challengePlan, readAssessedPlan } from "../src/director/plan_assessment.ts";
 import { chooseOpusRoute } from "../src/director/quota.ts";
-import { routingCapacity } from "../src/director/routing_capacity.ts";
+import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
 import { claimAssignment, startRun, updateRun } from "../src/director/run.ts";
+import type { RunRecord } from "../src/director/record.ts";
+import type { CapacityReport } from "../src/director/routing.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
@@ -302,3 +304,32 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
     assertStringIncludes(terraShort.holdReason ?? "", "30% reserved for other work");
     assertStringIncludes(terraShort.holdReason ?? "", "12% needed");
   }));
+
+Deno.test("a fallback report is judged again by the allowances as they are, and only for its own plan", async () => {
+  const record = {
+    coordinator: { sessionId: SESSION_A },
+    planJudgments: { digest: "plan-1" },
+  } as unknown as RunRecord;
+  const report: CapacityReport = {
+    evidence: {
+      opus: "exhausted",
+      neon: "unknown",
+      codex: "available",
+      reviewer: { model: "Astra", capacity: "available", eligible: true },
+      contributors: [],
+      allowedModels: ["Opus", "Neon", "Terra"],
+    },
+    sourceRef: `plan:${SESSION_A}:plan-1`,
+    observedAt: "2026-12-25T10:00:00.000Z",
+    validUntil: "2026-12-25T10:01:00.000Z",
+  };
+  const read = (now: Partial<Record<string, "available" | "exhausted">>) =>
+    currentRoutingCapacity(report, record, (name) => Promise.resolve(now[name] ?? "exhausted"));
+  assertEquals(await read({ "claude-code": "available", "agy-gemini": "available" }), {
+    ...report,
+    // The plan had no usable Neon choice, and more allowance does not give it one.
+    evidence: { ...report.evidence, opus: "available", neon: "unknown", codex: "exhausted" },
+  });
+  record.planJudgments = { digest: "plan-2" } as typeof record.planJudgments;
+  await assertRejects(() => read({}), Error, "The plan behind the fallback route changed");
+});

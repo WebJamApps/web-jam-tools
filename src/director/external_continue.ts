@@ -2,7 +2,7 @@
 import { requireOwnedRun } from "./authority.ts";
 import { observeClaudeSettings } from "./claude.ts";
 import { verifyAgySession } from "./agy.ts";
-import { codexExecStopped, sameFolder } from "./codex_exec.ts";
+import { codexExecStopped, sameFolder, turnDigest } from "./codex_exec.ts";
 import {
   codexContinuationTurn,
   prepareExternalReceipt,
@@ -53,12 +53,12 @@ export async function observeExternalContinuation(
       if (!await (dependencies.codexStopped ?? codexExecStopped)(assignment, env)) {
         throw new Error("The Codex worker is still running");
       }
-      const { id: turnId, model, effort, cwd } = await codexContinuationTurn(receipt);
+      const turn = await codexContinuationTurn(receipt), { model, effort, cwd } = turn;
       if (
         model !== assignment.worker.model || effort !== assignment.worker.effort ||
         !await sameFolder(cwd, assignment.worktree!)
       ) throw new Error("The Codex worker's settings or folder changed");
-      return { effort, ultracode: "unknown" as const, turnId };
+      return { effort, ultracode: "unknown" as const, verifiedTurn: await turnDigest(turn) };
     }
     if (tool === "claude-code") {
       const settings = await (dependencies.claudeSettings ?? observeClaudeSettings)(
@@ -127,7 +127,7 @@ export async function observeExternalContinuation(
       observedEffort: second.effort,
       observedUltracode: second.ultracode,
       turnStatus: "finished",
-      ...("turnId" in second ? { turnId: second.turnId } : {}),
+      ...("verifiedTurn" in second ? { verifiedTurn: second.verifiedTurn } : {}),
     },
     true,
     after !== assignment.worktreeDigest,

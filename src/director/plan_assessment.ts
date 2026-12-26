@@ -835,12 +835,13 @@ export async function readAssessedPlan(
     budget: saved.places,
     exclude,
   });
-  const observedLive = new Set(
-    terminalReport.jobs.flatMap((job) =>
-      job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
-    ),
+  const reserved = await launchReservations(
+    record,
+    options,
+    runRecords,
+    exclude,
+    terminalReport.observed,
   );
-  const reserved = await launchReservations(record, options, runRecords, exclude, observedLive);
   let codexLabels = current.capacities.codex.windowLabels;
   if (!codexLabels && !source.capacities && current.capacities.codex.remaining.length > 0) {
     try {

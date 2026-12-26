@@ -1,7 +1,7 @@
 /** Guarded pickup for Josh's standing Opus quota fallback. */
 import { requireMatchingLabels, verifyAgyWorktree, verifyRunCandidate } from "./dispatch.ts";
 import { requireOwnedRun } from "./authority.ts";
-import { activeAssignment, reportedTurn } from "./record.ts";
+import { activeAssignment, reportedTurn, type RunRecord } from "./record.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -108,7 +108,7 @@ export async function launchOpusFallback(
     reviewer: intent.reviewer,
   };
   const runPass = options.withPass ?? (<T>(fn: () => Promise<T>) => fn());
-  await runPass(async () => {
+  const report = await runPass(async () => {
     const labels = await verifyRunCandidate(
       runId,
       assignment.repository,
@@ -157,8 +157,9 @@ export async function launchOpusFallback(
       assignment.worker,
       pending,
     );
+    return report;
   });
-  await claimRoutingLaunch(runId, routeId, options.director);
+  await claimRoutingLaunch(runId, routeId, options.director, report);
   if (intent.workerLabel === "Terra") {
     return {
       kind: "native-handoff",
@@ -245,8 +246,30 @@ export async function launchOpusFallback(
 export interface PickupSource {
   readIssue(repo: string, number: number): Promise<IssueMetadata>;
   capacity(pending?: PendingReservationRef): Promise<CapacityReport>;
+  /** Judge an earlier report again by the allowances as they are, without saving or taking a lock. */
+  recheck?(report: CapacityReport, record: RunRecord): Promise<CapacityReport>;
   /** Must use the guarded issue-edit task. */
   editLabels(repo: string, number: number, remove: string, add: string): Promise<void>;
+}
+
+export interface DecidedRoute extends PickupSource {
+  /** The report that the last route was chosen by, as the allowances are now. */
+  again: (record: RunRecord) => Promise<CapacityReport>;
+}
+
+/** Choose routes by `source`, and remember the last report so that it can be judged again. */
+export function decidedRoute(source: PickupSource): DecidedRoute {
+  let last: CapacityReport | undefined;
+  return {
+    ...source,
+    capacity: async (pending) => last = await source.capacity(pending),
+    again: async (record) => {
+      if (!last) {
+        throw new DirectorRefusal("unreadable", "The fallback route cannot be judged again");
+      }
+      return source.recheck ? await source.recheck(last, record) : await source.capacity();
+    },
+  };
 }
 
 /** The source must verify the provider result or direct operator message before returning it. */

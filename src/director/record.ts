@@ -109,15 +109,7 @@ export interface AllowanceReservation {
   minimums?: Partial<Record<NonNullable<Assignment["allowance"]>, number>>;
   reservedAt: string;
   releasedAt?: string;
-  /** The allowances and amounts as they were claimed, to notice when one of them changes. */
-  claimed?: string;
 }
-
-/** Spell what a reservation holds, for `claimed`. */
-export const claimedAmounts = (
-  { allowances, minimums = {} }: Pick<AllowanceReservation, "allowances" | "minimums">,
-): string =>
-  allowances.map((name) => `${name}=${minimums[name] ?? "unsized"}`).toSorted().join(" ");
 
 export interface LaunchRefusal {
   recordedAt: string;
@@ -157,12 +149,17 @@ export interface Handoff {
   coordinatorGeneration?: number;
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
+  /** What this attempt claimed, spelled by `spellClaim` apart from the reservation itself. */
+  allowanceClaim?: string;
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
   /** The one CLI launch of this handoff, saved before it runs: its exact instruction and folder. */
   cliLaunch?: { promptDigest: string; cwd: string };
   /** The current launch of a transfer. Launching it again replaces this, which ends the old one. */
   launchId?: string;
-  /** The last turn that Director verified in the session of a Codex worker that the CLI started. */
+  /**
+   * The digest of the whole last turn that Director verified in the session of a Codex worker that
+   * the CLI started: its ID, end, instruction, settings and folder.
+   */
   verifiedTurn?: string;
   /** When a transfer's prepared launch was given up unused. Only a new launch may start its work. */
   launchRetiredAt?: string;
@@ -324,6 +321,7 @@ export interface Assignment {
     coordinatorGeneration?: number;
     terminalOrigin?: TerminalOrigin;
     allowanceReservation?: AllowanceReservation;
+    allowanceClaim?: string;
     /** What the worker held before this continuation, which counts again if it is never sent. */
     heldReservation?: AllowanceReservation;
     priorTurnStatus: "finished" | "blocked";
@@ -525,6 +523,8 @@ export interface StaleIntent {
   reason: string;
   evidenceRef: string;
   metadataDigest: string;
+  /** Until when the triage that its launch relies on is current. */
+  validUntil?: string;
   status: "intended" | "verified" | "launching";
 }
 
@@ -943,7 +943,6 @@ function checkAllowanceReservation(value: unknown, where: string): void {
   }
   text(value.reservedAt, `${where}.reservedAt`);
   optionalText(value.releasedAt, `${where}.releasedAt`);
-  optionalText(value.claimed, `${where}.claimed`);
 }
 
 function checkVerifiedRepairTarget(
@@ -1077,6 +1076,7 @@ function checkHandoff(
   }
   optionalText(value.launchId, `${where}.launchId`);
   optionalText(value.verifiedTurn, `${where}.verifiedTurn`);
+  optionalText(value.allowanceClaim, `${where}.allowanceClaim`);
   optionalText(value.launchRetiredAt, `${where}.launchRetiredAt`);
   if (value.cliLaunch !== undefined) {
     if (
@@ -1223,6 +1223,7 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     if (!isObj(value.continuation)) fail(`${where}.continuation`, "must be an object");
     text(value.continuation.id, `${where}.continuation.id`);
     text(value.continuation.intendedAt, `${where}.continuation.intendedAt`);
+    optionalText(value.continuation.allowanceClaim, `${where}.continuation.allowanceClaim`);
     if (value.continuation.coordinatorGeneration !== undefined) {
       positiveInt(
         value.continuation.coordinatorGeneration,
@@ -2149,6 +2150,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           "metadataDigest",
         ]
       ) text(item[field], `${where}.${field}`);
+      optionalText(item.validUntil, `${where}.validUntil`);
       oneOf(item.status, ["intended", "verified", "launching"], `${where}.status`);
     });
   }
@@ -2352,9 +2354,6 @@ export function addHandoffIntent(
               ? { minimums: { ...request.allowanceReservation.minimums } }
               : {}),
             reservedAt: request.allowanceReservation.reservedAt,
-            ...(request.allowanceReservation.claimed
-              ? { claimed: request.allowanceReservation.claimed }
-              : {}),
             ...(request.allowanceReservation.releasedAt
               ? { releasedAt: request.allowanceReservation.releasedAt }
               : {}),
@@ -2363,6 +2362,7 @@ export function addHandoffIntent(
         : {}),
     }],
   });
+  bindClaim(next, assignmentKey(request.repository, request.number, request.targetKind));
   return next;
 }
 
@@ -2378,8 +2378,8 @@ export interface HandoffEvidence {
   /** Verified that the worker never started (for example the CLI could not be launched). */
   notStarted?: boolean;
   turnStatus?: "finished" | "blocked" | "failed";
-  /** The verified turn in the session of a Codex worker that the CLI started. */
-  turnId?: string;
+  /** The digest of the verified turn in the session of a Codex worker that the CLI started. */
+  verifiedTurn?: string;
 }
 
 /** Keep a quota-only stop with its allowance. A simultaneous tool refusal has its own notice. */
@@ -2536,7 +2536,7 @@ export function recordHandoffOutcome(
   handoff.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (observedSession) handoff.outcome.sessionRef = observedSession;
   if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
-  if (evidence.turnStatus && evidence.turnId) handoff.verifiedTurn = evidence.turnId;
+  if (evidence.turnStatus && evidence.verifiedTurn) handoff.verifiedTurn = evidence.verifiedTurn;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   saveWorkerNotice(next, assignment, handoff, `handoff:${handoffId}`, evidence, now);
@@ -2871,9 +2871,6 @@ export function beginContinuation(
             ? { minimums: { ...meta.allowanceReservation.minimums } }
             : {}),
           reservedAt: meta.allowanceReservation.reservedAt,
-          ...(meta.allowanceReservation.claimed
-            ? { claimed: meta.allowanceReservation.claimed }
-            : {}),
           ...(meta.allowanceReservation.releasedAt
             ? { releasedAt: meta.allowanceReservation.releasedAt }
             : {}),
@@ -2885,6 +2882,7 @@ export function beginContinuation(
     priorObservableChange,
     askObstacle: decision.action === "ask-obstacle",
   };
+  bindClaim(next, key);
   return next;
 }
 
@@ -2981,7 +2979,7 @@ export function observeContinuation(
     continuation.outcome.observableChange = observableChange;
   }
   if (verified) {
-    if (evidence.turnId) handoff.verifiedTurn = evidence.turnId;
+    if (evidence.verifiedTurn) handoff.verifiedTurn = evidence.verifiedTurn;
     continuation.outcome.turnStatus = evidence.notStarted
       ? continuation.priorTurnStatus
       : evidence.turnStatus;
@@ -3187,6 +3185,39 @@ export function routedReviewer(record: RunRecord, assignment: Assignment): strin
   const id = assignment.handoffs.at(-1)?.id;
   return (record.transferIntents?.find((intent) => intent.nextHandoffId === id) ??
     record.routingIntents?.find((intent) => intent.handoffId === id))?.reviewer;
+}
+
+/**
+ * Spell what an attempt claimed: for which run, work, attempt, worker and reviewer, and how much of
+ * each allowance. It is saved apart from the reservation, so a reservation that was changed, or that
+ * belongs to other work, does not match it.
+ */
+export function spellClaim(
+  record: RunRecord,
+  assignment: Assignment,
+  { id, allowanceReservation }: { id: string; allowanceReservation?: AllowanceReservation },
+): string {
+  const { key, worker: { tool, model, effort }, prAction, issueReviewer } = assignment;
+  const { allowances = [], minimums = {} } = allowanceReservation ?? {};
+  return JSON.stringify({
+    run: record.runId,
+    work: key.toLowerCase(),
+    attempt: id,
+    worker: [tool, model, effort ?? ""],
+    reviewer: routedReviewer(record, assignment) ?? prAction?.reviewer ?? issueReviewer ?? "",
+    amounts: allowances.map((name) => `${name}=${minimums[name] ?? "unsized"}`).toSorted(),
+  });
+}
+
+/** Save what the latest attempt of an assignment claims, whenever its reservation is written. */
+export function bindClaim(record: RunRecord, key: string): void {
+  const assignment = activeAssignment(record, key);
+  const attempt = assignment?.continuation && !assignment.continuation.outcome
+    ? assignment.continuation
+    : assignment?.handoffs.at(-1);
+  if (assignment && attempt?.allowanceReservation) {
+    attempt.allowanceClaim = spellClaim(record, assignment, attempt);
+  }
 }
 
 export function blocksAssignmentQuestion(

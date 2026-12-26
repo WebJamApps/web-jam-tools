@@ -50,7 +50,7 @@ import {
   assignmentKey,
   type AssignmentProgress,
   beginContinuation,
-  claimedAmounts,
+  bindClaim,
   consumeApproval,
   continuationHold,
   type CoordinatorRecord,
@@ -79,6 +79,7 @@ import {
   type RunScope,
   sameCoordinator,
   setAssignmentProgress,
+  spellClaim,
   type StaleIntent,
   takeOver,
   type TerminalOrigin,
@@ -659,17 +660,12 @@ async function reserveTerminalAndAllowance(input: {
         externalJobs,
         exclude: input.exclude,
       });
-      const observedLive = new Set(
-        activity.jobs.flatMap((job) =>
-          job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
-        ),
-      );
       const active = await launchReservations(
         input.record,
         input.options,
         input.runs,
         input.exclude,
-        observedLive,
+        activity.observed,
       );
       /**
        * Judge provider windows and operator reports together, by the rules that every tool uses. A
@@ -2924,20 +2920,27 @@ export interface LaunchChecks {
 }
 export interface LaunchGate extends LaunchChecks {
   /** Read the live issue or pull request and the selection again, once the balances were read. */
-  target?: () => Promise<unknown>;
+  target?: (record: RunRecord) => Promise<unknown>;
   /** Start the worker at once, before the locks are given up. */
   start?: (saved: RunRecord) => void;
 }
 
-/** Require that a claimed turn still holds exactly what was claimed for its worker and reviewer. */
+/**
+ * Require that an attempt still holds what was claimed for exactly this work, worker and reviewer,
+ * and that this is what the two of them draw on now.
+ */
 function requireClaim(
-  held: AllowanceReservation | undefined,
-  needed: readonly DirectorAllowance[] = [],
+  record: RunRecord,
+  assignment: LaunchedAssignment,
+  attempt: Pick<LaunchedHandoff, "id" | "allowanceReservation" | "allowanceClaim">,
 ): void {
+  const needed = assignmentAllowances(assignment, routedReviewer(record, assignment)) ?? [];
+  const held = attempt.allowanceReservation;
   if (
     !needed.length ||
-    held && held.releasedAt === undefined && held.claimed === claimedAmounts(held) &&
-      needed.every((name) => held.allowances.includes(name))
+    held && held.releasedAt === undefined &&
+      attempt.allowanceClaim === spellClaim(record, assignment, attempt) &&
+      held.allowances.toSorted().join() === needed.toSorted().join()
   ) return;
   throw new DirectorRefusal(
     "conflict",
@@ -2980,6 +2983,20 @@ export function settleUnusedLaunch(
       ) return;
       await save(releaseUnusedLaunch(record, item, handoffId, nowIso(options)), options);
     }, options)
+  );
+}
+
+/** Refuse a rerouted or corrected issue once the decision that chose its worker has expired. */
+function requireRoute(record: RunRecord, handoffId: string, options: DirectorOptions): void {
+  const routed = record.routingIntents?.find((intent) => intent.handoffId === handoffId);
+  const stale = record.staleIntents?.find((intent) => intent.handoffId === handoffId);
+  if (!routed && !stale) return;
+  const validUntil = Date.parse(routed?.capacityValidUntil ?? stale?.validUntil ?? "");
+  if (Date.parse(nowIso(options)) < validUntil) return;
+  throw new DirectorRefusal(
+    "conflict",
+    "The decision that chose this worker expired before it started",
+    "launch-stale",
   );
 }
 
@@ -3047,6 +3064,7 @@ function consumeLaunch(
           await checkout?.();
           await requireSameOwner(identity, call, options);
           if (transfer) requireTransferEvidence(record, transfer, options);
+          requireRoute(record, handoffId, options);
           if (releasable) requireUnexpired(approval, options);
         };
         const reserve = async () => {
@@ -3054,10 +3072,7 @@ function consumeLaunch(
           if (hasBlockingQuestion(record, key, assignmentAllowances(item, reviewerOverride))) {
             throw new DirectorRefusal("conflict", `${key} has a pending question`);
           }
-          if (releasable) {
-            const needed = assignmentAllowances(item, reviewerOverride);
-            requireClaim(handoff.allowanceReservation, needed);
-          }
+          if (releasable) requireClaim(record, item, handoff);
           return await reserveTerminalAndAllowance({
             identity,
             record,
@@ -3074,11 +3089,12 @@ function consumeLaunch(
         const reserved = await reserve().catch(refuse);
         // Reading the balances took time. The live target is remote, so it is read only here.
         await (async () => {
-          await target?.();
+          await target?.(record);
           await requireCurrent(reserved);
         })().catch(refuse);
         handoff.terminalOrigin = reserved.terminalOrigin;
         handoff.allowanceReservation = reserved.allowanceReservation;
+        bindClaim(record, key);
         consume(item, handoff);
         const saved = await save(record, options);
         used = true;
@@ -3546,7 +3562,7 @@ export function recordCodexTerminal(
   turnStatus: "finished" | "failed",
   options: DirectorOptions = {},
   /** The verified turn, when the CLI started this worker. */
-  turnId?: string,
+  verifiedTurn?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -3565,7 +3581,7 @@ export function recordCodexTerminal(
         );
       }
       handoff.outcome.turnStatus = turnStatus;
-      if (turnId) handoff.verifiedTurn = turnId;
+      if (verifiedTurn) handoff.verifiedTurn = verifiedTurn;
       if (handoff.allowanceReservation && !handoff.allowanceReservation.releasedAt) {
         handoff.allowanceReservation.releasedAt = nowIso(options);
       }
@@ -3830,10 +3846,7 @@ async function judgeContinuation(
       const hold = continuationHold(record, assignment);
       if (hold) throw new DirectorRefusal("conflict", hold);
       const reviewerOverride = routedReviewer(record, assignment);
-      requireClaim(
-        pending.allowanceReservation,
-        assignmentAllowances(assignment, reviewerOverride),
-      );
+      requireClaim(record, assignment, pending);
       // Neither the checkout nor other live work waits for these locks, and checking either one takes
       // time. So the capacity is judged after the checkout was checked, and then it is checked again.
       await delivery?.checkout();
@@ -4205,11 +4218,31 @@ export function recordRoutingIntent(
   return changeRun(runId, (record) => addRoutingIntent(record, intent), true, options);
 }
 
+/** Save a route that is about to start its worker, unless its decision expires before or meanwhile. */
+async function saveRoute(
+  before: RunRecord,
+  next: RunRecord,
+  handoffId: string,
+  options: DirectorOptions,
+): Promise<RunRecord> {
+  requireRoute(next, handoffId, options);
+  const saved = await save(next, options);
+  try {
+    requireRoute(next, handoffId, options);
+  } catch (error) {
+    await save(before, options);
+    throw error;
+  }
+  return saved;
+}
+
 export function recordStaleTransition(
   runId: string,
   intent: StaleIntent,
   from?: "intended" | "verified",
   options: DirectorOptions = {},
+  /** Until when the triage behind a launch is current. */
+  validUntil?: string,
 ): Promise<RunRecord> {
   if (intent.status !== "launching") {
     return changeRun(runId, (record) => transitionStale(record, intent, from), true, options);
@@ -4255,7 +4288,10 @@ export function recordStaleTransition(
             handoff.allowanceReservation = reserved.allowanceReservation;
           }
         }
-        return await save(next, options);
+        bindClaim(next, intent.assignment);
+        const saved = next.staleIntents!.find((item) => item.id === intent.id)!;
+        if (validUntil !== undefined) saved.validUntil = validUntil;
+        return await saveRoute(record, next, intent.handoffId, options);
       }, options);
     }, options);
   });
@@ -4293,6 +4329,8 @@ export function claimRoutingLaunch(
   runId: string,
   id: string,
   options: DirectorOptions = {},
+  /** The report that the launch was just judged by. */
+  report?: Pick<TransferSizing, "sourceRef" | "observedAt" | "validUntil">,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -4353,7 +4391,14 @@ export function claimRoutingLaunch(
             handoff.allowanceReservation = reserved.allowanceReservation;
           }
         }
-        return await save(next, options);
+        bindClaim(next, intent.assignment);
+        const saved = next.routingIntents!.find((item) => item.id === id)!;
+        if (report) {
+          saved.capacitySourceRef = report.sourceRef;
+          saved.capacityObservedAt = report.observedAt;
+          saved.capacityValidUntil = report.validUntil;
+        }
+        return await saveRoute(record, next, intent.handoffId, options);
       }, options);
     }, options);
   });
@@ -4581,6 +4626,7 @@ export function advanceTransferIntent(
           if (reserved.allowanceReservation) {
             handoff.allowanceReservation = reserved.allowanceReservation;
           }
+          bindClaim(target, intent.assignment);
           return handoff;
         };
         const handoff = reserve(next);

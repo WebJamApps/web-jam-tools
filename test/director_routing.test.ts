@@ -359,6 +359,29 @@ Deno.test("a verified Neon pickup reaches one simulated setup and launch without
         assertEquals(launches, 0);
       }
       options.director.readAllowanceBalances = () => Promise.resolve(balances);
+      // The report ends while the claim is judged, or while it is saved. It can be launched again.
+      for (const saving of [false, true]) {
+        let late = 0, judged = false;
+        const expiring = {
+          ...director,
+          now: () => new Date(Date.now() + late),
+          readAllowanceBalances: () => {
+            judged = true;
+            if (!saving) late = 61_000;
+            return Promise.resolve(balances);
+          },
+          beforeRename: () => {
+            if (judged) late = 61_000;
+            return Promise.resolve();
+          },
+        };
+        await assertRejects(
+          () => launchOpusFallback(run.runId, prepared.routeId, { ...options, director: expiring }),
+          Error,
+          "expired before it started",
+        );
+        assertEquals(launches, 0);
+      }
       await launchOpusFallback(run.runId, prepared.routeId, options);
       await assertRejects(() => launchOpusFallback(run.runId, prepared.routeId, options));
       const saved = await readRun(run.runId, director);

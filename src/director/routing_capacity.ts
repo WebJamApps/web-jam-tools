@@ -1,10 +1,12 @@
 /** Construct an Opus fallback report from the current assessed plan and live allowances. */
 import { requireOwnedRun } from "./authority.ts";
+import { DirectorRefusal } from "./identity.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { pairAvailable, type PlanEvidence } from "./plan.ts";
 import type { Allowance } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { CapacityReport } from "./routing.ts";
+import type { RunRecord } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
 import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
@@ -91,5 +93,37 @@ export async function routingCapacity(
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 60_000).toISOString(),
     ...(holdReason ? { holdReason } : {}),
+  };
+}
+
+/**
+ * The same report by the allowances as they are now. The assessed plan behind it has to be the saved
+ * one still, and a worker or reviewer that it found unusable stays so. It keeps its expiry.
+ */
+export async function currentRoutingCapacity(
+  report: CapacityReport,
+  { coordinator, planJudgments }: RunRecord,
+  capacity: (allowance: Allowance) => Promise<Capacity>,
+): Promise<CapacityReport> {
+  const { digest } = (planJudgments ?? {}) as { digest?: unknown };
+  if (report.sourceRef !== `plan:${coordinator.sessionId}:${digest}`) {
+    throw new DirectorRefusal("conflict", "The plan behind the fallback route changed");
+  }
+  const [opus, gemini, codex] = await Promise.all([
+    capacity("claude-code"),
+    capacity("agy-gemini"),
+    capacity("codex"),
+  ]);
+  const usable = (now: Capacity, before: Capacity): Capacity =>
+    now === "available" && before === "unknown" ? "unknown" : now;
+  const { neon: neonBefore, codex: codexBefore } = report.evidence;
+  return {
+    ...report,
+    evidence: {
+      ...report.evidence,
+      opus,
+      neon: usable(gemini, neonBefore),
+      codex: usable(codex, codexBefore),
+    },
   };
 }

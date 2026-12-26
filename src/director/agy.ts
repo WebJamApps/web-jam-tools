@@ -23,8 +23,13 @@ export interface AgyOutcome {
 }
 
 const DIAGNOSTIC_LIMIT = 2048;
+/** More than the longest text that shows a denial. */
+const DIAGNOSTIC_OVERLAP = 256;
 
-/** Note each complete line of a command's diagnostics, and its last one once the stream ends. */
+/**
+ * Note each complete line of a command's diagnostics, and its last one once the stream ends. A long
+ * line is noted in overlapping pieces, so that a denial anywhere in it counts.
+ */
 export async function noteDiagnostics(
   stream: ReadableStream<Uint8Array>,
   observed: Pick<AgyEvidence, "noteDiagnostic">,
@@ -35,8 +40,11 @@ export async function noteDiagnostics(
     const lines = (line + decoder.decode(chunk, { stream: true })).split("\n");
     line = lines.pop()!;
     for (const text of lines) observed.noteDiagnostic(text);
-    // The rest of a long line is far longer than a refusal, so it cannot look like one.
-    line = line.slice(-DIAGNOSTIC_LIMIT);
+    if (line.length > DIAGNOSTIC_LIMIT) {
+      // The marks join a word that is cut at either end, so half a word is not taken for a whole one.
+      observed.noteDiagnostic(`${line}_`);
+      line = `_${line.slice(-DIAGNOSTIC_OVERLAP)}`;
+    }
   }
   observed.noteDiagnostic(line + decoder.decode());
 }

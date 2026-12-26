@@ -86,7 +86,11 @@ import {
   attestStale,
   challengeStale,
 } from "../src/director/stale_assessment.ts";
-import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
+import {
+  mayAssignNewIssues,
+  type QueueSource,
+  refreshReviewQueue,
+} from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { liveIdleEvidence } from "../src/director/idle_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
@@ -107,7 +111,7 @@ import {
   githubClosedSource,
 } from "../src/director/closed_assessment.ts";
 import { isRunId, listRuns, readRun } from "../src/director/store.ts";
-import { routingCapacity } from "../src/director/routing_capacity.ts";
+import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
 import type { PendingReservationRef } from "../src/director/terminal_capacity.ts";
 import {
   assessedTransferCapacity,
@@ -188,6 +192,7 @@ import type { ClaudeOutcome, ClaudeTurn } from "../src/director/claude.ts";
 import type { AgyOutcome } from "../src/director/agy.ts";
 import { chooseEffort, codexEfforts, type EffortContext } from "../src/director/effort.ts";
 import {
+  decidedRoute,
   githubPickup,
   launchOpusFallback,
   type PickupSource,
@@ -682,6 +687,13 @@ export async function directorCommand(
         issueHistory: () => activePass?.history ?? openPrHistory(),
       })
       : undefined);
+  /** What an issue start checks besides the issue itself, once its balances were read. */
+  const startDecision = {
+    mayStart: (record: import("../src/director/record.ts").RunRecord) => {
+      if (!queueSource) throw new Error("A current PR queue is required");
+      return mayAssignNewIssues(record, queueSource, options.director);
+    },
+  };
   interface PlanningPass {
     history: PrHistoryReader;
     discoveries: Map<
@@ -1491,7 +1503,7 @@ export async function directorCommand(
     });
     return await startReturnedHandoff(runId, launched, repoDir, {
       ...codexStart,
-      target: issueTarget(settings.readiness, pickup),
+      target: issueTarget(settings.readiness, { ...startDecision, pickup }),
     });
   }
   if (
@@ -1854,9 +1866,19 @@ export async function directorCommand(
         pending,
       );
     };
-    const pickup = options.pickup ??
-      (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
-    if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
+    const chosen: PickupSource | undefined = options.pickup ??
+      (home
+        ? {
+          ...githubPickup(home, options.capacity ?? derivedCapacity),
+          // The report was read from the plan, which cannot be read again while a start holds the
+          // run's lock. The allowances can.
+          ...(options.capacity ? {} : {
+            recheck: (report, record) => currentRoutingCapacity(report, record, liveCapacity),
+          }),
+        }
+        : undefined);
+    if (!chosen) throw new Error("A verified capacity and guarded pickup source is required");
+    const pickup = decidedRoute(chosen);
     if (
       command === "launch-opus-fallback" && !options.planEvidence && !options.readPlanEvidence
     ) {
@@ -1901,7 +1923,7 @@ export async function directorCommand(
     });
     return await startReturnedHandoff(runId, launched, repoDir, {
       ...codexStart,
-      target: issueTarget(readiness, pickup),
+      target: issueTarget(readiness, { ...startDecision, pickup }),
     });
   }
   if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
@@ -2010,7 +2032,7 @@ export async function directorCommand(
     );
     const started = await startCodexHandoff(runId, result, repoDir, {
       ...codexStart,
-      target: issueTarget(readiness),
+      target: issueTarget(readiness, startDecision),
     });
     return { selection, result: started };
   }

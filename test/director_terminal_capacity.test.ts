@@ -81,6 +81,45 @@ Deno.test("terminal origin verifies a real tmux command and caller ancestry", as
   }
 });
 
+Deno.test("a terminal lookup that times out ends what its command left running", async () => {
+  const dir = await Deno.makeTempDir(), left = join(dir, "left");
+  const originalPath = Deno.env.get("PATH"), path = `${dir}:${originalPath ?? "/usr/bin:/bin"}`;
+  const env = (name: string) =>
+    ({ TMUX: `${dir}/socket,777,0`, TMUX_PANE: "%9", PATH: path, HOME: dir })[name];
+  const running = async (pid: string) => {
+    const { stdout } = await new Deno.Command("ps", { args: ["-o", "stat=", "-p", pid] }).output();
+    const state = new TextDecoder().decode(stdout).trim();
+    return state !== "" && !state.startsWith("Z");
+  };
+  try {
+    Deno.env.set("PATH", path);
+    // The command waits for its child, or ends first and leaves it with the output still open.
+    for (const last of ["wait", "exit 0"]) {
+      await Deno.writeTextFile(
+        join(dir, "tmux"),
+        `#!/bin/sh\nsleep 60 &\necho $! > '${left}'\n${last}\n`,
+        { mode: 0o755 },
+      );
+      const started = Date.now();
+      assertEquals(
+        (await resolveTerminalOriginDetail({ env, terminalProbeTimeoutMs: 1_000 })).failureReason,
+        "tmux pane lookup timed out",
+      );
+      assert(Date.now() - started < 30_000);
+      const pid = (await Deno.readTextFile(left)).trim();
+      for (let tries = 0; tries < 50 && await running(pid); tries++) {
+        await new Promise((done) => setTimeout(done, 20));
+      }
+      assertEquals([last, await running(pid)], [last, false]);
+      await Deno.remove(left);
+    }
+  } finally {
+    if (originalPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", originalPath);
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("terminal origin rejects malformed tmux identities and accepts verified fallbacks", async () => {
   const origin = (values: Record<string, string | undefined>) =>
     resolveTerminalOrigin({ env: (key) => values[key] });

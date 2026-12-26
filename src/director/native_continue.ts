@@ -122,12 +122,14 @@ export function sessionEvents(text: string): NativeEvent[] {
   });
 }
 
-async function workerEvidence(
+/**
+ * Require that the saved session of a native worker is the child that `coordinator` started for the
+ * assignment's latest handoff: its parent, path, depth, model and the call that spawned it.
+ */
+export async function requireNativeChild(
   assignment: Assignment,
   coordinator: string,
   options: DirectorOptions,
-  allowFailed = false,
-  historical = false,
 ) {
   const sessionId = assignment.worker.sessionRef;
   if (!sessionId || assignment.worker.tool !== "codex" || !assignment.worker.effort) {
@@ -177,6 +179,21 @@ async function workerEvidence(
   if (!spawnMatches) {
     throw new Error("The native spawn does not match this handoff");
   }
+  return { sessionId, identity, parent, agentPath: spawn.agent_path };
+}
+
+async function workerEvidence(
+  assignment: Assignment,
+  coordinator: string,
+  options: DirectorOptions,
+  allowFailed = false,
+  historical = false,
+) {
+  const { sessionId, identity, parent, agentPath } = await requireNativeChild(
+    assignment,
+    coordinator,
+    options,
+  );
   const contexts = sessionEvents(identity.sessionText).filter((row) => row.type === "turn_context");
   const turn = codexTurnEvidence(identity.sessionText);
   if (
@@ -189,7 +206,7 @@ async function workerEvidence(
   // worker's terminal event and stopped checkout under the current owner's locks.
   const listing = historical
     ? undefined
-    : parseNativeListing(coordinator, parent.text, options.now?.() ?? new Date())[spawn.agent_path];
+    : parseNativeListing(coordinator, parent.text, options.now?.() ?? new Date())[agentPath];
   const acceptable =
     turn.status === "finished" && (historical || listing === "idle" || listing === "completed") ||
     allowFailed && turn.status === "failed" &&
@@ -198,7 +215,7 @@ async function workerEvidence(
     throw new Error("The native worker is not verified idle after a terminal turn");
   }
   return {
-    path: spawn.agent_path,
+    path: agentPath,
     sessionId,
     turnId: turn.turnId,
     turnStatus: turn.status as "finished" | "failed",

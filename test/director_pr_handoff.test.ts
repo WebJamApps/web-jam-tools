@@ -1,3 +1,4 @@
+import { readDirectorInvocation } from "../src/director/invocation.ts";
 import { assertCallerLoss } from "./support/director_caller_loss.ts";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
@@ -9,6 +10,7 @@ import {
 } from "../src/director/pr_handoff.ts";
 import {
   claimContinuation,
+  type DirectorOptions,
   recordPrLaunchRefusal,
   recordQuestion,
   settleUnusedLaunch,
@@ -1141,19 +1143,61 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
       }
 
       if (surface === "codex") {
-        // The worker's session names another parent, so nothing shows that this one started it.
+        // The worker's session names another parent, another task of the same parent or a deeper level,
+        // so nothing shows that this session started it.
         const path = fixture.sessionPath(workerSession), text = await Deno.readTextFile(path);
-        await Deno.writeTextFile(path, text.replaceAll(SESSION_A, SESSION_C));
-        await assertRejects(
-          () =>
-            directorCommand(
-              ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
-              { director: options, resolveRepairDeps: resolveDeps },
-            ),
-          Error,
-          "Only the Codex session that started this native worker",
-        );
+        const deliver = (director: DirectorOptions = options) =>
+          directorCommand(
+            ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
+            { director, resolveRepairDeps: resolveDeps },
+          );
+        for (
+          const [from, to] of [
+            [SESSION_A, SESSION_C],
+            [prepared.taskName, "another_task"],
+            ['"agent_path"', '"depth":2,"agent_path"'],
+          ]
+        ) {
+          const changed = text.replaceAll(from, to);
+          assert(changed !== text);
+          await Deno.writeTextFile(path, changed);
+          await assertRejects(
+            deliver,
+            Error,
+            "Only the Codex session that started this native worker",
+          );
+        }
         await Deno.writeTextFile(path, text);
+        // Another session is observed once the origin of the first one was checked.
+        await fixture.session(SESSION_C, { model: "gpt-6.1-terra" });
+        await Deno.writeTextFile(
+          fixture.sessionPath(SESSION_C),
+          text.replaceAll(workerSession, SESSION_C),
+        );
+        const observe = async (sessionRef: string) => {
+          const saved = await readRun(run.runId, options);
+          assert("record" in saved);
+          const [{ worker, handoffs }] = saved.record.assignments;
+          worker.sessionRef = handoffs.at(-1)!.outcome!.sessionRef = sessionRef;
+          delete handoffs.at(-1)!.verifiedTarget;
+          await saveRecord(saved.record, options);
+        };
+        let observed = false;
+        const between: DirectorOptions = {
+          ...options,
+          readInvocation: async (...given) => {
+            if (!observed) await observe(SESSION_C);
+            observed = true;
+            return await readDirectorInvocation(...given);
+          },
+        };
+        await assertRejects(
+          () => deliver(between),
+          Error,
+          "The worker's session changed before delivery",
+        );
+        assert(observed);
+        await observe(workerSession);
       }
 
       // Step 4: Permitted delivery -> target is bound in run record and returned ONLY to the observed worker before edits.
@@ -1278,6 +1322,8 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
     }));
 }
 
+const QUESTION = { allowance: "codex" as const, text: "Is Codex available?" };
+
 Deno.test("Claude Code runs a Codex repair worker, then returns the verified target to its session", () =>
   withDirectorFixture(async (fixture) => {
     const repo = "WebJamApps/web-jam-tools", number = 24;
@@ -1353,7 +1399,8 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
           skill: "fix-pr" as const,
           action: "repair-base" as const,
           reviewer: "Astra",
-          reason: "Behind dev",
+          reason: eligible ? "Behind dev" : "The Codex allowance is unknown",
+          ...(readOnly && !eligible ? { question: QUESTION } : {}),
         });
       },
       checkout: () => Promise.resolve(found),
@@ -1420,6 +1467,7 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     const launch = () => directorCommand(["launch-pr", runId, key, handoffId, prompt], options);
     await assertRejects(deliver);
     // Each of these ends the preparation unused, and the repair can be prepared again.
+    let saves = 0;
     const changes: [() => void, string][] = [
       [() => found = "9".repeat(64), "checkout or worker selection changed"],
       [() => atLaunch = () => Promise.resolve(void (found = "9".repeat(64))), "checkout or worker"],
@@ -1428,8 +1476,18 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       // The same commit can come from another repository, or gain a contributor.
       [() => atRead = () => shown = { ...pr, headRepository: "other/fork" }, "The PR, findings"],
       [() => atRead = () => contributors = ["Sonnet", "Luna"], "The PR, findings"],
-      // The selection under the locks saves no question. One made after them does.
-      [() => atRead = () => eligible = false, "The PR, findings"],
+      // The selection under the locks cannot save its question, so that is saved after them.
+      [() => atRead = () => eligible = false, "changed: The Codex allowance is unknown"],
+      [
+        () => {
+          atRead = () => eligible = false;
+          atSave = () => {
+            if (!eligible && ++saves === 2) throw new Error("disk full");
+          };
+        },
+        "changed: The Codex allowance is unknown. Its question about the codex allowance could not be " +
+        "saved",
+      ],
       [() => atSave = () => found = "9".repeat(64), "PR checkout changed"],
     ];
     for (const [change, reason] of changes) {
@@ -1437,7 +1495,16 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       selections.length = 0;
       await assertRejects(launch, Error, reason);
       assertEquals(await cli.calls(), []);
-      if (!eligible) assertEquals(selections, [true, false, true]);
+      if (!eligible) {
+        assertEquals(selections, [true, false]);
+        const saved = await readRun(runId, director);
+        assert("record" in saved);
+        const asked = saved.record.pendingQuestions.map(({ text }) => text);
+        assertEquals(asked, saves ? [] : [QUESTION.text]);
+        saved.record.pendingQuestions = [];
+        [atRead, atSave] = [() => {}, () => {}];
+        await saveRecord(saved.record, director);
+      }
       [atRead, atSave, atLaunch] = [() => {}, () => {}, () => Promise.resolve()];
       [found, shown, contributors, eligible] = [digest, pr, ["Sonnet"], true];
       ({ key, handoffId, prompt } = await prepare());

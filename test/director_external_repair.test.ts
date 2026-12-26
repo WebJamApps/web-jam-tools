@@ -262,13 +262,15 @@ for (const tool of ["claude-code", "agy", "codex"] as const) {
           `${JSON.stringify({ conversationId: session, transcriptPath: transcript })}\n`,
         );
         fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = hook;
-        let launches = 0;
+        let launches = 0, verifiedTurn: string | undefined;
         const deliverThenLoseResponse = async (prompt: string) => {
           launches++;
           const record = await readRun(run.runId, options);
           assert("record" in record);
           assert(record.record.assignments[0].continuation?.external);
-          if (tool === "codex") await codexTurn(prompt, session);
+          if (tool === "codex") {
+            ({ verifiedTurn } = (await codexTurn(prompt, session)).evidence);
+          }
           const user = tool === "claude-code"
             ? {
               type: "user",
@@ -332,7 +334,7 @@ for (const tool of ["claude-code", "agy", "codex"] as const) {
               launch: async (turn) => {
                 await deliverThenLoseResponse(turn.prompt);
                 return {
-                  evidence: { reportedModel: worker.model, sessionRef: session },
+                  evidence: { reportedModel: worker.model, sessionRef: session, verifiedTurn },
                   turn: "finished",
                 };
               },

@@ -1,9 +1,10 @@
 import {
   type CodexExecOutcome,
-  codexSessionOrigin,
+  type CodexExecSession,
   requireWorkerSettings,
   runCodexExecTurn,
   runConsumedTurn,
+  startedExecSession,
 } from "./codex_exec.ts";
 import { type LaunchCodex, resumeCodex, type ResumeCodexOptions } from "./codex_worker.ts";
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
@@ -27,6 +28,8 @@ import {
   settleUnusedLaunch,
 } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
+import { type Allowance, recordCapacityQuestion } from "./operator_capacity.ts";
+import { requireNativeChild } from "./native_continue.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
@@ -88,6 +91,8 @@ export interface PrSelection {
   /** Named implementing model, required for Must Fix and substantial repairs. */
   implementer?: string;
   reason: string;
+  /** What Josh has to be asked about an allowance, when a read-only selection could not save it. */
+  question?: { allowance: Allowance; text: string };
 }
 
 export interface PrHandoffSource extends QueueSource {
@@ -753,16 +758,27 @@ export async function launchPrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
   }
-  let unselected = false;
+  let question: PrSelection["question"];
   /** A refused Codex launch is saved as unused, so that the repair or review can be prepared again. */
   const unused = async (error: unknown): Promise<never> => {
     if (worker.tool === "codex") {
       const { generation } = saved.record.coordinator;
       await settleUnusedLaunch(runId, key, handoffId, { ...worker, generation }, options.director);
-      if (unselected) {
-        // Selecting again without the locks saves the question that the refusal leaves open.
-        await source.select(assignment.repository, assignment.number, worker, skill)
-          .catch(() => {});
+      if (question) {
+        // Saving takes the run's lock, so the question of that selection waited until here.
+        const read = { readUnder: saved.record.coordinator, ...options.director };
+        await recordCapacityQuestion(runId, question.allowance, question.text, read).catch(
+          (failed) => {
+            const [reason, cause] = [error, failed].map((item) => (item as Error).message);
+            throw new DirectorRefusal(
+              error instanceof DirectorRefusal ? error.kind : "unreadable",
+              `${reason}. Its question about the ${
+                question!.allowance
+              } allowance could not be saved: ${cause}`,
+              error instanceof DirectorRefusal ? error.reason : undefined,
+            );
+          },
+        );
       }
     }
     throw error;
@@ -782,7 +798,7 @@ export async function launchPrHandoff(
         undefined,
         locked,
       );
-      unselected = locked && selection?.eligible !== true;
+      question = selection?.question;
       fingerprint = await source.checkout(
         assignment.repository,
         action.worktree,
@@ -810,7 +826,9 @@ export async function launchPrHandoff(
     ) {
       throw new DirectorRefusal(
         "conflict",
-        "The PR, findings, checkout or worker selection changed",
+        `The PR, findings, checkout or worker selection changed${
+          selection && selection.eligible !== true ? `: ${selection.reason}` : ""
+        }`,
         "pull-request-changed",
       );
     }
@@ -1291,33 +1309,35 @@ export async function deliverPrRepairTarget(
   // One reading tells who started the session and which turn it ended with. The target is resolved for
   // the session as it is here, and only that session may receive it. Resuming it requires that its
   // last turn was verified.
-  const origin = tool === "codex" && session !== undefined
-    ? await codexSessionOrigin(session, director?.env).catch(() => {
-      throw new DirectorRefusal("unreadable", "The Codex worker's session cannot be verified");
-    })
-    : undefined;
-  const prior = origin && "exec" in origin ? origin.exec : undefined;
-  if (prior && assignment) {
-    try {
-      requireWorkerSettings(prior, model, effort);
-    } catch (error) {
-      throw new DirectorRefusal("conflict", (error as Error).message);
-    }
-  }
-  if (tool === "codex" && !prior) {
-    const coordinator = await verifyCoordinator(director);
-    // Without a session there is no worker yet, and resolving the target says so.
-    if (
-      coordinator.tool !== "codex" ||
-      origin && !("exec" in origin) && origin.parent !== coordinator.sessionId
-    ) {
+  let prior: CodexExecSession | undefined;
+  if (assignment && tool === "codex") {
+    if (!session) {
       throw new DirectorRefusal(
         "conflict",
-        "Only the Codex session that started this native worker can send it a target",
+        "The repair worker session must be observed before verifying its pull request target",
+      );
+    }
+    prior = await startedExecSession(session, director?.env).catch(() => {
+      throw new DirectorRefusal("unreadable", "The Codex worker's session cannot be verified");
+    });
+    const coordinator = await verifyCoordinator(director);
+    try {
+      if (prior) requireWorkerSettings(prior, model, effort);
+      else if (coordinator.tool !== "codex") throw new Error();
+      else await requireNativeChild(assignment, coordinator.sessionId, director ?? {});
+    } catch (error) {
+      throw new DirectorRefusal(
+        "conflict",
+        prior
+          ? (error as Error).message
+          : "Only the Codex session that started this native worker can send it a target",
       );
     }
   }
   const verified = await verifyPrRepairTarget(runId, key, handoffId, options);
+  if (tool === "codex" && verified.workerSession !== session) {
+    throw new DirectorRefusal("conflict", "The worker's session changed before delivery");
+  }
   if (prior) {
     const outcome = await resumeCodex(runId, key, verified.deliveryPrompt, {
       ...options.codex,

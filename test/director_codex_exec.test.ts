@@ -7,6 +7,7 @@ import {
   readCodexExecSession,
   recordedTurns,
   runCodexExecTurn,
+  turnDigest,
 } from "../src/director/codex_exec.ts";
 import { CodexCli, type FakeCodex } from "./support/codex_exec_fixture.ts";
 import {
@@ -53,13 +54,18 @@ Deno.test("a new and a resumed Codex worker run unattended in their own session"
       observedEffort: "high",
       observedUltracode: "unknown",
     };
-    const ids = async () =>
-      (await readCodexExecSession(sessionRef, cli.env(SESSION_A))).turns.map(({ id }) => id);
-    const [turnId] = await ids();
-    assertEquals(first as unknown, { evidence: { ...evidence, turnId }, turn: "finished" });
+    const digests = async () => {
+      const { turns } = await readCodexExecSession(sessionRef, cli.env(SESSION_A));
+      return await Promise.all(turns.map(turnDigest));
+    };
+    const [verifiedTurn] = await digests();
+    assertEquals(first as unknown, { evidence: { ...evidence, verifiedTurn }, turn: "finished" });
     const second = await run({}, { sessionRef, prompt: "Continue", onStart });
-    const [, next] = await ids();
-    assertEquals(second as unknown, { evidence: { ...evidence, turnId: next }, turn: "finished" });
+    const [, next] = await digests();
+    assertEquals(second as unknown, {
+      evidence: { ...evidence, verifiedTurn: next },
+      turn: "finished",
+    });
     const event = { sessionRef, model: TURN.model };
     assertEquals(started, [event, event]);
     assertEquals(

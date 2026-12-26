@@ -297,6 +297,7 @@ export async function consumeStaleCorrection(
     { ...intent, status: "launching" },
     "verified",
     options.director,
+    decision.validUntil,
   );
   return { intent, request: decision.request };
 }

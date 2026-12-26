@@ -6,7 +6,7 @@ import {
   startCodexHandoff,
   startReturnedHandoff,
 } from "../src/director/codex_worker.ts";
-import { readCodexExecSession } from "../src/director/codex_exec.ts";
+import { readCodexExecSession, turnDigest } from "../src/director/codex_exec.ts";
 import { codexTurnStatus } from "../src/director/codex_turn.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import {
@@ -169,7 +169,7 @@ Deno.test(
     assertEquals([saved.status, saved.worker.sessionRef], ["dispatched", sessionRef]);
     assertEquals(outcome(saved), ["dispatched", "finished"]);
     const { turns } = await readCodexExecSession(sessionRef!, options.env);
-    assertEquals(turns.map(({ id }) => id), [saved.handoffs[0].verifiedTurn]);
+    assertEquals(await Promise.all(turns.map(turnDigest)), [saved.handoffs[0].verifiedTurn]);
     assertEquals(await verifyStoppedWorker(saved, options), true);
     const [call, ...more] = await cli.calls();
     assertEquals([call.args.at(-1), more], [prepared.prompt, []]);
@@ -427,6 +427,107 @@ Deno.test(
 );
 
 Deno.test(
+  "a verified turn whose instruction or folder changed under the same ID is not continued",
+  world(async (at) => {
+    const { cli } = at, { resume } = await finished(at);
+    const { sessionRef } = (await at.assignment()).worker;
+    const { path, text, turns: [turn] } = await readCodexExecSession(sessionRef!, at.options.env);
+    const quoted = (value: string) => JSON.stringify(value).slice(1, -1);
+    for (
+      const changed of [
+        text.replaceAll(quoted(turn.prompt!), "Something else"),
+        text.replaceAll(quoted(turn.cwd!), "/tmp"),
+      ]
+    ) {
+      assert(changed !== text);
+      await Deno.writeTextFile(path, changed);
+      const { turns } = await readCodexExecSession(sessionRef!, at.options.env);
+      assertEquals(turns.map(({ id }) => id), [turn.id]);
+      await assertRejects(() => resume(), Error, "a turn that Director did not verify");
+    }
+    assertEquals((await cli.calls()).length, 1);
+    await Deno.writeTextFile(path, text);
+    assertEquals((await resume()).turn, "finished");
+  }),
+);
+
+for (const part of ["id", "model", "prompt"] as const) {
+  Deno.test(
+    `a continued turn that changes once its command ended proves nothing (${part})`,
+    world(async (at) => {
+      const { resume } = await finished(at),
+        { runCodexExecTurn } = await import(
+          "../src/director/codex_exec.ts"
+        );
+      const before = (await at.assignment()).handoffs[0].verifiedTurn;
+      const result = await resume({
+        launch: async (given) => {
+          const ended = await runCodexExecTurn(given, at.options.env);
+          const { path, text, turns } = await readCodexExecSession(
+            given.sessionRef!,
+            at.options.env,
+          );
+          const last = turns.at(-1)!, start = text.indexOf(last.id);
+          const from = text.lastIndexOf("\n", start) + 1,
+            [old, next] = {
+              id: [last.id, crypto.randomUUID()],
+              model: [WORKER.model, "gpt-6.3-astra"],
+              prompt: [JSON.stringify(last.prompt).slice(1, -1), "Something else"],
+            }[part];
+          const rest = text.slice(from).replaceAll(old, next);
+          assert(rest !== text.slice(from));
+          await Deno.writeTextFile(path, text.slice(0, from) + rest);
+          return ended;
+        },
+      });
+      assertEquals(result.turn, "unknown");
+      const saved = await at.assignment();
+      assertEquals(saved.handoffs[0].verifiedTurn, before);
+      assertEquals(saved.continuation?.outcome?.status, "uncertain");
+    }),
+  );
+}
+
+Deno.test(
+  "an allowance that was claimed for other work, another attempt or another reviewer starts nothing",
+  world(async (at) => {
+    const { fx, cli, runId, prepare } = at, { director } = withGemini(at.options);
+    type Saved = NonNullable<ReturnType<typeof activeAssignment>>;
+    const other = await claimAssignment(runId, {
+      repository: REPO,
+      number: 2358,
+      skill: "work-issue",
+      worker: WORKER,
+      ...NEON,
+    }, { ...director, allowanceMinimums: { codex: 0.01, "agy-gemini": 0.01 } });
+    const start = (prepared: Awaited<ReturnType<typeof prepare>>) =>
+      startCodexHandoff(runId, prepared, fx.root, { director });
+    const changes: ((item: Saved, small: Saved) => void)[] = [
+      // The whole reservation of smaller work, alone and with what that work saved about it.
+      ({ handoffs: [own] }, { handoffs: [small] }) =>
+        own.allowanceReservation = small.allowanceReservation,
+      ({ handoffs: [own] }, { handoffs: [small] }) => {
+        own.allowanceReservation = small.allowanceReservation;
+        own.allowanceClaim = small.allowanceClaim;
+      },
+      // This reviewer draws on Codex alone, which the claim for both providers also covers.
+      (item) => item.issueReviewer = "gpt-6.3-astra",
+      (item) => delete item.handoffs[0].allowanceClaim,
+    ];
+    for (const change of changes) {
+      const prepared = await prepare(NEON, director), saved = await readRun(runId, director);
+      assert("record" in saved);
+      change(activeAssignment(saved.record, KEY)!, activeAssignment(saved.record, other.key)!);
+      await saveRecord(saved.record, director);
+      await assertRejects(() => start(prepared), Error, "no longer holds its allowance");
+    }
+    assertEquals(await cli.calls(), []);
+    await start(await prepare(NEON, director));
+    assertEquals(outcome(await at.assignment()), ["dispatched", "finished"]);
+  }),
+);
+
+Deno.test(
   "a record that names no verified turn continues only the instruction that it launched",
   world(async (at) => {
     const { cli, runId, options } = at, { resume } = await finished(at);
@@ -472,14 +573,21 @@ Deno.test(
     await saveRecord(saved.record, director);
     const next = { ...director, allowanceMinimums: limits.allowanceMinimums };
     const prepared = await prepare({ number: 2358, ...NEON } as typeof NEON, next);
-    const appear = () => jobs.push({ id: "pid:1", tool: "codex", sessionRef: worker.sessionRef! });
-    reading = appear;
-    await assertRejects(
-      () => startCodexHandoff(runId, prepared, fx.root, { director: next }),
-      Error,
-      "codex reservations",
-    );
-    assertEquals([jobs.length > 0, (await cli.calls()).length], [true, 1]);
+    const appear = (...ids: string[]) => () => {
+      const sessionRef = worker.sessionRef!;
+      jobs.splice(0, Infinity, ...ids.map((id) => ({ id, tool: "codex" as const, sessionRef })));
+    };
+    reading = appear("pid:1");
+    const start = (handoff: typeof prepared) =>
+      startCodexHandoff(runId, handoff, fx.root, { director: next });
+    await assertRejects(() => start(prepared), Error, "codex reservations");
+    assertEquals([jobs.length, (await cli.calls()).length], [1, 1]);
+    // Two processes that name it leave open which one it is, and still one of them spends.
+    [reading, jobs.length] = [() => {}, 0];
+    const again = await prepare({ number: 2358, ...NEON } as typeof NEON, next);
+    reading = appear("pid:1", "pid:2");
+    await assertRejects(() => start(again), Error, "codex reservations");
+    assertEquals([jobs.length, (await cli.calls()).length], [2, 1]);
   }),
 );
 

@@ -24,7 +24,14 @@ import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import type { PickupSource } from "./routing.ts";
-import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
+import {
+  type Capacity,
+  chooseOpusRoute,
+  readAgyClaudeUsage,
+  readAgyGeminiCapacity,
+} from "./quota.ts";
+import { savedLinks } from "./issue_pr_links.ts";
+import { historyRepositories } from "./pr_history.ts";
 import { type Allowance, inspectOperatorCapacity, operatorCapacity } from "./operator_capacity.ts";
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
@@ -265,15 +272,30 @@ export function selectedReadiness(
   };
 }
 
+/** The repositories that planning searched for work on this run's issues. */
+function plannedRepositories(record: RunRecord): string[] {
+  return historyRepositories(record.scope.repository, [
+    ...record.issues.filter(({ status }) => status === "outstanding").map(({ key }) => ({
+      repo: key.slice(0, key.lastIndexOf("#")),
+    })),
+    ...savedLinks(record).map((link) => ({ repo: link.repository })),
+  ]);
+}
+
 /**
- * Read an assigned issue again just before its worker starts. It is still open, unblocked, without
- * other work and exactly as it was selected. A corrected or rerouted issue is compared with the
- * metadata that its intent saved. The plan behind the route is not read again: that takes the run's
- * lock, which is held here, and both balances were just judged.
+ * Judge an assigned issue again just before its worker starts, by the whole decision that chose it.
+ * It is still open, unblocked, exactly as it was selected, and without other work in any repository
+ * of the plan. The queue still lets new work start. A corrected or rerouted issue also has its new
+ * label once and otherwise the metadata that its intent saved, and the allowances still lead to the
+ * same route. The run's lock is held, so nothing here saves or takes a lock.
  */
 export const issueTarget = (
   { selected, ...readiness }: ReturnType<typeof selectedReadiness>,
-  pickup?: PickupSource,
+  { pickup, mayStart }: {
+    pickup?: PickupSource & Partial<Pick<import("./routing.ts").DecidedRoute, "again">>;
+    /** Whether the live review queue still lets new issue work start. */
+    mayStart?: (record: RunRecord) => Promise<boolean>;
+  } = {},
 ) =>
 async (record: RunRecord, key: string): Promise<void> => {
   const item = activeAssignment(record, key), handoffId = item?.handoffs.at(-1)?.id;
@@ -281,28 +303,55 @@ async (record: RunRecord, key: string): Promise<void> => {
   if (!item || !workerLabel) {
     throw new DirectorRefusal("conflict", "The assigned issue cannot be checked again");
   }
-  const { repository, number } = item, before = selected(repository, number);
-  const again = selectedReadiness(readiness);
-  const decision = await checkReadiness(
-    again,
-    { repo: repository, number, workerLabel, fableChosen: false },
-  );
-  if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+  const { repository, number } = item, repositories = plannedRepositories(record);
+  // Read first: the wrapped source remembers the issue again on its next read.
+  const before = selected(repository, number);
+  const again = selectedReadiness({
+    ...readiness,
+    existingWork: (repo, issue) => readiness.existingWork(repo, issue, repositories),
+  });
   const stale = record.staleIntents?.find((intent) => intent.handoffId === handoffId);
   const routed = record.routingIntents?.find((intent) => intent.handoffId === handoffId);
   const intent = stale ?? routed;
+  const [decision, open, issue, report] = await Promise.all([
+    checkReadiness(again, { repo: repository, number, workerLabel, fableChosen: false }),
+    mayStart?.(record) ?? true,
+    intent && pickup?.readIssue(repository, number),
+    routed && pickup?.again?.(record),
+  ]);
+  if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+  if (!open) {
+    throw new DirectorRefusal("conflict", "The review queue is at its limit or unreadable");
+  }
   let same = before !== undefined && before === again.selected(repository, number);
   if (same && intent) {
     const { digest, normalized, validateIssue } = await import("./routing.ts");
-    const issue = await pickup?.readIssue(repository, number);
     if (issue) validateIssue(issue, repository, number);
-    same = !!issue && await digest(normalized(issue, [
+    same = !!issue && issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
+      issue.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
+      await digest(normalized(issue, [
           ...issue.labels.filter((label) => label !== intent.workerLabel),
           stale?.oldLabel ?? "Opus",
         ])) === intent.metadataDigest;
   }
   if (!same) {
     throw new DirectorRefusal("conflict", "The issue changed after it was selected");
+  }
+  const receipt = record.staleAssessment as { key?: string; evidenceRef?: string } | undefined;
+  if (stale && receipt?.key === key.toLowerCase() && receipt.evidenceRef !== stale.evidenceRef) {
+    throw new DirectorRefusal("conflict", "The issue was triaged again after its correction");
+  }
+  if (routed) {
+    const route = report && chooseOpusRoute(report.evidence);
+    if (
+      route?.kind !== "worker" || route.model !== routed.workerLabel ||
+      route.reviewer !== routed.reviewer
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The allowances no longer lead to this fallback worker and reviewer",
+      );
+    }
   }
 };
 

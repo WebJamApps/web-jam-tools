@@ -229,43 +229,9 @@ function safeFailureReason(reason: unknown): string {
   return "Current PR evidence is unreadable";
 }
 
-export async function refreshReviewQueue(
-  runId: string,
-  source: QueueSource,
-  limit: number | null | undefined = undefined,
-  options: DirectorOptions = {},
-): Promise<
-  {
-    items: QueueItemDecision[];
-    issueLinks?: IssuePrLink[];
-    issueLinkHolds?: { issue: string; reason: string }[];
-    ready: number;
-    uncertain: number;
-    mayAssignNewIssues: boolean;
-  }
-> {
-  const readAt = (options.now?.() ?? new Date()).toISOString();
-  const identity = await verifyCoordinator(options);
-  await reconcileWorkerNotices(runId, options);
-  let saved = await readRun(runId, options);
-  if (
-    !("record" in saved) || saved.record.status !== "active" ||
-    !sameCoordinator(saved.record.coordinator, identity)
-  ) {
-    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
-  }
-  const readUnder = saved.record.coordinator;
-  if (saved.record.scope.kind === "prs") {
-    if (!source.pullRequests) {
-      throw new DirectorRefusal("unreadable", "A fresh PR list is required");
-    }
-    await refreshPullRequestRun(runId, source.pullRequests, options);
-    saved = await readRun(runId, options);
-    if (!("record" in saved)) {
-      throw new DirectorRefusal("unreadable", "The refreshed run cannot be read");
-    }
-  }
-  const priorQueue = saved.record.reviewQueue;
+/** The limit that the saved queue has. */
+function savedQueueLimit(record: RunRecord): number | null {
+  const priorQueue = record.reviewQueue;
   let storedLimit: number | null = 4;
   if (priorQueue !== undefined) {
     if (
@@ -278,24 +244,28 @@ export async function refreshReviewQueue(
     }
     storedLimit = stored as number | null;
   }
-  const effectiveLimit = limit === undefined ? storedLimit : limit;
-  if (
-    (storedLimit !== 4 && !queueLimitAuthorized(saved.record, storedLimit)) ||
-    (effectiveLimit !== storedLimit && !queueLimitAuthorized(saved.record, effectiveLimit))
-  ) {
-    throw new DirectorRefusal(
-      "conflict",
-      "Changing the queue limit requires Josh's recorded decision",
-    );
-  }
+  return storedLimit;
+}
+
+/**
+ * Read the live pull requests of a run and judge its queue. Nothing is saved and no lock is taken, so
+ * that a start can ask the same while it holds the locks.
+ */
+async function inspectReviewQueue(
+  record: RunRecord,
+  source: QueueSource,
+  effectiveLimit: number | null,
+  readAt: string,
+  options: DirectorOptions,
+) {
   const targets = new Map<string, { repository: string; number: number }>();
   const knownClosed = new Map<string, "closed" | "merged">();
-  const expected = new Map((saved.record.pullRequests ?? []).map((item) => [
+  const expected = new Map((record.pullRequests ?? []).map((item) => [
     `${item.pullRequest.repository.toLowerCase()}#${item.pullRequest.number}`,
     item,
   ]));
   const inFlight = new Set<string>();
-  for (const assignment of saved.record.assignments) {
+  for (const assignment of record.assignments) {
     if (!assignment.pullRequest) continue;
     const target = { repository: assignment.repository, number: assignment.pullRequest.number };
     const key = `${target.repository.toLowerCase()}#${target.number}`;
@@ -305,23 +275,23 @@ export async function refreshReviewQueue(
     }
     targets.set(key, target);
   }
-  for (const item of saved.record.pullRequests ?? []) {
+  for (const item of record.pullRequests ?? []) {
     const pr = item.pullRequest;
     const key = `${pr.repository.toLowerCase()}#${pr.number}`;
     targets.set(key, { repository: pr.repository, number: pr.number });
     if (pr.state !== "open") knownClosed.set(key, pr.state);
   }
   const previous = new Map<string, IssuePrLink>();
-  for (const link of savedLinks(saved.record)) {
+  for (const link of savedLinks(record)) {
     const key = itemKey(link.repository, link.number);
     // A known change of selection ends the link once its handoff stops.
     // A missing history result alone must still be checked against the PR.
-    if (inFlight.has(key) || !saved.record.selectedIssueRefs || stillSelected(saved.record, link)) {
+    if (inFlight.has(key) || !record.selectedIssueRefs || stillSelected(record, link)) {
       previous.set(key, link);
     }
   }
-  const { candidates, holds } = source.issueHistory && saved.record.scope.kind !== "prs"
-    ? await findIssuePrs(saved.record, source.issueHistory())
+  const { candidates, holds } = source.issueHistory && record.scope.kind !== "prs"
+    ? await findIssuePrs(record, source.issueHistory())
     : { candidates: new Map<string, never>(), holds: [] };
   const issueLinks: IssuePrLink[] = [];
   const heldIssues = new Set(holds.map((hold) => hold.issue));
@@ -417,13 +387,11 @@ export async function refreshReviewQueue(
     }
   });
   const evaluated = reviewQueue(evidence, effectiveLimit);
-  if (saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first") {
+  if (record.scope.kind === "prs" && record.scope.order === "oldest-first") {
     for (const item of evaluated.items) {
       const key = `pr:${item.repository}#${item.number}`;
-      const hold = saved.record.recoveryHolds?.some((entry) =>
-        entry.toLowerCase() === key.toLowerCase()
-      );
-      const question = hasBlockingQuestion(saved.record, key, []);
+      const hold = record.recoveryHolds?.some((entry) => entry.toLowerCase() === key.toLowerCase());
+      const question = hasBlockingQuestion(record, key, []);
       if (item.action !== "closed" && item.action !== "active" && (hold || question)) {
         if (item.action === "ready") evaluated.ready--;
         if (item.action !== "blocked") evaluated.uncertain++;
@@ -439,7 +407,9 @@ export async function refreshReviewQueue(
     const key = itemKey(target.repository, target.number), read = verifiedReads.get(key);
     const state = read?.pullRequest.state ?? knownClosed.get(key) ??
       (conflicting.has(key) ? "open" : undefined);
-    if (!state) return [savedReading(priorQueue as SavedQueue | undefined, target) ?? []].flat();
+    if (!state) {
+      return [savedReading(record.reviewQueue as SavedQueue | undefined, target) ?? []].flat();
+    }
     const { head, baseBranch } = read?.pullRequest ?? {}, baseTip = read?.currentBaseTip;
     return [{
       ...target,
@@ -451,7 +421,7 @@ export async function refreshReviewQueue(
       refreshedAt,
     }];
   });
-  const checks = workerChecks(saved.record);
+  const checks = workerChecks(record);
   for (const item of [...evaluated.items, ...unreadable]) {
     const key = `pr:${item.repository}#${item.number}`.toLowerCase();
     const check = checks.find((entry) => entry.key.toLowerCase() === key) ??
@@ -468,8 +438,8 @@ export async function refreshReviewQueue(
     uncertain,
     mayAssignNewIssues: effectiveLimit === null || evaluated.ready + uncertain < effectiveLimit,
   };
-  if (saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first") {
-    const rank = new Map((saved.record.pullRequests ?? []).map((item, index) => [
+  if (record.scope.kind === "prs" && record.scope.order === "oldest-first") {
+    const rank = new Map((record.pullRequests ?? []).map((item, index) => [
       `${item.pullRequest.repository.toLowerCase()}#${item.pullRequest.number}`,
       index,
     ]));
@@ -479,13 +449,84 @@ export async function refreshReviewQueue(
     );
     if (source.startCheck) {
       await markUnstartable(
-        saved.record,
+        record,
         result.items,
         evidence,
         (item) => source.startCheck!(item),
       );
     }
   }
+  return { result, references, reads, readings, refreshedAt, checks };
+}
+
+/** Whether the live review queue lets new issue work start, without saving what it read. */
+export async function mayAssignNewIssues(
+  record: RunRecord,
+  source: QueueSource,
+  options: DirectorOptions = {},
+): Promise<boolean> {
+  const limit = savedQueueLimit(record);
+  if (limit !== 4 && !queueLimitAuthorized(record, limit)) return false;
+  const readAt = (options.now?.() ?? new Date()).toISOString();
+  const { result } = await inspectReviewQueue(record, source, limit, readAt, options);
+  return result.mayAssignNewIssues;
+}
+
+export async function refreshReviewQueue(
+  runId: string,
+  source: QueueSource,
+  limit: number | null | undefined = undefined,
+  options: DirectorOptions = {},
+): Promise<
+  {
+    items: QueueItemDecision[];
+    issueLinks?: IssuePrLink[];
+    issueLinkHolds?: { issue: string; reason: string }[];
+    ready: number;
+    uncertain: number;
+    mayAssignNewIssues: boolean;
+  }
+> {
+  const readAt = (options.now?.() ?? new Date()).toISOString();
+  const identity = await verifyCoordinator(options);
+  await reconcileWorkerNotices(runId, options);
+  let saved = await readRun(runId, options);
+  if (
+    !("record" in saved) || saved.record.status !== "active" ||
+    !sameCoordinator(saved.record.coordinator, identity)
+  ) {
+    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  }
+  const readUnder = saved.record.coordinator;
+  if (saved.record.scope.kind === "prs") {
+    if (!source.pullRequests) {
+      throw new DirectorRefusal("unreadable", "A fresh PR list is required");
+    }
+    await refreshPullRequestRun(runId, source.pullRequests, options);
+    saved = await readRun(runId, options);
+    if (!("record" in saved)) {
+      throw new DirectorRefusal("unreadable", "The refreshed run cannot be read");
+    }
+  }
+  const priorQueue = saved.record.reviewQueue;
+  const storedLimit = savedQueueLimit(saved.record);
+  const effectiveLimit = limit === undefined ? storedLimit : limit;
+  if (
+    (storedLimit !== 4 && !queueLimitAuthorized(saved.record, storedLimit)) ||
+    (effectiveLimit !== storedLimit && !queueLimitAuthorized(saved.record, effectiveLimit))
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Changing the queue limit requires Josh's recorded decision",
+    );
+  }
+  const { result, references, reads, readings, refreshedAt, checks } = await inspectReviewQueue(
+    saved.record,
+    source,
+    effectiveLimit,
+    readAt,
+    options,
+  );
   const invalidReceipts = (saved.record.reviewReceipts ?? []).filter((receipt) => {
     const index = references.findIndex((target) =>
       target.repository.toLowerCase() === receipt.repository.toLowerCase() &&
