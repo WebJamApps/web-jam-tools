@@ -261,3 +261,14 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   `deno.json` inside the file-add helper so TypeScript `new URL("../../deno.json", ...)` references
   cannot re-inject it into raw byte comparisons.
 
+## Director Guard & Rollback Discipline
+
+- **Preserve Verified Live Observations on Rollback & Fail Closed Across Sibling Launch Paths**:
+  When rolling back a refused launch or mutation to a pre-operation snapshot (`unused`), copy any
+  newly verified live observations (such as reopened PR readings and their observation timestamp)
+  onto the rollback record so a subsequent claim cannot act on stale closed state without another
+  refresh. Likewise, allowance-claim guards (`requireSameClaim`) must never treat an absent
+  reservation/claim pair as valid when an allowance is required, and post-save rechecks for
+  skipped allowances with unknown reset times (`endUnknown`) must be enforced fail-closed across
+  every sibling launch path (CLI, wrapper, and native handoff).
+
