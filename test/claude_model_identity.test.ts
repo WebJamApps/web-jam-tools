@@ -523,7 +523,10 @@ async function posts(
   }
 }
 
-const review = (author: string) => `## PR Review Summary\n\n🤖 Reviewed by ${author}\n`;
+const review = (author: string) =>
+  `## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by ${author}\n`;
+const followUp = (author: string) =>
+  `## PR Review Summary\n**✅ Approved**\n\n### 🟡 Suggestions\n- 🟡 Note.\n\n🤖 Reviewed by ${author}\n`;
 
 for (
   const [author, posted] of [
@@ -538,8 +541,8 @@ for (
 ) {
   Deno.test(`a review and its follow-up signed '${author}' are ${posted ? "posted" : "refused"}`, () =>
     withClaudeSigningFixture([S56], async (signing) => {
-      for (const run of [postReview, postComment]) {
-        assertEquals((await posts(run, review(author), signing)).posted, posted);
+      for (const [run, body] of [[postReview, review], [postComment, followUp]] as const) {
+        assertEquals((await posts(run, body(author), signing)).posted, posted);
       }
     }));
 }

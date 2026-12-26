@@ -40,7 +40,11 @@ async function fixture(
       comment = join(root, "comment.txt");
     await Deno.mkdir(runPaths(runId, { stateDir }).dir, { recursive: true });
     await Deno.mkdir(dir);
-    await Deno.writeTextFile(comment, "- Fixed the repair.\n\n🤖 Fixed by Codex — GPT-6.1 Terra\n");
+    // The quoted review heading does not make this fix comment a review.
+    await Deno.writeTextFile(
+      comment,
+      "- Fixed the repair.\n\n```\n## PR Review Summary\n```\n\n🤖 Fixed by Codex — GPT-6.1 Terra\n",
+    );
     const args = [
       "--director-run",
       runId,

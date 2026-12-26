@@ -113,6 +113,9 @@ Deno.test("a forced agy name with no invocation context cannot push", () =>
   }));
 
 const fixBody = (author: string) => `Fixed formatting.\n\n🤖 Fixed by ${author}\n`;
+/** A fix comment that quotes the review heading in an example, which does not make it a review. */
+const quotingFixBody = (author: string) =>
+  `Example:\n\n\`\`\`md\n## PR Review Summary\n\`\`\`\n\n${fixBody(author)}`;
 
 interface FixtureEnv {
   tempDir: string;
@@ -190,14 +193,14 @@ for (const surface of ["claude", "agy", "codex"] as const) {
       assertEquals(missing.code, 1);
       assertStringIncludes(missing.stderr, comment);
 
-      await Deno.writeTextFile(comment, fixBody("Codex — GPT"));
+      await Deno.writeTextFile(comment, quotingFixBody("Codex — GPT"));
       const result = await runDenoTaskPush(args, fixture.repoDir, true, fixture.shellEnv);
       assertEquals(result.code, 0, result.stderr);
       assertEquals(
         await Deno.readTextFile(fixture.shellEnv.PUSH_TEST_COMMENT_OUTPUT),
-        fixBody(signature),
+        quotingFixBody(signature),
       );
-      assertEquals(await Deno.readTextFile(comment), fixBody(signature));
+      assertEquals(await Deno.readTextFile(comment), quotingFixBody(signature));
       assertEquals(
         (await fixture.git(["ls-remote", "origin", "refs/heads/probe-branch"])).split(/\s+/)[0],
         await fixture.git(["rev-parse", "HEAD"]),
@@ -227,7 +230,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
       assertEquals(await fixture.git(["ls-remote", "origin"]), remote);
       assertEquals(
         await Deno.readTextFile(fixture.shellEnv.PUSH_TEST_COMMENT_OUTPUT),
-        fixBody(signature),
+        quotingFixBody(signature),
       );
       assertEquals(await Deno.readTextFile(fixture.shellEnv.PUSH_TEST_TRACE), "post\npost\npost\n");
     } finally {

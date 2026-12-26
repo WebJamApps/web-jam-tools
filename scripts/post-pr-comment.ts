@@ -5,7 +5,7 @@
  * Guarded CLI over `gh pr comment`. hooks/block-raw-gh-write.sh denies the
  * raw form on both agent surfaces; this is the only route to it.
  */
-import { checkedComment } from "./gh-write/guard.ts";
+import { checkedComment, readBodyFile } from "./gh-write/guard.ts";
 import type { RunningModelOptions } from "../src/shared/codex_running_model.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
 
@@ -45,9 +45,10 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
 
-  const originalBody = await deps.readFileText(opts.bodyFile);
+  let originalBody: string;
   let body: string;
   try {
+    originalBody = await readBodyFile(deps, opts.bodyFile);
     body = await checkedComment(
       originalBody,
       deps.signing ?? {},
