@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import {
   reconcileHeldAssignment,
@@ -39,13 +39,14 @@ import {
 } from "../src/director/run.ts";
 import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
-import type { WorkerRef } from "../src/director/record.ts";
+import { parseRunRecord, type WorkerRef } from "../src/director/record.ts";
 import { directorCommand } from "../scripts/director.ts";
 import { newRunId, readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { discoverFixture, discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
   EPIC_SCOPE,
+  recordFixtureRefusal,
   SESSION_A,
   SESSION_B,
   SESSION_C,
@@ -2401,7 +2402,7 @@ for (const tool of ["agy", "claude-code"] as const) {
       await Deno.mkdir(worktree, { recursive: true });
       await Deno.mkdir(join(home, ".claude", "projects", "proj"), { recursive: true });
       const session = `worker-${tool}-1`;
-      const model = tool === "agy" ? "gemini-4-neon-high" : "claude-sonnet-5-5";
+      const model = tool === "agy" ? "gemini-4-neon-high" : "claude-sonnet-5-6";
       const transcript = tool === "agy"
         ? join(fx.root, "agy-issue-transcript.jsonl")
         : join(home, ".claude", "projects", "proj", `${session}.jsonl`);
@@ -2483,7 +2484,7 @@ for (const tool of ["agy", "claude-code"] as const) {
         currentDigest = beforeDigest;
         workerIdle = true;
         await writePriorTranscript();
-        await fx.invocation(SESSION_A, "work");
+        await fx.invocation(SESSION_A, "work on epic 2352");
         const run = await startRun(EPIC_SCOPE, options);
         const claim = await claimAssignment(run.runId, {
           repository: repo,
@@ -2505,14 +2506,18 @@ for (const tool of ["agy", "claude-code"] as const) {
           worktreeDigest: beforeDigest,
         }, options);
         const qId = crypto.randomUUID();
+        const askedAt = new Date().toISOString();
+        const qText = "Continue with tests?\n1. Yes\n2. No";
         await recordQuestion(run.runId, {
           id: qId,
-          text: "Continue with tests?",
+          text: qText,
           from: `${tool} ${session}`,
           assignment: claim.key,
-          askedAt: new Date().toISOString(),
+          askedAt,
         }, options);
-        await recordAnswer(run.runId, qId, "Yes, continue.", options);
+        await fx.shown(SESSION_A, qText, new Date(Date.now() + 10));
+        const replyId = await fx.human(SESSION_A, "1", new Date(Date.now() + 20));
+        await recordAnswer(run.runId, qId, replyId, options);
         return { runId: run.runId, key: claim.key, qId };
       };
 
@@ -2870,7 +2875,7 @@ esac`,
         assertEquals(assignment.continuation?.id, winner.successorContinuationId);
         assertEquals(assignment.continuation?.predecessorId, contId);
         assertEquals(assignment.continuation?.outcome?.status, "observed");
-        assertEquals(afterRace.record.pendingQuestions[0].answer?.text, "Yes, continue.");
+        assertEquals(afterRace.record.pendingQuestions[0].answer?.text, "1");
       }
     }));
 }
@@ -3089,17 +3094,141 @@ Deno.test("older issue continuation records accept only conclusive trusted launc
       assertEquals(newer.kind, "indeterminate");
     }
     await Deno.writeTextFile(transcript, originalText);
-    // 3. Conclusive trusted launch trace restores the prior stopped turn and keeps the original attempt & finding!
-    const ok = await recoverIssueContinuation(run.runId, claim.key, contId, {
-      ...common,
-      trace: validTrace,
-    });
-    assertEquals(ok.kind, "refused-before-delivery");
-    assertEquals(ok.decision.evidenceSource, "trusted-launch-trace");
+    // 3. Even a matching rollout entry cannot prove an older attempt stopped before delivery:
+    // both "The caller is not a direct Codex invocation" (which can follow a delivered call when
+    // the post-delivery caller check fails) and the swallowed wrapper error keep the attempt held.
+    for (
+      const trace of [
+        validTrace,
+        {
+          ...validTrace,
+          stoppedAtStage: "agy_resume_guard",
+          reason: "ERROR: Director continuation evidence could not be verified.",
+        },
+      ]
+    ) {
+      const held = await recoverIssueContinuation(run.runId, claim.key, contId, {
+        ...common,
+        trace,
+      });
+      assertEquals(held.kind, "indeterminate");
+      assertEquals(held.decision.evidenceSource, "insufficient");
+      assert(held.decision.reason.includes("keeping on hold"));
+    }
     const after = await readRun(run.runId, options);
     assert("record" in after);
-    assertEquals(after.record.assignments[0].continuation?.outcome?.status, "observed");
-    assertEquals(after.record.assignments[0].continuation?.outcome?.attempted, false);
-    assertEquals(after.record.assignments[0].continuation?.outcome?.turnStatus, "finished");
-    assertEquals(after.record.recoveryHolds, []);
+    assertEquals(after.record.assignments[0].continuation?.outcome?.status, "uncertain");
+    assertEquals(after.record.assignments[0].continuation?.outcome?.attempted, true);
+    assertEquals(after.record.assignments[0].continuation?.recovery?.decision, "indeterminate");
+  }));
+
+Deno.test("older attempt stays on hold when the provider ran once and the post-delivery caller check failed", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const model = "gemini-4-neon-high";
+    const session = "22222222-2222-4222-8222-222222222222";
+    const worktree = join(fx.root, "wt-post-delivery-caller-fail");
+    await Deno.mkdir(worktree, { recursive: true });
+    const transcript = join(fx.root, "quiet-transcript.jsonl");
+    await Deno.writeTextFile(
+      transcript,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        source: "MODEL",
+        status: "DONE",
+        step_index: 7,
+        created_at: "2026-12-20T20:55:00Z",
+        content: "Earlier stopped turn",
+      }) + "\n",
+    );
+    const digest = "a".repeat(64);
+    const options = fx.options(SESSION_A, {
+      now: () => new Date("2026-12-20T21:00:00.000Z"),
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9], codex: [0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.1, codex: 0.1 },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const claim = await claimAssignment(run.runId, {
+      repository: "WebJamApps/web-jam-tools",
+      number: 2438,
+      skill: "work-issue",
+      worker: { tool: "agy", model, effort: "high" },
+    }, options);
+    await recordOutcome(run.runId, claim.key, claim.handoffId, {
+      reportedModel: model,
+      sessionRef: session,
+      observedEffort: "high",
+      turnStatus: "finished",
+    }, options);
+    await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
+      worktree,
+      worktreeDigest: digest,
+    }, options);
+
+    // Provider ran once, transcript stayed quiet, then the post-delivery caller check failed
+    // with "The caller is not a direct Codex invocation", leaving an older uncertain attempt.
+    let providerCalls = 0;
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const contId = crypto.randomUUID();
+    providerCalls += 1;
+    saved.record.assignments[0].continuation = {
+      id: contId,
+      intendedAt: "2026-12-20T21:00:00.000Z",
+      coordinatorGeneration: 1,
+      priorTurnStatus: "finished",
+      priorPrompted: false,
+      askObstacle: false,
+      outcome: {
+        status: "uncertain",
+        recordedAt: "2026-12-20T21:00:04.000Z",
+        reason: "The caller is not a direct Codex invocation",
+        attempted: true,
+        observedEffort: "unknown",
+        observedUltracode: "unknown",
+      },
+    };
+    await saveRecord(saved.record, options);
+
+    const trace: TrustedLaunchTrace = {
+      schema: 1,
+      source: "codex-rollout",
+      complete: true,
+      runId: run.runId,
+      key: claim.key,
+      continuationId: contId,
+      coordinatorSessionId: SESSION_A,
+      coordinatorGeneration: 1,
+      workerTool: "agy",
+      sessionRef: session,
+      model,
+      worktree,
+      startedAt: "2026-12-20T21:00:01.000Z",
+      stoppedAt: "2026-12-20T21:00:03.000Z",
+      stoppedBeforeProvider: true,
+      stoppedAtStage: "verifyCoordinator",
+      reason: "The caller is not a direct Codex invocation",
+      providerInvoked: false,
+      priorTurn: "7",
+    };
+    await recordFixtureRefusal(fx.sessionPath(SESSION_A), trace);
+
+    const res = await recoverIssueContinuation(run.runId, claim.key, contId, {
+      director: options,
+      trace,
+      checkRemoteWork: () => Promise.resolve("none"),
+      verifyWorktree: () => Promise.resolve(true),
+      fingerprint: () => Promise.resolve(digest),
+      isIdle: () => Promise.resolve(true),
+      verifySession: () => Promise.resolve(true),
+      realPath: (p: string) => Promise.resolve(p),
+    });
+    assertEquals(providerCalls, 1);
+    assertEquals(res.kind, "indeterminate");
+    assertEquals(res.decision.evidenceSource, "insufficient");
+    assert(res.decision.reason.includes("keeping on hold"));
+    const after = await readRun(run.runId, options);
+    assert("record" in after);
+    assertEquals(after.record.assignments[0].continuation?.outcome?.status, "uncertain");
+    assertEquals(after.record.assignments[0].continuation?.recovery?.decision, "indeterminate");
   }));

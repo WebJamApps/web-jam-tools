@@ -536,81 +536,9 @@ export interface TrustedLaunchTrace {
   priorTurn: string;
 }
 
-/** Only accept a direct invocation. Never evaluate shell input or ignore a second command. */
-function resumeCommand(command: unknown, t: Record<string, unknown>, home?: string): boolean {
-  if (!Array.isArray(command) || !command.every((arg) => typeof arg === "string")) return false;
-  let args: string[] = command;
-  if (
-    args.length === 3 && /^(?:\/(?:usr\/)?bin\/)?(?:bash|sh)$/.test(args[0]) &&
-    /^-l?c$/.test(args[1])
-  ) {
-    const line = args[2].trim();
-    const words = line.match(/'[^'\r\n]*'|"[^"$`\\\r\n]*"|[\w./~:#-]+/g);
-    if (!words || words.join(" ") !== line) return false;
-    args = words.map((word) => /^['"]/.test(word) ? word.slice(1, -1) : word);
-  }
-  if (
-    !["deno", home + "/.deno/bin/deno", "/usr/bin/deno", "/usr/local/bin/deno"].includes(args[0]) ||
-    args[1] !== "task"
-  ) return false;
-  const config = "/WebJamApps/web-jam-tools/deno.json";
-  const i = args[2] === "--config" ? 4 : 2;
-  if (i === 4 && args[3] !== "~" + config && args[3] !== home + config) return false;
-  return args[i] === "director" &&
-    args[i + 1] === (t.workerTool === "agy" ? "resume-agy" : "resume-claude") &&
-    args[i + 2] === t.runId && args[i + 3] === t.key && !!args[i + 4]?.trim() &&
-    (args.length === i + 5 || (args.length === i + 7 && args[i + 5] === "--minimums"));
-}
-
-/** The trace selects an attempt. The original coordinator's command and diagnostic
- * must independently prove refusal within the saved attempt's time window. */
-async function recordedRefusal(
-  t: Record<string, unknown>,
-  sessionId: string,
-  env: (name: string) => string | undefined,
-  continuation: ContinuationRecord,
-) {
-  try {
-    const session = await readCodexSession({
-      env: (name) => name === "CODEX_THREAD_ID" ? sessionId : env(name),
-    });
-    if (session.threadId !== sessionId) return false;
-    const intended = Date.parse(continuation.intendedAt);
-    const stop = Date.parse(String(t.stoppedAt));
-    const recorded = Date.parse(continuation.outcome?.recordedAt ?? "");
-    const deadline = Number.isFinite(recorded) ? recorded + 5000 : intended + 5000;
-    let found = false;
-    for (const line of session.text.split("\n")) {
-      if (!line.trim()) continue;
-      const row = JSON.parse(line);
-      const event = row?.payload;
-      if (row?.type !== "event_msg" || event?.type !== "item_completed") continue;
-      const item = event.item;
-      const end = Date.parse(row.timestamp);
-      if (
-        item?.type !== "CommandExecution" || !Number.isFinite(end) ||
-        end < intended || end > deadline || !resumeCommand(item.command, t, env("HOME"))
-      ) continue;
-      if (
-        found || end < stop || end > stop + 5000 || item.status !== "failed" ||
-        item.exit_code !== 1 || typeof item.aggregated_output !== "string"
-      ) return false;
-      const lines = item.aggregated_output.trim().split(/\r?\n/);
-      if (lines[0]?.startsWith("Task director ")) lines.shift();
-      if (lines.length !== 1 || lines[0] !== t.reason) return false;
-      found = (t.stoppedAtStage === "verifyCoordinator" &&
-        t.reason === "The caller is not a direct Codex invocation") ||
-        (t.workerTool === "agy" && t.stoppedAtStage === "agy_resume_guard" &&
-          t.reason === "ERROR: Director continuation evidence could not be verified.");
-      if (!found) return false;
-    }
-    return found;
-  } catch {
-    return false;
-  }
-}
-
-/** Verify that a supplied launch trace conclusively proves THIS exact older invocation stopped before provider entry. */
+/** Verify that a supplied launch trace proves an older invocation stopped before provider entry.
+ * Older Director versions emitted no output that occurs solely before delivery for a saved
+ * attempt, so every older attempt without a launcher receipt stays on hold. */
 export async function verifyTrustedLaunchTrace(
   trace: unknown,
   context: {
@@ -715,13 +643,10 @@ export async function verifyTrustedLaunchTrace(
   if (t.priorTurn !== undefined && (typeof t.priorTurn !== "string" || !t.priorTurn.trim())) {
     return { ok: false, reason: "Launch trace priorTurn is invalid" };
   }
-  if (!await recordedRefusal(t, expectedCoordinator.sessionId, context.env, context.continuation)) {
-    return { ok: false, reason: "The original coordinator has no matching launch refusal" };
-  }
   return {
-    ok: true,
-    reason: t.reason.trim(),
-    ...(typeof t.priorTurn === "string" ? { priorTurn: t.priorTurn } : {}),
+    ok: false,
+    reason:
+      "Older continuation attempts without a launcher receipt cannot prove pre-delivery refusal from saved rollout output alone; keeping on hold",
   };
 }
 

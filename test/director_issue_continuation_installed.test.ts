@@ -8,6 +8,8 @@ import {
   recordQuestion,
   startRun,
 } from "../src/director/run.ts";
+import { attestEpic, challengeEpic } from "../src/director/epic_assessment.ts";
+import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import type { TrustedLaunchTrace } from "../src/director/recovery.ts";
@@ -210,6 +212,24 @@ if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "list" ]; then
   printf '[]\\n'
   exit 0
 fi
+if [ "\${1:-}" = "api" ] && [ "\${2:-}" = "repos/WebJamApps/web-jam-tools/issues/2352" ]; then
+  printf '{"repository_url":"https://api.github.com/repos/WebJamApps/web-jam-tools","number":2352,"title":"Director Epic","body":"${
+          join(home, "Dropbox", "web-jam-llms", "epic-design.md")
+        }","state":"open","type":{"name":"Epic"},"labels":[],"issue_field_values":[],"sub_issues_summary":{"total":1,"completed":0,"percent_completed":0},"issue_dependencies_summary":{"blocked_by":0,"total_blocked_by":0,"blocking":0,"total_blocking":0}}\\n'
+  exit 0
+fi
+if [ "\${1:-}" = "api" ] && [[ "\${2:-}" == "repos/WebJamApps/web-jam-tools/issues/2352/sub_issues"* ]]; then
+  printf '[[{"repository_url":"https://api.github.com/repos/WebJamApps/web-jam-tools","number":2438,"title":"Recover issue work","body":"","state":"open","type":{"name":"Task"},"labels":[{"name":"Neon"}],"issue_field_values":[{"issue_field_name":"Priority","single_select_option":{"id":1,"name":"High"},"value":1}],"sub_issues_summary":{"total":0,"completed":0,"percent_completed":0},"issue_dependencies_summary":{"blocked_by":0,"total_blocked_by":0,"blocking":0,"total_blocking":0}}]]\\n'
+  exit 0
+fi
+if [ "\${1:-}" = "api" ] && [ "\${2:-}" = "repos/WebJamApps/web-jam-tools/issues/2438" ]; then
+  printf '{"repository_url":"https://api.github.com/repos/WebJamApps/web-jam-tools","number":2438,"title":"Recover issue work","body":"","state":"open","type":{"name":"Task"},"labels":[{"name":"Neon"}],"issue_field_values":[{"issue_field_name":"Priority","single_select_option":{"id":1,"name":"High"},"value":1}],"sub_issues_summary":{"total":0,"completed":0,"percent_completed":0},"issue_dependencies_summary":{"blocked_by":0,"total_blocked_by":0,"blocking":0,"total_blocking":0}}\\n'
+  exit 0
+fi
+if [ "\${1:-}" = "api" ] && [[ "$*" == *"--paginate"* ]]; then
+  printf '[[]]\\n'
+  exit 0
+fi
 printf '[]\\n'
 `,
         { mode: 0o755 },
@@ -296,7 +316,7 @@ exit 1
         join(sessionDir, `rollout-2026-12-21T01-00-00-${id}.jsonl`);
       await Deno.writeTextFile(
         sessionPath(SESSION_A),
-        rolloutWithLiveListingAndCapacity(SESSION_A, "work"),
+        rolloutWithLiveListingAndCapacity(SESSION_A, "work on epic 2352"),
       );
 
       const baseEnv = (id: string, extra: Record<string, string> = {}): Record<string, string> => ({
@@ -383,6 +403,40 @@ exit 1
         allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
       };
       const run = await startRun(EPIC_SCOPE, localOpts);
+      const designDir = join(home, "Dropbox", "web-jam-llms");
+      await Deno.mkdir(join(designDir, "Token_Savings"), { recursive: true });
+      await Deno.writeTextFile(
+        join(designDir, "Token_Savings", "model-tier-order-design-2026-10-02.md"),
+        INSTALLED_TIER_ORDER,
+      );
+      const designPath = join(designDir, "epic-design.md");
+      await Deno.writeTextFile(designPath, "# Director Epic\n");
+      const epicRead = () =>
+        Promise.resolve({
+          ref: { repo: REPO, number: 2352 },
+          title: "Director Epic",
+          body: designPath,
+          state: "open" as const,
+          epic: true,
+          priority: null,
+          labels: [],
+        });
+      const epicChallenge = await challengeEpic(
+        run.runId,
+        { repo: REPO, number: 2352 },
+        designPath,
+        localOpts,
+        epicRead,
+      );
+      await attestEpic(
+        run.runId,
+        { repo: REPO, number: 2352 },
+        designPath,
+        epicChallenge.digest,
+        true,
+        localOpts,
+        epicRead,
+      );
       const claim = await claimAssignment(run.runId, {
         repository: REPO,
         number: 2438,
@@ -401,14 +455,45 @@ exit 1
         worktreeDigest: initialDigest,
       }, localOpts);
       const qId = crypto.randomUUID();
+      const askedAt = new Date().toISOString();
+      const qText = "Save progress and continue?\n1. Yes\n2. No";
       await recordQuestion(run.runId, {
         id: qId,
-        text: "Save progress and continue?",
+        text: qText,
         from: "agy conv-neon-installed",
         assignment: claim.key,
-        askedAt: new Date().toISOString(),
+        askedAt,
       }, localOpts);
-      await recordAnswer(run.runId, qId, "Yes, continue.", localOpts);
+      const replyId = crypto.randomUUID();
+      await Deno.writeTextFile(
+        sessionPath(SESSION_A),
+        [
+          {
+            type: "response_item",
+            timestamp: new Date(Date.now() + 10).toISOString(),
+            payload: {
+              type: "message",
+              role: "assistant",
+              id: crypto.randomUUID(),
+              phase: "final_answer",
+              content: [{ type: "output_text", text: qText }],
+            },
+          },
+          {
+            type: "response_item",
+            timestamp: new Date(Date.now() + 20).toISOString(),
+            payload: {
+              type: "message",
+              role: "user",
+              id: replyId,
+              internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+              content: [{ type: "input_text", text: "1" }],
+            },
+          },
+        ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+        { append: true },
+      );
+      await recordAnswer(run.runId, qId, replyId, localOpts);
 
       const providerCallCount = async () =>
         (await Deno.readTextFile(agyCallsLog)).split("\n").filter(Boolean).length;
@@ -687,15 +772,18 @@ exec '${Deno.execPath()}' "$@"
       ]);
       assertEquals(r1.code, 0, r1.stderr);
       assertEquals(r2.code, 0, r2.stderr);
+      // Older attempts without a launcher receipt cannot prove pre-delivery refusal from
+      // rollout text alone, so both racing recoveries keep the attempt on hold.
       assertEquals(
-        [JSON.parse(r1.stdout).kind, JSON.parse(r2.stdout).kind].sort(),
-        ["already-recovered", "refused-before-delivery"],
+        [JSON.parse(r1.stdout).kind, JSON.parse(r2.stdout).kind],
+        ["indeterminate", "indeterminate"],
       );
+      assertStringIncludes(JSON.parse(r1.stdout).decision.reason, "keeping on hold");
       assertEquals(await providerCallCount(), 3);
 
-      // Now that the older refused attempt was restored, resume-agy succeeds cleanly once more!
+      // Because the older attempt stays on hold, resume-agy must refuse to send another prompt.
       await Deno.writeTextFile(agyModeFile, "success");
-      const okAfterRestore = await runInstalled([
+      const heldRetry = await runInstalled([
         "resume-agy",
         run.runId,
         claim.key,
@@ -703,9 +791,8 @@ exec '${Deno.execPath()}' "$@"
         "--minimums",
         '{"agy-gemini":0.1,"codex":0.1}',
       ]);
-      assertEquals(okAfterRestore.code, 0, okAfterRestore.stderr);
-      assertEquals(JSON.parse(okAfterRestore.stdout).turn, "finished");
-      assertEquals(await providerCallCount(), 4);
+      assertEquals(heldRetry.code, 1);
+      assertEquals(await providerCallCount(), 3);
 
       // Zero GitHub issue edits and zero pushes occurred across the entire trial!
       assertEquals((await Deno.readTextFile(ghWritesLog)).trim(), "");

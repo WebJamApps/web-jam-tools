@@ -461,7 +461,7 @@ Deno.test("agy resume guard enforces nested route, single-use token, refusal rec
     );
 
     // 5. Busy checkout records a durable pre-delivery refusal ("worker-busy") on a fresh attempt.
-    await fx.invocation(SESSION_A, "work");
+    await fx.invocation(SESSION_A, "work on epic 99");
     const run2 = await startRun(
       { kind: "epic", repository: "WebJamApps/web-jam-back", epic: 99, goal: "Busy check" },
       director,
