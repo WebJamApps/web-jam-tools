@@ -233,6 +233,12 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   stderr assertions (`assertEquals(stderr, "")`). Subprocess tests using scoped `--allow-run=<bin>`
   must prepend a temporary directory with an executable fail-closed stub `<bin>` to `PATH` when
   mocking via environment variables.
+- **Avoid Uninstalled Host Interpreters (`python3`, `which`) in Test CLI Stubs:** CircleCI's
+  `cimg/node` container does not guarantee `python3` or `which`, and host global git hooks can
+  break `git init` under a minimal `PATH`. Pre-write JSON fixtures in TypeScript and serve them
+  via POSIX `#!/bin/sh` + `cat` (or invoke `Deno.execPath()`), resolve host binaries via
+  `/bin/sh -c 'command -v <bin>'`, and pass `-c core.hooksPath=/dev/null` when initializing
+  temporary fixture git repositories.
 
 ## Hook Guards & Verifier Discipline
 
