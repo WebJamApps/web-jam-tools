@@ -1,6 +1,6 @@
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import type { DraftSources } from "../src/director/issue_draft.ts";
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { githubIssuePrSource } from "../src/director/issue_pr_progress.ts";
 import type { Assignment } from "../src/director/record.ts";
@@ -10,6 +10,7 @@ import {
   recordOutcome,
   startRun,
 } from "../src/director/run.ts";
+import { issuePublication } from "../src/director/draft_publication.ts";
 import { readRun } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -139,43 +140,197 @@ for (
     }));
 }
 
-const workerModel = "gpt-6.2-sol", workerAuthor = "Codex — GPT-6.2 Sol";
+const workerModel = "gpt-6.1-terra", workerAuthor = "Codex — GPT-6.1 Terra";
 const branch = "agy/2355-check", repo = EPIC_SCOPE.repository;
 
-function history(ids: string[]) {
+function sessionHistory(operations: Array<{ command: string; output: string }>) {
   const events: unknown[] = [{
     type: "event_msg",
     payload: { type: "task_started", turn_id: "turn" },
-  }, { type: "turn_context", payload: { model: workerModel } }];
-  function operation(cmd: string, output: string) {
-    const call_id = String(events.length);
+  }, { type: "turn_context", payload: { model: workerModel, turn_id: "turn" } }];
+  let index = 0;
+  function operation(command: string, output: string) {
     events.push({
-      type: "response_item",
+      type: "event_msg",
       payload: {
-        type: "custom_tool_call",
-        name: "exec",
-        call_id,
-        input: 'text(await tools.exec_command({cmd:"' + cmd + '"}))',
-      },
-    }, {
-      type: "response_item",
-      payload: {
-        type: "custom_tool_call_output",
-        call_id,
-        output: [{ type: "input_text", text: JSON.stringify({ exit_code: 0, output }) }],
+        type: "item_completed",
+        thread_id: SESSION_B,
+        turn_id: "turn",
+        started_at_ms: 1000 + index * 1000,
+        completed_at_ms: 1500 + index * 1000,
+        item: {
+          type: "CommandExecution",
+          id: String(index),
+          command: ["bash", "-lc", command],
+          cwd: "/tmp/fixture",
+          status: "completed",
+          exit_code: 0,
+          aggregated_output: output,
+        },
       },
     });
+    index++;
   }
-  for (const id of ids) {
-    operation("git commit -m change", "[" + branch + " " + id.slice(0, 9) + "] change");
-  }
-  operation(
-    "scripts/create-draft-pr.sh --author ...",
-    "Draft PR opened: https://github.com/" + repo + "/pull/7",
-  );
+  for (const item of operations) operation(item.command, item.output);
   events.push({ type: "event_msg", payload: { type: "task_complete", turn_id: "turn" } });
   return events.map((e) => JSON.stringify(e)).join("\n");
 }
+
+function history(ids: string[]) {
+  const operations = [
+    { command: "rg -n 'create-draft-pr.sh|git commit' skills", output: "search notes" },
+    { command: "sed -n '/git commit/p' notes.md", output: "a note names create-draft-pr.sh" },
+    {
+      command: "printf '%s\\n' 'notes mention git commit and create-draft-pr.sh'",
+      output: "notes mention git commit and create-draft-pr.sh",
+    },
+    ...ids.map((id) => ({
+      command: "git add -A && git -C /tmp/fixture commit -m 'echo create-draft-pr.sh'",
+      output: "[" + branch + " " + id.slice(0, 9) + "] change",
+    })),
+    {
+      command: "scripts/create-draft-pr.sh --author ...",
+      output: "Draft PR opened: https://github.com/" + repo + "/pull/7",
+    },
+  ];
+  return sessionHistory(operations);
+}
+
+Deno.test("issue draft publication follows executed commits and later updates to one URL", () => {
+  const url = "https://github.com/" + repo + "/pull/7";
+  const first = "a".repeat(40), second = "b".repeat(40);
+  const log = sessionHistory([
+    {
+      command: "rg -n 'git commit|create-draft-pr.sh' docs && sed -n '/git commit/p' notes.md",
+      output: "notes mention both commands",
+    },
+    {
+      command: "git add -A && git -C /tmp/fixture commit -m 'echo create-draft-pr.sh'",
+      output: "[" + branch + " " + first.slice(0, 9) + "] first",
+    },
+    {
+      command: "scripts/create-draft-pr.sh --author ...",
+      output: "Draft PR opened: " + url,
+    },
+    {
+      command: "git -C /tmp/fixture commit -m second",
+      output: "[" + branch + " " + second.slice(0, 9) + "] second",
+    },
+    {
+      command: "git push origin " + branch,
+      output: "To https://github.com/" + repo + ".git\n" + first + ".." + second + " " +
+        branch + " -> " + branch,
+    },
+    {
+      command: "scripts/create-draft-pr.sh --update --author ...",
+      output: "Draft PR updated: " + url,
+    },
+  ]);
+  assertEquals(
+    issuePublication(log, SESSION_B, workerModel, branch, url),
+    [first.slice(0, 9), second.slice(0, 9)],
+  );
+});
+
+Deno.test("issue draft publication refuses missing receipts, fake output and a second URL", () => {
+  const url = "https://github.com/" + repo + "/pull/7";
+  const otherUrl = "https://github.com/" + repo + "/pull/8";
+  const first = "a".repeat(40);
+  const commit = {
+    command: "git -C /tmp/fixture commit --quiet -m change",
+    output: "",
+  };
+  assertThrows(
+    () => issuePublication(sessionHistory([commit]), SESSION_B, workerModel, branch, url),
+    Error,
+    "exactly one commit receipt",
+  );
+  assertThrows(
+    () =>
+      issuePublication(
+        sessionHistory([{
+          command: "git add -A && git -C /tmp/fixture commit --quiet -m change && echo '" +
+            "[" + branch + " " + first.slice(0, 9) + "] fake'",
+          output: "[" + branch + " " + first.slice(0, 9) + "] fake",
+        }, {
+          command: "scripts/create-draft-pr.sh --author ...",
+          output: "Draft PR opened: " + url,
+        }]),
+        SESSION_B,
+        workerModel,
+        branch,
+        url,
+      ),
+    Error,
+    "multiple possible publication actions",
+  );
+  assertThrows(
+    () =>
+      issuePublication(
+        sessionHistory([
+          {
+            command: "git -C /tmp/fixture commit -m first",
+            output: "[" + branch + " " + first.slice(0, 9) + "] first",
+          },
+          { command: "scripts/create-draft-pr.sh --author ...", output: "Draft PR opened: " + url },
+          {
+            command: "scripts/create-draft-pr.sh --update --author ...",
+            output: "Draft PR updated: " + otherUrl,
+          },
+        ]),
+        SESSION_B,
+        workerModel,
+        branch,
+        url,
+      ),
+    Error,
+    "requested URL or action",
+  );
+  assertThrows(
+    () =>
+      issuePublication(
+        sessionHistory([
+          {
+            command: "git -C /tmp/fixture commit -m first",
+            output: "[" + branch + " " + first.slice(0, 9) + "] first",
+          },
+          { command: "scripts/create-draft-pr.sh --author ...", output: "Draft PR opened: " + url },
+          {
+            command: "scripts/create-draft-pr.sh --author ...",
+            output: "Draft PR opened: " + url,
+          },
+        ]),
+        SESSION_B,
+        workerModel,
+        branch,
+        url,
+      ),
+    Error,
+    "opened more than once",
+  );
+  assertThrows(
+    () =>
+      issuePublication(
+        sessionHistory([
+          {
+            command: "git -C /tmp/fixture commit -m first",
+            output: "[" + branch + " " + first.slice(0, 9) + "] first",
+          },
+          { command: "scripts/create-draft-pr.sh --author ...", output: "Draft PR opened: " + url },
+          {
+            command: "git -C /tmp/fixture commit -m second",
+            output: "[" + branch + " " + "b".repeat(9) + "] second",
+          },
+        ]),
+        SESSION_B,
+        workerModel,
+        branch,
+        url,
+      ),
+    Error,
+    "predates one or more worker commits",
+  );
+});
 
 Deno.test("check-issue-draft matches two worker commits without touching the checkout, refs or run", () =>
   withDirectorFixture(async (fixture) => {
@@ -296,7 +451,7 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
             comments: [],
             commits,
           }),
-        label: () => Promise.resolve("Sol"),
+        label: () => Promise.resolve("Terra"),
       },
       session: () => Promise.resolve(text),
     };
@@ -338,7 +493,7 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
         { headRefOid: first },
         { baseRefName: "main" },
         { body: pr.body.replace("2355", "2356") },
-        { body: pr.body.replace("Sol", "Terra") },
+        { body: pr.body.replace("Terra", "Sol") },
         { body: "🤖 Work by Other\n" + pr.body },
       ]
     ) {
@@ -363,11 +518,14 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
       const fake of [
         history([base, head]),
         history(commits).replace(workerModel, "other"),
-        history(commits).replace("git commit", "git log"),
+        history(commits).replace("git -C /tmp/fixture commit", "git -C /tmp/fixture log"),
         history(commits).replace("pull/7", "pull/8"),
         history(commits).replace("task_complete", "turn_aborted"),
-        history(commits).replace("git commit", "echo git commit"),
-        history(commits).replace("custom_tool_call_output", "message"),
+        history(commits).replace(
+          "git -C /tmp/fixture commit",
+          "echo git -C /tmp/fixture commit",
+        ),
+        history(commits).replaceAll('"type":"CommandExecution"', '"type":"Other"'),
       ]
     ) {
       text = fake;
@@ -399,6 +557,69 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     await assertRejects(inspect, Error, "patches");
     assertEquals(await Deno.readTextFile(path + ".patches/extra.patch"), "pending");
     await Deno.remove(path + ".patches/extra.patch");
+
+    await git("switch", "-c", "other/2355-check");
+    await Deno.writeTextFile(file, "other branch stash");
+    await git(
+      "-c",
+      "user.email=test@example.org",
+      "-c",
+      "user.name=Worker",
+      "stash",
+      "push",
+      "-m",
+      "other branch work",
+    );
+    await Deno.writeTextFile(file, "second other branch stash");
+    await git(
+      "-c",
+      "user.email=test@example.org",
+      "-c",
+      "user.name=Worker",
+      "stash",
+      "push",
+      "-m",
+      "other branch work two",
+    );
+    await git("switch", branch);
+    assertEquals(await inspect(), "verified");
+    await git("stash", "drop", "stash@{0}");
+    await git("stash", "drop", "stash@{0}");
+
+    await Deno.writeTextFile(file, "issue branch stash");
+    await git(
+      "-c",
+      "user.email=test@example.org",
+      "-c",
+      "user.name=Worker",
+      "stash",
+      "push",
+      "-m",
+      "issue branch work",
+    );
+    await assertRejects(inspect, Error, "stash on the issue branch");
+    await git("stash", "drop", "stash@{0}");
+
+    await Deno.writeTextFile(path + "/.git/info/exclude", "*.patch\n*.diff\n");
+    for (const extension of ["patch", "diff"]) {
+      const ignoredPatch = path + "/hidden." + extension;
+      await Deno.writeTextFile(ignoredPatch, "pending");
+      assertEquals(await git("status", "--porcelain=v1", "--untracked-files=all"), "");
+      await assertRejects(inspect, Error, "Ignored patch files");
+      await Deno.remove(ignoredPatch);
+    }
+
+    await git("update-index", "--assume-unchanged", "file");
+    await Deno.writeTextFile(file, "assume-unchanged work");
+    await assertRejects(inspect, Error, "Assume-unchanged");
+    await Deno.writeTextFile(file, "two");
+    await git("update-index", "--no-assume-unchanged", "file");
+    await git("update-index", "--skip-worktree", "file");
+    await Deno.writeTextFile(file, "skip-worktree work");
+    await assertRejects(inspect, Error, "Assume-unchanged");
+    await Deno.writeTextFile(file, "two");
+    await git("update-index", "--no-skip-worktree", "file");
+
     await Deno.writeTextFile(path + "/new", "pending");
     await assertRejects(inspect, Error, "Unpublished");
     await Deno.remove(path + "/new");

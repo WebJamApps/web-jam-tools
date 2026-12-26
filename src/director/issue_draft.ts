@@ -59,6 +59,18 @@ async function git(cwd: string, ...args: string[]) {
   return new TextDecoder("utf-8", { fatal: true }).decode(result.stdout).trimEnd();
 }
 
+function nulRecords(value: string): string[] {
+  if (!value) return [];
+  if (!value.endsWith("\0")) throw new Error("Local draft inventory is incomplete");
+  const records = value.slice(0, -1).split("\0");
+  if (records.some((record) => !record)) throw new Error("Local draft inventory is malformed");
+  return records;
+}
+
+function stashBranch(subject: string): string | undefined {
+  return /^(?:On|WIP on) ([^:]+): /.exec(subject)?.[1];
+}
+
 async function checkLocal(a: Assignment, source: DraftSources) {
   if (!a.worktree || !a.worktreeDigest || !await source.checkout.stopped(a)) {
     throw new Error("The stopped worker and saved checkout are required");
@@ -88,6 +100,37 @@ async function checkLocal(a: Assignment, source: DraftSources) {
   );
   if (dirty) throw new Error("Unpublished local changes or conflicts remain");
   if (digest !== a.worktreeDigest) throw new Error("The saved checkout does not match");
+  const branch = await git(path, "symbolic-ref", "--quiet", "--short", "HEAD");
+  if (!branch.startsWith("agy/" + a.number + "-")) throw new Error("Wrong issue branch");
+
+  const stashOutput = await git(path, "stash", "list", "--format=%gd%x00%H%x00%gs%x00");
+  const stash = nulRecords(stashOutput.replaceAll("\0\n", "\0"));
+  if (stash.length % 3 !== 0) throw new Error("Stash evidence is malformed");
+  for (let i = 0; i < stash.length; i += 3) {
+    if (!/^stash@\{\d+\}$/.test(stash[i]) || !/^[0-9a-f]{40}$/i.test(stash[i + 1])) {
+      throw new Error("Stash evidence is malformed");
+    }
+    const sourceBranch = stashBranch(stash[i + 2]);
+    if (!sourceBranch) throw new Error("Stash branch could not be verified");
+    if (sourceBranch === branch) throw new Error("Unpublished stash on the issue branch remains");
+  }
+
+  const ignored = nulRecords(
+    await git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"),
+  );
+  if (ignored.some((name) => /\.(?:patch|diff)$/i.test(name))) {
+    throw new Error("Ignored patch files remain inside the issue checkout");
+  }
+
+  const index = nulRecords(await git(path, "ls-files", "-v", "-z"));
+  for (const entry of index) {
+    if (entry.length < 3 || entry[1] !== " ") throw new Error("Index flags could not be verified");
+    const flag = entry[0];
+    if (flag === "S" || flag !== flag.toUpperCase()) {
+      throw new Error("Assume-unchanged or skip-worktree files remain");
+    }
+  }
+
   // Do not follow links to patch contents. Even an unreadable or stale
   // registration needs reconciliation before any work can resume.
   if (
@@ -103,8 +146,6 @@ async function checkLocal(a: Assignment, source: DraftSources) {
   } catch (e) {
     if (!(e instanceof Deno.errors.NotFound)) throw e;
   }
-  const branch = await git(path, "symbolic-ref", "--quiet", "--short", "HEAD");
-  if (!branch.startsWith("agy/" + a.number + "-")) throw new Error("Wrong issue branch");
   return { path, branch };
 }
 
@@ -135,13 +176,14 @@ async function inspectDraft(a: Assignment, source: DraftSources) {
     facts.ref.number !== number ||
     facts.baseTip !== pr.baseTip || facts.baseBranch !== baseBranch || facts.head !== head ||
     signature(facts.body, "Work") !== author || !references(facts.body, repo, a.number) ||
-    facts.comments.some((c) => signature(c.body, "Fixed"))
+    facts.comments.some((c) => signature(c.body, "Fixed") || signature(c.body, "Work"))
   ) throw new Error("Draft contributor or issue changed");
   const text = await source.session(a.worker.sessionRef!);
   const turn = codexTurnEvidence(text);
   if (!turn.turnId || turn.status !== "finished") throw new Error("Missing completed worker turn");
   const receipts = issuePublication(
     text,
+    a.worker.sessionRef!,
     a.worker.model,
     branch,
     "https://github.com/" + repo + "/pull/" + number,

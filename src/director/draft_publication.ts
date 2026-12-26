@@ -368,95 +368,154 @@ export function releasedBy(
   return found;
 }
 
+function gitSubcommand(argv: readonly string[]): string | undefined {
+  if (!named(argv, "git")) return undefined;
+  let i = 1;
+  while (i < argv.length) {
+    const word = argv[i];
+    if (
+      ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"]
+        .includes(word)
+    ) {
+      if (i + 1 >= argv.length) return undefined;
+      i += 2;
+    } else if (word.startsWith("-C") && word.length > 2) i++;
+    else if (word.startsWith("-c") && word.length > 2) i++;
+    else if (/^--(?:git-dir|work-tree|namespace|config-env|exec-path)=/.test(word)) i++;
+    else if (
+      [
+        "-p",
+        "-P",
+        "--paginate",
+        "--no-pager",
+        "--no-replace-objects",
+        "--no-lazy-fetch",
+        "--no-optional-locks",
+        "--no-advice",
+        "--bare",
+        "--literal-pathspecs",
+        "--no-literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+      ].includes(word)
+    ) i++;
+    else if (word.startsWith("-")) return undefined;
+    else return word;
+  }
+  return undefined;
+}
+
+function draftAction(argv: readonly string[]): { kind: "draft"; update: boolean } | undefined {
+  if (!named(argv, DRAFT_HELPER)) return undefined;
+  let i = named([argv[0]], DRAFT_HELPER) ? 1 : 2, update = false;
+  for (; i < argv.length; i++) {
+    const word = argv[i];
+    if (["--check-author", "--dry-run", "--author-label", "--help", "-h"].includes(word)) {
+      return undefined;
+    }
+    if (HELPER_VALUES.test(word)) {
+      if (i + 1 >= argv.length) return undefined;
+      i++;
+    } else if (word === "--update") update = true;
+    else if (HELPER_FLAGS.test(word)) continue;
+    else return undefined;
+  }
+  return { kind: "draft", update };
+}
+
+type PublicationAction = { kind: "commit" } | { kind: "draft"; update: boolean };
+
+function publicationAction(
+  text: string,
+  folder: string | null,
+): PublicationAction | { kind: "ambiguous" } | undefined {
+  let parsed: Program[];
+  try {
+    parsed = programs(text, folder, "");
+  } catch {
+    return undefined;
+  }
+  const actions: PublicationAction[] = [];
+  for (const command of parsed) {
+    if (gitSubcommand(command.argv) === "commit") actions.push({ kind: "commit" });
+    else {
+      const draft = draftAction(command.argv);
+      if (draft) actions.push(draft);
+    }
+  }
+  if (!actions.length) return undefined;
+  if (actions.length !== 1) return { kind: "ambiguous" };
+  if (
+    parsed.some((command) => {
+      const subcommand = gitSubcommand(command.argv);
+      return subcommand !== "commit" && subcommand !== "add" && subcommand !== "status" &&
+        subcommand !== "diff" && !draftAction(command.argv);
+    })
+  ) return { kind: "ambiguous" };
+  return actions[0];
+}
+
 /** Match Git's commit receipts and the draft helper's result in the assigned
  * session. A signed description alone cannot account for a commit. */
 export function issuePublication(
   text: string,
+  sessionId: string,
   model: string,
   branch: string,
   url: string,
 ): string[] {
   const commits: string[] = [];
-  const seen = new Set<string>();
-  let current: string | undefined, call: string | undefined;
-  let kind: "commit" | "draft" | undefined, session: number | undefined;
-  let output = "", published = false, active = false;
-  let observedModel: string | undefined;
-  const refuse = (): never => {
-    throw new Error("The worker publication history is ambiguous");
+  let published = false;
+  let publishedCommitCount = 0;
+  const refuse = (reason: string): never => {
+    throw new Error(reason);
   };
-  for (const line of text.split("\n").filter(Boolean)) {
-    const { type, payload: p } = JSON.parse(line);
-    if (type === "event_msg") {
-      if (p.type === "task_started") {
-        if (active || kind) refuse();
-        active = true;
-        current = undefined;
-        observedModel = undefined;
+  for (const command of codexCommands(text, sessionId)) {
+    const action = publicationAction(command.text, command.folder);
+    if (action === undefined) continue;
+    if (action.kind === "ambiguous") {
+      refuse("The worker command contains multiple possible publication actions");
+    }
+    if (command.model !== model) {
+      refuse("The publication command was recorded under a different model");
+    }
+    if (!command.succeeded) refuse("The publication command did not complete successfully");
+    const lines = command.output.split(/\r?\n/);
+    const commitReceipts = lines.filter((line) => /^\[[^ ]+ [a-f0-9]{7,40}\] /.test(line));
+    const draftReceipts = lines.filter((line) => /^Draft PR (opened|updated): /.test(line));
+    if (action.kind === "commit") {
+      if (commitReceipts.length !== 1 || draftReceipts.length) {
+        refuse("The commit command did not return exactly one commit receipt");
       }
-      if (p.type === "task_complete" || p.type === "turn_aborted") {
-        if (kind || (p.type === "turn_aborted" && commits.length)) refuse();
-        active = false;
+      const match = /^\[([^ ]+) ([a-f0-9]{7,40})\] /.exec(commitReceipts[0]);
+      if (!match) return refuse("The commit receipt is malformed");
+      if (match[1] !== branch) return refuse("The commit receipt names a different branch");
+      if (commits.includes(match[2])) refuse("The commit receipt duplicates an earlier commit");
+      commits.push(match[2]);
+    } else if (action.kind === "draft") {
+      const receipt = draftReceipts[0];
+      const expected = action.update ? "Draft PR updated: " + url : "Draft PR opened: " + url;
+      if (commitReceipts.length) {
+        refuse("The draft command also returned a commit receipt");
       }
-    }
-    if (type === "turn_context") {
-      if (observedModel && observedModel !== p.model) refuse();
-      current = p.model;
-      observedModel = current;
-    }
-    if (type !== "response_item" || typeof p?.call_id !== "string") continue;
-    if (p.type === "custom_tool_call" && p.name === "exec" && typeof p.input === "string") {
-      const input = p.input;
-      const commit = /\bgit\s+commit(?:\s|["'])/.test(input);
-      const draft = input.includes("create-draft-pr.sh") &&
-        !/--(?:check-author|dry-run|author-label)\b/.test(input);
-      const follow = session !== undefined && poll(input, session);
-      if (!commit && !draft && !follow) continue;
-      if (
-        !active || current !== model || call || seen.has(p.call_id) ||
-        (!follow &&
-          (kind || commit === draft || input.match(/\bexec_command\s*\(/g)?.length !== 1 ||
-            /\b(?:echo|printf|cat)\s|Draft PR opened:|Draft PR updated:/.test(input)))
-      ) refuse();
-      call = p.call_id;
-      if (!follow) kind = commit ? "commit" : "draft";
-    }
-    if (p.type !== "custom_tool_call_output") continue;
-    if (seen.has(p.call_id)) refuse();
-    if (!call || call !== p.call_id) continue;
-    seen.add(call);
-    call = undefined;
-    const raw = commandOutput(p.output);
-    const parsed = raw === undefined ? undefined : result(raw);
-    if (
-      !parsed ||
-      (session !== undefined && parsed.session !== undefined && session !== parsed.session)
-    ) return refuse();
-    if (parsed.failed && parsed.session !== undefined) refuse();
-    output += parsed.stdout;
-    session = parsed.session;
-    if (session !== undefined) continue;
-    const lines = output.split(/\r?\n/);
-    const receipts = lines.filter((l) =>
-      l.startsWith("[" + branch + " ") || /^Draft PR (opened|updated): /.test(l)
-    );
-    if (receipts.length || !parsed.failed) {
-      if (parsed.failed || receipts.length !== 1) refuse();
-      if (kind === "commit") {
-        const match = /^\[([^ ]+) ([a-f0-9]{7,40})\] /.exec(receipts[0]);
-        if (!match || match[1] !== branch || published) return refuse();
-        commits.push(match[2]);
-      } else {
-        if (
-          !commits.length || published ||
-          !["Draft PR opened: " + url, "Draft PR updated: " + url].includes(receipts[0])
-        ) refuse();
-        published = true;
+      if (draftReceipts.length !== 1) {
+        refuse("The draft command did not return exactly one publication receipt");
       }
-    }
-    kind = undefined;
-    output = "";
+      if (!commits.length) refuse("The draft was published before a worker commit was recorded");
+      if (receipt !== expected) {
+        refuse("The draft publication receipt does not match the requested URL or action");
+      }
+      if (published && !action.update) {
+        refuse("The draft was opened more than once instead of updated");
+      }
+      published = true;
+      publishedCommitCount = commits.length;
+    } else refuse("The worker publication action could not be identified");
   }
-  if (!published || kind || active) refuse();
+  if (!published) refuse("The worker session did not publish the draft");
+  if (publishedCommitCount !== commits.length) {
+    refuse("The latest draft update predates one or more worker commits");
+  }
+  if (!commits.length) refuse("The worker session recorded no commits for the draft");
   return commits;
 }
