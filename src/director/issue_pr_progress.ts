@@ -171,8 +171,9 @@ export async function observeIssuePr(
     throw new Error("The worker or checkout is not stopped and unchanged");
   }
   const author = await source.author(assignment);
-  let verified: WorkerPr | undefined;
+  let verified: WorkerPr | undefined, readAt = "";
   for (let attempt = 0; attempt < 2; attempt++) {
+    readAt = (options.now?.() ?? new Date()).toISOString();
     const before = await source.inspect(assignment, number, author);
     if (!await source.stopped(assignment)) throw new Error("The worker or checkout changed");
     const after = await source.inspect(assignment, number, author);
@@ -197,7 +198,7 @@ export async function observeIssuePr(
     assignment,
     handoff,
     number,
-    verified.head,
+    { head: verified.head, readAt },
     options,
     verified.baseBranch && verified.baseTip
       ? { baseBranch: verified.baseBranch, reportedBase: verified.base, baseTip: verified.baseTip }

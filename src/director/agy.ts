@@ -1,7 +1,16 @@
 /** Structured Antigravity turns run only through the credential-scrubbing task wrapper. */
 import type { HandoffEvidence } from "./record.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
+import { REFUSAL_REASONS } from "./identity.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
+
+/** The line that the wrapper prints when its guard refused to start a transfer. */
+const GUARD_REFUSAL = new RegExp(
+  `^ERROR: Director transfer evidence could not be verified \\((${
+    [...REFUSAL_REASONS, "not-verified"].join("|")
+  })\\)\\.$`,
+  "m",
+);
 
 export interface AgyOutcome {
   evidence: HandoffEvidence;
@@ -9,6 +18,35 @@ export interface AgyOutcome {
   worktree?: string;
   followUp?: "ask-obstacle";
   progressUnavailable?: boolean;
+  /** Why the wrapper refused to start anything, as one short word. */
+  refusal?: string;
+}
+
+const DIAGNOSTIC_LIMIT = 2048;
+/** More than the longest text that shows a denial. */
+const DIAGNOSTIC_OVERLAP = 256;
+
+/**
+ * Note each complete line of a command's diagnostics, and its last one once the stream ends. A long
+ * line is noted in overlapping pieces, so that a denial anywhere in it counts.
+ */
+export async function noteDiagnostics(
+  stream: ReadableStream<Uint8Array>,
+  observed: Pick<AgyEvidence, "noteDiagnostic">,
+): Promise<void> {
+  let line = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of stream) {
+    const lines = (line + decoder.decode(chunk, { stream: true })).split("\n");
+    line = lines.pop()!;
+    for (const text of lines) observed.noteDiagnostic(text);
+    if (line.length > DIAGNOSTIC_LIMIT) {
+      // The marks join a word that is cut at either end, so half a word is not taken for a whole one.
+      observed.noteDiagnostic(`${line}_`);
+      line = `_${line.slice(-DIAGNOSTIC_OVERLAP)}`;
+    }
+  }
+  observed.noteDiagnostic(line + decoder.decode());
 }
 
 export class AgyEvidence {
@@ -18,6 +56,7 @@ export class AgyEvidence {
   private invalid = false;
   private result?: string;
   private denied = false;
+  private refusal?: string;
 
   accept(line: string): void {
     let value: Record<string, unknown>;
@@ -68,6 +107,8 @@ export class AgyEvidence {
         text,
       )
     ) this.denied = true;
+    // Only the wrapper's own line counts, and only a reason that Director knows.
+    this.refusal ??= GUARD_REFUSAL.exec(text)?.[1];
   }
 
   started(): { sessionRef: string; model: string; cwd: string } | undefined {
@@ -85,7 +126,11 @@ export class AgyEvidence {
       this.invalid || !this.session || !this.model || !this.result ||
       (expectedSession && expectedSession !== this.session)
     ) {
-      return { evidence: partial, turn: this.denied ? "blocked" : "unknown" };
+      return {
+        evidence: partial,
+        turn: this.denied ? "blocked" : "unknown",
+        ...(this.refusal && !this.session ? { refusal: this.refusal } : {}),
+      };
     }
     return {
       evidence: {
@@ -200,13 +245,7 @@ async function collectAgyTurn(
         }
         if (pending.trim()) observed.accept(pending);
       })(),
-      (async () => {
-        let tail = "";
-        for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
-          tail = (tail + chunk).slice(-2048);
-          observed.noteDiagnostic(tail);
-        }
-      })(),
+      noteDiagnostics(child.stderr, observed),
     ]);
   } catch {
     try {
@@ -271,6 +310,7 @@ export async function runAgyTransfer(input: {
   runId: string;
   key: string;
   transferId: string;
+  launchId: string;
   model: string;
   cwd: string;
   prompt: string;
@@ -289,6 +329,7 @@ export async function runAgyTransfer(input: {
         input.runId,
         input.key,
         input.transferId,
+        input.launchId,
         input.model,
         input.prompt,
       ],

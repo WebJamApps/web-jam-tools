@@ -15,10 +15,13 @@ import { readCodexBalances, readCodexSnapshot } from "./codex_capacity.ts";
 import { DirectorRefusal } from "./identity.ts";
 import {
   type Allowance,
+  type CapacityReading,
+  exhaustionEnd,
   inspectOperatorCapacity,
   type OperatorCapacityState,
+  type ProviderReading,
 } from "./operator_capacity.ts";
-import { type Capacity, readAgyBalances } from "./quota.ts";
+import { readAgyBalances } from "./quota.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
@@ -90,7 +93,7 @@ export interface PlanSource {
 
 export type PlanningCapacities = Record<
   Allowance,
-  { status: Capacity; remaining: number[]; windowLabels?: string[] }
+  CapacityReading & { remaining: number[]; windowLabels?: string[] }
 >;
 
 function canonicalSnapshot(snapshot: import("./discovery.ts").DiscoverySnapshot) {
@@ -142,7 +145,12 @@ export async function planningCapacities(
       ),
     ),
   ]);
-  const merge = (provider: Capacity, report: OperatorCapacityState, remaining: number[]) => ({
+  const merge = (
+    reading: ProviderReading,
+    report: OperatorCapacityState,
+    remaining: number[],
+    provider = reading.status,
+  ) => ({
     status: provider === "exhausted" || report.status === "exhausted"
       ? "exhausted" as const
       : report.invalid
@@ -153,16 +161,17 @@ export async function planningCapacities(
       ? "available" as const
       : "unknown" as const,
     remaining,
+    ...exhaustionEnd(reading, report),
   });
   const windows = (value: { weekly?: number; fiveHour?: number }) =>
     value.weekly === undefined || value.fiveHour === undefined
       ? []
       : [value.weekly, value.fiveHour];
   return {
-    codex: merge(codex.status, reports[0], codex.remaining),
-    "claude-code": merge(claude.status, reports[1], claude.remaining),
-    "agy-gemini": merge(agy.gemini.status, reports[2], windows(agy.gemini)),
-    "agy-claude-gpt": merge(agy.claude.status, reports[3], windows(agy.claude)),
+    codex: merge(codex, reports[0], codex.remaining),
+    "claude-code": merge(claude, reports[1], claude.remaining),
+    "agy-gemini": merge(agy.gemini, reports[2], windows(agy.gemini)),
+    "agy-claude-gpt": merge(agy.claude, reports[3], windows(agy.claude)),
   };
 }
 
@@ -460,7 +469,6 @@ export async function challengePlan(
     throw new Error("A Director run is unreadable");
   }
   const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
-  const activeReservations = activeAllowanceReservations(runRecords).counts;
   const terminalResolution = await resolveTerminalOriginDetail(options);
   const currentTerminal = terminalResolution.origin;
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
@@ -473,6 +481,8 @@ export async function challengePlan(
     externalJobs,
     budget: DIRECTOR_TERMINAL_LIMIT,
   });
+  const activeReservations =
+    activeAllowanceReservations(runRecords, undefined, terminalCapacity.observed).counts;
   const liveNativeCount =
     Object.entries(nativeListing).filter(([name, status]) =>
       name !== "/root" && (status === "running" || status === "idle")
@@ -835,12 +845,13 @@ export async function readAssessedPlan(
     budget: saved.places,
     exclude,
   });
-  const observedLive = new Set(
-    terminalReport.jobs.flatMap((job) =>
-      job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
-    ),
+  const reserved = await launchReservations(
+    record,
+    options,
+    runRecords,
+    exclude,
+    terminalReport.observed,
   );
-  const reserved = await launchReservations(record, options, runRecords, exclude, observedLive);
   let codexLabels = current.capacities.codex.windowLabels;
   if (!codexLabels && !source.capacities && current.capacities.codex.remaining.length > 0) {
     try {
@@ -954,6 +965,7 @@ export async function readAssessedPlan(
     ) pendingReasons[key] ??= CLAUDE_WINDOWS_REQUIRED;
   }
   return {
+    judgments: JSON.stringify(saved),
     places: terminalReport.remaining,
     active: [...new Set(active)],
     manual: [],

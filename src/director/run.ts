@@ -50,7 +50,9 @@ import {
   assignmentKey,
   type AssignmentProgress,
   beginContinuation,
+  bindClaim,
   consumeApproval,
+  continuationHold,
   type CoordinatorRecord,
   endAssignment,
   type HandoffEvidence,
@@ -71,11 +73,13 @@ import {
   RecordRuleError,
   resolveUsageLimit,
   reviewObstacle,
+  routedReviewer,
   type RoutingIntent,
   type RunRecord,
   type RunScope,
   sameCoordinator,
   setAssignmentProgress,
+  spellClaim,
   type StaleIntent,
   takeOver,
   type TerminalOrigin,
@@ -86,6 +90,7 @@ import {
   verifiedWorktreeTurn,
   verifyRoutingIntent,
 } from "./record.ts";
+import type { PullRequestReading } from "./review_queue.ts";
 import {
   type AgyProcessInfo,
   buildAllowanceReservation,
@@ -95,6 +100,7 @@ import {
   type DirectorAllowance,
   evaluateAllowanceFit,
   type ExternalLocalJob,
+  latestReservation,
   readCoordinatorNativeListing,
   readExternalLocalJobs,
   resolveTerminalOriginDetail,
@@ -108,8 +114,8 @@ import {
   type ClaudeCapacityCache,
   readClaudeCapacity,
 } from "./claude_capacity.ts";
-import { readCodexSnapshot } from "./codex_capacity.ts";
-import { readAgyBalances } from "./quota.ts";
+import { codexSnapshotEnd, readCodexSnapshot } from "./codex_capacity.ts";
+import { type Capacity, readAgyBalances } from "./quota.ts";
 import {
   listRuns,
   newRunId,
@@ -233,6 +239,22 @@ async function recheckIdentity(
     throw new DirectorRefusal(
       "conflict",
       "The coordinator identity changed while waiting for a lock",
+    );
+  }
+}
+
+/** Require the coordinator and the human request that this step began with. No lock holds either. */
+async function requireSameOwner(
+  identity: CoordinatorIdentity,
+  call: DirectorInvocation,
+  options: DirectorOptions,
+): Promise<void> {
+  await recheckIdentity(identity, options);
+  if (!sameInvocation(call, await invocation(identity, options))) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The Director invocation changed while waiting for the lock or the last checks",
+      "request-changed",
     );
   }
 }
@@ -417,6 +439,97 @@ export function savedPlanMinimums(
   return raw as Partial<Record<DirectorAllowance, number>>;
 }
 
+/** One reading of the provider balances, and the time until which all of it can be relied on. */
+interface AllowanceReading {
+  balances: Partial<Record<DirectorAllowance, number[]>>;
+  windowLabels: Partial<Record<DirectorAllowance, string[]>>;
+  validUntil: number;
+  /** One of its windows may reset at any time, so the balances have to be read again before use. */
+  resetUnknown?: boolean;
+}
+
+/**
+ * A capacity decision. Its provider reading may be used again until it expires. Everything else that
+ * it relied on, such as other work and operator reports, is judged again each time.
+ */
+export interface CapacityApproval {
+  reading?: AllowanceReading;
+  validUntil: number;
+}
+
+const APPROVAL_MS = 5 * 60_000;
+
+function requireUnexpired({ validUntil }: CapacityApproval, options: DirectorOptions): void {
+  if (!(Date.parse(nowIso(options)) < validUntil)) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The capacity evidence expired; check it again",
+      "evidence-expired",
+    );
+  }
+}
+
+/** Read the balances of `allowances`. A window that resets, or an old source, ends it sooner. */
+async function readAllowances(
+  allowances: readonly DirectorAllowance[],
+  options: DirectorOptions,
+): Promise<AllowanceReading> {
+  const latest = Date.parse(nowIso(options)) + APPROVAL_MS;
+  if (options.readAllowanceBalances) {
+    const balances = await options.readAllowanceBalances();
+    return { balances, windowLabels: {}, validUntil: latest };
+  }
+  const [claude, codex, agy] = await Promise.all([
+    allowances.includes("claude-code") ? readClaudeCapacity({ env: options.env }) : undefined,
+    allowances.includes("codex")
+      ? readCodexSnapshot({ ...options, codexCapacityCache: undefined })
+      : undefined,
+    allowances.some((name) => name === "agy-gemini" || name === "agy-claude-gpt")
+      ? readAgyBalances(options.now?.(), options.env)
+      : undefined,
+  ]);
+  const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
+    v.status === "exhausted"
+      ? [0]
+      : v.status !== "available" || v.weekly === undefined || v.fiveHour === undefined
+      ? []
+      : [v.weekly, v.fiveHour];
+  const ends = [
+    claude?.resetAt,
+    codex && codexSnapshotEnd(codex),
+    ...allowances.map((name) =>
+      name === "agy-gemini"
+        ? agy?.gemini.resetAt
+        : name === "agy-claude-gpt"
+        ? agy?.claude.resetAt
+        : undefined
+    ),
+  ].flatMap((end) => end === undefined ? [] : [typeof end === "number" ? end : Date.parse(end)]);
+  return {
+    balances: {
+      ...(claude ? { "claude-code": claude.remaining } : {}),
+      ...(codex
+        ? {
+          codex: codex.status === "exhausted"
+            ? [0]
+            : codex.status === "available"
+            ? codex.remaining
+            : [],
+        }
+        : {}),
+      ...(agy ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) } : {}),
+    },
+    windowLabels: {
+      ...(codex && codex.status !== "exhausted" && codex.windows.length === codex.remaining.length
+        ? { codex: codex.windows.map((window) => codexWindowLabel(window.durationMinutes)) }
+        : {}),
+      ...(agy ? { "agy-gemini": ["weekly", "5h"], "agy-claude-gpt": ["weekly", "5h"] } : {}),
+    },
+    validUntil: Math.min(latest, ...ends),
+    resetUnknown: !!claude && (claude.resetUnknown || !claude.resetAt),
+  };
+}
+
 async function reserveTerminalAndAllowance(input: {
   identity: CoordinatorIdentity;
   record: RunRecord;
@@ -430,7 +543,8 @@ async function reserveTerminalAndAllowance(input: {
   reviewerOverride?: string;
   reviewerTool?: import("./record.ts").WorkerRef["tool"];
   requestMinimums?: Partial<Record<DirectorAllowance, number>>;
-  verifyFallbackBalances?: boolean;
+  /** Whether each allowance needs a current provider reading or operator report before launch. */
+  currentCapacity?: "all";
   exclude?: {
     runId: string;
     key: string;
@@ -438,8 +552,22 @@ async function reserveTerminalAndAllowance(input: {
     continuationId?: string;
     onlyIntended?: boolean;
   };
+  /** Balances read a moment ago, to judge again against the work that is reserved now. */
+  reading?: AllowanceReading;
   options: DirectorOptions;
-}): Promise<{ terminalOrigin?: TerminalOrigin; allowanceReservation?: AllowanceReservation }> {
+}): Promise<{
+  terminalOrigin?: TerminalOrigin;
+  allowanceReservation?: AllowanceReservation;
+  approval: CapacityApproval;
+  /**
+   * Read the local work again, without this attempt, and judge the places and the same balances by
+   * it. Other work starts without these locks.
+   */
+  requirePlace: () => Promise<void>;
+}> {
+  const approval: CapacityApproval = {
+    validUntil: input.reading?.validUntil ?? Date.parse(nowIso(input.options)) + APPROVAL_MS,
+  };
   const { worker, issueReviewer, prAction } = input.assignment;
   const reviewer = input.reviewerOverride ?? issueReviewer ?? prAction?.reviewer;
   if (
@@ -449,14 +577,17 @@ async function reserveTerminalAndAllowance(input: {
   ) throw new DirectorRefusal("conflict", "The worker or reviewer is unavailable for launch");
   const terminalResolution = await resolveTerminalOriginDetail(input.options);
   const currentTerminal = terminalResolution.origin;
-  let externalJobs: ExternalLocalJob[];
-  try {
-    externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
-  } catch {
-    throw new DirectorRefusal("unreadable", "External local worker activity cannot be verified");
-  }
-  let nativeListing: NativeListing = { "/root": "running" };
-  if (!input.directReview) {
+  const readPlace = async () => {
+    let externalJobs: ExternalLocalJob[];
+    try {
+      externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
+    } catch {
+      throw new DirectorRefusal("unreadable", "External local worker activity cannot be verified");
+    }
+    if (input.directReview) {
+      return { externalJobs, nativeListing: { "/root": "running" } as NativeListing };
+    }
+    let nativeListing: NativeListing;
     try {
       nativeListing = await readCoordinatorNativeListing(input.identity.sessionId, input.options);
     } catch (error) {
@@ -484,11 +615,20 @@ async function reserveTerminalAndAllowance(input: {
         report.waitReason
           ? `No workstream place is available in this terminal: ${report.waitReason}`
           : "No workstream place is available in this terminal",
+        "terminal-busy",
       );
     }
-  }
-  const minimums = input.requestMinimums ?? input.options.allowanceMinimums ??
-    savedPlanMinimums(input.record);
+    return { externalJobs, nativeListing };
+  };
+  const place = await readPlace();
+  // Checking a saved worker again keeps each estimate it holds until a new one replaces it.
+  const held = input.record.assignments.find((item) => item === input.assignment);
+  const given = input.requestMinimums ?? input.options.allowanceMinimums;
+  const minimums = {
+    ...savedPlanMinimums(input.record),
+    ...(held ? latestReservation(held)?.minimums : undefined),
+    ...given,
+  };
   const allowanceReservation = buildAllowanceReservation(
     input.assignment,
     nowIso(input.options),
@@ -496,152 +636,159 @@ async function reserveTerminalAndAllowance(input: {
     input.reviewerOverride,
     input.reviewerTool,
   );
+  let judgeAllowances:
+    | ((place: Awaited<ReturnType<typeof readPlace>>) => Promise<void>)
+    | undefined;
   if (allowanceReservation) {
-    let balances: Partial<Record<DirectorAllowance, number[]>>;
-    let windowLabels: Partial<Record<DirectorAllowance, string[]>> = {};
+    let reading = input.reading;
     try {
-      if (input.options.readAllowanceBalances) {
-        balances = await input.options.readAllowanceBalances();
-      } else {
-        const [claude, codex, agy] = await Promise.all([
-          allowanceReservation.allowances.includes("claude-code")
-            ? readClaudeCapacity({ env: input.options.env })
-            : Promise.resolve(undefined),
-          allowanceReservation.allowances.includes("codex")
-            ? readCodexSnapshot({ ...input.options, codexCapacityCache: undefined })
-            : Promise.resolve(undefined),
-          allowanceReservation.allowances.some((name) =>
-              name === "agy-gemini" || name === "agy-claude-gpt"
-            )
-            ? readAgyBalances(input.options.now?.(), input.options.env)
-            : Promise.resolve(undefined),
-        ]);
-        const windows = (v: { status: string; weekly?: number; fiveHour?: number }) =>
-          v.status === "exhausted"
-            ? [0]
-            : v.status !== "available" || v.weekly === undefined || v.fiveHour === undefined
-            ? []
-            : [v.weekly, v.fiveHour];
-        balances = {
-          ...(claude ? { "claude-code": claude.remaining } : {}),
-          ...(codex
-            ? {
-              codex: codex.status === "exhausted"
-                ? [0]
-                : codex.status === "available"
-                ? codex.remaining
-                : [],
-            }
-            : {}),
-          ...(agy
-            ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) }
-            : {}),
-        };
-        windowLabels = {
-          ...(codex && codex.status !== "exhausted" &&
-              codex.windows.length === codex.remaining.length
-            ? { codex: codex.windows.map((window) => codexWindowLabel(window.durationMinutes)) }
-            : {}),
-          ...(agy ? { "agy-gemini": ["weekly", "5h"], "agy-claude-gpt": ["weekly", "5h"] } : {}),
-        };
-      }
+      reading ??= await readAllowances(allowanceReservation.allowances, input.options);
     } catch {
-      throw new DirectorRefusal("unreadable", "Shared allowance balances cannot be verified");
+      throw new DirectorRefusal(
+        "unreadable",
+        "Shared allowance balances cannot be verified",
+        "allowance",
+      );
     }
-    const activity = await countTerminalLiveJobs({
-      coordinatorSessionId: input.identity.sessionId,
-      runs: input.runs,
-      nativeListing,
-      externalJobs,
-      exclude: input.exclude,
-    });
-    const observedLive = new Set(
-      activity.jobs.flatMap((job) =>
-        job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
-      ),
-    );
-    const active = await launchReservations(
-      input.record,
-      input.options,
-      input.runs,
-      input.exclude,
-      observedLive,
-    );
-    const unsized: DirectorAllowance[] = [];
-    for (const allowance of allowanceReservation.allowances) {
-      const remaining = balances[allowance];
-      const required = allowanceReservation.minimums?.[allowance];
-      if (allowance === "claude-code" && required && !remaining?.length) {
-        throw new DirectorRefusal(
-          "unreadable",
-          CLAUDE_WINDOWS_REQUIRED,
+    const { balances, windowLabels } = reading;
+    approval.reading = reading;
+    approval.validUntil = Math.min(approval.validUntil, reading.validUntil);
+    judgeAllowances = async ({ nativeListing, externalJobs }) => {
+      const activity = await countTerminalLiveJobs({
+        coordinatorSessionId: input.identity.sessionId,
+        runs: input.runs,
+        nativeListing,
+        externalJobs,
+        exclude: input.exclude,
+      });
+      const active = await launchReservations(
+        input.record,
+        input.options,
+        input.runs,
+        input.exclude,
+        activity.observed,
+      );
+      /**
+       * Judge provider windows and operator reports together, by the rules that every tool uses. A
+       * reported outage always stops the work. Missing evidence does so only where it is required.
+       */
+      const requireCurrent = async (allowance: DirectorAllowance, provider: Capacity) => {
+        const { inspectToolCapacity } = await import("./tool_capacity.ts");
+        const { status, operator } = await inspectToolCapacity(
+          input.record.runId,
+          allowance,
+          input.options,
+          { provider: () => Promise.resolve({ status: provider }) },
         );
-      }
-      if (allowance === "agy-claude-gpt" && remaining?.length !== 2) {
-        throw new DirectorRefusal("unreadable", "Both agy Claude allowance windows are required");
-      }
-      if (!remaining || remaining.length === 0) {
-        if (active.counts[allowance] > 0) {
+        if (provider !== "available" && operator.validUntil) {
+          approval.validUntil = Math.min(approval.validUntil, Date.parse(operator.validUntil));
+        }
+        if (status === "exhausted") {
           throw new DirectorRefusal(
-            "unreadable",
-            active.unsized[allowance] > 0
-              ? `Missing estimate for competing ${allowance} reservations; cannot verify remaining balance`
-              : `Cannot size overlapping ${allowance} reservations against a current balance`,
+            "conflict",
+            `The ${allowance} allowance is reported unavailable`,
+            "allowance-reported-out",
           );
         }
-        if (input.verifyFallbackBalances && allowance !== "claude-code") {
-          const { operatorCapacity } = await import("./operator_capacity.ts");
-          if (
-            await operatorCapacity(input.record.runId, allowance, input.options) !== "available"
-          ) {
+        // A report that can no longer be verified may still be true, whatever the balance says.
+        if (operator.invalid) {
+          throw new DirectorRefusal(
+            "unreadable",
+            `The saved report about the ${allowance} allowance cannot be verified`,
+            "outage-report-unverified",
+          );
+        }
+        if (status !== "available" && input.currentCapacity) {
+          throw new DirectorRefusal(
+            "unreadable",
+            `Missing current ${allowance} capacity evidence for this launch`,
+            "allowance",
+          );
+        }
+      };
+      const unsized: DirectorAllowance[] = [];
+      for (const allowance of allowanceReservation.allowances) {
+        const remaining = balances[allowance];
+        const required = allowanceReservation.minimums?.[allowance];
+        if (allowance === "claude-code" && required && !remaining?.length) {
+          throw new DirectorRefusal(
+            "unreadable",
+            CLAUDE_WINDOWS_REQUIRED,
+            "allowance",
+          );
+        }
+        if (allowance === "agy-claude-gpt" && remaining?.length !== 2) {
+          throw new DirectorRefusal(
+            "unreadable",
+            "Both agy Claude allowance windows are required",
+            "allowance",
+          );
+        }
+        if (!remaining || remaining.length === 0) {
+          if (active.counts[allowance] > 0) {
             throw new DirectorRefusal(
               "unreadable",
-              `Missing current ${allowance} capacity evidence for fallback launch`,
+              active.unsized[allowance] > 0
+                ? `Missing estimate for competing ${allowance} reservations; cannot verify remaining balance`
+                : `Cannot size overlapping ${allowance} reservations against a current balance`,
+              "allowance",
             );
           }
+          await requireCurrent(allowance, "unknown");
+          continue;
         }
-        continue;
-      }
-      const fit = evaluateAllowanceFit({
-        allowance,
-        remaining,
-        windowLabels: windowLabels[allowance],
-        activeReserved: active.minimums[allowance],
-        activeCount: active.counts[allowance],
-        unsized: active.unsized[allowance],
-        required: required ?? (active.counts[allowance] > 0 ? undefined : 0),
-      });
-      if (!fit.fits) {
-        if (fit.reason === "missing-evidence" && required === undefined) {
-          // Without an estimate, only a balance that is already committed settles the question.
-          if (remaining.every((amount) => amount - active.minimums[allowance] > 1e-9)) {
-            unsized.push(allowance);
-            continue;
+        const fit = evaluateAllowanceFit({
+          allowance,
+          remaining,
+          windowLabels: windowLabels[allowance],
+          activeReserved: active.minimums[allowance],
+          activeCount: active.counts[allowance],
+          unsized: active.unsized[allowance],
+          required: required ?? (active.counts[allowance] > 0 ? undefined : 0),
+        });
+        if (!fit.fits) {
+          if (fit.reason === "missing-evidence" && required === undefined) {
+            // Without an estimate, only a balance that is already committed settles the question.
+            if (remaining.every((amount) => amount - active.minimums[allowance] > 1e-9)) {
+              unsized.push(allowance);
+              continue;
+            }
+            throw new DirectorRefusal(
+              "conflict",
+              `Active reservations already commit the remaining ${allowance} allowance`,
+              "allowance",
+            );
+          }
+          if (fit.reason === "unsized-reservation" || fit.reason === "missing-evidence") {
+            throw new DirectorRefusal(
+              "unreadable",
+              fit.detail ??
+                `Cannot size overlapping ${allowance} reservations against a current balance`,
+              "allowance",
+            );
           }
           throw new DirectorRefusal(
             "conflict",
-            `Active reservations already commit the remaining ${allowance} allowance`,
-          );
-        }
-        if (fit.reason === "unsized-reservation" || fit.reason === "missing-evidence") {
-          throw new DirectorRefusal(
-            "unreadable",
             fit.detail ??
-              `Cannot size overlapping ${allowance} reservations against a current balance`,
+              `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
+            "allowance",
           );
         }
-        throw new DirectorRefusal(
-          "conflict",
-          fit.detail ??
-            `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
-        );
+        await requireCurrent(allowance, "available");
       }
-    }
-    if (unsized.length) throw new UnsizedLaunch(unsized);
+      if (unsized.length) throw new UnsizedLaunch(unsized);
+    };
+    await judgeAllowances(place);
+    requireUnexpired(approval, input.options);
   }
   return {
     ...(currentTerminal ? { terminalOrigin: currentTerminal } : {}),
     ...(allowanceReservation ? { allowanceReservation } : {}),
+    approval,
+    requirePlace: async () => {
+      const latest = await readPlace();
+      await judgeAllowances?.(latest);
+    },
   };
 }
 
@@ -706,13 +853,7 @@ function withRequest<T>(
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
-      await recheckIdentity(identity, options);
-      if (!sameInvocation(call, await invocation(identity, options))) {
-        throw new DirectorRefusal(
-          "conflict",
-          "The Director invocation changed while waiting for the lock",
-        );
-      }
+      await requireSameOwner(identity, call, options);
       return await change(identity, call, await listRuns(options));
     }, options);
   });
@@ -824,13 +965,7 @@ async function takeControl(
   return await withFileLock(
     paths.lock,
     async (): Promise<Extract<ResumeResult, { kind: "resumed" }>> => {
-      await recheckIdentity(identity, options);
-      if (!sameInvocation(call, await invocation(identity, options))) {
-        throw new DirectorRefusal(
-          "conflict",
-          "The Director invocation changed while waiting for the lock",
-        );
-      }
+      await requireSameOwner(identity, call, options);
       const read = await readRun(resumeId, options);
       if ("missing" in read) {
         throw new DirectorRefusal("unreadable", `Run ${resumeId} has no saved record`);
@@ -957,13 +1092,7 @@ function changeRun(
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     return await withFileLock(runPaths(runId, options).lock, async () => {
-      await recheckIdentity(identity, options);
-      if (!sameInvocation(call, await invocation(identity, options))) {
-        throw new DirectorRefusal(
-          "conflict",
-          "The Director invocation changed while waiting for the lock",
-        );
-      }
+      await requireSameOwner(identity, call, options);
       const record = await readOwned(runId, identity, options, call);
       const next = await change(structuredClone(record));
       if (next === undefined) return record;
@@ -993,6 +1122,8 @@ function changeRun(
           "repairCheckouts",
           "recoveryReceiptHolds",
           "pullRequests",
+          "pullRequestsReadAt",
+          "pullRequestsRefreshedAt",
           "reviewReceipts",
           "reviewPosts",
           "reviewQueue",
@@ -1297,6 +1428,15 @@ export function updateRun(
   );
 }
 
+/** Save which issues the run selects. Selecting one again restores what its finished work holds. */
+export function updateSelection(
+  runId: string,
+  change: (record: RunRecord) => RunRecord,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return changeCommitments(runId, change, false, options);
+}
+
 export function requireRecovered(record: RunRecord, key?: string): void {
   if (record.status !== "active") throw new DirectorRefusal("conflict", "The run is paused");
   if (record.recoveryPending !== undefined) {
@@ -1440,12 +1580,14 @@ export function recordQueueSnapshot(
     mayAssignNewIssues: boolean;
     invalidReceipts?: string[];
     orderedPullRequests?: string;
+    readings: import("./review_queue.ts").PullRequestReading[];
     limit: number | null;
+    readAt: string;
     refreshedAt: string;
   },
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(
+  return changeCommitments(
     runId,
     (record) => {
       requireSameHands(record, expected.readUnder);
@@ -1500,6 +1642,17 @@ export function recordQueueSnapshot(
   );
 }
 
+/**
+ * Change a run in a way that can restore what its finished work holds, such as a pull request that
+ * reopened. Every capacity decision holds the ownership lock, so none of them can miss the change.
+ */
+function changeCommitments(...change: Parameters<typeof changeRun>): Promise<RunRecord> {
+  const options = change[3];
+  return refusing(() =>
+    withFileLock(ownershipLockPath(options), () => changeRun(...change), options)
+  );
+}
+
 /** Refresh against GitHub and publish only if no concurrent update changed the tracked list. */
 export async function refreshPullRequestRun(
   runId: string,
@@ -1510,14 +1663,14 @@ export async function refreshPullRequestRun(
   const call = await invocation(identity, options);
   const current = await readOwned(runId, identity, options, call);
   if (current.scope.kind !== "prs") throw new DirectorRefusal("conflict", "Not a PR run");
-  const previous = current.pullRequests ?? [];
+  const previous = current.pullRequests ?? [], readAt = nowIso(options);
   const tracked = await refreshPullRequests(
     source,
     current.scope.repository,
     previous,
     current.scope.order,
   );
-  return await changeRun(
+  return await changeCommitments(
     runId,
     (record) => {
       requireSameHands(record, current.coordinator);
@@ -1537,6 +1690,8 @@ export async function refreshPullRequestRun(
         ...record,
         ...keepSourceBranches(record),
         pullRequests: tracked,
+        pullRequestsReadAt: readAt,
+        pullRequestsRefreshedAt: nowIso(options),
         ...(retained ? { reviewReceipts: retained } : {}),
       };
     },
@@ -1798,13 +1953,7 @@ export function claimAssignment(
         }
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
         const held = activeAssignment(record, key);
@@ -2000,6 +2149,7 @@ export class UnsizedLaunch extends DirectorRefusal {
     super(
       "unreadable",
       `Cannot size overlapping ${allowances.join(" and ")} reservations against a current balance`,
+      "allowance",
     );
   }
 }
@@ -2232,13 +2382,7 @@ export function releaseUnusedRepairCheckout(
         }
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         if (
           JSON.stringify(record) !== JSON.stringify(expected) ||
@@ -2630,6 +2774,7 @@ export function claimPullRequestAction(
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           directReview: request.prAction?.directReview === true,
           requestMinimums: request.allowanceReservation?.minimums,
+          exclude: { runId, key, onlyIntended: true },
           options,
         });
         const next = addHandoffIntent(
@@ -2728,15 +2873,185 @@ export function consumeAgyPrLaunch(
   return consumePrLaunch(runId, key, handoffId, "agy", model, expected, options, before);
 }
 
-export function consumePrLaunch(
+type LaunchedAssignment = RunRecord["assignments"][number];
+type LaunchedHandoff = LaunchedAssignment["handoffs"][number];
+
+/**
+ * Free a current launch that was refused before it started anything, so that it can be prepared once
+ * more. A transfer took over earlier work, so it keeps that work and returns to its
+ * last verified step without a place or an allowance. Only launching it again reserves them.
+ */
+function releaseUnusedLaunch(
+  record: RunRecord,
+  { key, repository, prAction }: LaunchedAssignment,
+  handoffId: string,
+  now: string,
+): RunRecord {
+  const next = structuredClone(record);
+  const transfer = next.transferIntents?.find((item) =>
+    item.nextHandoffId === handoffId && item.status === "launching"
+  );
+  if (transfer) {
+    transfer.status = "verified";
+    const handoff = activeAssignment(next, key)?.handoffs.at(-1);
+    if (handoff) {
+      delete handoff.cliLaunch;
+      handoff.launchRetiredAt = now;
+      if (handoff.allowanceReservation) handoff.allowanceReservation.releasedAt = now;
+    }
+    return next;
+  }
+  const checkout = next.repairCheckouts?.findLast((item) =>
+    item.repository.toLowerCase() === repository.toLowerCase() &&
+    item.path === prAction?.worktree
+  );
+  if (
+    checkout?.status === "consumed" && checkout.head === prAction?.head &&
+    checkout.baseTip === prAction.baseTip
+  ) checkout.status = "created";
+  return recordHandoffOutcome(next, key, handoffId, { notStarted: true }, now);
+}
+
+/** What the last look at a target found that the rest of its launch relies on. */
+export interface LaunchEvidence {
+  /** Newer readings of the run's pull requests, which decide what other reviews still hold. */
+  readings?: PullRequestReading[];
+  /** When the evidence ends. */
+  validUntil?: string;
+  /** Read again what may end at any time. It is asked for once the used launch was saved. */
+  again?: () => Promise<LaunchEvidence>;
+}
+
+/** What a launch relies on outside its record. The locks are held, so none of these may take one. */
+export interface LaunchChecks {
+  /** Require that nobody works in the checkout, which means looking for processes. */
+  idle?: () => Promise<void>;
+  /** Compare the checkout. This comes after every slower check. */
+  checkout?: () => Promise<void>;
+}
+export interface LaunchGate extends LaunchChecks {
+  /** Read the live issue or pull request and the selection again, once the balances were read. */
+  target?: (record: RunRecord) => Promise<LaunchEvidence | void>;
+  /** Start the worker at once, before the locks are given up. */
+  start?: (saved: RunRecord) => void;
+}
+
+const unclaimed = () =>
+  new DirectorRefusal(
+    "conflict",
+    "The prepared turn no longer holds its allowance; prepare it again",
+    "launch-stale",
+  );
+
+/**
+ * Require that the latest handoff holds its reservation and matching claim whenever its work draws
+ * on an allowance. A released pair is permitted only for a verified retry that still matches the
+ * retired attempt.
+ */
+function requireSameClaim(
+  record: RunRecord,
+  key: string,
+  { allowRetired = false }: { allowRetired?: boolean } = {},
+): void {
+  const assignment = activeAssignment(record, key), handoff = assignment?.handoffs.at(-1);
+  if (!assignment || !handoff) throw unclaimed();
+  const needed = assignmentAllowances(assignment, routedReviewer(record, assignment)) ?? [];
+  if (!needed.length) return;
+  const held = handoff.allowanceReservation;
+  const released = held?.releasedAt !== undefined;
+  const retiredRetry = allowRetired && released && handoff.launchRetiredAt !== undefined &&
+    held.releasedAt === handoff.launchRetiredAt;
+  if (
+    !held || (released && !retiredRetry) ||
+    handoff.allowanceClaim !== spellClaim(record, assignment, handoff) ||
+    held.allowances.toSorted().join() !== needed.toSorted().join()
+  ) throw unclaimed();
+}
+
+/**
+ * Require that an attempt still holds what was claimed for exactly this work, worker and reviewer,
+ * and that this is what the two of them draw on now.
+ */
+function requireClaim(
+  record: RunRecord,
+  assignment: LaunchedAssignment,
+  attempt: Pick<
+    LaunchedHandoff,
+    "id" | "launchId" | "coordinatorGeneration" | "allowanceReservation" | "allowanceClaim"
+  >,
+): void {
+  const needed = assignmentAllowances(assignment, routedReviewer(record, assignment)) ?? [];
+  const held = attempt.allowanceReservation;
+  if (
+    !needed.length ||
+    held && held.releasedAt === undefined &&
+      attempt.allowanceClaim === spellClaim(record, assignment, attempt) &&
+      held.allowances.toSorted().join() === needed.toSorted().join()
+  ) return;
+  throw unclaimed();
+}
+
+/**
+ * Save that a prepared Codex launch was refused before it was used, so that its work can be prepared
+ * again. Its command authenticated the request when it began, and a newer request does not change
+ * that nothing started. A launch that was used, replaced or put on hold is left as it is, and so is
+ * one that was prepared under another `generation`: its coordinator may have spawned a native worker.
+ */
+export function settleUnusedLaunch(
   runId: string,
   key: string,
   handoffId: string,
-  tool: "agy" | "claude-code",
-  model: string,
-  expected: NonNullable<RunRecord["assignments"][number]["prAction"]>,
+  worker: { model: string; effort?: string; launchId?: string; generation: number },
   options: DirectorOptions = {},
-  before?: RunRecord,
+): Promise<void> {
+  return refusing(() =>
+    withFileLock(runPaths(runId, options).lock, async () => {
+      const read = await readRun(runId, options);
+      if (!("record" in read) || read.record.status === "complete") return;
+      const { record } = read, item = activeAssignment(record, key), last = item?.handoffs.at(-1);
+      const on = (keys?: string[]) =>
+        keys?.some((held) => held.toLowerCase() === key.toLowerCase());
+      if (
+        !item || !last || item.status !== "intended" || item.worker.tool !== "codex" ||
+        item.worker.model !== worker.model || item.worker.effort !== worker.effort ||
+        last.id !== handoffId || last.launchId !== worker.launchId || last.cliLaunch ||
+        last.coordinatorGeneration !== worker.generation ||
+        last.started || last.outcome || last.launchRefusal || item.prAction?.launchConsumed ||
+        on(record.recoveryHolds) || record.recoveryPending ||
+        // A transfer that is not launching was released already, and keeps its work.
+        record.transferIntents?.some((intent) =>
+          intent.nextHandoffId === handoffId && intent.status !== "launching"
+        )
+      ) return;
+      await save(releaseUnusedLaunch(record, item, handoffId, nowIso(options)), options);
+    }, options)
+  );
+}
+
+/** Refuse a rerouted or corrected issue once the decision that chose its worker has expired. */
+function requireRoute(record: RunRecord, handoffId: string, options: DirectorOptions): void {
+  const routed = record.routingIntents?.find((intent) => intent.handoffId === handoffId);
+  const stale = record.staleIntents?.find((intent) => intent.handoffId === handoffId);
+  if (!routed && !stale) return;
+  const validUntil = Date.parse(routed?.capacityValidUntil ?? stale?.validUntil ?? "");
+  if (Date.parse(nowIso(options)) < validUntil) return;
+  throw new DirectorRefusal(
+    "conflict",
+    "The decision that chose this worker expired before it started",
+    "launch-stale",
+  );
+}
+
+/** Use up a prepared launch once, under the locks that also decide who owns the run. */
+function consumeLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  name: string,
+  isCurrent: (item: LaunchedAssignment, handoff: LaunchedHandoff, record: RunRecord) => boolean,
+  consume: (item: LaunchedAssignment, handoff: LaunchedHandoff) => void,
+  options: DirectorOptions = {},
+  { target, idle, checkout, start }: LaunchGate = {},
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -2748,40 +3063,247 @@ export function consumePrLaunch(
       }
       const runs = entries.flatMap((entry) => "record" in entry ? [entry.record] : []);
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
+        await requireSameOwner(identity, call, options);
+        const record = await readOwned(runId, identity, options, call);
+        requireRecovered(record, key);
+        const item = activeAssignment(record, key);
+        const handoff = item?.handoffs.at(-1);
+        if (
+          !item || item.status !== "intended" || !handoff || handoff.id !== handoffId ||
+          handoff.launchRefusal || handoff.cliLaunch || !isCurrent(item, handoff, record)
+        ) {
           throw new DirectorRefusal(
             "conflict",
-            "The Director invocation changed while waiting for the lock",
+            `The prepared ${name} is stale or consumed`,
+            "launch-stale",
           );
         }
-        const record = await readOwned(runId, identity, options, call);
-        const item = requirePendingPr(record, key, handoffId, before ?? record);
-        requireLinkedOwnership(record, runs, item);
-        if (
-          item.worker.tool !== tool || item.worker.model !== model ||
-          !item.prAction ||
-          JSON.stringify(item.prAction) !== JSON.stringify(expected)
-        ) {
-          throw new DirectorRefusal("conflict", "The prepared PR launch is stale or consumed");
+        if (item.prAction) requireLinkedOwnership(record, runs, item);
+        const transfer = record.transferIntents?.find((intent) =>
+          intent.nextHandoffId === handoffId
+        );
+        if (transfer && transfer.status !== "launching") {
+          throw new DirectorRefusal(
+            "conflict",
+            "The transfer must be checked and launched again",
+            "launch-stale",
+          );
         }
-        const handoff = item.handoffs.at(-1)!;
-        const reserved = await reserveTerminalAndAllowance({
-          identity,
-          record,
-          runs: runs.map((run) => run.runId === runId ? record : run),
-          assignment: item,
-          requestMinimums: handoff.allowanceReservation?.minimums,
-          exclude: { runId, key, handoffId, onlyIntended: true },
-          options,
-        });
+        const unused = structuredClone(record),
+          releasable = !!transfer || item.worker.tool === "codex";
+        let used = false;
+        let observedReadings = false;
+        /** Nothing was started, so the launch can be prepared or made again. */
+        const refuse = async (error: unknown): Promise<never> => {
+          if (releasable) {
+            await save(releaseUnusedLaunch(unused, item, handoffId, nowIso(options)), options);
+          } else if (used || observedReadings) await save(unused, options);
+          throw error;
+        };
+        /** The last word on a launch. What it reads quickly comes after what it reads slowly. */
+        const requireCurrent = async ({ approval, requirePlace }: typeof reserved) => {
+          await idle?.();
+          if (releasable) await requirePlace();
+          await checkout?.();
+          await requireSameOwner(identity, call, options);
+          if (transfer) requireTransferEvidence(record, transfer, options);
+          requireRoute(record, handoffId, options);
+          if (releasable) requireUnexpired(approval, options);
+        };
+        const reserve = async () => {
+          const reviewerOverride = routedReviewer(record, item);
+          if (hasBlockingQuestion(record, key, assignmentAllowances(item, reviewerOverride))) {
+            throw new DirectorRefusal("conflict", `${key} has a pending question`);
+          }
+          if (releasable) requireClaim(record, item, handoff);
+          return await reserveTerminalAndAllowance({
+            identity,
+            record,
+            runs: runs.map((run) => run.runId === runId ? record : run),
+            assignment: item,
+            usePlanBudget: record.scope.kind !== "prs",
+            reviewerOverride,
+            requestMinimums: handoff.allowanceReservation?.minimums,
+            currentCapacity: releasable ? "all" : undefined,
+            exclude: { runId, key, handoffId, onlyIntended: true },
+            options,
+          });
+        };
+        const reserved = await reserve().catch(refuse);
+        /** Judge the rest of the launch by what was just read, and no longer than that holds. */
+        const rely = (found: LaunchEvidence | void) => {
+          const { approval } = reserved;
+          if (found?.validUntil !== undefined) {
+            approval.validUntil = Math.min(approval.validUntil, Date.parse(found.validUntil));
+          }
+          if (found?.readings) {
+            const observedAt = nowIso(options);
+            record.reviewQueue = { ...(record.reviewQueue as object), readings: found.readings };
+            // A reading counts only up to when its run was saved.
+            record.updatedAt = observedAt;
+            unused.reviewQueue = { ...(unused.reviewQueue as object), readings: found.readings };
+            unused.updatedAt = observedAt;
+            observedReadings = true;
+          }
+          return found?.again;
+        };
+        // Reading the balances took time. The live target is remote, so it is read only here.
+        const again = await (async () => {
+          const last = rely(await target?.(record));
+          await requireCurrent(reserved);
+          return last;
+        })().catch(refuse);
         handoff.terminalOrigin = reserved.terminalOrigin;
         handoff.allowanceReservation = reserved.allowanceReservation;
-        item.prAction.launchConsumed = true;
-        return await save(record, options);
+        bindClaim(record, key);
+        consume(item, handoff);
+        const saved = await save(record, options);
+        used = true;
+        // Saving takes time as well.
+        await (async () => {
+          rely(await again?.());
+          await requireCurrent(reserved);
+        })().catch(refuse);
+        start?.(saved);
+        return saved;
       }, options);
     }, options);
   });
+}
+
+export function consumePrLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  tool: "agy" | "claude-code" | "codex",
+  model: string,
+  expected: NonNullable<LaunchedAssignment["prAction"]>,
+  options: DirectorOptions = {},
+  /** The run as the caller judged it. */
+  before?: RunRecord,
+  gate?: LaunchGate,
+): Promise<RunRecord> {
+  return consumeLaunch(
+    runId,
+    key,
+    handoffId,
+    "PR launch",
+    (item, _handoff, record) =>
+      !!requirePendingPr(record, key, handoffId, before ?? record) &&
+      item.worker.tool === tool && item.worker.model === model &&
+      JSON.stringify(item.prAction) === JSON.stringify(expected),
+    (item) => item.prAction!.launchConsumed = true,
+    options,
+    gate,
+  );
+}
+
+/**
+ * Use up the one CLI launch of a prepared Codex handoff, and save what recovery later compares: the
+ * digest of its whole instruction and the folder that it runs in.
+ */
+export function consumeCodexLaunch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  worker: { model: string; effort?: string; launchId?: string },
+  launch: NonNullable<LaunchedHandoff["cliLaunch"]>,
+  options: DirectorOptions = {},
+  gate?: LaunchGate,
+): Promise<RunRecord> {
+  return consumeLaunch(
+    runId,
+    key,
+    handoffId,
+    "Codex launch",
+    (item, handoff, record) =>
+      item.worker.tool === "codex" && item.worker.model === worker.model &&
+      item.worker.effort === worker.effort && !handoff.started && !handoff.outcome &&
+      handoff.launchId === worker.launchId &&
+      handoff.coordinatorGeneration === record.coordinator.generation &&
+      (!item.prAction ||
+        (!item.prAction.launchConsumed && item.prAction.promptDigest === launch.promptDigest)),
+    (_item, handoff) => handoff.cliLaunch = launch,
+    options,
+    gate,
+  );
+}
+
+/** Use up the one launch of a transfer to Antigravity, right before its wrapper starts the worker. */
+export function consumeAgyTransfer(
+  runId: string,
+  key: string,
+  handoffId: string,
+  launch: NonNullable<LaunchedHandoff["cliLaunch"]>,
+  { isCurrent, ...gate }: LaunchGate & { isCurrent: (record: RunRecord) => boolean },
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return consumeLaunch(
+    runId,
+    key,
+    handoffId,
+    "Antigravity transfer",
+    (item, handoff, record) =>
+      item.worker.tool === "agy" && !handoff.started && !handoff.outcome &&
+      isCurrent(record),
+    (_item, handoff) => handoff.cliLaunch = launch,
+    options,
+    gate,
+  );
+}
+
+/**
+ * The replacement of a transfer to Antigravity whose current launch started nothing. A launch is used
+ * up under the locks before its worker starts, and one that ended can no longer be used.
+ */
+function unusedAgyTransfer(
+  record: RunRecord,
+  id: string,
+  launchId: string | undefined,
+): { item: LaunchedAssignment; handoffId: string } | undefined {
+  const intent = record.transferIntents?.find((entry) => entry.id === id);
+  const item = intent && activeAssignment(record, intent.assignment), last = item?.handoffs.at(-1);
+  return intent?.status === "launching" && item?.worker.tool === "agy" &&
+      item.status === "intended" && last?.id === intent.nextHandoffId && !!launchId &&
+      last.launchId === launchId && !last.cliLaunch && !last.started &&
+      !last.outcome
+    ? { item, handoffId: last.id }
+    : undefined;
+}
+
+/**
+ * Save that a launch of a transfer to Antigravity was refused before it started. Its work stays
+ * owned, and only a newly checked launch may start it. A launch that was used is left as it is.
+ * Recovery gives the hold that it saw, and ends nothing once that hold or its coordinator is gone.
+ */
+export function refuseAgyTransfer(
+  runId: string,
+  id: string,
+  launchId: string | undefined,
+  options: DirectorOptions = {},
+  held?: { key: string; generation: number },
+): Promise<RunRecord> {
+  return changeRun(
+    runId,
+    (record) => {
+      const key = held?.key.toLowerCase();
+      const last = held && activeAssignment(record, held.key)?.handoffs.at(-1);
+      if (
+        held &&
+        (record.coordinator.generation !== held.generation || last?.launchId !== launchId ||
+          !record.recoveryHolds?.some((item) => item.toLowerCase() === key))
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The recovery hold or its launch changed; read it again",
+        );
+      }
+      const unused = unusedAgyTransfer(record, id, launchId);
+      return unused && releaseUnusedLaunch(record, unused.item, unused.handoffId, nowIso(options));
+    },
+    true,
+    options,
+  );
 }
 
 /** Durably record a pre-start launcher refusal and hold the PR without consuming the launch. */
@@ -2846,13 +3368,7 @@ export function recoverFailedPrLaunch(
         throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         if (record.recoveryPending !== undefined || JSON.stringify(record) !== expected) {
           throw new DirectorRefusal("conflict", "The recovery hold changed before release");
@@ -2994,13 +3510,36 @@ export function recordAgyWorkerStart(
   );
 }
 
+/** Save the session of a Codex CLI worker once its record shows the requested turn. */
+export function recordCodexWorkerStart(
+  runId: string,
+  key: string,
+  handoffId: string,
+  sessionRef: string,
+  model: string,
+  pullRequest: boolean,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return recordWorkerStart(
+    runId,
+    key,
+    handoffId,
+    sessionRef,
+    model,
+    "codex",
+    pullRequest,
+    undefined,
+    options,
+  );
+}
+
 function recordWorkerStart(
   runId: string,
   key: string,
   handoffId: string,
   sessionRef: string,
   model: string,
-  tool: "agy" | "claude-code",
+  tool: "agy" | "claude-code" | "codex",
   requirePrAction: boolean,
   worktree: string | undefined,
   options: DirectorOptions,
@@ -3086,6 +3625,8 @@ export function recordCodexTerminal(
   sessionId: string,
   turnStatus: "finished" | "failed",
   options: DirectorOptions = {},
+  /** The verified turn, when the CLI started this worker. */
+  verifiedTurn?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -3104,6 +3645,7 @@ export function recordCodexTerminal(
         );
       }
       handoff.outcome.turnStatus = turnStatus;
+      if (verifiedTurn) handoff.verifiedTurn = verifiedTurn;
       if (handoff.allowanceReservation && !handoff.allowanceReservation.releasedAt) {
         handoff.allowanceReservation.releasedAt = nowIso(options);
       }
@@ -3157,6 +3699,7 @@ export function claimContinuation(
   repairRecheck?: (
     record: RunRecord,
   ) => Promise<Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>>,
+  currentCapacity?: "all",
 ): Promise<{ record: RunRecord; continuationId: string }> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
@@ -3172,13 +3715,7 @@ export function claimContinuation(
         runRecords.push(entry.record);
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
-        if (!sameInvocation(call, await invocation(identity, options))) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The Director invocation changed while waiting for the lock",
-          );
-        }
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
         const assignment = activeAssignment(record, key);
@@ -3281,6 +3818,8 @@ export function claimContinuation(
           runs: runRecords.map((item) => item.runId === runId ? record : item),
           assignment,
           usePlanBudget: record.scope.kind !== "prs",
+          reviewerOverride: routedReviewer(record, assignment),
+          currentCapacity,
           exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id },
           options,
         });
@@ -3289,6 +3828,178 @@ export function claimContinuation(
       }, options);
     }, options);
   });
+}
+
+/** The last checks of a claimed continuation. The locks are held, so they may not take one. */
+export interface ContinuationDelivery {
+  /** Its provider balances are used again. Everything else is judged from what is saved now. */
+  approval: CapacityApproval;
+  /** Check the checkout and the pull request again, which can be slow. */
+  checkout: () => Promise<void>;
+  /** Check that the worker is still idle after the turn that was verified. */
+  worker: () => Promise<void>;
+  /** Compare the checkout and the session once more, after every slower check. */
+  settled?: () => Promise<void>;
+  /** Start the turn at once, before the locks are given up. */
+  start?: () => void;
+}
+
+/** Save that a claimed continuation was never sent. What the worker held before it counts again. */
+const neverSent = (
+  record: RunRecord,
+  key: string,
+  continuationId: string,
+  options: DirectorOptions,
+): RunRecord =>
+  observeContinuation(
+    record,
+    key,
+    continuationId,
+    { notStarted: true },
+    true,
+    undefined,
+    nowIso(options),
+  );
+
+/**
+ * Save that a claimed continuation was never sent, for the command that claimed it. A newer request
+ * may own the run by now, which does not change that. One that has an end is left as it is.
+ */
+export function settleUnsentContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  options: DirectorOptions = {},
+): Promise<void> {
+  return refusing(() =>
+    withFileLock(runPaths(runId, options).lock, async () => {
+      const read = await readRun(runId, options);
+      const pending = "record" in read
+        ? activeAssignment(read.record, key)?.continuation
+        : undefined;
+      if (!("record" in read) || pending?.id !== continuationId || pending.outcome) return;
+      await save(neverSent(read.record, key, continuationId, options), options);
+    }, options)
+  );
+}
+
+/**
+ * Judge a claimed continuation under the ownership and run locks, leaving out its own claim. Nothing
+ * was sent when it is refused, and that is saved before the locks are given up. With `attach` the
+ * changed record is saved, and everything that saving could outlast is checked once more.
+ */
+async function judgeContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  options: DirectorOptions,
+  delivery?: ContinuationDelivery,
+  attach?: (record: RunRecord) => RunRecord,
+): Promise<{ record: RunRecord; approval: CapacityApproval }> {
+  let approval: CapacityApproval | undefined;
+  const record = await refusing(async () => {
+    const identity = await verifyCoordinator(options), call = await invocation(identity, options);
+    /** Returns the last check, which is made again after a save. */
+    const judge = async (record: RunRecord): Promise<() => Promise<void>> => {
+      requireRecovered(record, key);
+      const assignment = activeAssignment(record, key), pending = assignment?.continuation;
+      if (
+        !assignment || assignment.status !== "dispatched" || pending?.id !== continuationId ||
+        pending.outcome || pending.coordinatorGeneration !== record.coordinator.generation
+      ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
+      const hold = continuationHold(record, assignment);
+      if (hold) throw new DirectorRefusal("conflict", hold);
+      const reviewerOverride = routedReviewer(record, assignment);
+      requireClaim(record, assignment, pending);
+      // Neither the checkout nor other live work waits for these locks, and checking either one takes
+      // time. So the capacity is judged after the checkout was checked, and then it is checked again.
+      await delivery?.checkout();
+      const reading = delivery?.approval.reading;
+      const runs = (await listRuns(options)).map((entry) => {
+        if ("record" in entry) return entry.runId === runId ? record : entry.record;
+        throw new DirectorRefusal("unreadable", "Workstream ownership is unreadable");
+      });
+      const reserved = await reserveTerminalAndAllowance({
+        identity,
+        record,
+        runs,
+        assignment,
+        usePlanBudget: record.scope.kind !== "prs",
+        reviewerOverride,
+        requestMinimums: pending.allowanceReservation?.minimums,
+        currentCapacity: "all",
+        exclude: { runId, key, handoffId: assignment.handoffs.at(-1)?.id, continuationId },
+        reading: reading?.resetUnknown ? undefined : reading,
+        options,
+      });
+      approval = reserved.approval;
+      await delivery?.checkout();
+      return async () => {
+        if (delivery) {
+          await delivery.worker();
+          await reserved.requirePlace();
+          await delivery.settled?.();
+        }
+        await requireSameOwner(identity, call, options);
+        requireUnexpired(reserved.approval, options);
+      };
+    };
+    return await withFileLock(
+      ownershipLockPath(options),
+      () =>
+        withFileLock(runPaths(runId, options).lock, async () => {
+          await requireSameOwner(identity, call, options);
+          const record = await readOwned(runId, identity, options, call);
+          const unsent = structuredClone(record);
+          try {
+            const requireCurrent = await judge(record);
+            await requireCurrent();
+            delivery?.start?.();
+            if (!attach) return record;
+            const attached = await save(attach(record), options);
+            await requireCurrent();
+            return attached;
+          } catch (error) {
+            // Whoever asked for this may own the run no more, so its end is saved here. One that was
+            // attached earlier may have been sent.
+            const pending = activeAssignment(unsent, key)?.continuation;
+            if (pending?.id === continuationId && !pending.outcome && !pending.native) {
+              await save(neverSent(unsent, key, continuationId, options), options);
+            }
+            throw error;
+          }
+        }, options),
+      options,
+    );
+  });
+  return { record, approval: approval! };
+}
+
+/**
+ * Check the capacity of a claimed continuation again, with new provider readings, after it was
+ * prepared. That takes time, so `confirmContinuation` has the last word.
+ */
+export async function recheckContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  options: DirectorOptions = {},
+): Promise<CapacityApproval> {
+  return (await judgeContinuation(runId, key, continuationId, options)).approval;
+}
+
+/**
+ * The last step before a continuation is sent. One that is not sent by `start` has to be sent without
+ * reading or awaiting anything after this.
+ */
+export async function confirmContinuation(
+  runId: string,
+  key: string,
+  continuationId: string,
+  delivery: ContinuationDelivery,
+  options: DirectorOptions = {},
+): Promise<RunRecord> {
+  return (await judgeContinuation(runId, key, continuationId, options, delivery)).record;
 }
 
 /** Attach a single native follow-up to its already reserved continuation. */
@@ -3307,7 +4018,7 @@ export function recordExternalContinuation(
       requireRecovered(record, key);
       const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
       if (
-        !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
+        !assignment || !["claude-code", "agy", "codex"].includes(assignment.worker.tool) ||
         !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         assignment.worktreeDigest !== digest ||
@@ -3330,36 +4041,31 @@ export function recordExternalContinuation(
   );
 }
 
-/** Attach a single native follow-up to its already reserved continuation. */
-export function recordNativeContinuation(
+/** Confirm a native follow-up and attach it to its reserved continuation in the same step. */
+export async function recordNativeContinuation(
   runId: string,
   key: string,
   id: string,
   evidence: NonNullable<NonNullable<RunRecord["assignments"][number]["continuation"]>["native"]>,
+  delivery: ContinuationDelivery,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(
-    runId,
-    (record) => {
-      requireRecovered(record, key);
-      const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
-      if (
-        !assignment || assignment.worker.tool !== "codex" || !continuation ||
-        continuation.id !== id || continuation.outcome || continuation.native ||
-        continuation.coordinatorGeneration !== record.coordinator.generation ||
-        evidence.read !== undefined || evidence.delivery !== undefined ||
-        assignment.worker.sessionRef !== evidence.sessionId ||
-        assignment.worktreeDigest !== evidence.worktreeDigest ||
-        record.coordinator.sessionId !== evidence.coordinatorSessionId
-      ) {
-        throw new DirectorRefusal("conflict", "The native continuation changed before preparation");
-      }
-      continuation.native = evidence;
-      return record;
-    },
-    true,
-    options,
-  );
+  const attach = (record: RunRecord) => {
+    const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
+    if (
+      !assignment || assignment.worker.tool !== "codex" || !continuation ||
+      continuation.id !== id || continuation.outcome || continuation.native ||
+      evidence.read !== undefined || evidence.delivery !== undefined ||
+      assignment.worker.sessionRef !== evidence.sessionId ||
+      assignment.worktreeDigest !== evidence.worktreeDigest ||
+      record.coordinator.sessionId !== evidence.coordinatorSessionId
+    ) {
+      throw new DirectorRefusal("conflict", "The native continuation changed before preparation");
+    }
+    continuation.native = evidence;
+    return record;
+  };
+  return (await judgeContinuation(runId, key, id, options, delivery, attach)).record;
 }
 
 /** Atomically record a Codex worker's verified read under the ownership and run locks. */
@@ -3573,7 +4279,35 @@ export function recordRoutingIntent(
   intent: RoutingIntent,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => addRoutingIntent(record, intent), true, options);
+  return changeRun(
+    runId,
+    (record) => {
+      requireSameClaim(record, intent.assignment);
+      return addRoutingIntent(record, intent);
+    },
+    true,
+    options,
+  );
+}
+
+/** Save a route that is about to start its worker, unless its decision expires before or meanwhile. */
+async function saveRoute(
+  before: RunRecord,
+  next: RunRecord,
+  handoffId: string,
+  options: DirectorOptions,
+  recheck?: (saved: RunRecord) => Promise<void>,
+): Promise<RunRecord> {
+  requireRoute(next, handoffId, options);
+  const saved = await save(next, options);
+  try {
+    requireRoute(next, handoffId, options);
+    await recheck?.(saved);
+  } catch (error) {
+    await save(before, options);
+    throw error;
+  }
+  return saved;
 }
 
 export function recordStaleTransition(
@@ -3581,6 +4315,8 @@ export function recordStaleTransition(
   intent: StaleIntent,
   from?: "intended" | "verified",
   options: DirectorOptions = {},
+  /** Until when the triage behind a launch is current. */
+  validUntil?: string,
 ): Promise<RunRecord> {
   if (intent.status !== "launching") {
     return changeRun(runId, (record) => transitionStale(record, intent, from), true, options);
@@ -3602,7 +4338,11 @@ export function recordStaleTransition(
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, intent.assignment);
         const assignment = activeAssignment(record, intent.assignment);
-        if (!assignment) throw new DirectorRefusal("conflict", "The assignment is unavailable");
+        const claimed = assignment?.handoffs.at(-1);
+        if (!assignment || !claimed) {
+          throw new DirectorRefusal("conflict", "The assignment is unavailable");
+        }
+        requireClaim(record, assignment, claimed);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -3626,7 +4366,10 @@ export function recordStaleTransition(
             handoff.allowanceReservation = reserved.allowanceReservation;
           }
         }
-        return await save(next, options);
+        bindClaim(next, intent.assignment);
+        const saved = next.staleIntents!.find((item) => item.id === intent.id)!;
+        if (validUntil !== undefined) saved.validUntil = validUntil;
+        return await saveRoute(record, next, intent.handoffId, options);
       }, options);
     }, options);
   });
@@ -3637,6 +4380,7 @@ export function recordRoutingReadback(
   expected: RoutingIntent,
   readback: () => Promise<void>,
   options: DirectorOptions = {},
+  report?: Pick<TransferSizing, "sourceRef" | "observedAt" | "validUntil">,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
@@ -3649,9 +4393,16 @@ export function recordRoutingReadback(
           "The fallback route changed before readback",
         );
       }
+      requireSameClaim(record, expected.assignment);
       // Verify the exact active handoff before the external edit. A failed write or
       // readback leaves the persisted intent pending for recovery.
       const next = verifyRoutingIntent(record, expected.id);
+      if (report) {
+        const verified = next.routingIntents!.find((item) => item.id === expected.id)!;
+        verified.capacitySourceRef = report.sourceRef;
+        verified.capacityObservedAt = report.observedAt;
+        verified.capacityValidUntil = report.validUntil;
+      }
       await readback();
       return next;
     },
@@ -3664,8 +4415,18 @@ export function claimRoutingLaunch(
   runId: string,
   id: string,
   options: DirectorOptions = {},
+  /** The report that the launch was just judged by. */
+  report?: Pick<TransferSizing, "sourceRef" | "observedAt" | "validUntil" | "endUnknown">,
+  /** Recheck any skipped allowance with an unknown reset time after saving the launch. */
+  recheck?: (saved: RunRecord) => Promise<void>,
 ): Promise<RunRecord> {
   return refusing(async () => {
+    if (report?.endUnknown && !recheck) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Skipped allowance with unknown reset time must be rechecked after saving",
+      );
+    }
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
@@ -3704,6 +4465,7 @@ export function claimRoutingLaunch(
           },
           expectedMinimums: options.allowanceMinimums ?? savedPlanMinimums(record),
         });
+        requireClaim(record, assignment, assignment.handoffs.at(-1)!);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -3711,7 +4473,7 @@ export function claimRoutingLaunch(
           assignment,
           usePlanBudget: true,
           reviewerOverride: intent.reviewer,
-          verifyFallbackBalances: true,
+          currentCapacity: "all",
           exclude,
           options,
         });
@@ -3724,10 +4486,70 @@ export function claimRoutingLaunch(
             handoff.allowanceReservation = reserved.allowanceReservation;
           }
         }
-        return await save(next, options);
+        bindClaim(next, intent.assignment);
+        const saved = next.routingIntents!.find((item) => item.id === id)!;
+        if (report) {
+          saved.capacitySourceRef = report.sourceRef;
+          saved.capacityObservedAt = report.observedAt;
+          saved.capacityValidUntil = report.validUntil;
+        }
+        return await saveRoute(record, next, intent.handoffId, options, recheck);
       }, options);
     }, options);
   });
+}
+
+/** The evidence that chose and sized a transfer. The route and the assessment expire separately. */
+export interface TransferSizing {
+  minimums?: Partial<Record<DirectorAllowance, number>>;
+  assessment?: { saved: string; validUntil: string };
+  sourceRef: string;
+  observedAt: string;
+  validUntil: string;
+  endUnknown?: boolean;
+  /** Recheck any skipped allowance with an unknown reset time after saving the launch. */
+  recheck?: (saved: RunRecord) => Promise<void>;
+}
+
+/** Bind a pending transfer to the evidence that its current step relies on. */
+function bindTransfer(
+  intent: TransferIntent,
+  { sourceRef, observedAt, validUntil, assessment }: TransferSizing,
+): void {
+  intent.capacitySourceRef = sourceRef;
+  intent.capacityObservedAt = observedAt;
+  intent.capacityValidUntil =
+    assessment && Date.parse(assessment.validUntil) < Date.parse(validUntil)
+      ? assessment.validUntil
+      : validUntil;
+  if (assessment) intent.assessment = assessment.saved;
+  else delete intent.assessment;
+}
+
+/** The balances that a transfer's reservation was judged by can expire before its other evidence. */
+function limitTransfer(intent: TransferIntent, { validUntil }: CapacityApproval): void {
+  if (validUntil < Date.parse(intent.capacityValidUntil)) {
+    intent.capacityValidUntil = new Date(validUntil).toISOString();
+  }
+}
+
+/**
+ * Refuse a transfer whose evidence expired, or whose assessment was replaced since it was read. A
+ * reassignment that Josh ordered is verified by its own checks instead.
+ */
+export function requireTransferEvidence(
+  record: RunRecord,
+  intent: TransferIntent,
+  options: DirectorOptions = {},
+): void {
+  if (intent.repairReassignment) return;
+  if (
+    !(Date.parse(nowIso(options)) < Date.parse(intent.capacityValidUntil)) ||
+    (intent.assessment !== undefined &&
+      JSON.stringify(record.transferAssessment) !== intent.assessment)
+  ) {
+    throw new DirectorRefusal("conflict", "The transfer assessment changed or expired");
+  }
 }
 
 /** Atomically retain the previous worker and reserve its replacement under ownership lock. */
@@ -3737,10 +4559,12 @@ export function recordTransferIntent(
   intent: TransferIntent,
   options: DirectorOptions = {},
   recheckReassignment?: () => Promise<void>,
+  sizing?: TransferSizing,
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
+    if (sizing) bindTransfer(intent, sizing);
     return await withFileLock(ownershipLockPath(options), async () => {
       const allRuns = await listRuns(options);
       const runRecords: RunRecord[] = [];
@@ -3770,11 +4594,13 @@ export function recordTransferIntent(
           assignment: { skill: request.skill, worker: request.worker, prAction: request.prAction },
           usePlanBudget: record.scope.kind !== "prs",
           reviewerOverride: intent.reviewer,
-          verifyFallbackBalances: !!intent.repairReassignment,
+          currentCapacity: intent.repairReassignment ? "all" : undefined,
           requestMinimums: request.allowanceReservation?.minimums,
           exclude: { runId, key: intent.assignment, handoffId: intent.previousHandoffId },
           options,
         });
+        limitTransfer(intent, reserved.approval);
+        requireTransferEvidence(record, intent, options);
         const next = addTransferIntent(
           record,
           {
@@ -3794,6 +4620,17 @@ export function recordTransferIntent(
   });
 }
 
+/** The change that a transfer step makes outside the run. The locks are held, so it takes none. */
+export interface TransferEdit {
+  /** Read the target again. Returns the edit that it still needs, which also verifies the result. */
+  prepare: () => Promise<(() => Promise<void>) | undefined>;
+}
+
+/**
+ * Take the next step of a transfer under both locks, so that no takeover, question or assessment can
+ * come between its checks and its effects: the current owner, the pending handoff, the newest
+ * assessment and a reservation of what that one asks for. An `edit` is made after all of them.
+ */
 export function advanceTransferIntent(
   runId: string,
   id: string,
@@ -3801,23 +4638,11 @@ export function advanceTransferIntent(
   to: "verified" | "launching",
   options: DirectorOptions = {},
   recheckReassignment?: () => Promise<void>,
+  sizing?: TransferSizing,
+  edit?: TransferEdit,
+  /** The earlier worker and its checkout, checked again before an edit and before a launch. */
+  { idle, checkout }: LaunchChecks = {},
 ): Promise<RunRecord> {
-  if (to !== "launching") {
-    return changeRun(
-      runId,
-      (record) => {
-        if (record.transferIntents?.find((item) => item.id === id)?.repairReassignment) {
-          throw new DirectorRefusal(
-            "conflict",
-            "Use the reassignment verification under the ownership lock",
-          );
-        }
-        return advanceTransfer(record, id, from, to);
-      },
-      true,
-      options,
-    );
-  }
   return refusing(async () => {
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
@@ -3831,52 +4656,122 @@ export function advanceTransferIntent(
         runRecords.push(entry.record);
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
-        await recheckIdentity(identity, options);
+        await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
-        const intent = record.transferIntents?.find((item) => item.id === id);
-        requireRecovered(record, intent?.assignment);
-        const assignment = intent ? activeAssignment(record, intent.assignment) : undefined;
-        if (intent && assignment) {
-          if (intent.repairReassignment) {
-            if (!recheckReassignment) {
-              throw new DirectorRefusal(
-                "conflict",
-                "Reassignment evidence must be rechecked before launch",
-              );
-            }
-            await recheckReassignment();
-          }
-          const reserved = await reserveTerminalAndAllowance({
-            identity,
+        const next = advanceTransfer(record, id, from, to);
+        const intent = next.transferIntents!.find((item) => item.id === id)!;
+        requireRecovered(record, intent.assignment);
+        const assignment = activeAssignment(record, intent.assignment)!;
+        if (
+          hasBlockingQuestion(
             record,
-            runs: runRecords.map((item) => item.runId === runId ? record : item),
-            assignment,
-            usePlanBudget: record.scope.kind !== "prs",
-            reviewerOverride: intent.reviewer,
-            verifyFallbackBalances: !!intent.repairReassignment,
-            ...(intent.repairReassignment
-              ? { requestMinimums: assignment.handoffs.at(-1)?.allowanceReservation?.minimums }
-              : {}),
-            exclude: {
-              runId,
-              key: intent.assignment,
-              handoffId: intent.nextHandoffId,
-              onlyIntended: true,
-            },
-            options,
-          });
-          const next = advanceTransfer(record, id, from, to);
-          const handoff = activeAssignment(next, intent.assignment)?.handoffs.at(-1);
-          if (handoff) {
-            handoff.coordinatorGeneration = next.coordinator.generation;
-            if (reserved.terminalOrigin) handoff.terminalOrigin = reserved.terminalOrigin;
-            if (reserved.allowanceReservation) {
-              handoff.allowanceReservation = reserved.allowanceReservation;
-            }
-          }
-          return await save(next, options);
+            intent.assignment,
+            assignmentAllowances(assignment, intent.reviewer),
+          )
+        ) {
+          throw new DirectorRefusal("conflict", `${intent.assignment} has a pending question`);
         }
-        return await save(advanceTransfer(record, id, from, to), options);
+        if (intent.repairReassignment) {
+          if (to === "verified") {
+            throw new DirectorRefusal(
+              "conflict",
+              "Use the reassignment verification under the ownership lock",
+            );
+          }
+          if (!recheckReassignment) {
+            throw new DirectorRefusal(
+              "conflict",
+              "Reassignment evidence must be rechecked before launch",
+            );
+          }
+          await recheckReassignment();
+        }
+        if (sizing) bindTransfer(intent, sizing);
+        if (to === "launching" && sizing?.endUnknown && !sizing.recheck) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Skipped allowance with unknown reset time must be rechecked after saving",
+          );
+        }
+        requireSameClaim(record, intent.assignment, {
+          allowRetired: from === "verified" && to === "launching",
+        });
+        const reserved = await reserveTerminalAndAllowance({
+          identity,
+          record,
+          runs: runRecords.map((item) => item.runId === runId ? record : item),
+          assignment,
+          usePlanBudget: record.scope.kind !== "prs",
+          reviewerOverride: intent.reviewer,
+          currentCapacity: intent.repairReassignment ? "all" : undefined,
+          // The transfer's own assessment sizes it, not the run's plan for other work.
+          requestMinimums: sizing?.minimums ??
+            assignment.handoffs.at(-1)?.allowanceReservation?.minimums,
+          exclude: {
+            runId,
+            key: intent.assignment,
+            handoffId: intent.nextHandoffId,
+            onlyIntended: true,
+          },
+          options,
+        });
+        limitTransfer(intent, reserved.approval);
+        // Nothing is saved for evidence that already ended. The slow reads below come before the edit.
+        const current = async () => {
+          await idle?.();
+          await reserved.requirePlace();
+          await checkout?.();
+          await requireSameOwner(identity, call, options);
+          requireTransferEvidence(record, intent, options);
+          requireUnexpired(reserved.approval, options);
+        };
+        const reserve = (target: RunRecord) => {
+          const handoff = activeAssignment(target, intent.assignment)!.handoffs.at(-1)!;
+          handoff.coordinatorGeneration = target.coordinator.generation;
+          delete handoff.launchRetiredAt;
+          if (reserved.terminalOrigin) handoff.terminalOrigin = reserved.terminalOrigin;
+          if (reserved.allowanceReservation) {
+            handoff.allowanceReservation = reserved.allowanceReservation;
+          }
+          if (target === next && to === "launching") handoff.launchId = crypto.randomUUID();
+          bindClaim(target, intent.assignment);
+        };
+        reserve(next);
+        const apply = await edit?.prepare();
+        await current();
+        if (apply) {
+          // An interrupted edit may still have been made, so its share is held before it starts, with
+          // the evidence for that share.
+          const pending = structuredClone(record);
+          reserve(pending);
+          Object.assign(pending.transferIntents!.find((item) => item.id === id)!, intent, {
+            status: from,
+          });
+          await save(pending, options);
+          try {
+            await current();
+          } catch (error) {
+            // The edit certainly did not start, so the earlier claim stands.
+            await save(record, options);
+            throw error;
+          }
+          await apply();
+        }
+        const saved = await save(next, options);
+        try {
+          // Saving takes time as well, and nothing may start on evidence that ended meanwhile.
+          if (to === "launching") {
+            await current();
+            await sizing?.recheck?.(saved);
+          }
+        } catch (error) {
+          await save(
+            releaseUnusedLaunch(next, assignment, intent.nextHandoffId, nowIso(options)),
+            options,
+          );
+          throw error;
+        }
+        return saved;
       }, options);
     }, options);
   });
@@ -3924,10 +4819,22 @@ export function recordTransferOutcome(
   evidence: HandoffEvidence,
   question: Omit<PendingQuestion, "answer"> | undefined,
   options: DirectorOptions = {},
+  /** Which launch ended this way. An earlier one says nothing about the current one. */
+  launchId?: string,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
     (record) => {
+      const intent = record.transferIntents?.find((item) => item.id === id);
+      const item = activeAssignment(record, key), last = item?.handoffs.at(-1);
+      if (item && last && last.id === handoffId && !evidence.sessionRef) {
+        if (launchId && (intent?.status === "verified" || last.launchId !== launchId)) return;
+        const unstarted = item.worker.tool === "agy"
+          ? !!unusedAgyTransfer(record, id, launchId ?? last.launchId)
+          : evidence.notStarted && intent?.status === "launching" && item.status === "intended" &&
+            !last.started;
+        if (unstarted) return releaseUnusedLaunch(record, item, handoffId, nowIso(options));
+      }
       const next = recordHandoffOutcome(
         record,
         key,
@@ -4055,7 +4962,7 @@ export function associateVerifiedIssuePr(
   expected: RunRecord["assignments"][number],
   handoffId: string,
   number: number,
-  head: string,
+  { head, readAt }: { head: string; readAt: string },
   options: DirectorOptions = {},
   base?: { baseBranch: string; reportedBase: string; baseTip: string },
 ): Promise<RunRecord> {
@@ -4104,7 +5011,7 @@ export function associateVerifiedIssuePr(
           pullRequest: { number },
         });
         const linked = activeAssignment(next, expected.key)!.pullRequest!;
-        linked.verifiedHead = head;
+        Object.assign(linked, { verifiedHead: head, readAt, refreshedAt: nowIso(options) });
         if (base) {
           linked.baseBranch = base.baseBranch;
           linked.reportedBase = base.reportedBase;
@@ -4165,10 +5072,11 @@ export function finishVerifiedPrAssignment(
     reviewer: string;
     approved?: boolean;
   },
-  verifiedHead?: string,
+  verified?: { head: string; readAt: string },
   confirmTerminal?: () => Promise<boolean>,
 ): Promise<RunRecord> {
-  return changeRun(
+  // The refs that a repair verified can need another review, whose share comes back with them.
+  return changeCommitments(
     runId,
     async (record) => {
       const current = activeAssignment(record, assignment.key);
@@ -4181,7 +5089,7 @@ export function finishVerifiedPrAssignment(
           "The PR worker or pending questions changed during verification",
         );
       }
-      if (status === "failed" && verifiedHead === undefined) {
+      if (status === "failed" && verified === undefined) {
         const link = savedLink(record, assignment.repository, assignment.number);
         if (
           !link || !current.prAction?.linkedIssues ||
@@ -4206,8 +5114,8 @@ export function finishVerifiedPrAssignment(
         }
       }
       const next = endAssignment(record, assignment.key, handoffId, status, reason);
-      if (verifiedHead !== undefined) {
-        if (assignment.skill !== "fix-pr" || !/^[0-9a-f]{40}$/i.test(verifiedHead)) {
+      if (verified) {
+        if (assignment.skill !== "fix-pr" || !/^[0-9a-f]{40}$/i.test(verified.head)) {
           throw new DirectorRefusal("conflict", "The repaired head is invalid");
         }
         const finished = next.assignments.findLast((item) =>
@@ -4216,7 +5124,11 @@ export function finishVerifiedPrAssignment(
         if (!finished?.pullRequest) {
           throw new DirectorRefusal("conflict", "The repair target is unavailable");
         }
-        finished.pullRequest.verifiedHead = verifiedHead;
+        Object.assign(finished.pullRequest, {
+          verifiedHead: verified.head,
+          readAt: verified.readAt,
+          refreshedAt: nowIso(options),
+        });
       }
       if (receipt) {
         const action = assignment.prAction;

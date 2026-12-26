@@ -8,6 +8,7 @@ import { requireOwnedRun } from "./authority.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
 import {
+  checkoutIdentity,
   matchesNativeSpawn,
   repairTargetPrompt,
   verifyAgyWorktree,
@@ -28,10 +29,11 @@ import {
 import {
   claimContinuation,
   type DirectorOptions,
+  recheckContinuation,
   recordContinuation,
   recordNativeContinuation,
+  settleUnsentContinuation,
 } from "./run.ts";
-import { toolCapacity } from "./tool_capacity.ts";
 import { type StoppedRepairDependencies, verifyStoppedRepair } from "./stopped_repair.ts";
 
 export {
@@ -66,7 +68,6 @@ export function nativeContinuationNotice(
 export type NativeContinuationDependencies = {
   verifyWorktree?: typeof verifyAgyWorktree;
   fingerprint?: typeof worktreeFingerprint;
-  capacity?: () => Promise<"available" | "exhausted" | "unknown">;
   repair?: StoppedRepairDependencies;
 };
 
@@ -121,12 +122,14 @@ export function sessionEvents(text: string): NativeEvent[] {
   });
 }
 
-async function workerEvidence(
+/**
+ * Require that the saved session of a native worker is the child that `coordinator` started for the
+ * assignment's latest handoff: its parent, path, depth, model and the call that spawned it.
+ */
+export async function requireNativeChild(
   assignment: Assignment,
   coordinator: string,
   options: DirectorOptions,
-  allowFailed = false,
-  historical = false,
 ) {
   const sessionId = assignment.worker.sessionRef;
   if (!sessionId || assignment.worker.tool !== "codex" || !assignment.worker.effort) {
@@ -176,6 +179,21 @@ async function workerEvidence(
   if (!spawnMatches) {
     throw new Error("The native spawn does not match this handoff");
   }
+  return { sessionId, identity, parent, agentPath: spawn.agent_path };
+}
+
+async function workerEvidence(
+  assignment: Assignment,
+  coordinator: string,
+  options: DirectorOptions,
+  allowFailed = false,
+  historical = false,
+) {
+  const { sessionId, identity, parent, agentPath } = await requireNativeChild(
+    assignment,
+    coordinator,
+    options,
+  );
   const contexts = sessionEvents(identity.sessionText).filter((row) => row.type === "turn_context");
   const turn = codexTurnEvidence(identity.sessionText);
   if (
@@ -188,7 +206,7 @@ async function workerEvidence(
   // worker's terminal event and stopped checkout under the current owner's locks.
   const listing = historical
     ? undefined
-    : parseNativeListing(coordinator, parent.text, options.now?.() ?? new Date())[spawn.agent_path];
+    : parseNativeListing(coordinator, parent.text, options.now?.() ?? new Date())[agentPath];
   const acceptable =
     turn.status === "finished" && (historical || listing === "idle" || listing === "completed") ||
     allowFailed && turn.status === "failed" &&
@@ -197,7 +215,7 @@ async function workerEvidence(
     throw new Error("The native worker is not verified idle after a terminal turn");
   }
   return {
-    path: spawn.agent_path,
+    path: agentPath,
     sessionId,
     turnId: turn.turnId,
     turnStatus: turn.status as "finished" | "failed",
@@ -485,15 +503,12 @@ export async function prepareNativeContinuation(
         return again;
       }
       : undefined,
+    "all",
   );
   const assignment = activeAssignment(claimed.record, key);
   try {
-    if (
-      !assignment || !assignment.worktree || !assignment.worktreeDigest ||
-      await (dependencies.capacity ?? (() => toolCapacity(runId, "codex", options)))() !==
-        "available"
-    ) {
-      throw new Error("The native worker or Codex allowance is unavailable");
+    if (!assignment || !assignment.worktree || !assignment.worktreeDigest) {
+      throw new Error("The native worker is unavailable");
     }
     const evidence = await workerEvidence(assignment, identity.sessionId, options);
     const observed = await localRecoverySource(options)(assignment);
@@ -503,42 +518,32 @@ export async function prepareNativeContinuation(
     ) {
       throw new Error("The native worker or checkout is not verified stopped");
     }
-    if (
-      !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
-        ? await verifyRepairWorktree(
-          assignment.worktree,
-          assignment.repository,
-          assignment.prAction?.worktree,
-        )
-        : await (dependencies.verifyWorktree ?? verifyAgyWorktree)(
-          assignment.worktree,
-          assignment.repository,
-          assignment.number,
-        ))
-    ) {
-      throw new Error("The saved issue worktree cannot be verified");
-    }
+    const { worktree, repository, number, prAction } = assignment;
+    /** Its verified folder, branch and origin. The digest shows only the commit and the changes. */
+    const verifyCheckout = async (): Promise<string> => {
+      const found = dependencies.verifyWorktree ? "" : await checkoutIdentity(worktree);
+      if (
+        !(assignment.skill === "fix-pr" && !dependencies.verifyWorktree
+          ? await verifyRepairWorktree(worktree, repository, prAction?.worktree)
+          : await (dependencies.verifyWorktree ?? verifyAgyWorktree)(worktree, repository, number))
+      ) {
+        throw new Error("The saved issue worktree cannot be verified");
+      }
+      return found;
+    };
+    const checkout = await verifyCheckout();
     const before = await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree);
     if (before !== assignment.worktreeDigest) {
       throw new Error("The saved worktree changed before continuation");
     }
-    const again = await workerEvidence(assignment, identity.sessionId, options);
-    if (
-      again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
-      again.turnId !== evidence.turnId ||
-      await (dependencies.fingerprint ?? worktreeFingerprint)(assignment.worktree) !== before
-    ) {
-      throw new Error("The native worker or checkout changed during preparation");
-    }
-    if (repair) {
-      const checked = await verifyStoppedRepair(runId, key, options, {
-        ...dependencies.repair,
-        pendingContinuationId: claimed.continuationId,
-      });
-      if (JSON.stringify(checked.target) !== JSON.stringify(repair.target)) {
-        throw new Error("The repair target changed before continuation");
-      }
-    }
+    // Preparing took time, so the balances are read once more, for the worker and its reviewer. The
+    // last step then judges everything else with that reading while it holds the locks.
+    const approval = await recheckContinuation(
+      runId,
+      key,
+      claimed.continuationId,
+      options,
+    );
     const firstTarget = repair && !previous.handoffs.at(-1)?.verifiedTarget &&
       !previous.continuation &&
       previous.worktreeDigest === previous.prAction?.worktreeDigest;
@@ -555,29 +560,62 @@ export async function prepareNativeContinuation(
         : instructions
     }`;
     const notice = nativeContinuationNotice(runId, assignment.key, claimed.continuationId);
-    await recordNativeContinuation(runId, key, claimed.continuationId, {
-      path: evidence.path,
-      coordinatorSessionId: identity.sessionId,
-      sessionId: evidence.sessionId,
-      priorTurnId: evidence.turnId,
-      worktreeDigest: before,
-      promptDigest: await invocationDigest(prompt),
-      noticeDigest: await invocationDigest(notice),
-      ...(repairRefsDigest ? { repairRefsDigest } : {}),
-    }, options);
-    return { key, continuationId: claimed.continuationId, target: evidence.path, prompt, notice };
-  } catch (error) {
-    await recordContinuation(
+    const requireCheckout = async () => {
+      if (
+        await verifyCheckout() !== checkout ||
+        await (dependencies.fingerprint ?? worktreeFingerprint)(worktree) !== before
+      ) {
+        throw new Error("The native worker or checkout changed during preparation");
+      }
+    };
+    const requireWorker = async () => {
+      const again = await workerEvidence(assignment, identity.sessionId, options);
+      if (
+        again.path !== evidence.path || again.sessionId !== evidence.sessionId ||
+        again.turnId !== evidence.turnId
+      ) {
+        throw new Error("The native worker or checkout changed during preparation");
+      }
+    };
+    await recordNativeContinuation(
       runId,
       key,
       claimed.continuationId,
-      { notStarted: true },
-      true,
-      undefined,
-      undefined,
-      undefined,
+      {
+        path: evidence.path,
+        coordinatorSessionId: identity.sessionId,
+        sessionId: evidence.sessionId,
+        priorTurnId: evidence.turnId,
+        worktreeDigest: before,
+        promptDigest: await invocationDigest(prompt),
+        noticeDigest: await invocationDigest(notice),
+        ...(repairRefsDigest ? { repairRefsDigest } : {}),
+      },
+      {
+        approval,
+        checkout: async () => {
+          if (repair) {
+            const checked = await verifyStoppedRepair(runId, key, options, {
+              ...dependencies.repair,
+              pendingContinuationId: claimed.continuationId,
+            });
+            if (JSON.stringify(checked.target) !== JSON.stringify(repair.target)) {
+              throw new Error("The repair target changed before continuation");
+            }
+          }
+          await requireCheckout();
+        },
+        worker: requireWorker,
+        settled: async () => {
+          await requireCheckout();
+          await requireWorker();
+        },
+      },
       options,
     );
+    return { key, continuationId: claimed.continuationId, target: evidence.path, prompt, notice };
+  } catch (error) {
+    await settleUnsentContinuation(runId, key, claimed.continuationId, options);
     throw error;
   }
 }

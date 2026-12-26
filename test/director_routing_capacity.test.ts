@@ -1,8 +1,13 @@
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { attestPlan, challengePlan, readAssessedPlan } from "../src/director/plan_assessment.ts";
 import { chooseOpusRoute } from "../src/director/quota.ts";
-import { routingCapacity } from "../src/director/routing_capacity.ts";
+import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
 import { claimAssignment, startRun, updateRun } from "../src/director/run.ts";
+import type { Capacity } from "../src/director/quota.ts";
+import type { RunRecord } from "../src/director/record.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
+import type { CapacityReading } from "../src/director/operator_capacity.ts";
+import type { CapacityReport } from "../src/director/routing.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
@@ -11,6 +16,12 @@ import {
   SESSION_B,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+
+/** What a reader of plain statuses says when it knows no end of an exhaustion. */
+const reading =
+  (status: (allowance: string) => Promise<Capacity>) => async (allowance: string) => ({
+    status: await status(allowance),
+  });
 
 Deno.test("fallback uses current assessed choices and separate allowance windows", () =>
   withDirectorFixture(async (fixture) => {
@@ -64,7 +75,9 @@ Deno.test("fallback uses current assessed choices and separate allowance windows
           : "available" as const,
       );
     const route = async () =>
-      chooseOpusRoute((await routingCapacity(run.runId, key, plan, capacity, options)).evidence);
+      chooseOpusRoute(
+        (await routingCapacity(run.runId, key, plan, reading(capacity), options)).evidence,
+      );
     assertEquals(
       (await route()).kind === "worker" && (await route() as { model: string }).model,
       "Neon",
@@ -174,7 +187,7 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
       );
 
     // Without pending claim, the competing view sees all 42% reserved and holds at 43.92%.
-    const competingReport = await routingCapacity(runA.runId, key, readPlan, cap, dirA);
+    const competingReport = await routingCapacity(runA.runId, key, readPlan, reading(cap), dirA);
     assertEquals(chooseOpusRoute(competingReport.evidence).kind, "hold");
     assertStringIncludes(competingReport.holdReason ?? "", "42% reserved for other work");
 
@@ -186,7 +199,7 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
       worker,
       reviewer: "Astra",
     };
-    const ok4392 = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    const ok4392 = await routingCapacity(runA.runId, key, readPlan, reading(cap), dirA, pending);
     assertEquals(chooseOpusRoute(ok4392.evidence), {
       kind: "worker",
       model: "Neon",
@@ -195,11 +208,11 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
     });
 
     geminiRemaining = [0.42, 0.9498];
-    const ok42 = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    const ok42 = await routingCapacity(runA.runId, key, readPlan, reading(cap), dirA, pending);
     assertEquals(chooseOpusRoute(ok42.evidence).kind, "worker");
 
     geminiRemaining = [0.4199, 0.9498];
-    const fail4199 = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    const fail4199 = await routingCapacity(runA.runId, key, readPlan, reading(cap), dirA, pending);
     assertEquals(chooseOpusRoute(fail4199.evidence).kind, "hold");
     assertStringIncludes(fail4199.holdReason ?? "", "agy-gemini");
     assertStringIncludes(fail4199.holdReason ?? "", "weekly");
@@ -209,14 +222,21 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
 
     // Lower only 5h window.
     geminiRemaining = [0.4392, 0.4199];
-    const fail5h = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    const fail5h = await routingCapacity(runA.runId, key, readPlan, reading(cap), dirA, pending);
     assertEquals(chooseOpusRoute(fail5h.evidence).kind, "hold");
     assertStringIncludes(fail5h.holdReason ?? "", "5h");
 
     // Lower only Codex reviewer balance (other run holds 20% Codex; need 10%; drop to 29%).
     geminiRemaining = [0.4392, 0.9498];
     codexRemaining = [0.29, 0.9];
-    const failReviewer = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    const failReviewer = await routingCapacity(
+      runA.runId,
+      key,
+      readPlan,
+      reading(cap),
+      dirA,
+      pending,
+    );
     assertEquals(chooseOpusRoute(failReviewer.evidence).kind, "hold");
     assertStringIncludes(failReviewer.holdReason ?? "", "Reviewer Astra is unavailable");
     assertStringIncludes(failReviewer.holdReason ?? "", "codex");
@@ -227,7 +247,14 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
     assert("record" in savedB);
     delete savedB.record.assignments[0].handoffs[0].allowanceReservation!.minimums;
     await saveRecord(savedB.record, dirB);
-    const unsizedReport = await routingCapacity(runA.runId, key, readPlan, cap, dirA, pending);
+    const unsizedReport = await routingCapacity(
+      runA.runId,
+      key,
+      readPlan,
+      reading(cap),
+      dirA,
+      pending,
+    );
     assertEquals(chooseOpusRoute(unsizedReport.evidence).kind, "hold");
     assertStringIncludes(unsizedReport.holdReason ?? "", "Missing estimate");
 
@@ -287,7 +314,14 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
       worker: { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" },
       reviewer: "Astra",
     };
-    const terraOk = await routingCapacity(runA.runId, key, readPlan, cap, dirA, terraPending);
+    const terraOk = await routingCapacity(
+      runA.runId,
+      key,
+      readPlan,
+      reading(cap),
+      dirA,
+      terraPending,
+    );
     assertEquals(chooseOpusRoute(terraOk.evidence), {
       kind: "worker",
       model: "Terra",
@@ -295,10 +329,81 @@ Deno.test("routingCapacity threads the pending handoff through readAssessedPlan 
       reviewer: "Astra",
     });
     codexRemaining = [0.4199, 0.9498];
-    const terraShort = await routingCapacity(runA.runId, key, readPlan, cap, dirA, terraPending);
+    const terraShort = await routingCapacity(
+      runA.runId,
+      key,
+      readPlan,
+      reading(cap),
+      dirA,
+      terraPending,
+    );
     assertEquals(chooseOpusRoute(terraShort.evidence).kind, "hold");
     assertStringIncludes(terraShort.holdReason ?? "", "codex");
     assertStringIncludes(terraShort.holdReason ?? "", "41.99% remaining");
     assertStringIncludes(terraShort.holdReason ?? "", "30% reserved for other work");
     assertStringIncludes(terraShort.holdReason ?? "", "12% needed");
   }));
+
+Deno.test("a fallback report is judged again by the allowances as they are, and only for its own plan", async () => {
+  const judgments = { digest: "plan-1", places: 1, minimums: { codex: 0.1 }, choices: [] };
+  const record = {
+    coordinator: { sessionId: SESSION_A },
+    planJudgments: judgments,
+  } as unknown as RunRecord;
+  const report: CapacityReport = {
+    evidence: {
+      opus: "exhausted",
+      neon: "unknown",
+      codex: "available",
+      reviewer: { model: "Astra", capacity: "available", eligible: true },
+      contributors: [],
+      allowedModels: ["Opus", "Neon", "Terra"],
+    },
+    sourceRef: `plan:${SESSION_A}:${await invocationDigest(JSON.stringify(judgments))}`,
+    observedAt: "2026-12-25T10:00:00.000Z",
+    validUntil: "2026-12-25T10:01:00.000Z",
+  };
+  const read = (now: Partial<Record<string, CapacityReading>>, before = report) =>
+    currentRoutingCapacity(
+      before,
+      record,
+      (name) => Promise.resolve(now[name] ?? { status: "exhausted" }),
+    );
+  const available = { status: "available" as const };
+  assertEquals(await read({ "claude-code": available, "agy-gemini": available }), {
+    ...report,
+    // The plan had no usable Neon choice, and more allowance does not give it one.
+    evidence: { ...report.evidence, opus: "available", neon: "unknown", codex: "exhausted" },
+  });
+  // It ends when the first allowance that the route passes over may come back, and never later than
+  // it did. Without such a time it says so.
+  const until = (seconds: string) => ({
+    status: "exhausted" as const,
+    exhaustedUntil: `2026-12-25T10:${seconds}.000Z`,
+  });
+  const lasts = async (opus: CapacityReading, neon: CapacityReading, before?: CapacityReport) => {
+    const { validUntil, endUnknown } = await read(
+      { "claude-code": opus, "agy-gemini": neon, codex: available },
+      before,
+    );
+    return [validUntil.slice(14, 19), endUnknown];
+  };
+  assertEquals(await lasts(until("00:10"), until("00:20")), ["00:10", undefined]);
+  assertEquals(await lasts(until("00:20"), until("00:10")), ["00:10", undefined]);
+  assertEquals(await lasts(until("30:00"), until("30:00")), ["01:00", undefined]);
+  assertEquals(await lasts(until("00:10"), { status: "exhausted" }), ["00:10", true]);
+  const open = { ...report, endUnknown: true as const };
+  assertEquals(await lasts(until("30:00"), until("30:00"), open), ["01:00", undefined]);
+  // Every judgment counts, not only the evidence that they were made from.
+  for (
+    const change of [
+      { digest: "plan-2" },
+      { places: 2 },
+      { minimums: { codex: 0.5 } },
+      { choices: [{ worker: "gpt-6.1-terra", reviewer: "Sol" }] },
+    ]
+  ) {
+    record.planJudgments = { ...judgments, ...change } as unknown as typeof record.planJudgments;
+    await assertRejects(() => read({}), Error, "The plan behind the fallback route changed");
+  }
+});

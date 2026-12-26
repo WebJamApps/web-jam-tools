@@ -18,7 +18,7 @@ import {
 } from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import type { ReviewEvidence } from "../src/director/review_decision.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
 import {
   type DirectorFixture,
   EPIC_SCOPE,
@@ -467,6 +467,20 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
     saved = await readRun(run.runId, director);
     if (!("record" in saved)) throw new Error("missing run");
     assertEquals(saved.record.pendingQuestions.filter((q) => !q.answer).length, 1);
+
+    // A selection under the run's lock judges the same, and neither waits for that lock nor asks.
+    saved.record.pendingQuestions = [];
+    await saveRecord(saved.record, director);
+    const { repository, number, worker, skill } = reviewRequest;
+    const locked = await withFileLock(
+      runPaths(run.runId, director).lock,
+      () => makeSource().select(repository, number, worker, skill, undefined, true),
+      director,
+    );
+    saved = await readRun(run.runId, director);
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals([locked.eligible, saved.record.pendingQuestions], [false, []]);
+    await assertRejects(() => preparePrHandoff(run.runId, reviewRequest, makeSource(), director));
 
     // 3) Denied account retires the missing-fact question (now known denied) and still blocks launch.
     nextAccount = {

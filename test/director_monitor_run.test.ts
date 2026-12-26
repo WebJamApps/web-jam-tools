@@ -156,6 +156,8 @@ Deno.test("new assignment, question, queue refresh or takeover invalidates a wai
           uncertain: 0,
           mayAssignNewIssues: true,
           limit: 4,
+          readings: [],
+          readAt: new Date(date).toISOString(),
           refreshedAt: new Date(date).toISOString(),
         }, options);
       } else {

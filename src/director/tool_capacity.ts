@@ -1,16 +1,18 @@
 /** Merge fresh provider windows and direct operator reports without overriding exhaustion. */
 import {
   type Allowance,
+  type CapacityReading,
+  exhaustionEnd,
   inspectOperatorCapacity,
   type operatorCapacity,
   type OperatorCapacityState,
+  type ProviderReading,
   readProviderCapacity,
 } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 
-export interface ToolCapacityInspection {
-  status: Capacity;
+export interface ToolCapacityInspection extends CapacityReading {
   providerStatus: Capacity;
   operator: OperatorCapacityState;
 }
@@ -20,14 +22,19 @@ export async function inspectToolCapacity(
   allowance: Allowance,
   options: DirectorOptions = {},
   dependencies: {
-    provider?: (allowance: Allowance) => Promise<{ status: Capacity }>;
+    provider?: (allowance: Allowance) => Promise<ProviderReading>;
   } = {},
 ): Promise<ToolCapacityInspection> {
   const readProvider = dependencies.provider ?? ((name) => readProviderCapacity(name, options));
   const human = await inspectOperatorCapacity(runId, allowance, options);
   const provider = await readProvider(allowance);
   if (human.status === "exhausted" || provider.status === "exhausted") {
-    return { status: "exhausted", providerStatus: provider.status, operator: human };
+    return {
+      status: "exhausted",
+      providerStatus: provider.status,
+      operator: human,
+      ...exhaustionEnd(provider, human),
+    };
   }
   if (human.invalid || !["available", "unknown"].includes(provider.status)) {
     return { status: "unknown", providerStatus: provider.status, operator: human };

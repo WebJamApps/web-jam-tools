@@ -689,7 +689,14 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
               ...(dependencies.capacity ? [worker.model, plan.reviewer.model] : []),
             ]);
             const obstacle = tried.get(draws) ??
-              await planObstacle(plan, minimums, skill, record, runs);
+              await planObstacle(
+                plan,
+                minimums,
+                skill,
+                record,
+                runs,
+                ownClaim(repository, number),
+              );
             if (!obstacle) return { status: "startable" };
             tried.set(draws, obstacle);
             if (obstacle instanceof UnsizedLaunch) needsEstimate();
@@ -716,6 +723,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       worker,
       skill,
       directReview,
+      readOnly = false,
     ): Promise<PrSelection> {
       const { identity, record } = await requireOwnedRun(runId, options);
       const runs = await readRuns();
@@ -777,6 +785,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const reviewer = modelIdentity(reviewWorker.model);
       let available: boolean;
       let reviewerAvailable: boolean;
+      let question: PrSelection["question"];
       if (dependencies.capacity) {
         available = await dependencies.capacity(worker);
         reviewerAvailable = skill === "pr-review" ||
@@ -801,7 +810,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           resolvedAllowances.push(separateReview);
         }
         const read = { readUnder: record.coordinator, ...options };
-        if (resolvedAllowances.length) {
+        if (resolvedAllowances.length && !readOnly) {
           await retireCapacityQuestions(
             runId,
             resolvedAllowances,
@@ -814,28 +823,18 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
             read,
           );
         }
-        if (eligible && supported) {
-          if (
-            workerAllowance && workerCheck.status === "unknown" &&
-            reviewCheck.status !== "exhausted"
-          ) {
-            await recordCapacityQuestion(
-              runId,
-              workerAllowance,
-              capacityQuestionText(workerAllowance),
-              read,
-            );
-          } else if (
-            separateReview && reviewCheck.status === "unknown" &&
-            workerCheck.status === "available"
-          ) {
-            await recordCapacityQuestion(
-              runId,
-              separateReview,
-              capacityQuestionText(separateReview),
-              read,
-            );
-          }
+        const unknown = !eligible || !supported
+          ? undefined
+          : workerAllowance && workerCheck.status === "unknown" &&
+              reviewCheck.status !== "exhausted"
+          ? workerAllowance
+          : separateReview && reviewCheck.status === "unknown" && workerCheck.status === "available"
+          ? separateReview
+          : undefined;
+        if (unknown) {
+          const text = capacityQuestionText(unknown);
+          if (readOnly) question = { allowance: unknown, text };
+          else await recordCapacityQuestion(runId, unknown, text, read);
         }
       }
       return {
@@ -848,6 +847,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         reviewerTool: reviewWorker.tool,
         contributors: facts.contributors,
         ...(facts.implementer ? { implementer: facts.implementer } : {}),
+        ...(question ? { question } : {}),
         reason: !eligible
           ? "This worker cannot take the action independently of the contributors"
           : !available

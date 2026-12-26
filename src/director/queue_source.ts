@@ -388,9 +388,11 @@ export function githubQueueSource(
                 const source = session.sessionMeta.source as {
                   subagent?: { thread_spawn?: { parent_thread_id?: unknown } };
                 } | undefined;
+                // A CLI worker was just verified as stopped, and it has no parent to resume it.
                 resumeAuthor = session.model === assignment.worker.model &&
-                  source?.subagent?.thread_spawn?.parent_thread_id ===
-                    saved.record.coordinator.sessionId;
+                  (session.sessionMeta.source === "exec" ||
+                    source?.subagent?.thread_spawn?.parent_thread_id ===
+                      saved.record.coordinator.sessionId);
               }
             } catch { /* Unreadable worker evidence remains owned. */ }
           }

@@ -83,7 +83,7 @@ export function verifyRepairAssignment(
   }
   const observedSession = observedRepairWorkerSession(
     assignment,
-    identity.allowStartedPrWorker === true,
+    identity.allowStartedPrWorker ? run.coordinator : undefined,
   );
   if (
     !assignment || assignment.skill !== "fix-pr" ||

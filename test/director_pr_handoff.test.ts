@@ -1,21 +1,38 @@
+import { readDirectorInvocation } from "../src/director/invocation.ts";
 import { assertCallerLoss } from "./support/director_caller_loss.ts";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import {
   launchPrHandoff,
   preparePrHandoff,
+  type PrHandoffSource,
   verifyPrRepairTarget,
 } from "../src/director/pr_handoff.ts";
 import {
   claimContinuation,
+  type DirectorOptions,
   recordPrLaunchRefusal,
   recordQuestion,
+  settleUnusedLaunch,
   startRun,
 } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { activeAssignment, takeOver } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
-import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { CodexCli } from "./support/codex_exec_fixture.ts";
+import {
+  locksHeld,
+  SESSION_A,
+  SESSION_B,
+  SESSION_C,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import {
+  type CodexExecTurn,
+  readCodexExecSession,
+  runCodexExecTurn,
+} from "../src/director/codex_exec.ts";
 import { directorCommand } from "../scripts/director.ts";
 import {
   type DirectorBoundRepairTarget,
@@ -175,6 +192,20 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
     assertEquals(saved.record.assignments[0].handoffs.at(-1)?.allowanceReservation?.minimums, {
       codex: 0.1,
     });
+    // This coordinator may have spawned its worker already, so no refusal gives the claim up.
+    const changed = { ...source, checkout: () => Promise.resolve("9".repeat(64)) };
+    await assertRejects(
+      () =>
+        launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, changed, {
+          director: options,
+        }),
+      Error,
+      "native agent tool",
+    );
+    // Neither does a command that owns the run in a later generation.
+    const later = { ...target.worker, generation: 2 };
+    await settleUnusedLaunch(run.runId, handoff.key, handoff.handoffId, later, options);
+    assertEquals(await readRun(run.runId, options), saved);
     await assertRejects(() => preparePrHandoff(run.runId, target, source, options));
   }));
 
@@ -1111,6 +1142,80 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         await Deno.writeTextFile(join(worktree, "pr.txt"), `pr ${prNumber}\n`);
       }
 
+      if (surface === "codex") {
+        // The worker's session names another parent, another task of the same parent or a deeper level,
+        // so nothing shows that this session started it.
+        const path = fixture.sessionPath(workerSession), text = await Deno.readTextFile(path);
+        /** A saved target would keep the worker from ever getting the whole first instruction. */
+        const savedTarget = async () => {
+          const saved = await readRun(run.runId, options);
+          assert("record" in saved);
+          return activeAssignment(saved.record, prepared.key)!.handoffs.at(-1)!.verifiedTarget;
+        };
+        const deliver = (director: DirectorOptions = options) =>
+          directorCommand(
+            ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
+            { director, resolveRepairDeps: resolveDeps },
+          );
+        for (
+          const [from, to] of [
+            [SESSION_A, SESSION_C],
+            [prepared.taskName, "another_task"],
+            ['"agent_path"', '"depth":2,"agent_path"'],
+          ]
+        ) {
+          const changed = text.replaceAll(from, to);
+          assert(changed !== text);
+          await Deno.writeTextFile(path, changed);
+          await assertRejects(
+            deliver,
+            Error,
+            "Only the Codex session that started this native worker",
+          );
+          assertEquals(await savedTarget(), undefined);
+        }
+        await Deno.writeTextFile(path, text);
+        // Another session is observed while the target of the first one is resolved.
+        await fixture.session(SESSION_C, { model: "gpt-6.1-terra" });
+        const other = text.replaceAll(workerSession, SESSION_C);
+        const observe = async (sessionRef: string) => {
+          const saved = await readRun(run.runId, options);
+          assert("record" in saved);
+          const [{ worker, handoffs }] = saved.record.assignments;
+          worker.sessionRef = handoffs.at(-1)!.outcome!.sessionRef = sessionRef;
+          await saveRecord(saved.record, options);
+        };
+        await Deno.writeTextFile(fixture.sessionPath(SESSION_C), other);
+        let reads = 0;
+        const between: DirectorOptions = {
+          ...options,
+          readInvocation: async (...given) => {
+            if (++reads === 2) await observe(SESSION_C);
+            return await readDirectorInvocation(...given);
+          },
+        };
+        await assertRejects(() => deliver(between), Error, "changed during verification");
+        assertEquals([reads, await savedTarget()], [2, undefined]);
+        // It is the one that is observed from the start, and another parent started it.
+        await Deno.writeTextFile(
+          fixture.sessionPath(SESSION_C),
+          other.replaceAll(SESSION_A, SESSION_B),
+        );
+        for (const command of ["resolve-repair", "deliver-repair-target"]) {
+          await assertRejects(
+            () =>
+              directorCommand([command, run.runId, prepared.key, prepared.handoffId], {
+                director: options,
+                resolveRepairDeps: resolveDeps,
+              }),
+            Error,
+            "Only the Codex session that started this native worker",
+          );
+          assertEquals(await savedTarget(), undefined);
+        }
+        await observe(workerSession);
+      }
+
       // Step 4: Permitted delivery -> target is bound in run record and returned ONLY to the observed worker before edits.
       const delivered = await directorCommand(
         ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
@@ -1232,3 +1337,259 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
       );
     }));
 }
+
+const QUESTION = { allowance: "codex" as const, text: "Is Codex available?" };
+
+Deno.test("Claude Code runs a Codex repair worker, then returns the verified target to its session", () =>
+  withDirectorFixture(async (fixture) => {
+    const repo = "WebJamApps/web-jam-tools", number = 24;
+    const { worktree, baseSha, headSha, digest } = await createRepairCheckoutFixture(
+      fixture.root,
+      repo,
+      number,
+    );
+    const cli = await CodexCli.install(fixture), claude = new ClaudeSession(fixture, SESSION_A);
+    await claude.start("prs web-jam-tools");
+    const director = claude.options({
+      env: cli.env(SESSION_A, claude.env()),
+      readRoster: () => Promise.resolve(["Claude Opus", "GPT-6.3 Astra", "GPT-6.1 Terra"]),
+      readAllowanceBalances: () => {
+        atRead();
+        return Promise.resolve({ codex: [0.9] });
+      },
+      beforeRename: () => Promise.resolve(atSave()),
+      allowanceMinimums: { codex: 0.1 },
+    });
+    let atRead = () => {}, atSave = () => {};
+    const pr = {
+      repository: repo,
+      number,
+      title: "Repair",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      headBranch: `feature-${number}`,
+      head: headSha,
+      base: baseSha,
+      baseBranch: "dev",
+    };
+    const refs = { head: headSha, baseTip: baseSha };
+    let found = digest, shown = pr, contributors = ["Sonnet"], eligible = true;
+    /** Which of the selections may save a question in the run. */
+    const selections: boolean[] = [];
+    const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+    const source = {
+      pullRequests: {
+        open: () => Promise.resolve([pr]),
+        read: () => Promise.resolve(pr),
+        baseTip: () => Promise.resolve(baseSha),
+      },
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: shown,
+          currentBaseTip: baseSha,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { ...refs, state: "behind" as const },
+          version: { ...refs, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            ...refs,
+            reviewedHead: headSha,
+            reviewedBaseTip: baseSha,
+            reviewer: "Codex — GPT-6.3 Astra",
+            independent: true,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+      select: (...[, , , , , readOnly = false]: Parameters<PrHandoffSource["select"]>) => {
+        selections.push(!readOnly);
+        return Promise.resolve({
+          eligible,
+          workerSettingsVerified: true,
+          contributors,
+          model: worker.model,
+          skill: "fix-pr" as const,
+          action: "repair-base" as const,
+          reviewer: "Astra",
+          reason: eligible ? "Behind dev" : "The Codex allowance is unknown",
+          ...(readOnly && !eligible ? { question: QUESTION } : {}),
+        });
+      },
+      checkout: () => Promise.resolve(found),
+      stopped: () => Promise.resolve(true),
+    };
+    const { runId } = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    const prepare = () =>
+      preparePrHandoff(
+        runId,
+        {
+          repository: repo,
+          number,
+          skill: "fix-pr",
+          worker,
+          worktree,
+          instructions: "Rebase onto dev.",
+        },
+        source,
+        director,
+      );
+    let { key, handoffId, prompt } = await prepare();
+    /** The pull request that GitHub and the remote show, from the given read on. */
+    let views = 0, movedFrom = Infinity, held: boolean[] = [];
+    let atView = () => Promise.resolve(), atLaunch = () => Promise.resolve();
+    const liveHead = () => views >= movedFrom ? "9".repeat(40) : headSha;
+    const options = {
+      director,
+      prHandoffSource: source,
+      toolCapacity: () => Promise.resolve("available" as const),
+      launchCodex: async (turn: CodexExecTurn) => {
+        await atLaunch();
+        return await runCodexExecTurn({
+          ...turn,
+          authorize: (start) =>
+            turn.authorize!(() => {
+              held = locksHeld(runId, director);
+              start();
+            }),
+        }, director.env);
+      },
+      resolveRepairDeps: {
+        remoteRef: (_path: string, ref: string) =>
+          Promise.resolve(ref === "refs/heads/dev" ? baseSha : liveHead()),
+        runGh: async () => {
+          if (++views === 1) await atView();
+          return await Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({
+              number,
+              state: "OPEN",
+              headRefName: pr.headBranch,
+              headRefOid: liveHead(),
+              baseRefName: "dev",
+              baseRefOid: baseSha,
+              headRepository: { nameWithOwner: repo },
+              isCrossRepository: false,
+            }),
+          });
+        },
+      },
+    };
+    const deliver = () =>
+      directorCommand(["deliver-repair-target", runId, key, handoffId], options);
+    const launch = () => directorCommand(["launch-pr", runId, key, handoffId, prompt], options);
+    await assertRejects(deliver);
+    // Each of these ends the preparation unused, and the repair can be prepared again.
+    let saves = 0;
+    const changes: [() => void, string][] = [
+      [() => found = "9".repeat(64), "checkout or worker selection changed"],
+      [() => atLaunch = () => Promise.resolve(void (found = "9".repeat(64))), "checkout or worker"],
+      // The branch moves while the balances are read, and the checkout changes during the save.
+      [() => atRead = () => shown = { ...pr, head: "9".repeat(40) }, "The PR, findings"],
+      // The same commit can come from another repository, or gain a contributor.
+      [() => atRead = () => shown = { ...pr, headRepository: "other/fork" }, "The PR, findings"],
+      [() => atRead = () => contributors = ["Sonnet", "Luna"], "The PR, findings"],
+      // The selection under the locks cannot save its question, so that is saved after them.
+      [() => atRead = () => eligible = false, "changed: The Codex allowance is unknown"],
+      [
+        () => {
+          atRead = () => eligible = false;
+          atSave = () => {
+            if (!eligible && ++saves === 2) throw new Error("disk full");
+          };
+        },
+        "changed: The Codex allowance is unknown. Its question about the codex allowance could not be " +
+        "saved",
+      ],
+      [() => atSave = () => found = "9".repeat(64), "PR checkout changed"],
+    ];
+    for (const [change, reason] of changes) {
+      change();
+      selections.length = 0;
+      await assertRejects(launch, Error, reason);
+      assertEquals(await cli.calls(), []);
+      if (!eligible) {
+        assertEquals(selections, [true, false]);
+        const saved = await readRun(runId, director);
+        assert("record" in saved);
+        const asked = saved.record.pendingQuestions.map(({ text }) => text);
+        assertEquals(asked, saves ? [] : [QUESTION.text]);
+        saved.record.pendingQuestions = [];
+        [atRead, atSave] = [() => {}, () => {}];
+        await saveRecord(saved.record, director);
+      }
+      [atRead, atSave, atLaunch] = [() => {}, () => {}, () => Promise.resolve()];
+      [found, shown, contributors, eligible] = [digest, pr, ["Sonnet"], true];
+      ({ key, handoffId, prompt } = await prepare());
+    }
+    const launched = await launch() as { turn: string; evidence: { sessionRef: string } };
+    assertEquals([launched.turn, held], ["finished", [true, true]]);
+    const { sessionRef } = launched.evidence;
+    await assertRejects(launch, Error, "unavailable");
+    // Someone pushes after the target was verified, while the continuation is being prepared.
+    [views, movedFrom] = [0, 3];
+    await assertRejects(deliver, Error, "moved before delivery");
+    assertEquals([views, (await cli.calls()).length], [3, 1]);
+    // Clear verifiedTarget from the earlier movedFrom trial so we prove neither resolve nor deliver saves one.
+    const beforeUnverified = await readRun(runId, director);
+    assert("record" in beforeUnverified);
+    delete activeAssignment(beforeUnverified.record, key)!.handoffs[0].verifiedTarget;
+    await saveRecord(beforeUnverified.record, director);
+    // Another turn runs in the worker's session while the target is still being resolved.
+    [views, movedFrom] = [0, Infinity];
+    atView = async () => {
+      const other = { cwd: worktree, prompt: "Someone else's turn", sessionRef };
+      await runCodexExecTurn(
+        { ...other, model: worker.model, effort: worker.effort },
+        director.env,
+      );
+    };
+    const { path, text: before } = await readCodexExecSession(sessionRef, director.env);
+    await assertRejects(deliver, Error, "a turn that Director did not verify");
+    assertEquals((await cli.calls()).length, 2);
+    const afterUnverified = await readRun(runId, director);
+    assert("record" in afterUnverified);
+    assertEquals(
+      activeAssignment(afterUnverified.record, key)?.handoffs[0].verifiedTarget,
+      undefined,
+    );
+    atView = () => Promise.resolve();
+    // Trying again does not make that turn the worker's own, and neither resolve nor deliver saves a target.
+    await assertRejects(
+      () =>
+        verifyPrRepairTarget(runId, key, handoffId, {
+          director,
+          resolveDeps: options.resolveRepairDeps,
+        }),
+      Error,
+      "a turn that Director did not verify",
+    );
+    await assertRejects(deliver, Error, "a turn that Director did not verify");
+    assertEquals((await cli.calls()).length, 2);
+    const afterRetry = await readRun(runId, director);
+    assert("record" in afterRetry);
+    assertEquals(activeAssignment(afterRetry.record, key)?.handoffs[0].verifiedTarget, undefined);
+    // Turns that repeat make the session unreadable, which does not make it a native child.
+    await Deno.writeTextFile(path, before + before.slice(before.indexOf("\n") + 1));
+    await assertRejects(deliver, Error, "session cannot be verified");
+    await Deno.writeTextFile(path, before);
+    const delivered = await deliver() as Record<string, unknown>;
+    assertEquals(
+      [delivered.mode, delivered.delivered, delivered.workerSession],
+      ["codex-exec", true, sessionRef],
+    );
+    const calls = (await cli.calls()).filter(({ args }) => args.at(-1) !== "Someone else's turn");
+    assertEquals(calls.map(({ cwd }) => cwd), [worktree, worktree]);
+    assertEquals(calls[0].args.at(-1), prompt);
+    assertEquals(calls[1].args.at(-2), sessionRef);
+    assertStringIncludes(calls[1].args.at(-1)!, `"workerSession":"${sessionRef}"`);
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const assignment = activeAssignment(saved.record, key)!;
+    assertEquals(assignment.handoffs[0].started?.sessionRef, sessionRef);
+    assertEquals(assignment.handoffs[0].verifiedTarget?.workerSession, sessionRef);
+    assertEquals(assignment.continuation?.outcome?.status, "observed");
+  }));

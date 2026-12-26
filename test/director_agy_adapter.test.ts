@@ -85,12 +85,16 @@ Deno.test("agy adapter forwards each reserved action and collects a verified tur
       })).turn,
       "unknown",
     );
-    assertEquals((await runAgyTransfer({ ...base, transferId: "transfer" })).turn, "finished");
+    assertEquals(
+      (await runAgyTransfer({ ...base, transferId: "transfer", launchId: "launch" })).turn,
+      "finished",
+    );
     assertEquals((await Deno.readTextFile(capture)).trim().split("\n"), [
       "--director-transfer",
       "run",
       "repo#7",
       "transfer",
+      "launch",
       model,
       "work",
     ]);
@@ -111,10 +115,13 @@ Deno.test("agy adapter holds denied, malformed and unrecordable progress", () =>
     });
     assertEquals(outcome.turn, "unknown");
     assertEquals(outcome.evidence.sessionRef, "saved-session");
-    assertEquals(await runAgyTransfer({ ...base, cwd: `${root}/missing`, transferId: "x" }), {
-      evidence: { notStarted: true },
-      turn: "failed",
-    });
+    assertEquals(
+      await runAgyTransfer({ ...base, cwd: `${root}/missing`, transferId: "x", launchId: "y" }),
+      {
+        evidence: { notStarted: true },
+        turn: "failed",
+      },
+    );
   }));
 
 Deno.test("held agy identities remain verifiable but cannot start or resume a provider", () =>
@@ -138,7 +145,7 @@ Deno.test("held agy identities remain verifiable but cannot start or resume a pr
         await runAgyTurn("owner/repo", 7, model, root),
         await runAgyContinuation({ ...input, continuationId: "id", session: "session" }),
         await runAgyPrAction({ ...input, handoffId: "id" }),
-        await runAgyTransfer({ ...input, transferId: "id" }),
+        await runAgyTransfer({ ...input, transferId: "id", launchId: "y" }),
       ]
     ) assertEquals(result.evidence, { notStarted: true });
     assertEquals(

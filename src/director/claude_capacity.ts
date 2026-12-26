@@ -4,6 +4,10 @@ import type { Capacity } from "./quota.ts";
 export interface ClaudeCapacity {
   status: Capacity;
   remaining: number[];
+  /** The first window reset that the display shows in the known form. */
+  resetAt?: string;
+  /** A window may reset at another time, because its line is unreadable or ambiguous. */
+  resetUnknown?: true;
 }
 
 const unavailable = (): ClaudeCapacity => ({ status: "unknown", remaining: [] });
@@ -48,8 +52,77 @@ async function tmux(socket: string, env: Record<string, string>, args: string[])
   }
 }
 
+const MINUTE_MS = 60_000, HOUR_MS = 60 * MINUTE_MS;
+const RESET =
+  /^Resets (?:([A-Z][a-z]{2}) (\d{1,2})(?:,| at) )?(\d{1,2})(?::(\d\d))?(am|pm) \(([^)]+)\)/;
+
+/**
+ * The earliest time that a "Resets 2:30am (America/New_York)" or "Resets Dec 22, 7pm (…)" line can
+ * mean, or undefined when it cannot be the next reset of a window that lasts `hours`. It is
+ * ambiguous when the clocks show that time twice and either could be the reset.
+ */
+function resetTime(
+  line: string,
+  hours: number,
+  now: Date,
+): { time: number; ambiguous: boolean } | undefined {
+  const match = RESET.exec(line);
+  if (!match) return;
+  const [, month, day, hour, minute, half, timeZone] = match;
+  const monthIndex = "JanFebMarAprMayJunJulAugSepOctNovDec".indexOf(month ?? "") / 3;
+  if (monthIndex < 0 || !(Number(hour) >= 1 && Number(hour) <= 12)) return;
+  let format: Intl.DateTimeFormat;
+  try {
+    format = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+    });
+  } catch {
+    return;
+  }
+  /** The clock of that time zone, written as if it were UTC. */
+  const clock = (time: number) => {
+    const part = Object.fromEntries(
+      format.formatToParts(time).map(({ type, value }) => [type, Number(value)]),
+    );
+    return Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute);
+  };
+  const today = new Date(clock(now.getTime()));
+  /** The moments of that time in `year`, earliest first. The calendar or clock may have none. */
+  const at = (year: number, later: number) => {
+    const shown = Date.UTC(
+      year,
+      month ? monthIndex : today.getUTCMonth(),
+      day ? Number(day) : today.getUTCDate() + later,
+      Number(hour) % 12 + (half === "pm" ? 12 : 0),
+      Number(minute ?? 0),
+    );
+    if (Number(minute ?? 0) >= 60 || (day && new Date(shown).getUTCDate() !== Number(day))) {
+      return [];
+    }
+    // A change of the clocks leaves one offset before that time and another one after it.
+    const moments = [-24, 24].map((hours) => {
+      const near = shown + hours * HOUR_MS;
+      return shown - (clock(near) - near);
+    });
+    return [...new Set(moments)].filter((time) => clock(time) === shown).sort((a, b) => a - b);
+  };
+  const year = today.getUTCFullYear();
+  // The display rounds to the minute, so the window may already reset in the minute before.
+  const latest = now.getTime() + hours * HOUR_MS + MINUTE_MS;
+  const upcoming = [at(year, 0), at(month ? year + 1 : year, 1)]
+    .map((times) => times.filter((time) => time > now.getTime() && time <= latest))
+    .find((times) => times.length);
+  return upcoming && { time: upcoming[0], ambiguous: upcoming.length > 1 };
+}
+
 /** Parse the rendered pane, never the escape sequence history or local activity percentages. */
-export function parseClaudeUsage(screen: string): ClaudeCapacity {
+export function parseClaudeUsage(screen: string, now = new Date()): ClaudeCapacity {
   if (
     /refreshing|failed to|unable to|could not|error loading|cached|last updated|trust this folder|sign in/i
       .test(screen) ||
@@ -61,7 +134,7 @@ export function parseClaudeUsage(screen: string): ClaudeCapacity {
     headings.length !== 2 || !/^Current session(?: · .+)?$/.test(headings[0]) ||
     !/^Current week \(all models\)(?: · .+)?$/.test(headings[1])
   ) return unavailable();
-  const remaining: number[] = [];
+  const remaining: number[] = [], resets: ReturnType<typeof resetTime>[] = [];
   for (const heading of headings) {
     const index = lines.indexOf(heading);
     const match = /^[\s\u2500-\u259f]*(100|[1-9]?\d)% used$/.exec(lines[index + 1] ?? "");
@@ -69,8 +142,19 @@ export function parseClaudeUsage(screen: string): ClaudeCapacity {
       return unavailable();
     }
     remaining.push((100 - Number(match[1])) / 100);
+    resets.push(resetTime(lines[index + 2], heading === headings[0] ? 5 : 7 * 24, now));
   }
-  return { status: remaining.includes(0) ? "exhausted" : "available", remaining };
+  const known = resets.filter((reset) => reset !== undefined);
+  return {
+    status: remaining.includes(0) ? "exhausted" : "available",
+    remaining,
+    ...(known.length
+      ? { resetAt: new Date(Math.min(...known.map(({ time }) => time)) - MINUTE_MS).toISOString() }
+      : {}),
+    ...(known.length < headings.length || known.some(({ ambiguous }) => ambiguous)
+      ? { resetUnknown: true as const }
+      : {}),
+  };
 }
 
 type Env = (name: string) => string | undefined;

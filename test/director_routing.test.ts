@@ -7,7 +7,7 @@ import {
   reconcileOpusFallback,
 } from "../src/director/routing.ts";
 import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
-import { routingCapacity } from "../src/director/routing_capacity.ts";
+import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
 import type { OpusCapacityEvidence } from "../src/director/quota.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
 import { activeAssignment } from "../src/director/record.ts";
@@ -16,6 +16,8 @@ import {
   claimRoutingLaunch,
   finishAssignment,
   recordOutcome,
+  recordRoutingIntent,
+  recordRoutingReadback,
   startRun,
 } from "../src/director/run.ts";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
@@ -359,6 +361,29 @@ Deno.test("a verified Neon pickup reaches one simulated setup and launch without
         assertEquals(launches, 0);
       }
       options.director.readAllowanceBalances = () => Promise.resolve(balances);
+      // The report ends while the claim is judged, or while it is saved. It can be launched again.
+      for (const saving of [false, true]) {
+        let late = 0, judged = false;
+        const expiring = {
+          ...director,
+          now: () => new Date(Date.now() + late),
+          readAllowanceBalances: () => {
+            judged = true;
+            if (!saving) late = 61_000;
+            return Promise.resolve(balances);
+          },
+          beforeRename: () => {
+            if (judged) late = 61_000;
+            return Promise.resolve();
+          },
+        };
+        await assertRejects(
+          () => launchOpusFallback(run.runId, prepared.routeId, { ...options, director: expiring }),
+          Error,
+          "expired before it started",
+        );
+        assertEquals(launches, 0);
+      }
       await launchOpusFallback(run.runId, prepared.routeId, options);
       await assertRejects(() => launchOpusFallback(run.runId, prepared.routeId, options));
       const saved = await readRun(run.runId, director);
@@ -602,10 +627,12 @@ Deno.test("fallback counts a pending reservation once across 43.92%, 42%, 41.99%
           runA.runId,
           `${repo.toLowerCase()}#2355`,
           (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
-          cap,
+          async (name) => ({ status: await cap(name) }),
           dirA,
           pending,
         ),
+      recheck: (report, record) =>
+        currentRoutingCapacity(report, record, async (name) => ({ status: await cap(name) })),
       readIssue: () => Promise.resolve(structuredClone(issue)),
       editLabels: (_r, _n, remove, add) => {
         edits++;
@@ -969,10 +996,12 @@ Deno.test("fallback interrupts on each side of the label edit, resumes twice, an
           targetRunId,
           `${repo.toLowerCase()}#2355`,
           (claim) => readAssessedPlan(targetRunId, discover, opts, planSource, claim),
-          cap,
+          async (name) => ({ status: await cap(name) }),
           opts,
           pending,
         ),
+      recheck: (report, record) =>
+        currentRoutingCapacity(report, record, async (name) => ({ status: await cap(name) })),
       readIssue: () => {
         if (failReadbackOnce) {
           failReadbackOnce = false;
@@ -1229,4 +1258,228 @@ Deno.test("fallback interrupts on each side of the label edit, resumes twice, an
       [0.15, 0.15],
     );
     await finishAssignment(runA.runId, key, handoffAfter, "completed", "done", dirA);
+  }));
+
+Deno.test("fallback refuses missing reservation+claim before label edit, enforces route deadline at label write, and rechecks unknown reset on Neon and native launches", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    let nowMs = Date.now();
+    const director = fx.options(SESSION_A, {
+      now: () => new Date(nowMs),
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9, 0.9], codex: [0.9, 0.9] }),
+    });
+    const run = await startRun(EPIC_SCOPE, director);
+    const key = `${repo}#2355`;
+
+    // 1) Removing both allowanceReservation and allowanceClaim stops both recordRoutingIntent and recordRoutingReadback.
+    const claimed = await claimAssignment(run.runId, {
+      repository: repo,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "xhigh" },
+    }, director);
+    const saved1 = await readRun(run.runId, director);
+    assert("record" in saved1);
+    const h1 = activeAssignment(saved1.record, key)!.handoffs[0];
+    const backupRes = structuredClone(h1.allowanceReservation);
+    const backupClaim = h1.allowanceClaim;
+    delete h1.allowanceReservation;
+    delete h1.allowanceClaim;
+    await saveRecord(saved1.record, director);
+    const atIso = new Date(nowMs).toISOString();
+    const validUntil = new Date(nowMs + 60_000).toISOString();
+    const intent = {
+      id: "route-missing-claim",
+      assignment: key,
+      handoffId: claimed.handoffId,
+      originalLabel: "Opus" as const,
+      workerLabel: "Terra" as const,
+      reviewer: "Astra",
+      metadataDigest: "a".repeat(64),
+      capacitySourceRef: "report",
+      capacityObservedAt: atIso,
+      capacityValidUntil: validUntil,
+      status: "intended" as const,
+      recordedAt: atIso,
+    };
+    await assertRejects(
+      () => recordRoutingIntent(run.runId, intent, director),
+      Error,
+      "no longer holds its allowance",
+    );
+    // Restore reservation+claim to record intent, then remove both before recordRoutingReadback -> edit callback must not run.
+    h1.allowanceReservation = backupRes;
+    h1.allowanceClaim = backupClaim;
+    await saveRecord(saved1.record, director);
+    const withIntent = await recordRoutingIntent(run.runId, intent, director);
+    const h2 = activeAssignment(withIntent, key)!.handoffs[0];
+    delete h2.allowanceReservation;
+    delete h2.allowanceClaim;
+    await saveRecord(withIntent, director);
+    let editCalled = 0;
+    await assertRejects(
+      () =>
+        recordRoutingReadback(run.runId, intent, () => {
+          editCalled++;
+          return Promise.resolve();
+        }, director),
+      Error,
+      "no longer holds its allowance",
+    );
+    assertEquals(editCalled, 0);
+    await finishAssignment(run.runId, key, claimed.handoffId, "released", "reset", director);
+
+    // 2) Advancing clock past the 60s route deadline before editLabels aborts label write; read-only recovery still works.
+    let issue = structuredClone(original);
+    let edits = 0;
+    let opusStatus: "exhausted" | "available" = "exhausted";
+    let neonStatus: "exhausted" | "available" = "available";
+    let advanceBeforeEdit = true;
+    const makePickup = (endUnknown = false): PickupSource => {
+      const cap = () =>
+        Promise.resolve({
+          evidence: {
+            opus: opusStatus,
+            neon: neonStatus,
+            codex: "available" as const,
+            reviewer: { model: "Astra", capacity: "available" as const, eligible: true },
+            contributors: [],
+            allowedModels: ["Opus", "Neon", "Terra"],
+          },
+          sourceRef: "report",
+          observedAt: new Date(nowMs - 1_000).toISOString(),
+          validUntil: new Date(nowMs + 60_000).toISOString(),
+          ...(endUnknown ? { endUnknown: true as const } : {}),
+        });
+      return {
+        capacity: cap,
+        recheck: cap,
+        readIssue: () => {
+          if (advanceBeforeEdit) {
+            advanceBeforeEdit = false;
+            nowMs += 65_000;
+          }
+          return Promise.resolve(structuredClone(issue));
+        },
+        editLabels: (_r, _n, remove, add) => {
+          edits++;
+          issue = { ...issue, labels: [...issue.labels.filter((l) => l !== remove), add] };
+          return Promise.resolve();
+        },
+      };
+    };
+    const baseOpts = (pickup: PickupSource) => ({
+      readiness: {
+        issue: () =>
+          Promise.resolve({
+            state: issue.state,
+            labels: issue.labels,
+            body: issue.body,
+            totalBlockedBy: 0,
+            openBlockedBy: 0,
+          }),
+        blockers: () => Promise.resolve([]),
+        existingWork: () => Promise.resolve(false),
+        modelLabels: loadModelLabels,
+      },
+      discover: (scope: DiscoveryScope) => discoverWithLabels(issue.labels)(scope),
+      beforeLaunch: () => Promise.resolve(),
+      pickup,
+      director,
+    });
+    // Delay the clock advance until the readIssue inside applyRoute (3rd readIssue call: initial, current, applyRoute).
+    let readCount = 0;
+    const expiringPickup = makePickup(false);
+    const origRead = expiringPickup.readIssue;
+    advanceBeforeEdit = false;
+    expiringPickup.readIssue = () => {
+      if (++readCount === 3) nowMs += 65_000;
+      return origRead(repo, 2355);
+    };
+    await assertRejects(
+      () => prepareOpusFallback(run.runId, repo, 2355, baseOpts(expiringPickup)),
+      Error,
+      "expired before the label edit",
+    );
+    assertEquals(edits, 0);
+    // Simulate label already edited on GitHub: read-only reconcileOpusFallback still verifies past the expired deadline.
+    const expiredRun = await readRun(run.runId, director);
+    assert("record" in expiredRun);
+    const expiredIntent = expiredRun.record.routingIntents!.at(-1)!;
+    assertEquals(expiredIntent.status, "intended");
+    issue = { ...issue, labels: [...issue.labels.filter((l) => l !== "Opus"), "Neon"] };
+    await reconcileOpusFallback(run.runId, expiredIntent.id, baseOpts(makePickup(false)));
+    const recoveredRun = await readRun(run.runId, director);
+    assert("record" in recoveredRun);
+    assertEquals(
+      recoveredRun.record.routingIntents!.find((item) => item.id === expiredIntent.id)?.status,
+      "verified",
+    );
+
+    // 3) Unannounced Opus reset during save stops Neon (agy) launch when endUnknown is set.
+    let agySpawned = 0;
+    const neonEndUnknownPickup: PickupSource = {
+      ...makePickup(true),
+      recheck: () => {
+        opusStatus = "available";
+        return makePickup(true).capacity();
+      },
+    };
+    await assertRejects(
+      () =>
+        launchOpusFallback(run.runId, expiredIntent.id, {
+          ...baseOpts(neonEndUnknownPickup),
+          launchAgy: () => {
+            agySpawned++;
+            return Promise.resolve({ evidence: {}, turn: "finished" });
+          },
+        }),
+      Error,
+      "no longer lead to this fallback worker",
+    );
+    assertEquals(agySpawned, 0);
+    const afterNeonRefusal = await readRun(run.runId, director);
+    assert("record" in afterNeonRefusal);
+    assertEquals(
+      afterNeonRefusal.record.routingIntents!.find((item) => item.id === expiredIntent.id)?.status,
+      "verified",
+    );
+    await finishAssignment(
+      run.runId,
+      key,
+      expiredIntent.handoffId,
+      "released",
+      "done",
+      director,
+    );
+
+    // 4) Unannounced Opus reset during save stops Terra native-handoff launch when endUnknown is set.
+    opusStatus = "exhausted";
+    neonStatus = "exhausted";
+    issue = structuredClone(original);
+    const terraPrepared = await prepareOpusFallback(
+      run.runId,
+      repo,
+      2355,
+      baseOpts(makePickup(true)),
+    );
+    const terraEndUnknownPickup: PickupSource = {
+      ...makePickup(true),
+      recheck: () => {
+        opusStatus = "available";
+        return makePickup(true).capacity();
+      },
+    };
+    await assertRejects(
+      () => launchOpusFallback(run.runId, terraPrepared.routeId, baseOpts(terraEndUnknownPickup)),
+      Error,
+      "no longer lead to this fallback worker",
+    );
+    const afterTerraRefusal = await readRun(run.runId, director);
+    assert("record" in afterTerraRefusal);
+    assertEquals(
+      afterTerraRefusal.record.routingIntents!.find((item) => item.id === terraPrepared.routeId)
+        ?.status,
+      "verified",
+    );
   }));

@@ -13,7 +13,7 @@ import { directorCommand } from "../scripts/director.ts";
 import { planningCapacities } from "../src/director/plan_assessment.ts";
 import { resumeAndReconcile } from "../src/director/recovery.ts";
 import { readRun } from "../src/director/store.ts";
-import { toolCapacity } from "../src/director/tool_capacity.ts";
+import { inspectToolCapacity, toolCapacity } from "../src/director/tool_capacity.ts";
 import { claimAssignment, startRun, updateRun } from "../src/director/run.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import {
@@ -1049,6 +1049,34 @@ Deno.test("live deadline survives retries and undated reminders, rejects conflic
       Error,
       "cannot be reinterpreted",
     );
+
+    // Whoever relies on an exhaustion learns how long it lasts at least, from every source of it.
+    const lasts = async (
+      allowance: "claude-code" | "agy-claude-gpt",
+      provider: { status: "exhausted" | "unknown"; resetAt?: string; resetUnknown?: boolean },
+      time = tPlus3m,
+    ) => {
+      const { status, exhaustedUntil } = await inspectToolCapacity(
+        run.runId,
+        allowance,
+        opts(time),
+        { provider: () => Promise.resolve(provider) },
+      );
+      return [status, exhaustedUntil];
+    };
+    const unknown = { status: "unknown" as const }, dated = "2026-12-22T00:00:00.000Z";
+    const five = "2026-12-20T15:08:00.000Z", soon = "2026-12-20T15:04:00.000Z";
+    const out = { status: "exhausted" as const };
+    assertEquals(await lasts("claude-code", unknown), ["exhausted", dated]);
+    assertEquals(await lasts("claude-code", { ...out, resetAt: soon }), ["exhausted", soon]);
+    assertEquals(
+      await lasts("claude-code", { ...out, resetAt: soon, resetUnknown: true }),
+      ["exhausted", dated],
+    );
+    assertEquals(await lasts("agy-claude-gpt", unknown), ["exhausted", five]);
+    // Once the report ended, only the provider's own exhaustion counts.
+    assertEquals(await lasts("agy-claude-gpt", unknown, tPlus10m), ["unknown", undefined]);
+    assertEquals(await lasts("agy-claude-gpt", out, tPlus10m), ["exhausted", undefined]);
   }));
 
 Deno.test("dated report stays tied to its original message across intervening replies without renewing stale positives", () =>

@@ -41,6 +41,8 @@ export function pairAvailable(choice: PlanChoice): boolean {
 }
 
 export interface PlanEvidence {
+  /** The saved judgments behind this evidence, exactly as they were read. */
+  judgments?: string;
   /** Remaining background places available in this terminal (0..DIRECTOR_TERMINAL_LIMIT). */
   places: number;
   active: string[];

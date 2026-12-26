@@ -714,7 +714,7 @@ Deno.test("a resumed run keeps the handover and never repeats a repair or a noti
       "Verified PR action result",
       director,
       undefined,
-      pr.head,
+      { head: pr.head, readAt: new Date().toISOString() },
     );
     await at.git(["update-ref", at.tracking, pr.head], at.root);
     const next = await at.inspect();

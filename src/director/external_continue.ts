@@ -2,7 +2,12 @@
 import { requireOwnedRun } from "./authority.ts";
 import { observeClaudeSettings } from "./claude.ts";
 import { verifyAgySession } from "./agy.ts";
-import { prepareExternalReceipt, verifyExternalReceipt } from "./external_receipt.ts";
+import { codexExecStopped, sameFolder, turnDigest } from "./codex_exec.ts";
+import {
+  codexContinuationTurn,
+  prepareExternalReceipt,
+  verifyExternalReceipt,
+} from "./external_receipt.ts";
 import { invocationDigest } from "./invocation.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { activeAssignment } from "./record.ts";
@@ -15,6 +20,7 @@ export interface ExternalObservationDependencies {
   receipt?: typeof verifyExternalReceipt;
   claudeSettings?: typeof observeClaudeSettings;
   agySession?: typeof verifyAgySession;
+  codexStopped?: typeof codexExecStopped;
   locate?: typeof prepareExternalReceipt;
 }
 
@@ -30,7 +36,8 @@ export async function observeExternalContinuation(
   const receipt = continuation?.external;
   if (
     !assignment || assignment.skill !== "fix-pr" || !assignment.prAction || !assignment.worktree ||
-    !assignment.worktreeDigest || !["claude-code", "agy"].includes(assignment.worker.tool) ||
+    !assignment.worktreeDigest ||
+    !["claude-code", "agy", "codex"].includes(assignment.worker.tool) ||
     !continuation || continuation.id !== id || continuation.outcome?.status === "observed" ||
     !receipt ||
     receipt.coordinatorSessionId !== identity.sessionId ||
@@ -39,9 +46,20 @@ export async function observeExternalContinuation(
   ) {
     throw new Error("The saved external continuation is unavailable");
   }
-  const tool = assignment.worker.tool as "claude-code" | "agy";
+  const { tool } = assignment.worker;
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const verifySession = async () => {
+    if (tool === "codex") {
+      if (!await (dependencies.codexStopped ?? codexExecStopped)(assignment, env)) {
+        throw new Error("The Codex worker is still running");
+      }
+      const turn = await codexContinuationTurn(receipt), { model, effort, cwd } = turn;
+      if (
+        model !== assignment.worker.model || effort !== assignment.worker.effort ||
+        !await sameFolder(cwd, assignment.worktree!)
+      ) throw new Error("The Codex worker's settings or folder changed");
+      return { effort, ultracode: "unknown" as const, verifiedTurn: await turnDigest(turn) };
+    }
     if (tool === "claude-code") {
       const settings = await (dependencies.claudeSettings ?? observeClaudeSettings)(
         receipt.sessionId,
@@ -109,6 +127,7 @@ export async function observeExternalContinuation(
       observedEffort: second.effort,
       observedUltracode: second.ultracode,
       turnStatus: "finished",
+      ...("verifiedTurn" in second ? { verifiedTurn: second.verifiedTurn } : {}),
     },
     true,
     after !== assignment.worktreeDigest,

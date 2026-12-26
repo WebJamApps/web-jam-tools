@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { githubIssuePrSource } from "../src/director/issue_pr_progress.ts";
 import type { Assignment } from "../src/director/record.ts";
@@ -116,6 +116,7 @@ for (
         Error,
         "changed",
       );
+      const started = new Date().toISOString();
       await directorCommand(args, { director, issuePrSource: source });
       const saved = await readRun(run.runId, director);
       if (!("record" in saved)) throw new Error("missing run");
@@ -123,6 +124,8 @@ for (
         saved.record.assignments[0].status,
         saved.record.assignments[0].pullRequest?.number,
       ], [turn === "finished" ? "completed" : "dispatched", 7]);
-      assertEquals(saved.record.assignments[0].pullRequest?.verifiedHead, head);
+      const { verifiedHead, readAt, refreshedAt } = saved.record.assignments[0].pullRequest!;
+      assertEquals(verifiedHead, head);
+      assert(started <= readAt! && readAt! <= refreshedAt!, `${readAt} to ${refreshedAt}`);
     }));
 }

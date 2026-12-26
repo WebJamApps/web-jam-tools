@@ -116,7 +116,7 @@ export async function verifyDirectorRepair(
   const assignment = activeAssignment(read.record, key);
   const workerSession = observedRepairWorkerSession(
     assignment,
-    options.allowStartedPrWorker === true,
+    options.allowStartedPrWorker ? read.record.coordinator : undefined,
   );
   if (!assignment || !workerSession || !assignment.worktree) {
     throw new Error("The repair handoff has no verified worker or worktree");

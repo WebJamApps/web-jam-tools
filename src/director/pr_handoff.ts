@@ -1,3 +1,17 @@
+import {
+  type CodexExecOutcome,
+  type CodexExecSession,
+  requireWorkerSettings,
+  runCodexExecTurn,
+  runConsumedTurn,
+  startedExecSession,
+} from "./codex_exec.ts";
+import {
+  type LaunchCodex,
+  requireVerifiedTurn,
+  resumeCodex,
+  type ResumeCodexOptions,
+} from "./codex_worker.ts";
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, refreshForStart } from "./queue_run.ts";
@@ -12,13 +26,19 @@ import {
   reconcileWorkerNotices,
   recordAgyPrStart,
   recordClaudePrStart,
+  recordCodexWorkerStart,
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
   refreshPullRequestRun,
+  settleUnusedLaunch,
 } from "./run.ts";
-import { ownershipLockPath, readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
+import { requireOwnedRun } from "./authority.ts";
+import { type Allowance, recordCapacityQuestion } from "./operator_capacity.ts";
+import { requireNativeChild } from "./native_continue.ts";
+import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
+  type Assignment,
   assignmentAllowances,
   hasBlockingQuestion,
   observedRepairWorkerSession,
@@ -30,7 +50,12 @@ import {
   type WorkerRef,
 } from "./record.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { DirectorRefusal, sameCoordinatorIdentity, verifyCoordinator } from "./identity.ts";
+import {
+  type CoordinatorIdentity,
+  DirectorRefusal,
+  sameCoordinatorIdentity,
+  verifyCoordinator,
+} from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
@@ -58,6 +83,7 @@ import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
 import {
   type DirectorBoundRepairTarget,
+  recheckRepairTarget,
   type ResolveCliDeps,
   resolveTargetCli,
 } from "../../scripts/resolve-fix-pr-target.ts";
@@ -76,6 +102,8 @@ export interface PrSelection {
   /** Named implementing model, required for Must Fix and substantial repairs. */
   implementer?: string;
   reason: string;
+  /** What Josh has to be asked about an allowance, when a read-only selection could not save it. */
+  question?: { allowance: Allowance; text: string };
 }
 
 export interface PrHandoffSource extends QueueSource {
@@ -87,6 +115,8 @@ export interface PrHandoffSource extends QueueSource {
     worker: WorkerRef,
     skill: PrSelection["skill"],
     directReview?: boolean,
+    /** Change nothing in the run, because the caller holds its lock. */
+    readOnly?: boolean,
   ): Promise<PrSelection>;
   /** Verify repository identity and worktree safety, returning a current SHA-256 fingerprint. */
   checkout(
@@ -221,23 +251,18 @@ export async function finishPrHandoff(
           ) === "same";
     };
     if (!await unchanged()) throw new DirectorRefusal("conflict", "The closed handoff changed");
-    await withFileLock(
-      ownershipLockPath(options),
-      () =>
-        finishVerifiedPrAssignment(
-          runId,
-          assignment,
-          handoffId,
-          "failed",
-          `${
-            assignment.skill === "fix-pr" ? "Repair" : "Review"
-          } stopped after the linked pull request closed`,
-          options,
-          undefined,
-          undefined,
-          unchanged,
-        ),
+    await finishVerifiedPrAssignment(
+      runId,
+      assignment,
+      handoffId,
+      "failed",
+      `${
+        assignment.skill === "fix-pr" ? "Repair" : "Review"
+      } stopped after the linked pull request closed`,
       options,
+      undefined,
+      undefined,
+      unchanged,
     );
     return { status: "failed" };
   }
@@ -313,6 +338,7 @@ export async function finishPrHandoff(
   }
   const decision =
     reviewQueue([{ ...item, activeAuthor: false, repairInProgress: false }]).items[0];
+  let repaired: { head: string; readAt: string } | undefined;
   let receipt: {
     repository: string;
     number: number;
@@ -384,7 +410,8 @@ export async function finishPrHandoff(
     if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }
-    const prs = source.pullRequests;
+    const prs = source.pullRequests, readAt = (options.now?.() ?? new Date()).toISOString();
+    repaired = { head: item.pullRequest.head, readAt };
     const reread = () => confirmed.read(prs, assignment.repository, prNumber);
     const latest = await reread();
     const latestBase = await source.pullRequests.baseTip(assignment.repository, action.baseBranch);
@@ -462,7 +489,7 @@ export async function finishPrHandoff(
         "Verified repair checks failed",
         options,
         undefined,
-        item.pullRequest.head,
+        repaired,
       );
       return { status: "failed" };
     }
@@ -484,7 +511,7 @@ export async function finishPrHandoff(
     "Verified PR action result",
     options,
     receipt,
-    assignment.skill === "fix-pr" ? item.pullRequest.head : undefined,
+    repaired,
   );
   return { status: "completed" };
 }
@@ -496,14 +523,14 @@ function inspectionDigest(
   run: RunRecord,
   consumingCheckout = false,
 ) {
-  const { repository, number } = pullRequest;
+  const { repository, number } = pullRequest, link = savedLink(run, repository, number);
   // A repair handoff consumes the created checkout. Its identity and contents stay fixed.
   const checkouts = prCheckouts(run, repository, number).map((claim) =>
     consumingCheckout && claim.status === "created" ? { ...claim, status: "consumed" } : claim
   );
   return invocationDigest(spelled([
-    run.coordinator.generation,
-    savedLink(run, repository, number)?.issues.map(issueKey).sort(),
+    link && run.coordinator.generation,
+    link?.issues.map(issueKey).sort(),
     checkouts,
     readPullRequest(pullRequest),
     rest,
@@ -633,18 +660,14 @@ export async function preparePrHandoff(
     );
   const expected = reservedInspection(initial.item, link ? runId : undefined, consuming);
   const action = {
-    ...(link
-      ? {
-        linkedIssues: link.issues.map(issueKey).sort(),
-        inspectionDigest: await inspectionDigest(
-          expected,
-          initial.selection,
-          worker,
-          run.record,
-          consuming,
-        ),
-      }
-      : {}),
+    ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
+    inspectionDigest: await inspectionDigest(
+      expected,
+      initial.selection,
+      worker,
+      run.record,
+      consuming,
+    ),
     head: initial.item.pullRequest.head,
     headBranch: initial.item.pullRequest.headBranch,
     baseBranch: initial.item.pullRequest.baseBranch,
@@ -717,9 +740,10 @@ export async function launchPrHandoff(
     director?: DirectorOptions;
     launchClaude?: typeof runClaudeTurn;
     launchAgy?: typeof runAgyPrAction;
+    launchCodex?: LaunchCodex;
     claudeBusy?: () => Promise<boolean>;
   } = {},
-): Promise<ClaudeOutcome | AgyOutcome> {
+): Promise<ClaudeOutcome | AgyOutcome | CodexExecOutcome> {
   const saved = await readRun(runId, options.director);
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
   const action = assignment?.prAction;
@@ -730,57 +754,157 @@ export async function launchPrHandoff(
     !assignment.pullRequest ||
     !["fix-pr", "pr-review"].includes(assignment.skill) ||
     await invocationDigest(prompt) !== action.promptDigest ||
-    !prompt.startsWith(`/${assignment.skill} ${assignment.repository}#${assignment.number}\n\n`)
+    !prompt.startsWith(
+      `${
+        assignment.worker.tool === "codex" ? "$" : "/"
+      }${assignment.skill} ${assignment.repository}#${assignment.number}\n\n`,
+    )
   ) {
     throw new DirectorRefusal("conflict", "The prepared PR handoff is unavailable");
   }
-  const skill = assignment.skill as PrSelection["skill"];
-  let item: QueueItemEvidence;
-  let selection: PrSelection;
-  let fingerprint: string;
-  try {
-    item = await source.inspect(assignment.repository, assignment.number);
-    selection = await source.select(
-      assignment.repository,
-      assignment.number,
-      assignment.worker,
-      skill,
-    );
-    fingerprint = await source.checkout(assignment.repository, action.worktree, action.head, skill);
-  } catch {
-    throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
-  }
-  const decision = reviewQueue([item]).items[0];
+  const skill = assignment.skill as PrSelection["skill"], { worker } = assignment;
+  // Nothing may free a claim whose coordinator starts native workers: one may already run.
   if (
-    item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
-    item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
-    item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
-    !new ConfirmedSource(action.headBranch).confirms(item.pullRequest.headBranch) ||
-    item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
-    decision.action !== action.action || !selection || selection.eligible !== true ||
-    selection.workerSettingsVerified !== true ||
-    !independentSelection(assignment.worker, selection) ||
-    (action.linkedIssues &&
-      action.inspectionDigest !==
-        await inspectionDigest(item, selection, assignment.worker, saved.record)) ||
-    selection.model !== assignment.worker.model || selection.skill !== skill ||
-    selection.action !== action.action || selection.reviewer !== action.reviewer ||
-    action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
+    worker.tool === "codex" && (await verifyCoordinator(options.director)).tool !== "claude-code"
   ) {
-    throw new DirectorRefusal("conflict", "The PR, findings, checkout or worker selection changed");
+    throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
   }
-  const worker = assignment.worker;
+  let question: PrSelection["question"];
+  /** A refused Codex launch is saved as unused, so that the repair or review can be prepared again. */
+  const unused = async (error: unknown): Promise<never> => {
+    if (worker.tool === "codex") {
+      const { generation } = saved.record.coordinator;
+      await settleUnusedLaunch(runId, key, handoffId, { ...worker, generation }, options.director);
+      if (question) {
+        // Saving takes the run's lock, so the question of that selection waited until here.
+        const read = { readUnder: saved.record.coordinator, ...options.director };
+        await recordCapacityQuestion(runId, question.allowance, question.text, read).catch(
+          (failed) => {
+            const [reason, cause] = [error, failed].map((item) => (item as Error).message);
+            throw new DirectorRefusal(
+              error instanceof DirectorRefusal ? error.kind : "unreadable",
+              `${reason}. Its question about the ${
+                question!.allowance
+              } allowance could not be saved: ${cause}`,
+              error instanceof DirectorRefusal ? error.reason : undefined,
+            );
+          },
+        );
+      }
+    }
+    throw error;
+  };
+  /** Require the live pull request, its findings, the checkout and the selection as prepared. */
+  const requireTarget = async (locked = false) => {
+    let item: QueueItemEvidence;
+    let selection: PrSelection;
+    let fingerprint: string;
+    try {
+      item = await source.inspect(assignment.repository, assignment.number);
+      selection = await source.select(
+        assignment.repository,
+        assignment.number,
+        assignment.worker,
+        skill,
+        undefined,
+        locked,
+      );
+      question = selection?.question;
+      fingerprint = await source.checkout(
+        assignment.repository,
+        action.worktree,
+        action.head,
+        skill,
+      );
+    } catch {
+      throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
+    }
+    const decision = reviewQueue([item]).items[0];
+    if (
+      item.pullRequest.repository.toLowerCase() !== assignment.repository.toLowerCase() ||
+      item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
+      item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
+      !new ConfirmedSource(action.headBranch).confirms(item.pullRequest.headBranch) ||
+      item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
+      decision.action !== action.action || !selection || selection.eligible !== true ||
+      selection.workerSettingsVerified !== true ||
+      !independentSelection(assignment.worker, selection) ||
+      action.inspectionDigest !==
+        await inspectionDigest(item, selection, assignment.worker, saved.record) ||
+      selection.model !== assignment.worker.model || selection.skill !== skill ||
+      selection.action !== action.action || selection.reviewer !== action.reviewer ||
+      action.reviewerTool !== undefined && selection.reviewerTool !== action.reviewerTool
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        `The PR, findings, checkout or worker selection changed${
+          selection && selection.eligible !== true ? `: ${selection.reason}` : ""
+        }`,
+        "pull-request-changed",
+      );
+    }
+  };
+  if (worker.tool === "codex") await requireOwnedRun(runId, options.director);
+  await requireTarget().catch(unused);
   if (
     !supportedNewLaunch(worker.tool, worker.model) ||
     (worker.tool === "agy" && worker.effort !== "high")
   ) {
     throw new DirectorRefusal("conflict", "The prepared worker selection is unavailable");
   }
+  let outcome: ClaudeOutcome | AgyOutcome | CodexExecOutcome;
   if (worker.tool === "codex") {
-    throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
-  }
-  let outcome: ClaudeOutcome | AgyOutcome;
-  if (worker.tool === "claude-code") {
+    outcome = await runConsumedTurn(
+      {
+        cwd: action.worktree,
+        prompt,
+        model: worker.model,
+        effort: worker.effort ?? "",
+        onStart: async ({ sessionRef }) => {
+          await recordCodexWorkerStart(
+            runId,
+            key,
+            handoffId,
+            sessionRef,
+            worker.model,
+            true,
+            options.director,
+          );
+        },
+      },
+      options.launchCodex ?? ((turn) => runCodexExecTurn(turn, options.director?.env)),
+      (start) =>
+        consumePrLaunch(
+          runId,
+          key,
+          handoffId,
+          "codex",
+          worker.model,
+          action,
+          options.director,
+          saved.record,
+          {
+            target: () => requireTarget(true),
+            checkout: async () => {
+              const digest = await source.checkout(
+                assignment.repository,
+                action.worktree,
+                action.head,
+                skill,
+              ).catch(() => undefined);
+              if (digest !== action.worktreeDigest) {
+                throw new DirectorRefusal(
+                  "conflict",
+                  "The PR checkout changed before the launch",
+                  "checkout-changed",
+                );
+              }
+            },
+            start,
+          },
+        ),
+    ).catch(unused);
+  } else if (worker.tool === "claude-code") {
     if (options.claudeBusy) {
       let busy = true;
       let refusalReason = "The Claude Code reviewer tool is busy before launch";
@@ -959,6 +1083,54 @@ export async function verifyPrRepairTarget(
   handoffId: string,
   options: VerifyRepairTargetOptions = {},
 ): Promise<VerifiedRepairDelivery> {
+  const { prior: _, ...verified } = await verifyRepairWorker(runId, key, handoffId, options);
+  return verified;
+}
+
+/**
+ * Require that a Codex repair worker was started by this coordinator, or by its Codex CLI. One reading
+ * tells who started the session and which turn it ended with. Resuming a CLI session, which is
+ * returned, also requires that its last turn was verified.
+ */
+async function requireRepairOrigin(
+  assignment: Assignment,
+  session: string,
+  coordinator: CoordinatorIdentity,
+  director: DirectorOptions,
+): Promise<CodexExecSession | undefined> {
+  const { tool, model, effort = "" } = assignment.worker;
+  if (tool !== "codex") return undefined;
+  const prior = await startedExecSession(session, director.env).catch(() => {
+    throw new DirectorRefusal("unreadable", "The Codex worker's session cannot be verified");
+  });
+  if (prior) {
+    try {
+      requireWorkerSettings(prior, model, effort);
+    } catch (error) {
+      throw new DirectorRefusal("conflict", (error as Error).message);
+    }
+    await requireVerifiedTurn(prior, assignment);
+    return prior;
+  }
+  try {
+    if (coordinator.tool !== "codex") throw new Error();
+    await requireNativeChild(assignment, coordinator.sessionId, director);
+  } catch {
+    throw new DirectorRefusal(
+      "conflict",
+      "Only the Codex session that started this native worker can send it a target",
+    );
+  }
+  return undefined;
+}
+
+/** Verify the target together with the observed worker that will receive it, then save it. */
+async function verifyRepairWorker(
+  runId: string,
+  key: string,
+  handoffId: string,
+  options: VerifyRepairTargetOptions,
+): Promise<VerifiedRepairDelivery & { prior?: CodexExecSession }> {
   const director = options.director ?? {};
   const identity = await verifyCoordinator(director);
   const call = await (director.readInvocation ?? readDirectorInvocation)(identity, director);
@@ -977,7 +1149,10 @@ export async function verifyPrRepairTarget(
     throw new DirectorRefusal("conflict", "The verified coordinator does not own this active run");
   }
   const initialAssignment = activeAssignment(initialRecord, key);
-  const observedSession = observedRepairWorkerSession(initialAssignment, true);
+  const observedSession = observedRepairWorkerSession(
+    initialAssignment,
+    initialRecord.coordinator,
+  );
   if (
     !initialAssignment || initialAssignment.skill !== "fix-pr" ||
     initialAssignment.handoffs.at(-1)?.id !== handoffId ||
@@ -988,6 +1163,7 @@ export async function verifyPrRepairTarget(
       "The repair worker session must be observed before verifying its pull request target",
     );
   }
+  let prior = await requireRepairOrigin(initialAssignment, observedSession, identity, director);
   const resolveArgs = [
     "--director-run",
     runId,
@@ -1081,9 +1257,13 @@ export async function verifyPrRepairTarget(
       );
     }
     const currentAssignment = activeAssignment(currentRecord, key);
-    const currentSession = observedRepairWorkerSession(currentAssignment, true);
+    const currentSession = observedRepairWorkerSession(
+      currentAssignment,
+      currentRecord.coordinator,
+    );
     if (
       !currentAssignment || !currentSession || currentSession !== observedSession ||
+      JSON.stringify(currentAssignment.worker) !== JSON.stringify(initialAssignment.worker) ||
       currentAssignment.handoffs.at(-1)?.id !== handoffId || !currentAssignment.pullRequest
     ) {
       throw new DirectorRefusal("conflict", "The repair assignment changed during verification");
@@ -1127,6 +1307,22 @@ export async function verifyPrRepairTarget(
       );
     }
     await verifyReservedRepairCheckout(verifiedTarget, currentAssignment.prAction?.worktreeDigest);
+    const rechecked = await requireRepairOrigin(
+      currentAssignment,
+      currentSession,
+      identity,
+      director,
+    );
+    if (
+      !!rechecked !== !!prior ||
+      (prior && rechecked && JSON.stringify(rechecked) !== JSON.stringify(prior))
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The Codex worker's session changed during repair target verification",
+      );
+    }
+    prior = rechecked;
     const updated = setVerifiedRepairTarget(currentRecord, key, handoffId, verifiedTarget);
     const next: RunRecord = { ...updated, updatedAt: verifiedAt };
     delete next.monitorWait;
@@ -1138,7 +1334,8 @@ export async function verifyPrRepairTarget(
     !("record" in saved) || saved.record.status !== "active" ||
     saved.record.coordinator.sessionId !== verifiedTarget.coordinatorSessionId ||
     saved.record.coordinator.generation !== verifiedTarget.coordinatorGeneration ||
-    !assignment || observedRepairWorkerSession(assignment, true) !== verifiedTarget.workerSession ||
+    !assignment || observedRepairWorkerSession(assignment, saved.record.coordinator) !==
+      verifiedTarget.workerSession ||
     JSON.stringify(assignment.handoffs.at(-1)?.verifiedTarget) !== JSON.stringify(verifiedTarget)
   ) {
     throw new DirectorRefusal("conflict", "The verified repair target changed before delivery");
@@ -1151,17 +1348,23 @@ export async function verifyPrRepairTarget(
     workerSession: verifiedTarget.workerSession,
     worktree: verifiedTarget.worktree,
     deliveryPrompt: formatRepairTargetDelivery(boundTarget),
+    prior,
   };
 }
 
 export interface DeliverRepairTargetOptions extends VerifyRepairTargetOptions {
   claude?: Omit<Parameters<typeof resumeClaude>[3], "director">;
   agy?: Omit<Parameters<typeof resumeAgy>[3], "director">;
+  codex?: Omit<
+    ResumeCodexOptions,
+    "director" | "repairTarget" | "recheckTarget" | "repair" | "prior"
+  >;
 }
 
 /**
  * Verify the assigned repair target through `director:resolve-repair` and return it to the
- * observed worker before edits: native prompt for Codex, or resumed turn for Claude Code and agy.
+ * observed worker before edits: a native prompt for a Codex coordinator's own child, or a resumed
+ * turn for every worker that Director launched itself.
  * Any refusal or indeterminate evidence stops before any worker turn or edit starts.
  */
 export async function deliverPrRepairTarget(
@@ -1173,8 +1376,20 @@ export async function deliverPrRepairTarget(
   | ({ delivered: false; mode: "native" } & VerifiedRepairDelivery)
   | ({ delivered: true; mode: "claude-code"; outcome: ClaudeOutcome } & VerifiedRepairDelivery)
   | ({ delivered: true; mode: "agy"; outcome: AgyOutcome } & VerifiedRepairDelivery)
+  | ({ delivered: true; mode: "codex-exec"; outcome: CodexExecOutcome } & VerifiedRepairDelivery)
 > {
-  const verified = await verifyPrRepairTarget(runId, key, handoffId, options);
+  const { director } = options;
+  const { prior, ...verified } = await verifyRepairWorker(runId, key, handoffId, options);
+  if (prior) {
+    const outcome = await resumeCodex(runId, key, verified.deliveryPrompt, {
+      ...options.codex,
+      director,
+      prior,
+      repairTarget: verified.verifiedTarget,
+      recheckTarget: (target) => recheckRepairTarget(target, options.resolveDeps),
+    });
+    return { delivered: true, mode: "codex-exec", ...verified, outcome };
+  }
   if (verified.workerTool === "codex") {
     return { delivered: false, mode: "native", ...verified };
   }

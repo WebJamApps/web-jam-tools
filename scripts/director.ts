@@ -1,14 +1,22 @@
-/** Laptop Director entry point. Codex handoffs are returned to the coordinator's native agent tool. */
+/** Laptop Director entry point. A Codex coordinator starts its Codex handoffs with its own agent tool. */
 import { fromFileUrl } from "@std/path";
 import { challengeCodexOverride } from "../src/director/codex_reservation_override.ts";
 import {
   dispatchAgy,
   dispatchClaude,
+  issueTarget,
   observeCodexHandoff,
   prepareCodexHandoff,
   resumeAgy,
   resumeClaude,
+  selectedReadiness,
 } from "../src/director/dispatch.ts";
+import {
+  type LaunchCodex,
+  resumeCodex,
+  startCodexHandoff,
+  startReturnedHandoff,
+} from "../src/director/codex_worker.ts";
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
 import type { RunScope } from "../src/director/record.ts";
@@ -26,6 +34,7 @@ import {
   discover,
   type DiscoverySource,
   issueKey,
+  rememberDiscovery,
 } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { pullRequestScopeFor } from "../src/director/pull_request_invocation.ts";
@@ -52,7 +61,7 @@ import {
 } from "../src/director/recovery.ts";
 import { type ClaudeCapacityCache, readClaudeCapacity } from "../src/director/claude_capacity.ts";
 import { readAgyClaudeUsage } from "../src/director/quota.ts";
-import { toolCapacity } from "../src/director/tool_capacity.ts";
+import { inspectToolCapacity } from "../src/director/tool_capacity.ts";
 import {
   captureCoordinatorLimit,
   type CoordinatorLimitEvent,
@@ -78,7 +87,11 @@ import {
   attestStale,
   challengeStale,
 } from "../src/director/stale_assessment.ts";
-import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
+import {
+  judgeIssueStart,
+  type QueueSource,
+  refreshReviewQueue,
+} from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { liveIdleEvidence } from "../src/director/idle_source.ts";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
@@ -99,12 +112,13 @@ import {
   githubClosedSource,
 } from "../src/director/closed_assessment.ts";
 import { isRunId, listRuns, readRun } from "../src/director/store.ts";
-import { routingCapacity } from "../src/director/routing_capacity.ts";
+import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
 import type { PendingReservationRef } from "../src/director/terminal_capacity.ts";
 import {
   assessedTransferCapacity,
   attestTransfer,
   challengeTransfer,
+  currentTransferCapacity,
 } from "../src/director/transfer_capacity.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import {
@@ -157,6 +171,7 @@ import {
   type Allowance,
   attestOperatorAvailability,
   attestOperatorLimit,
+  type CapacityReading,
   challengeOperatorLimit,
   correctOperatorLimit,
   inspectOperatorCapacity,
@@ -180,6 +195,7 @@ import type { ClaudeOutcome, ClaudeTurn } from "../src/director/claude.ts";
 import type { AgyOutcome } from "../src/director/agy.ts";
 import { chooseEffort, codexEfforts, type EffortContext } from "../src/director/effort.ts";
 import {
+  decidedRoute,
   githubPickup,
   launchOpusFallback,
   type PickupSource,
@@ -193,6 +209,7 @@ import {
   reconcileOpusTransfer,
   transferRecoveryEvidence,
   type TransferSource,
+  transferTarget,
 } from "../src/director/transfer.ts";
 import {
   attestRepairReassignment,
@@ -249,6 +266,8 @@ interface CommandOptions {
   pickup?: PickupSource;
   capacity?: PickupSource["capacity"];
   launch?: (turn: ClaudeTurn) => Promise<ClaudeOutcome>;
+  launchCodex?: LaunchCodex;
+  isCodexIdle?: typeof import("../src/director/codex_exec.ts").codexExecIdle;
   isIdle?: (session: string) => Promise<boolean>;
   verifySession?: (session: string, model: string, effort: string) => Promise<boolean>;
   fingerprint?: (path: string) => Promise<string>;
@@ -336,6 +355,7 @@ export async function directorCommand(
       "prepare-direct-review",
       "prepare-repair-checkout",
       "resume-claude",
+      "resume-codex",
       "resume-agy",
       "prepare-codex-continuation",
     ].includes(command)
@@ -692,22 +712,23 @@ export async function directorCommand(
       }
       : {}),
   });
-  const liveCapacity = options.toolCapacity ??
-    ((allowance: Allowance) => {
-      const dir = passDirectorOptions();
-      return toolCapacity(runId, allowance, dir, {
-        provider: (name) => {
-          const override = name === "codex"
-            ? options.codexCapacity
-            : name === "agy-claude-gpt"
-            ? options.agyClaudeUsage
-            : name === "agy-gemini"
-            ? options.agyGeminiUsage
-            : undefined;
-          return override ? override() : readProviderCapacity(name, dir);
-        },
-      });
+  const liveReading = async (allowance: Allowance): Promise<CapacityReading> => {
+    if (options.toolCapacity) return { status: await options.toolCapacity(allowance) };
+    const dir = passDirectorOptions();
+    return await inspectToolCapacity(runId, allowance, dir, {
+      provider: (name) => {
+        const override = name === "codex"
+          ? options.codexCapacity
+          : name === "agy-claude-gpt"
+          ? options.agyClaudeUsage
+          : name === "agy-gemini"
+          ? options.agyGeminiUsage
+          : undefined;
+        return override ? override() : readProviderCapacity(name, dir);
+      },
     });
+  };
+  const liveCapacity = async (allowance: Allowance) => (await liveReading(allowance)).status;
   const applyCapacity = async (evidence: PlanEvidence) => {
     const dir = passDirectorOptions();
     return withReviewerEligibility(
@@ -736,8 +757,7 @@ export async function directorCommand(
       await (options.reviewRanks ?? (() => readReviewRanks(dir.env)))(),
     );
   };
-  function createPlanningPass(): PlanningPass {
-    const history = createPrHistoryReader();
+  function createPlanningPass(history: PrHistoryReader): PlanningPass {
     const codexCache = new CodexCapacityCache();
     const base = options.planSource;
     let planSource: PlanSource;
@@ -780,9 +800,12 @@ export async function directorCommand(
    * What a pass reads belongs to the run's owner as the pass began. A resume changes the owner, so
    * its pass learns the new one from the resume itself.
    */
-  async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
+  async function withPlanningPass<T>(
+    fn: () => Promise<T>,
+    history = createPrHistoryReader(),
+  ): Promise<T> {
     const previous = activePass;
-    const pass = createPlanningPass();
+    const pass = createPlanningPass(history);
     if (command !== "resume" && isRunId(runId ?? "")) {
       const saved = await readRun(runId, options.director);
       if ("record" in saved) pass.readUnder = saved.record.coordinator;
@@ -800,19 +823,16 @@ export async function directorCommand(
       githubReadiness(
         githubExistingWorkWithHistory(
           repoDir,
-          (repo) => (activePass?.history ?? createPrHistoryReader()).read(repo),
+          // Existing work means a branch or an open pull request, so one check reads only those.
+          (repo) => (activePass?.history ?? openPrHistory()).read(repo),
         ),
       );
-  const rawDiscovery: DiscoveryProducer | undefined = options.discover ??
-    (verifyEpic
-      ? (scope) =>
-        discover(
-          options.discoverySource ?? githubDiscovery(),
-          scope,
-          verifyEpic,
-          verifyClosed,
-        )
-      : undefined);
+  const ownDiscovery = verifyEpic && rememberDiscovery(
+    options.discoverySource ?? githubDiscovery(),
+    verifyEpic,
+    verifyClosed,
+  );
+  const rawDiscovery: DiscoveryProducer | undefined = options.discover ?? ownDiscovery?.discover;
   const discovery: DiscoveryProducer | undefined = rawDiscovery
     ? (scope) => {
       if (!activePass) return rawDiscovery(scope);
@@ -952,11 +972,19 @@ export async function directorCommand(
       );
       return { reconciled: true };
     }
-    return await launchOpusTransfer(runId, rest[1], {
+    const settings = {
       source: options.transferSource ?? githubTransferSource(pickup, dir),
       pickup,
       director: dir,
       recheckReassignment: recheck,
+      stopped: sources.workerStopped,
+      fingerprint: sources.fingerprint,
+    };
+    const launched = await launchOpusTransfer(runId, rest[1], settings);
+    return await startReturnedHandoff(runId, launched, "", {
+      ...settings,
+      launch: options.launchCodex,
+      target: transferTarget(settings),
     });
   }
   if (
@@ -989,20 +1017,44 @@ export async function directorCommand(
     await attestSmallFix(runId, ref, options.assessmentInput, queueSource, options.director);
     return { recorded: true };
   }
+  /** The judgments of the plan that was last read to approve work. */
+  let approvedPlan: string | undefined;
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
-    ? async (pendingClaim?: PendingReservationRef) =>
-      await applyCapacity(
-        await readAssessedPlan(
-          runId,
-          discovery,
-          passDirectorOptions(),
-          passPlanSource(),
-          pendingClaim,
-        ),
-      )
+    ? async (pendingClaim?: PendingReservationRef) => {
+      const evidence = await readAssessedPlan(
+        runId,
+        discovery,
+        passDirectorOptions(),
+        passPlanSource(),
+        pendingClaim,
+      );
+      approvedPlan = evidence.judgments;
+      return await applyCapacity(evidence);
+    }
     : undefined;
+  /**
+   * The last look at an issue before its worker starts. All of it is read now, in one pass, so that
+   * two of its checks never judge by different histories.
+   */
+  const startTarget = (
+    readiness: ReturnType<typeof selectedReadiness>,
+    pickup?: PickupSource,
+  ) => {
+    if (!queueSource || !discovery) {
+      throw new Error("A current PR queue and discovery are required");
+    }
+    const look = issueTarget(readiness, {
+      pickup,
+      // Reading the whole scope again would keep every other command waiting for the locks.
+      discover: options.discover ?? ownDiscovery?.recheck,
+      queue: (record, issue) => judgeIssueStart(record, issue, queueSource, options.director),
+      plan: () => approvedPlan,
+    });
+    return (record: import("../src/director/record.ts").RunRecord, key: string) =>
+      withPlanningPass(() => look(record, key), openPrHistory());
+  };
   if (command === "discover" && rest.length === 1) {
     return await refreshDirectorDiscovery(rest[0], discovery, options.director);
   }
@@ -1314,11 +1366,31 @@ export async function directorCommand(
       : await directorCommand(["resume", result.record.runId], options);
   };
   if (command === "resume" && rest.length <= 1) return await continueRun(rest[0]);
+  const codexResume = {
+    director: options.director,
+    launch: options.launchCodex,
+    capacity: () => liveCapacity("codex"),
+    isIdle: options.isCodexIdle,
+    verifyWorktree: options.verifyAgyWorktree,
+    fingerprint: options.fingerprint,
+  };
+  const codexStart = {
+    director: options.director,
+    launch: options.launchCodex,
+    stopped: options.transferStopped,
+    fingerprint: options.fingerprint,
+  };
   if (command === "resume-claude" && rest.length === 3) {
     return await resumeClaude(rest[0], rest[1], rest[2], {
       ...options,
       verifyWorktree: options.verifyAgyWorktree,
       capacity: () => liveCapacity("claude-code"),
+      repair: options.stoppedRepairDependencies,
+    });
+  }
+  if (command === "resume-codex" && rest.length === 3) {
+    return await resumeCodex(rest[0], rest[1], rest[2], {
+      ...codexResume,
       repair: options.stoppedRepairDependencies,
     });
   }
@@ -1336,10 +1408,13 @@ export async function directorCommand(
     });
   }
   if (command === "prepare-codex-continuation" && rest.length === 3) {
-    return await prepareNativeContinuation(rest[0], rest[1], rest[2], options.director, {
-      ...nativeReceipt,
-      capacity: () => liveCapacity("codex"),
-    });
+    return await prepareNativeContinuation(
+      rest[0],
+      rest[1],
+      rest[2],
+      options.director,
+      nativeReceipt,
+    );
   }
   if (command === "observe-codex-continuation" && rest.length === 3) {
     return await observeNativeContinuation(
@@ -1427,23 +1502,28 @@ export async function directorCommand(
         pending?: PendingReservationRef,
       ) => policy(runId, repository, number, worker)(pending),
       withPass: withPlanningPass,
-      readiness: passReadiness(repoDir),
+      readiness: selectedReadiness(passReadiness(repoDir)),
     };
     if (command === "reconcile-stale") {
       await withPlanningPass(() => reconcileStaleCorrection(runId, subject, settings));
       return { reconciled: true };
     }
-    return command === "prepare-stale"
-      ? await prepareStaleCorrection(runId, subject, issueNumber(third), settings)
-      : await launchStaleCorrection(runId, subject, {
-        ...settings,
-        cwd: repoDir,
-        prompt: fourth,
-        launchAgy: options.launchAgy,
-        launchClaude: options.launch,
-        verifyWorktree: options.verifyAgyWorktree,
-        fingerprint: options.fingerprint,
-      });
+    if (command === "prepare-stale") {
+      return await prepareStaleCorrection(runId, subject, issueNumber(third), settings);
+    }
+    const launched = await launchStaleCorrection(runId, subject, {
+      ...settings,
+      cwd: repoDir,
+      prompt: fourth,
+      launchAgy: options.launchAgy,
+      launchClaude: options.launch,
+      verifyWorktree: options.verifyAgyWorktree,
+      fingerprint: options.fingerprint,
+    });
+    return await startReturnedHandoff(runId, launched, repoDir, {
+      ...codexStart,
+      target: startTarget(settings.readiness, pickup),
+    });
   }
   if (
     (command === "prepare-opus-transfer" || command === "launch-opus-transfer" ||
@@ -1472,7 +1552,14 @@ export async function directorCommand(
       if (!pickup) throw new Error("Transfer evidence is unavailable");
       return assessedTransferCapacity(rest[0], key, pickup, options.director, sources);
     });
-    pickup = options.pickup ?? (home ? githubPickup(home, capacity) : undefined);
+    pickup = options.pickup ?? (home
+      ? {
+        ...githubPickup(home, capacity),
+        ...(options.capacity ? {} : {
+          recheck: (report, record) => currentTransferCapacity(report, record, liveReading),
+        }),
+      }
+      : undefined);
     if (!pickup) throw new Error("Verified capacity evidence is required");
     const settings = {
       source: options.transferSource ?? githubTransferSource(pickup, options.director),
@@ -1485,12 +1572,17 @@ export async function directorCommand(
       await reconcileOpusTransfer(rest[0], rest[1], settings);
       return { reconciled: true };
     }
-    return command === "prepare-opus-transfer"
-      ? await prepareOpusTransfer(rest[0], rest[1], settings)
-      : await launchOpusTransfer(rest[0], rest[1], {
-        ...settings,
-        launchAgy: options.launchTransfer,
-      });
+    if (command === "prepare-opus-transfer") {
+      return await prepareOpusTransfer(rest[0], rest[1], settings);
+    }
+    const launched = await launchOpusTransfer(rest[0], rest[1], {
+      ...settings,
+      launchAgy: options.launchTransfer,
+    });
+    return await startReturnedHandoff(rest[0], launched, "", {
+      ...codexStart,
+      target: transferTarget(settings),
+    });
   }
   if (command === "start-epic" && rest.length === 3) {
     return await startOrContinue({
@@ -1721,6 +1813,7 @@ export async function directorCommand(
       director: options.director,
       launchClaude: options.launch,
       launchAgy: options.launchPrAgy,
+      launchCodex: options.launchCodex,
       claudeBusy: options.claudeBusy,
     });
   }
@@ -1745,6 +1838,7 @@ export async function directorCommand(
         ultracodeEvidence: options.ultracodeEvidence,
         capacity: () => liveCapacity("claude-code"),
       },
+      codex: codexResume,
       agy: {
         agyClaudeUsage: options.agyClaudeUsage,
         capacity: (allowance: "agy-gemini" | "agy-claude-gpt") => liveCapacity(allowance),
@@ -1793,14 +1887,24 @@ export async function directorCommand(
         runId,
         key,
         readPlan,
-        liveCapacity,
+        liveReading,
         passDirectorOptions(),
         pending,
       );
     };
-    const pickup = options.pickup ??
-      (home ? githubPickup(home, options.capacity ?? derivedCapacity) : undefined);
-    if (!pickup) throw new Error("A verified capacity and guarded pickup source is required");
+    const chosen: PickupSource | undefined = options.pickup ??
+      (home
+        ? {
+          ...githubPickup(home, options.capacity ?? derivedCapacity),
+          // The report was read from the plan, which cannot be read again while a start holds the
+          // run's lock. The allowances can.
+          ...(options.capacity ? {} : {
+            recheck: (report, record) => currentRoutingCapacity(report, record, liveReading),
+          }),
+        }
+        : undefined);
+    if (!chosen) throw new Error("A verified capacity and guarded pickup source is required");
+    const pickup = decidedRoute(chosen);
     if (
       command === "launch-opus-fallback" && !options.planEvidence && !options.readPlanEvidence
     ) {
@@ -1816,7 +1920,7 @@ export async function directorCommand(
         )
       );
     }
-    const readiness = passReadiness(repoDir);
+    const readiness = selectedReadiness(passReadiness(repoDir));
     const settings = {
       readiness,
       discover: discovery,
@@ -1837,11 +1941,15 @@ export async function directorCommand(
       await withPlanningPass(() => reconcileOpusFallback(runId, subject, settings));
       return { reconciled: true };
     }
-    return await launchOpusFallback(runId, subject, {
+    const launched = await launchOpusFallback(runId, subject, {
       ...settings,
       launchAgy: options.launchAgy,
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
+    });
+    return await startReturnedHandoff(runId, launched, repoDir, {
+      ...codexStart,
+      target: startTarget(readiness, pickup),
     });
   }
   if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
@@ -1896,7 +2004,7 @@ export async function directorCommand(
     const selection = selectEffort(effortToken, levels);
     const effort = selection.effort;
     const number = issueNumber(numberText);
-    const readiness = passReadiness(repoDir);
+    const readiness = selectedReadiness(passReadiness(repoDir));
     if (command === "dispatch-claude") {
       const result = await dispatchClaude(
         runId,
@@ -1948,10 +2056,14 @@ export async function directorCommand(
         withPass: withPlanningPass,
       },
     );
-    return { selection, result };
+    const started = await startCodexHandoff(runId, result, repoDir, {
+      ...codexStart,
+      target: startTarget(readiness),
+    });
+    return { selection, result: started };
   }
   const usage = [
-    "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions> [--minimums JSON]",
+    "Usage: director resume [run-id] | resume-claude|resume-agy|resume-codex <run-id> <assignment> <instructions> [--minimums JSON]",
     "prepare-wait|monitor <run-id>",
     "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | answer <run-id> <assignment> <question-id> <reply-id>",
     "watch-limit <run-id>",

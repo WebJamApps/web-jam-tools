@@ -12,17 +12,32 @@ import {
   type Assignment,
   type HandoffRequest,
   reportedTurn,
+  type RoutingIntent,
+  type RunRecord,
   sameCoordinator,
   type UsageLimit,
   type VerifiedRepairTarget,
   verifiedWorktreeTurn,
 } from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
-import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
+import { issueKey, type IssueRef } from "./discovery.ts";
+import {
+  type DiscoveryProducer,
+  readDiscovery,
+  refreshDirectorDiscovery,
+} from "./discovery_seam.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
+import type { CapacityReport, PickupSource } from "./routing.ts";
+import {
+  type Capacity,
+  chooseOpusRoute,
+  readAgyClaudeUsage,
+  readAgyGeminiCapacity,
+} from "./quota.ts";
+import { savedLinks } from "./issue_pr_links.ts";
+import { historyRepositories } from "./pr_history.ts";
 import { type Allowance, inspectOperatorCapacity, operatorCapacity } from "./operator_capacity.ts";
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
@@ -30,6 +45,7 @@ import {
   claimAssignment,
   claimContinuation,
   type DirectorOptions,
+  type LaunchEvidence,
   recordAgyWorkerStart,
   recordCodexTerminal,
   recordContinuation,
@@ -45,11 +61,12 @@ import {
 } from "./external_receipt.ts";
 import { invocationDigest } from "./invocation.ts";
 import { launchLabel, supportedNewLaunch } from "./launch_models.ts";
+import { codexExecStopped, startedByCodexExec } from "./codex_exec.ts";
 
-type RepairResumeDependencies = import("./stopped_repair.ts").StoppedRepairDependencies;
+export type RepairResumeDependencies = import("./stopped_repair.ts").StoppedRepairDependencies;
 type RepairResume = Awaited<ReturnType<typeof import("./stopped_repair.ts").verifyStoppedRepair>>;
 
-async function repairResumeEvidence(
+export async function repairResumeEvidence(
   runId: string,
   key: string,
   options: DirectorOptions | undefined,
@@ -62,7 +79,7 @@ async function repairResumeEvidence(
   return await (await import("./stopped_repair.ts")).verifyStoppedRepair(runId, key, options, deps);
 }
 
-function repairRecheck(
+export function repairRecheck(
   runId: string,
   key: string,
   initial: RepairResume,
@@ -86,7 +103,7 @@ function repairRecheck(
   };
 }
 
-async function recheckContinuedRepair(
+export async function recheckContinuedRepair(
   runId: string,
   key: string,
   id: string,
@@ -140,6 +157,27 @@ export async function repairTargetPrompt(target: VerifiedRepairTarget): Promise<
   });
 }
 
+/** The instruction for one continuation: a verified target, a requested explanation, or more work. */
+export async function continuationInstructions(
+  assignment: Assignment,
+  continuationId: string,
+  prompt: string,
+  repairTarget: VerifiedRepairTarget | undefined,
+  repair: RepairResume | undefined,
+): Promise<string> {
+  if (repairTarget) return await repairTargetPrompt(repairTarget);
+  if (assignment.continuation?.askObstacle) {
+    return "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes.";
+  }
+  if (!repair) return prompt;
+  const { assignment: prior, target } = repair;
+  const context = !prior.handoffs.at(-1)?.verifiedTarget && !prior.continuation &&
+      prior.worktreeDigest === prior.prAction?.worktreeDigest
+    ? await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)
+    : `Verified repair checkout ${assignment.worktree}; remote head ${target.pr.head}, local head ${target.checkout.head}, target ${target.pr.baseBranch} at ${target.tip}. Preserve saved work and do not push.`;
+  return `Director continuation: ${continuationId}\n\n${context}\n\n${prompt}`;
+}
+
 export async function verifyReservedRepairCheckout(
   target: VerifiedRepairTarget,
   digest: string | undefined,
@@ -186,6 +224,24 @@ export function claudeLimit(
   };
 }
 
+const notCandidate = () =>
+  new DirectorRefusal("conflict", "The issue is not an outstanding candidate in this run");
+
+/** Require that a run's record holds an issue once, outstanding, selected and ready to start. */
+function requireCandidate(
+  { issues, readyCandidates, selectedIssueRefs }: RunRecord,
+  target: string,
+): void {
+  const matches = issues.filter((issue) => issue.key.toLowerCase() === target);
+  if (
+    matches.length !== 1 || matches[0].status !== "outstanding" ||
+    !Array.isArray(readyCandidates) ||
+    readyCandidates.some((item) => typeof item !== "string") ||
+    readyCandidates.filter((item) => item === target).length !== 1 ||
+    !selectedIssueRefs?.some((ref) => issueKey(ref) === target)
+  ) throw notCandidate();
+}
+
 /** Only a candidate already recorded for this run may be assigned. */
 export async function verifyRunCandidate(
   runId: string,
@@ -206,15 +262,7 @@ export async function verifyRunCandidate(
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
   const target = `${repo}#${number}`.toLowerCase();
-  const matches = saved.record.issues.filter((issue) => issue.key.toLowerCase() === target);
-  const ready = saved.record.readyCandidates;
-  if (
-    matches.length !== 1 || matches[0].status !== "outstanding" || !Array.isArray(ready) ||
-    ready.some((item) => typeof item !== "string") ||
-    ready.filter((item) => item === target).length !== 1
-  ) {
-    throw new DirectorRefusal("conflict", "The issue is not an outstanding candidate in this run");
-  }
+  requireCandidate(saved.record, target);
   const candidate = snapshot.dependencyClear.filter((issue) =>
     `${issue.ref.repo}#${issue.ref.number}`.toLowerCase() === target
   );
@@ -223,6 +271,149 @@ export async function verifyRunCandidate(
   }
   return [...candidate[0].labels];
 }
+
+/** Read issues as `source` does, and remember how each one looked when it was selected. */
+export function selectedReadiness(
+  source: ReadinessSource,
+): ReadinessSource & { selected: (repo: string, number: number) => string | undefined } {
+  const last = new Map<string, string>();
+  const key = (repo: string, number: number) => `${repo}#${number}`.toLowerCase();
+  return {
+    ...source,
+    issue: async (repo, number) => {
+      const issue = await source.issue(repo, number);
+      last.set(key(repo, number), JSON.stringify({ ...issue, labels: issue?.labels?.toSorted() }));
+      return issue;
+    },
+    selected: (repo, number) => last.get(key(repo, number)),
+  };
+}
+
+/** The repositories that planning searched for work on this run's issues. */
+function plannedRepositories(record: RunRecord): string[] {
+  return historyRepositories(record.scope.repository, [
+    ...record.issues.filter(({ status }) => status === "outstanding").map(({ key }) => ({
+      repo: key.slice(0, key.lastIndexOf("#")),
+    })),
+    ...savedLinks(record).map((link) => ({ repo: link.repository })),
+  ]);
+}
+
+/**
+ * Judge an assigned issue again just before its worker starts, by the whole decision that chose it.
+ * It is still a candidate of the run, open, unblocked, exactly as it was selected, and without other
+ * work in any repository of the plan. The plan that approved it is unchanged, and the queue still lets
+ * new work start. A corrected or rerouted issue also has its new label once and otherwise the metadata
+ * that its intent saved, and the allowances still lead to the same route. The run's lock is held, so
+ * nothing here saves or takes a lock. What it read decides the rest of the start too.
+ */
+export const issueTarget = (
+  { selected, ...readiness }: ReturnType<typeof selectedReadiness>,
+  { pickup, queue, discover, plan }: {
+    pickup?: PickupSource & Partial<Pick<import("./routing.ts").DecidedRoute, "again">>;
+    /** What the live review queue says about new work on the issue. */
+    queue?: (
+      record: RunRecord,
+      issue: IssueRef,
+    ) => ReturnType<typeof import("./queue_run.ts").judgeIssueStart>;
+    /** What the scope of the run holds now, as far as it decides about the issue. */
+    discover?: (
+      scope: Parameters<DiscoveryProducer>[0],
+      issue: IssueRef,
+    ) => ReturnType<DiscoveryProducer>;
+    /** The judgments of the plan that approved this start, as they were saved then. */
+    plan?: () => string | undefined;
+  } = {},
+) =>
+async (record: RunRecord, key: string): Promise<LaunchEvidence> => {
+  const item = activeAssignment(record, key), handoffId = item?.handoffs.at(-1)?.id;
+  const workerLabel = item && launchLabel(item.worker.tool, item.worker.model);
+  if (!item || !workerLabel) {
+    throw new DirectorRefusal("conflict", "The assigned issue cannot be checked again");
+  }
+  const { repository, number } = item, repositories = plannedRepositories(record);
+  requireCandidate(record, key.toLowerCase());
+  const approved = plan?.();
+  if (approved !== undefined && approved !== JSON.stringify(record.planJudgments)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The plan that approved this start changed; select it again",
+    );
+  }
+  // Read first: the wrapped source remembers the issue again on its next read.
+  const before = selected(repository, number);
+  const again = selectedReadiness({
+    ...readiness,
+    existingWork: (repo, issue) => readiness.existingWork(repo, issue, repositories),
+  });
+  const stale = record.staleIntents?.find((intent) => intent.handoffId === handoffId);
+  const routed = record.routingIntents?.find((intent) => intent.handoffId === handoffId);
+  const intent = stale ?? routed;
+  const [decision, queued, issue, report, live] = await Promise.all([
+    checkReadiness(again, { repo: repository, number, workerLabel, fableChosen: false }),
+    queue?.(record, { repo: repository, number }),
+    intent && pickup?.readIssue(repository, number),
+    routed && pickup?.again?.(record),
+    discover && readDiscovery(record, (scope) => discover(scope, { repo: repository, number })),
+  ]);
+  if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+  if (queued?.refusal) throw new DirectorRefusal("conflict", queued.refusal);
+  if (live && !live.ready.has(key.toLowerCase())) throw notCandidate();
+  const afterRaw = again.selected(repository, number);
+  let same = before !== undefined && before === afterRaw;
+  const discovered = live?.issues.get(key.toLowerCase());
+  if (same && live) {
+    const after = JSON.parse(afterRaw!) as { body?: string };
+    same = !!discovered && discovered.state === "open" && !discovered.epic &&
+      discovered.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
+      discovered.body === after.body;
+  }
+  if (same && intent) {
+    const { digest, normalized, validateIssue } = await import("./routing.ts");
+    if (issue) validateIssue(issue, repository, number);
+    same = !!issue && issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
+      issue.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
+      (!discovered || (
+        discovered.title === issue.title &&
+        discovered.body === issue.body &&
+        discovered.state.toUpperCase() === issue.state.toUpperCase() &&
+        discovered.labels.toSorted().join("\n") === issue.labels.toSorted().join("\n")
+      )) &&
+      await digest(normalized(issue, [
+          ...issue.labels.filter((label) => label !== intent.workerLabel),
+          stale?.oldLabel ?? "Opus",
+        ])) === intent.metadataDigest;
+  }
+  if (!same) {
+    throw new DirectorRefusal("conflict", "The issue changed after it was selected");
+  }
+  const receipt = record.staleAssessment as { key?: string; evidenceRef?: string } | undefined;
+  if (stale && receipt?.key === key.toLowerCase() && receipt.evidenceRef !== stale.evidenceRef) {
+    throw new DirectorRefusal("conflict", "The issue was triaged again after its correction");
+  }
+  const { readings } = queued ?? {};
+  return { ...(readings ? { readings } : {}), ...(routed ? sameRoute(routed, report) : {}) };
+
+  /** Require that the allowances still lead to the saved route, and tell how long they do. */
+  function sameRoute(saved: RoutingIntent, found: CapacityReport | undefined): LaunchEvidence {
+    const route = found && chooseOpusRoute(found.evidence);
+    if (
+      route?.kind !== "worker" || route.model !== saved.workerLabel ||
+      route.reviewer !== saved.reviewer
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The allowances no longer lead to this fallback worker and reviewer",
+      );
+    }
+    return {
+      validUntil: found!.validUntil,
+      ...(found!.endUnknown
+        ? { again: async () => sameRoute(saved, await pickup?.again?.(record)) }
+        : {}),
+    };
+  }
+};
 
 export function requireMatchingLabels(discovered: string[], live: string[]): void {
   const left = [...discovered].sort();
@@ -384,7 +575,9 @@ export async function dispatchClaude(
     const repoName = request.repository.split("/")[1];
     outcome = await (options.launch ?? runClaudeTurn)({
       ...turn,
-      prompt: `/work-issue ${repoName}#${request.number}\n\n${turn.prompt}`,
+      // The identifier lets the process listing match this worker before its session is known.
+      prompt:
+        `/work-issue ${repoName}#${request.number}\n\nDirector handoff: ${claim.handoffId}\n\n${turn.prompt}`,
     });
   } catch {
     // It may have started before the failure: retain ownership until checked.
@@ -407,8 +600,9 @@ export async function dispatchClaude(
 }
 
 /**
- * Codex native agents can only be started by the coordinator's agent tool, not a detached CLI.
- * Return a handoff for that tool while keeping its outcome intended until independently observed.
+ * Reserve a Codex worker and return its handoff, whose outcome stays intended until it is observed.
+ * A Codex coordinator starts it with its own agent tool. For a Claude Code coordinator
+ * `startCodexHandoff` runs the same handoff through the Codex CLI.
  */
 export async function prepareCodexHandoff(
   runId: string,
@@ -648,22 +842,15 @@ export async function resumeClaude(
     if (options.repairTarget) {
       await verifyReservedRepairCheckout(options.repairTarget, expectedDigest, options.fingerprint);
     }
-    const prior = repair?.assignment;
-    const repairContext = repair && prior && !prior.handoffs.at(-1)?.verifiedTarget &&
-        !prior.continuation && prior.worktreeDigest === prior.prAction?.worktreeDigest
-      ? `${await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)}\n\n`
-      : repair
-      ? `Verified repair checkout ${assignment.worktree}; remote head ${repair.target.pr.head}, local head ${repair.target.checkout.head}, target ${repair.target.pr.baseBranch} at ${repair.target.tip}. Preserve saved work and do not push.\n\n`
-      : "";
     turn = {
       cwd: assignment.worktree,
-      prompt: options.repairTarget
-        ? await repairTargetPrompt(options.repairTarget)
-        : askObstacle
-        ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
-        : repair
-        ? `Director continuation: ${claimed.continuationId}\n\n${repairContext}${prompt}`
-        : prompt,
+      prompt: await continuationInstructions(
+        assignment,
+        claimed.continuationId,
+        prompt,
+        options.repairTarget,
+        repair,
+      ),
       model: worker.model,
       effort: worker.effort,
       ultracode: worker.ultracode,
@@ -803,11 +990,16 @@ export async function observeCodexHandoff(
   const { verifyCoordinator } = await import("./identity.ts");
   const { readRun } = await import("./store.ts");
   const { readCodexIdentity, readCodexSession } = await import("../shared/codex_running_model.ts");
+  const { observeCodexExecHandoff } = await import("./codex_worker.ts");
   const coordinator = await verifyCoordinator(options);
   const saved = await readRun(runId, options);
   if (!("record" in saved) || !sameCoordinator(saved.record.coordinator, coordinator)) {
     throw new DirectorRefusal("unreadable", "The owned run cannot be read");
   }
+  if (
+    coordinator.tool === "claude-code" ||
+    await startedByCodexExec(sessionId, options.env).catch(() => false)
+  ) return await observeCodexExecHandoff(runId, key, handoffId, sessionId, options);
   const assignment = activeAssignment(saved.record, key);
   if (
     !assignment || assignment.worker.tool !== "codex" ||
@@ -1101,6 +1293,27 @@ export async function dispatchAgy(
   return { key: claim.key, handoffId: claim.handoffId, outcome };
 }
 
+/** The folder, branch and origin of a checkout as one value, which changes with any of them. */
+export async function checkoutIdentity(path: string): Promise<string> {
+  const git = async (...args: string[]) => {
+    const { success, stdout } = await new Deno.Command("git", {
+      args,
+      cwd: path,
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!success) throw new DirectorRefusal("unreadable", "The saved worktree cannot be read");
+    return new TextDecoder().decode(stdout);
+  };
+  return JSON.stringify([
+    await Deno.realPath(path),
+    await git("rev-parse", "--show-toplevel"),
+    await git("symbolic-ref", "HEAD"),
+    await git("remote", "get-url", "--all", "origin"),
+    await git("remote", "get-url", "--push", "--all", "origin"),
+  ]);
+}
+
 export async function verifyRepairWorktree(
   path: string,
   repo: string,
@@ -1228,7 +1441,8 @@ export async function verifyStoppedWorker(
       return session.threadId === assignment.worker.sessionRef && starts.length === 1 &&
         codexTurnStatus(session.text) === outcome.turnStatus;
     }
-    return false;
+    // A native Codex child is reconciled through its own parent.
+    return await codexExecStopped(assignment, env);
   } catch {
     return false;
   }
@@ -1379,13 +1593,6 @@ export async function resumeAgy(
     }
     const home = env("HOME");
     if (!home) throw new Error("HOME is unset");
-    const prior = repair?.assignment;
-    const repairContext = repair && prior && !prior.handoffs.at(-1)?.verifiedTarget &&
-        !prior.continuation && prior.worktreeDigest === prior.prAction?.worktreeDigest
-      ? `${await repairTargetPrompt(assignment.handoffs.at(-1)!.verifiedTarget!)}\n\n`
-      : repair
-      ? `Verified repair checkout ${assignment.worktree}; remote head ${repair.target.pr.head}, local head ${repair.target.checkout.head}, target ${repair.target.pr.baseBranch} at ${repair.target.tip}. Preserve saved work and do not push.\n\n`
-      : "";
     input = {
       home,
       runId,
@@ -1394,13 +1601,13 @@ export async function resumeAgy(
       session: worker.sessionRef,
       model: worker.model,
       cwd: assignment.worktree,
-      prompt: options.repairTarget
-        ? await repairTargetPrompt(options.repairTarget)
-        : askObstacle
-        ? "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes."
-        : repair
-        ? `Director continuation: ${claim.continuationId}\n\n${repairContext}${prompt}`
-        : prompt,
+      prompt: await continuationInstructions(
+        assignment,
+        claim.continuationId,
+        prompt,
+        options.repairTarget,
+        repair,
+      ),
     };
     if (repair) {
       await recheckContinuedRepair(

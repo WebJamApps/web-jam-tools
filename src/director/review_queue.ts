@@ -33,6 +33,57 @@ export interface QueueItemEvidence {
   };
 }
 
+/**
+ * What one read of a pull request showed, and when that read began and ended. An open one without
+ * refs disagreed with another read, so no review is known to cover it.
+ */
+export interface PullRequestReading {
+  repository: string;
+  number: number;
+  state: PullRequest["state"];
+  head?: string;
+  baseBranch?: string;
+  /** The live tip of the target branch, when it could be read. */
+  baseTip?: string;
+  readAt?: string;
+  refreshedAt?: string;
+}
+
+/** The part of a saved queue that says what its pull requests looked like. */
+export interface SavedQueue {
+  items?: Pick<QueueItemDecision, "repository" | "number" | "action" | "reason">[];
+  /** The newest verified reading of each item. A refresh that could not read one keeps its last. */
+  readings?: PullRequestReading[];
+  readAt?: string;
+  refreshedAt?: string;
+}
+
+/** A pull request's newest verified reading, also from a queue saved before readings were kept. */
+export function savedReading(
+  queue: SavedQueue | undefined,
+  target: { repository: string; number: number },
+): PullRequestReading | undefined {
+  const same = (entry: { repository: string; number: number }) =>
+    entry.number === target.number &&
+    entry.repository.toLowerCase() === target.repository.toLowerCase();
+  if (queue?.readings) return queue.readings.find(same);
+  const item = queue?.items?.find(same);
+  if (!item) return;
+  const { repository, number } = item, { readAt, refreshedAt } = queue!;
+  const dated = Date.parse(readAt ?? "") <= Date.parse(refreshedAt ?? "");
+  // Only a queue that names the ending shows one. A closed pull request can reopen, so without the
+  // time of its read it stays unresolved.
+  const ended = item.action === "closed" &&
+    (item.reason === "merged" || (item.reason === "closed" && dated));
+  return {
+    repository,
+    number,
+    state: ended ? item.reason as "merged" | "closed" : "open",
+    ...(dated ? { readAt } : {}),
+    ...(refreshedAt ? { refreshedAt } : {}),
+  };
+}
+
 export interface QueueItemDecision {
   repository: string;
   number: number;

@@ -265,3 +265,137 @@ export async function discover(
     ...(heldEpics.length ? { heldEpics } : {}),
   };
 }
+
+/** What one discovery of a scope read, by what was asked, and what it found. */
+interface Remembered {
+  answers: Map<string, Promise<unknown>>;
+  snapshot: DiscoverySnapshot;
+}
+
+const RECHECK_CONCURRENCY = 4;
+
+async function runBounded(tasks: Array<() => Promise<unknown>>, limit = RECHECK_CONCURRENCY) {
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+    while (cursor < tasks.length) {
+      await tasks[cursor++]().catch(() => {});
+    }
+  }));
+}
+
+/**
+ * Discovery that can look at one issue again without reading its whole scope. `discover` reads
+ * everything. `recheck` judges the scope by the same rules, but reads again only what decides about
+ * the issue: the issue, whatever leads to it, what those wait for, and anything that is new there. The
+ * rest is what the last `discover` read, and without one it reads everything too.
+ */
+export function rememberDiscovery(
+  source: DiscoverySource,
+  verifyEpic: (epic: DirectorIssue) => Promise<boolean>,
+  verifyClosed: (issue: DirectorIssue) => Promise<boolean>,
+): {
+  discover: (scope: DiscoveryScope) => Promise<DiscoverySnapshot>;
+  recheck: (scope: DiscoveryScope, ref: IssueRef) => Promise<DiscoverySnapshot>;
+} {
+  const remembered = new Map<string, Remembered>();
+  const look = async (
+    scope: DiscoveryScope,
+    before?: Remembered,
+    again?: Set<string>,
+    waits?: Set<string>,
+  ) => {
+    const answers: Remembered["answers"] = new Map();
+    const read = <T>(what: string, ref: IssueRef, ask: () => Promise<T>): Promise<T> => {
+      const key = issueKey(ref), question = `${what} ${key}`;
+      let answer = answers.get(question);
+      if (!answer) {
+        const old = again?.has(key) || waits?.has(key);
+        answer = (old ? undefined : before?.answers.get(question)) ?? ask();
+        // Whoever needs it still sees its failure.
+        answer.catch(() => {});
+        answers.set(question, answer);
+      }
+      return answer as Promise<T>;
+    };
+    const from: DiscoverySource = {
+      ...source,
+      issue: (ref) => read("issue", ref, () => source.issue(ref)),
+      children: (ref) => read("children", ref, () => source.children(ref)),
+      blockers: (ref) =>
+        read("blockers", ref, async () => {
+          const blockers = await source.blockers(ref);
+          if (again?.has(issueKey(ref)) || waits?.has(issueKey(ref))) {
+            for (const blocker of blockers) waits?.add(issueKey(blocker));
+          }
+          return blockers;
+        }),
+      openIssues: (repo) => source.openIssues(repo),
+    };
+    if (before && (again?.size || waits?.size)) {
+      const known = new Map(before.snapshot.issues.map((item) => [issueKey(item.ref), item]));
+      const prefetched = new Set<string>();
+      const queue = (ref: IssueRef, withBlockers: boolean, withChildren: boolean) => {
+        const key = issueKey(ref);
+        const tasks: Array<() => Promise<unknown>> = [];
+        if (!prefetched.has(`issue ${key}`)) {
+          prefetched.add(`issue ${key}`);
+          tasks.push(() => from.issue(ref));
+        }
+        if (withBlockers && !prefetched.has(`blockers ${key}`)) {
+          prefetched.add(`blockers ${key}`);
+          tasks.push(() => from.blockers(ref));
+        }
+        if (withChildren && !prefetched.has(`children ${key}`)) {
+          prefetched.add(`children ${key}`);
+          tasks.push(() => from.children(ref));
+        }
+        return tasks;
+      };
+      // Prefetch with bounded concurrency and follow any newly introduced blockers along the path.
+      while (true) {
+        const batch: Array<() => Promise<unknown>> = [];
+        for (const key of again ?? []) {
+          const item = known.get(key);
+          if (item) batch.push(...queue(item.ref, true, item.epic));
+        }
+        for (const key of waits ?? []) {
+          const item = known.get(key);
+          if (item) batch.push(...queue(item.ref, false, false));
+        }
+        if (!batch.length) break;
+        await runBounded(batch);
+      }
+    }
+    const snapshot = await discover(
+      from,
+      scope,
+      (epic) => read("epic", epic.ref, () => verifyEpic(epic)),
+      (issue) => read("closed", issue.ref, () => verifyClosed(issue)),
+    );
+    return { answers, snapshot };
+  };
+  return {
+    discover: async (scope) => {
+      const found = await look(scope);
+      remembered.set(JSON.stringify(scope), found);
+      return found.snapshot;
+    },
+    recheck: async (scope, ref) => {
+      const before = remembered.get(JSON.stringify(scope)), again = new Set([issueKey(ref)]);
+      const leads = [
+        ...before?.snapshot.children.map(({ parent, child }) => [parent, child]) ?? [],
+        ...before?.snapshot.dependencies.map(({ issue, blockedBy }) => [issue, blockedBy]) ?? [],
+      ].map((edge) => edge.map(issueKey));
+      for (const key of again) {
+        for (const [from, to] of leads) if (to === key) again.add(from);
+      }
+      // One of these that was closed may be open again.
+      const waits = new Set<string>();
+      for (const key of again) {
+        const blockers = await before?.answers.get(`blockers ${key}`) as IssueRef[] | undefined;
+        for (const blocker of blockers ?? []) waits.add(issueKey(blocker));
+      }
+      return (await look(scope, before, again, waits)).snapshot;
+    },
+  };
+}

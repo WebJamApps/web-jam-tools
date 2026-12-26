@@ -23,6 +23,7 @@ Deno.test("Director wrapper paths invoke scoped guards from the saved checkout w
           "run",
           "key",
           "intent",
+          "launch",
           "gemini-4-neon-high",
           "prompt",
         ], "agy_transfer_guard.ts"],
@@ -53,6 +54,9 @@ Deno.test("Director wrapper paths invoke scoped guards from the saved checkout w
       assertStringIncludes(guardArgs, "deno.json\n");
       assertStringIncludes(guardArgs, "/bin/bash");
       assertStringIncludes(guardArgs, guard);
+      if (mode === "transfer") {
+        assertStringIncludes(guardArgs, "launch\ngemini-4-neon-high\nprompt");
+      }
       assertEquals((await Deno.readTextFile(join(root, "guard-cwd"))).trim(), cwd);
       const providerArgs = await Deno.readTextFile(join(root, "provider-args"));
       assertStringIncludes(providerArgs, "--mode\ndefault\n");
@@ -87,7 +91,7 @@ Deno.test("a Director launch whose model has no author stops before the guard an
     for (
       const args of [
         ["--director-pr-action", "run", "key", "handoff", "retired-model", "prompt"],
-        ["--director-transfer", "run", "key", "intent", "retired-model", "prompt"],
+        ["--director-transfer", "run", "key", "intent", "launch", "retired-model", "prompt"],
         ["--director-resume", "run", "key", "intent", "session", "retired-model", "prompt"],
       ]
     ) {

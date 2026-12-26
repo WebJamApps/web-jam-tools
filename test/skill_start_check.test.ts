@@ -522,13 +522,14 @@ Deno.test("agy timeout closes readers, exits promptly and terminates retained-pi
   const temp = await Deno.makeTempDir();
   try {
     for (const leaderExit of [false, true]) {
+      const started = join(temp, `descendant-started-${leaderExit}`);
       const marker = join(temp, "descendant-survived");
       const script = join(temp, "agy");
       await Deno.writeTextFile(
         script,
         `#!/bin/sh
 trap '' TERM
-(sleep 1; echo survived > '${marker}') &
+(echo started > '${started}'; sleep 5; echo survived > '${marker}') &
 ${leaderExit ? "exit 0" : "wait"}
 `,
       );
@@ -539,11 +540,13 @@ ${leaderExit ? "exit 0" : "wait"}
         `import { defaultAgyCommandExecutor } from ${
           JSON.stringify(join(REPO_ROOT, "src/skill-start-check/agy_runner.ts"))
         };
-const result = await defaultAgyCommandExecutor.run("fixture", 100, { agyPath: ${
+const result = await defaultAgyCommandExecutor.run("fixture", 1000, { agyPath: ${
           JSON.stringify(script)
         } });
 console.log(JSON.stringify(result));`,
       );
+      // The time includes starting Deno, which can take over a second on a busy machine. The same
+      // holds for the shell, so it gets a second to start its descendant.
       const start = performance.now();
       const result = await new Deno.Command(Deno.execPath(), {
         args: ["run", "-A", "--config", join(REPO_ROOT, "deno.json"), helper],
@@ -554,10 +557,11 @@ console.log(JSON.stringify(result));`,
       assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
       assertEquals(JSON.parse(new TextDecoder().decode(result.stdout)).timedOut, true);
       assert(
-        performance.now() - start < 900,
+        performance.now() - start < 4600,
         "Deno must exit before the retained pipe closes naturally",
       );
-      await new Promise((resolve) => setTimeout(resolve, 1050));
+      assertEquals((await Deno.stat(started)).isFile, true);
+      await new Promise((resolve) => setTimeout(resolve, 5050));
       await assertRejects(() => Deno.stat(marker), Deno.errors.NotFound);
     }
   } finally {

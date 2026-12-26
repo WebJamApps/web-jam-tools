@@ -11,6 +11,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
+import type { SavedQueue } from "../src/director/review_queue.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import {
   SESSION_A,
@@ -290,6 +291,39 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
       status: "reserved",
     }, options);
     await advanceRepairCheckout(run.runId, claimId, "reserved", "created", digest, options);
+
+    // The target moves after the list of an ordered start was read and before the inspection.
+    let listed = false;
+    const facts = () => Promise.resolve({ activeAuthor: false, repairInProgress: false });
+    const moving = githubQueueSource(
+      run.runId,
+      options,
+      {
+        ...pulls,
+        read: (r: string, n: number) => {
+          listed = true;
+          return pulls.read(r, n);
+        },
+        baseTip: () => Promise.resolve(listed ? newTip : oldTip),
+      },
+      () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+      true,
+      facts,
+      (p) => Promise.resolve(String(p)),
+      undefined,
+      undefined,
+      () => Promise.resolve(digest),
+    );
+    const { items } = await refreshReviewQueue(run.runId, moving, undefined, options);
+    assertEquals(
+      items.find(({ number }) => number === 7)?.reason,
+      "The repair checkout base changed",
+    );
+    const during = await readRun(run.runId, options);
+    assert("record" in during);
+    const { readings } = during.record.reviewQueue as SavedQueue;
+    const { state, head, baseTip } = readings!.find(({ number }) => number === 7)!;
+    assertEquals([state, head, baseTip], ["open", undefined, undefined]);
 
     // Advance source head and target tip.
     livePr7 = { ...pr7, head: newHead, base: newTip };

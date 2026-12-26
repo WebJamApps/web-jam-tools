@@ -297,6 +297,7 @@ export async function consumeStaleCorrection(
     { ...intent, status: "launching" },
     "verified",
     options.director,
+    decision.validUntil,
   );
   return { intent, request: decision.request };
 }
@@ -359,8 +360,11 @@ export async function launchStaleCorrection(
     return await consumeStaleCorrection(runId, id, options);
   });
   const target = `${request.repository.split("/")[1]}#${request.number}`;
-  const prompt =
-    `Director handoff: ${intent.handoffId}\n$work-issue ${target}\n\n${options.prompt}`;
+  const marker = `Director handoff: ${intent.handoffId}`;
+  // Claude Code starts a skill only from a slash command on the first line.
+  const prompt = worker.tool === "claude-code"
+    ? `/work-issue ${target}\n\n${marker}\n\n${options.prompt}`
+    : `${marker}\n$work-issue ${target}\n\n${options.prompt}`;
   if (worker.tool === "codex") {
     return {
       kind: "native-handoff",
