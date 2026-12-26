@@ -579,8 +579,10 @@ async function withHistory(
           GIT_COMMITTER_EMAIL: "test@example.invalid",
         },
       }).output();
-      if (r.code === 1 && args[1] === "merge-tree") throw new ReplayConflict();
-      if (args[1] === "cat-file" && r.code === 0) return new TextDecoder().decode(r.stdout);
+      if (r.code === 1 && args.includes("merge-tree")) {
+        throw new ReplayConflict("Conflicting replay", new TextDecoder().decode(r.stdout));
+      }
+      if (args.includes("cat-file") && r.code === 0) return new TextDecoder().decode(r.stdout);
       if (r.code !== 0) throw new Error("Git fixture could not " + args[0]);
       return new TextDecoder().decode(r.stdout).trim();
     };
@@ -747,4 +749,166 @@ Deno.test("replay skips only changes already on target and checks the remaining 
     await git("commit", "--amend", "-qm", "test change", "--author=Other <other@example.invalid>");
     const renamed = await git("rev-parse", "HEAD");
     await assertRejects(() => check(renamed), Error, "attribution");
+  }));
+
+Deno.test("conflict verification accepts additive insertions in either order and cleanly merged edits alongside conflicts", () =>
+  withHistory(async (git, commit) => {
+    const check = (
+      repository: string,
+      reportedBase: string,
+      baseCommit: string,
+      remoteCommit: string,
+      localCommit: string,
+    ) =>
+      verifyRebaseRange({ repository, reportedBase, baseCommit, remoteCommit, localCommit }, git);
+
+    // 1. Both sides insert lines at the same spot (middle and EOF); either order passes, dropping dev fails.
+    const insBase = await commit({ f: "a\nb\n" });
+    await git("switch", "-c", "ins-pr", insBase);
+    const insPr = await commit({ f: "a\npr\nb\n" });
+    await git("switch", "-c", "ins-dev", insBase);
+    const insDev = await commit({ f: "a\ndev\nb\n" });
+    await git("switch", "-c", "ins-ok-1", insDev);
+    await check(
+      "WebJamApps/web-jam-tools",
+      insBase,
+      insDev,
+      insPr,
+      await commit({ f: "a\ndev\npr\nb\n" }),
+    );
+    await git("switch", "-c", "ins-ok-2", insDev);
+    await check(
+      "WebJamApps/web-jam-tools",
+      insBase,
+      insDev,
+      insPr,
+      await commit({ f: "a\npr\ndev\nb\n" }),
+    );
+    await git("switch", "-c", "ins-drop", insDev);
+    await assertRejects(
+      async () =>
+        await check(
+          "WebJamApps/web-jam-tools",
+          insBase,
+          insDev,
+          insPr,
+          await commit({ f: "a\npr\nb\n" }),
+        ),
+      Error,
+      "conflict",
+    );
+
+    const eofBase = await commit({ eof: "first\n" });
+    await git("switch", "-c", "eof-pr", eofBase);
+    const eofPr = await commit({ eof: "first\npr\n" });
+    await git("switch", "-c", "eof-dev", eofBase);
+    const eofDev = await commit({ eof: "first\ndev\n" });
+    await git("switch", "-c", "eof-ok", eofDev);
+    await check(
+      "WebJamApps/web-jam-tools",
+      eofBase,
+      eofDev,
+      eofPr,
+      await commit({ eof: "first\npr\ndev\n" }),
+    );
+    await git("switch", "-c", "eof-drop", eofDev);
+    await assertRejects(
+      async () =>
+        await check(
+          "WebJamApps/web-jam-tools",
+          eofBase,
+          eofDev,
+          eofPr,
+          await commit({ eof: "first\npr\n" }),
+        ),
+      Error,
+      "conflict",
+    );
+
+    // 2. Conflict on line 6 while dev also changed line 10; plus a second cleanly merged file
+    //    and a PR editing lines 3 and 8 while dev added a line between them.
+    const mixBase = await commit({
+      f: "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+      g: "g1\ng2\ng3\ng4\ng5\n",
+    });
+    await git("switch", "-c", "mix-pr", mixBase);
+    const mixPr = await commit({
+      f: "1\n2\n3-pr\n4\n5\n6-pr\n7\n8-pr\n9\n10\n",
+      g: "g1\ng2\ng3\ng4\ng5-pr\n",
+    });
+    await git("switch", "-c", "mix-dev", mixBase);
+    const mixDev = await commit({
+      f: "1\n2\n3\n4\n5\n6-dev\n6\n7\n8\n9\n10-dev\n",
+      g: "g1-dev\ng2\ng3\ng4\ng5\n",
+    });
+    await git("switch", "-c", "mix-ok", mixDev);
+    await check(
+      "WebJamApps/web-jam-tools",
+      mixBase,
+      mixDev,
+      mixPr,
+      await commit({
+        f: "1\n2\n3-pr\n4\n5\n6-dev\n6-pr\n7\n8-pr\n9\n10-dev\n",
+        g: "g1-dev\ng2\ng3\ng4\ng5-pr\n",
+      }),
+    );
+
+    // 3. Node repo: version conflicts while PR also adds a dependency and dev edits a code file.
+    const pkg = (version: string, dep?: string) =>
+      JSON.stringify({ version, dependencies: dep ? { [dep]: "1.0.0" } : {} }, null, 2) + "\n";
+    const lock = (version: string, dep?: string) =>
+      JSON.stringify(
+        {
+          version,
+          packages: { "": { version, dependencies: dep ? { [dep]: "1.0.0" } : {} } },
+        },
+        null,
+        2,
+      ) + "\n";
+    const nBase = await commit({
+      "package.json": pkg("1.0.0"),
+      "package-lock.json": lock("1.0.0"),
+      "app.ts": "1\n2\n3\n4\n5\n6\n",
+    });
+    await git("switch", "-c", "n-pr", nBase);
+    const nPr = await commit({
+      "package.json": pkg("1.0.1", "foo"),
+      "package-lock.json": lock("1.0.1", "foo"),
+      "app.ts": "1-pr\n2\n3\n4\n5\n6\n",
+    });
+    await git("switch", "-c", "n-dev", nBase);
+    const nDev = await commit({
+      "package.json": pkg("1.0.2"),
+      "package-lock.json": lock("1.0.2"),
+      "app.ts": "1\n2\n3\n4\n5\n6-dev\n",
+    });
+    await git("switch", "-c", "n-ok", nDev);
+    await check(
+      "WebJamApps/JaMmusic",
+      nBase,
+      nDev,
+      nPr,
+      await commit({
+        "package.json": pkg("1.0.3", "foo"),
+        "package-lock.json": lock("1.0.3", "foo"),
+        "app.ts": "1-pr\n2\n3\n4\n5\n6-dev\n",
+      }),
+    );
+    await git("switch", "-c", "n-bad", nDev);
+    await assertRejects(
+      async () =>
+        await check(
+          "WebJamApps/JaMmusic",
+          nBase,
+          nDev,
+          nPr,
+          await commit({
+            "package.json": pkg("1.0.3", "evil"),
+            "package-lock.json": lock("1.0.3", "evil"),
+            "app.ts": "1-pr\n2\n3\n4\n5\n6-dev\n",
+          }),
+        ),
+      Error,
+      "Unexpected version",
+    );
   }));

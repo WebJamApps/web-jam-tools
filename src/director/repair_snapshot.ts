@@ -87,18 +87,24 @@ export async function repairSnapshot(
 > {
   const verified = await verifyDirectorRepair(request.runId, request.target, request.repoDir, deps);
   const run = deps.runGit ?? git;
+  const gitCommand = (args: string[]) => {
+    let i = 0;
+    if (args[i] === "--no-replace-objects") i++;
+    if (args[i] === "-c") i += 2;
+    return args[i];
+  };
   const output = async (...args: string[]) => {
     const result = await run(args, request.repoDir);
-    const command = args[0] === "--no-replace-objects" ? args[1] : args[0];
+    const command = gitCommand(args);
     if (command === "merge-tree" && result.code === 1) {
-      throw new ReplayConflict("Conflicting replay");
+      throw new ReplayConflict("Conflicting replay", result.stdout);
     }
     if (result.code !== 0) throw new Error(`Git could not verify ${command}`);
     return result.stdout;
   };
   const call = async (...args: string[]) => gitLine(await output(...args));
   const readRebase = async (...args: string[]) => {
-    const command = args[0] === "--no-replace-objects" ? args[1] : args[0];
+    const command = gitCommand(args);
     const result = await output(...args);
     return command === "cat-file" || command === "show" ? result : gitLine(result);
   };
