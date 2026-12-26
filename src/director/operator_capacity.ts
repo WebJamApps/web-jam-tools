@@ -98,6 +98,38 @@ export interface OperatorLimitCorrection {
   available?: boolean;
 }
 
+/** A provider's reading, and when the first of its windows resets if it says so. */
+export interface ProviderReading {
+  status: Capacity;
+  resetAt?: string;
+  /** One of its windows may reset at any other time. */
+  resetUnknown?: boolean;
+}
+
+/** An allowance now. An exhaustion without an end here may be over at any time. */
+export interface CapacityReading {
+  status: Capacity;
+  exhaustedUntil?: string;
+}
+
+/** The earliest of several times. */
+export const earliest = (times: readonly string[]): string | undefined =>
+  times.length
+    ? times.reduce((first, time) => Date.parse(time) < Date.parse(first) ? time : first)
+    : undefined;
+
+/** Until when an allowance stays exhausted at least, by the provider and the operator's report. */
+export function exhaustionEnd(
+  provider: ProviderReading,
+  operator: OperatorCapacityState,
+): { exhaustedUntil?: string } {
+  const exhaustedUntil = earliest([
+    provider.status === "exhausted" && !provider.resetUnknown ? provider.resetAt : undefined,
+    operator.status === "exhausted" ? operator.resetAt ?? operator.validUntil : undefined,
+  ].filter((time) => time !== undefined));
+  return exhaustedUntil === undefined ? {} : { exhaustedUntil };
+}
+
 export interface OperatorCapacityState {
   status: Capacity | "none";
   kind?: "exhausted" | "available";
@@ -105,7 +137,7 @@ export interface OperatorCapacityState {
   invalid?: boolean;
   tool?: WorkerTool;
   observedAt?: string;
-  /** When a report of usable capacity stops counting. */
+  /** When a report without a reset time stops counting. */
   validUntil?: string;
   timeZone?: string;
   resetAt?: string;
@@ -522,7 +554,7 @@ export async function retireCapacityQuestions(
 export async function readProviderCapacity(
   allowance: Allowance,
   options: DirectorOptions,
-): Promise<{ status: Capacity }> {
+): Promise<ProviderReading> {
   switch (allowance) {
     case "claude-code":
       return await readClaudeCapacity(options);
@@ -1175,6 +1207,7 @@ export async function inspectOperatorCapacity(
       expired: !active,
       tool,
       observedAt: report.observedAt,
+      ...(active ? { validUntil: new Date(at + FIVE_MINUTES_MS).toISOString() } : {}),
       sessionId: report.sessionId,
       messageId: report.messageId,
     };

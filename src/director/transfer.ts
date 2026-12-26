@@ -19,15 +19,22 @@ import {
   advanceTransferIntent,
   type DirectorOptions,
   type LaunchChecks,
+  type LaunchEvidence,
   recordAgyWorkerStart,
   recordTransferIntent,
   recordTransferOutcome,
   requireRecovered,
   type TransferEdit,
-  type TransferSizing,
 } from "./run.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
-import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
+import {
+  type CapacityReport,
+  digest,
+  freshRoute,
+  normalized,
+  type PickupSource,
+  validateIssue,
+} from "./routing.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { agyCheckoutIdle } from "./terminal_capacity.ts";
@@ -639,6 +646,27 @@ export interface TransferTargetSources extends TransferCheckoutReaders {
   recheckReassignment?: (transferId: string) => Promise<void>;
 }
 
+/** Require that the allowances still lead to the worker and reviewer of a transfer. */
+async function requireTransferRoute(
+  intent: TransferIntent,
+  contributors: readonly string[],
+  options: Pick<TransferTargetSources, "pickup" | "director">,
+): Promise<CapacityReport> {
+  const { route, report } = await freshRoute(options.pickup, options.director);
+  if (
+    route.kind !== "worker" || route.model !== intent.workerLabel ||
+    route.reviewer !== intent.reviewer ||
+    [...report.evidence.contributors ?? []].sort().join("\0") !==
+      [...contributors].sort().join("\0")
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Capacity or independent reviewer changed before transfer",
+    );
+  }
+  return report;
+}
+
 /**
  * Require that the live issue or pull request, its base, the earlier worker, the reviewer and the
  * route are still what a transfer was verified for. This takes no lock.
@@ -648,8 +676,8 @@ async function requireTransferTarget(
   previous: Assignment,
   current: Assignment,
   options: TransferTargetSources,
-): Promise<TransferSizing | undefined> {
-  let sizing: TransferSizing | undefined;
+): Promise<CapacityReport | undefined> {
+  let sizing: CapacityReport | undefined;
   if (intent.repairReassignment) {
     if (!options.recheckReassignment) {
       throw new DirectorRefusal("conflict", "Reassignment verification is required");
@@ -669,19 +697,7 @@ async function requireTransferTarget(
     ) {
       throw new DirectorRefusal("unreadable", "The previous worker or reconciled evidence changed");
     }
-    const { route, report } = await freshRoute(options.pickup, options.director);
-    if (
-      route.kind !== "worker" || route.model !== intent.workerLabel ||
-      route.reviewer !== intent.reviewer ||
-      [...report.evidence.contributors ?? []].sort().join("\0") !==
-        [...snapshot.contributors].sort().join("\0")
-    ) {
-      throw new DirectorRefusal(
-        "conflict",
-        "Capacity or independent reviewer changed before transfer",
-      );
-    }
-    sizing = report;
+    sizing = await requireTransferRoute(intent, snapshot.contributors, options);
   }
   if (current.skill === "work-issue") {
     const issue = await options.pickup.readIssue(current.repository, current.number);
@@ -701,7 +717,8 @@ async function requireTransferTarget(
 
 /** The same check for the start of a transfer that was launched, by what is saved for it then. */
 export const transferTarget =
-  (options: TransferTargetSources) => async (record: RunRecord, key: string): Promise<void> => {
+  (options: TransferTargetSources) =>
+  async (record: RunRecord, key: string): Promise<LaunchEvidence> => {
     const current = activeAssignment(record, key);
     const intent = record.transferIntents?.find((item) =>
       item.nextHandoffId === current?.handoffs.at(-1)?.id
@@ -710,7 +727,29 @@ export const transferTarget =
     if (!current || !intent || !previous) {
       throw new DirectorRefusal("conflict", "The transfer is no longer available");
     }
-    await requireTransferTarget(intent, previous, current, options);
+    const report = await requireTransferTarget(intent, previous, current, options);
+    const held = current.handoffs.at(-1)?.allowanceReservation;
+    if (
+      Object.entries(report?.minimums ?? {}).some(([name, amount]) =>
+        held?.allowances.some((allowance) => allowance === name) &&
+        held.minimums?.[name as keyof typeof held.minimums] !== amount
+      )
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The transfer does not hold what its assessment asks for",
+      );
+    }
+    const relied = (found: CapacityReport): LaunchEvidence => ({
+      validUntil: found.validUntil,
+      ...(found.endUnknown
+        ? {
+          again: async () =>
+            relied(await requireTransferRoute(intent, found.evidence.contributors ?? [], options)),
+        }
+        : {}),
+    });
+    return report ? relied(report) : {};
   };
 
 /** Reconcile the saved evidence again, then launch exactly the reserved replacement. */

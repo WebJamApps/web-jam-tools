@@ -1,9 +1,10 @@
 /** Construct an Opus fallback report from the current assessed plan and live allowances. */
 import { requireOwnedRun } from "./authority.ts";
 import { DirectorRefusal } from "./identity.ts";
+import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { pairAvailable, type PlanEvidence } from "./plan.ts";
-import type { Allowance } from "./operator_capacity.ts";
+import { type Allowance, type CapacityReading, earliest } from "./operator_capacity.ts";
 import type { Capacity } from "./quota.ts";
 import type { CapacityReport } from "./routing.ts";
 import type { RunRecord } from "./record.ts";
@@ -11,11 +12,29 @@ import type { DirectorOptions } from "./run.ts";
 import type { PendingReservationRef } from "./terminal_capacity.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
 
+/** Name the whole assessed plan of a coordinator: its evidence, choices, roles, amounts and places. */
+const planRef = async (sessionId: string, judgments: unknown): Promise<string> =>
+  `plan:${sessionId}:${await invocationDigest(JSON.stringify(judgments ?? null))}`;
+
+/** Let a report last no longer than the exhaustions of the workers that its route passes over. */
+export function limitReport<T extends { validUntil: string }>(
+  report: T,
+  passedOver: readonly CapacityReading[],
+): T & Pick<CapacityReport, "endUnknown"> {
+  const spent = passedOver.filter(({ status }) => status === "exhausted");
+  const ends = spent.flatMap(({ exhaustedUntil }) => exhaustedUntil ?? []);
+  return {
+    ...report,
+    validUntil: earliest([report.validUntil, ...ends])!,
+    ...(ends.length < spent.length ? { endUnknown: true as const } : {}),
+  };
+}
+
 export async function routingCapacity(
   runId: string,
   key: string,
   readPlan: (pending?: PendingReservationRef) => Promise<PlanEvidence>,
-  capacity: (allowance: Allowance) => Promise<Capacity>,
+  read: (allowance: Allowance) => Promise<CapacityReading>,
   options: DirectorOptions = {},
   pending?: PendingReservationRef,
 ): Promise<CapacityReport> {
@@ -23,11 +42,8 @@ export async function routingCapacity(
   const evidence = await readPlan(pending);
   const choices = evidence.choices[key.toLowerCase()] ?? [];
   const contributors = evidence.contributors[key.toLowerCase()];
-  const [opus, gemini, codex] = await Promise.all([
-    capacity("claude-code"),
-    capacity("agy-gemini"),
-    capacity("codex"),
-  ]);
+  const readings = await Promise.all([read("claude-code"), read("agy-gemini"), read("codex")]);
+  const [opus, gemini, codex] = readings.map(({ status }) => status);
   const has = (model: string) =>
     choices.some((choice) => modelIdentity(choice.worker) === model.toLowerCase());
   const hasReviewerSlot = (name: string) => evidence.reviewerSlots[name] !== 0;
@@ -80,7 +96,7 @@ export async function routingCapacity(
     !saved || typeof saved.digest !== "string" || !/^[a-f0-9]{64}$/.test(saved.digest) ||
     !Number.isFinite(now.getTime())
   ) throw new Error("Current plan evidence is unavailable");
-  return {
+  return limitReport({
     evidence: {
       opus,
       neon: gemini === "available" && !usable("Neon") ? "unknown" : gemini,
@@ -89,35 +105,31 @@ export async function routingCapacity(
       contributors,
       allowedModels,
     },
-    sourceRef: `plan:${identity.sessionId}:${saved.digest}`,
+    sourceRef: await planRef(identity.sessionId, saved),
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 60_000).toISOString(),
     ...(holdReason ? { holdReason } : {}),
-  };
+  }, readings.slice(0, 2));
 }
 
 /**
  * The same report by the allowances as they are now. The assessed plan behind it has to be the saved
- * one still, and a worker or reviewer that it found unusable stays so. It keeps its expiry.
+ * one still, and a worker or reviewer that it found unusable stays so. It never lasts longer.
  */
 export async function currentRoutingCapacity(
-  report: CapacityReport,
+  { endUnknown: _, ...report }: CapacityReport,
   { coordinator, planJudgments }: RunRecord,
-  capacity: (allowance: Allowance) => Promise<Capacity>,
+  read: (allowance: Allowance) => Promise<CapacityReading>,
 ): Promise<CapacityReport> {
-  const { digest } = (planJudgments ?? {}) as { digest?: unknown };
-  if (report.sourceRef !== `plan:${coordinator.sessionId}:${digest}`) {
+  if (report.sourceRef !== await planRef(coordinator.sessionId, planJudgments)) {
     throw new DirectorRefusal("conflict", "The plan behind the fallback route changed");
   }
-  const [opus, gemini, codex] = await Promise.all([
-    capacity("claude-code"),
-    capacity("agy-gemini"),
-    capacity("codex"),
-  ]);
+  const readings = await Promise.all([read("claude-code"), read("agy-gemini"), read("codex")]);
+  const [opus, gemini, codex] = readings.map(({ status }) => status);
   const usable = (now: Capacity, before: Capacity): Capacity =>
     now === "available" && before === "unknown" ? "unknown" : now;
   const { neon: neonBefore, codex: codexBefore } = report.evidence;
-  return {
+  return limitReport({
     ...report,
     evidence: {
       ...report.evidence,
@@ -125,5 +137,5 @@ export async function currentRoutingCapacity(
       neon: usable(gemini, neonBefore),
       codex: usable(codex, codexBefore),
     },
-  };
+  }, readings.slice(0, 2));
 }

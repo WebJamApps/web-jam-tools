@@ -1,6 +1,6 @@
 /** Refresh the review queue from the run's tracked targets and save its visible decisions. */
 import { BRANCH_CHECK_REASONS, BranchCheckError, evidenceChanged } from "./branch_target.ts";
-import { issueKey } from "./discovery.ts";
+import { issueKey, type IssueRef } from "./discovery.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import {
   type PullRequestReading,
@@ -257,6 +257,8 @@ async function inspectReviewQueue(
   effectiveLimit: number | null,
   readAt: string,
   options: DirectorOptions,
+  /** An issue whose pull requests are searched for even when the run did not select it itself. */
+  issue?: IssueRef,
 ) {
   const targets = new Map<string, { repository: string; number: number }>();
   const knownClosed = new Map<string, "closed" | "merged">();
@@ -291,8 +293,8 @@ async function inspectReviewQueue(
     }
   }
   const { candidates, holds } = source.issueHistory && record.scope.kind !== "prs"
-    ? await findIssuePrs(record, source.issueHistory())
-    : { candidates: new Map<string, never>(), holds: [] };
+    ? await findIssuePrs(record, source.issueHistory(), issue ? [issue] : [])
+    : { candidates: new Map<string, { issues: IssueRef[]; entry: never }>(), holds: [] };
   const issueLinks: IssuePrLink[] = [];
   const heldIssues = new Set(holds.map((hold) => hold.issue));
   for (const [key, { entry }] of candidates) {
@@ -456,20 +458,42 @@ async function inspectReviewQueue(
       );
     }
   }
-  return { result, references, reads, readings, refreshedAt, checks };
+  const linked = [...candidates.values()].flatMap(({ issues }) => issues);
+  return { result, references, reads, readings, refreshedAt, checks, linked };
 }
 
-/** Whether the live review queue lets new issue work start, without saving what it read. */
-export async function mayAssignNewIssues(
+/**
+ * What the live review queue says about new work on an issue, without saving it: why the work may not
+ * start, and the readings that say which other reviews still hold an allowance. A pull request that
+ * may already do this work stops it, however short the queue is.
+ */
+export async function judgeIssueStart(
   record: RunRecord,
+  issue: IssueRef,
   source: QueueSource,
   options: DirectorOptions = {},
-): Promise<boolean> {
+): Promise<{ refusal?: string; readings?: PullRequestReading[] }> {
   const limit = savedQueueLimit(record);
-  if (limit !== 4 && !queueLimitAuthorized(record, limit)) return false;
+  const refusal = "The review queue is at its limit or unreadable";
+  if (!record.reviewQueue || (limit !== 4 && !queueLimitAuthorized(record, limit))) {
+    return { refusal };
+  }
   const readAt = (options.now?.() ?? new Date()).toISOString();
-  const { result } = await inspectReviewQueue(record, source, limit, readAt, options);
-  return result.mayAssignNewIssues;
+  const { result, readings, linked } = await inspectReviewQueue(
+    record,
+    source,
+    limit,
+    readAt,
+    options,
+    issue,
+  );
+  const key = issueKey(issue);
+  if (
+    [...linked, ...(result.issueLinks ?? []).flatMap(({ issues }) => issues)]
+      .some((ref) => issueKey(ref) === key) ||
+    result.issueLinkHolds?.some((hold) => hold.issue === key)
+  ) return { refusal: "An open pull request may already do this work; reconcile it first" };
+  return result.mayAssignNewIssues ? { readings } : { refusal };
 }
 
 export async function refreshReviewQueue(

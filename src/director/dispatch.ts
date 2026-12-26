@@ -12,6 +12,7 @@ import {
   type Assignment,
   type HandoffRequest,
   reportedTurn,
+  type RoutingIntent,
   type RunRecord,
   sameCoordinator,
   type UsageLimit,
@@ -19,11 +20,16 @@ import {
   verifiedWorktreeTurn,
 } from "./record.ts";
 import { checkReadiness, type ReadinessSource } from "./readiness.ts";
-import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
+import { issueKey, type IssueRef } from "./discovery.ts";
+import {
+  type DiscoveryProducer,
+  readDiscovery,
+  refreshDirectorDiscovery,
+} from "./discovery_seam.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import type { PickupSource } from "./routing.ts";
+import type { CapacityReport, PickupSource } from "./routing.ts";
 import {
   type Capacity,
   chooseOpusRoute,
@@ -39,6 +45,7 @@ import {
   claimAssignment,
   claimContinuation,
   type DirectorOptions,
+  type LaunchEvidence,
   recordAgyWorkerStart,
   recordCodexTerminal,
   recordContinuation,
@@ -217,6 +224,24 @@ export function claudeLimit(
   };
 }
 
+const notCandidate = () =>
+  new DirectorRefusal("conflict", "The issue is not an outstanding candidate in this run");
+
+/** Require that a run's record holds an issue once, outstanding, selected and ready to start. */
+function requireCandidate(
+  { issues, readyCandidates, selectedIssueRefs }: RunRecord,
+  target: string,
+): void {
+  const matches = issues.filter((issue) => issue.key.toLowerCase() === target);
+  if (
+    matches.length !== 1 || matches[0].status !== "outstanding" ||
+    !Array.isArray(readyCandidates) ||
+    readyCandidates.some((item) => typeof item !== "string") ||
+    readyCandidates.filter((item) => item === target).length !== 1 ||
+    !selectedIssueRefs?.some((ref) => issueKey(ref) === target)
+  ) throw notCandidate();
+}
+
 /** Only a candidate already recorded for this run may be assigned. */
 export async function verifyRunCandidate(
   runId: string,
@@ -237,15 +262,7 @@ export async function verifyRunCandidate(
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
   const target = `${repo}#${number}`.toLowerCase();
-  const matches = saved.record.issues.filter((issue) => issue.key.toLowerCase() === target);
-  const ready = saved.record.readyCandidates;
-  if (
-    matches.length !== 1 || matches[0].status !== "outstanding" || !Array.isArray(ready) ||
-    ready.some((item) => typeof item !== "string") ||
-    ready.filter((item) => item === target).length !== 1
-  ) {
-    throw new DirectorRefusal("conflict", "The issue is not an outstanding candidate in this run");
-  }
+  requireCandidate(saved.record, target);
   const candidate = snapshot.dependencyClear.filter((issue) =>
     `${issue.ref.repo}#${issue.ref.number}`.toLowerCase() === target
   );
@@ -284,26 +301,45 @@ function plannedRepositories(record: RunRecord): string[] {
 
 /**
  * Judge an assigned issue again just before its worker starts, by the whole decision that chose it.
- * It is still open, unblocked, exactly as it was selected, and without other work in any repository
- * of the plan. The queue still lets new work start. A corrected or rerouted issue also has its new
- * label once and otherwise the metadata that its intent saved, and the allowances still lead to the
- * same route. The run's lock is held, so nothing here saves or takes a lock.
+ * It is still a candidate of the run, open, unblocked, exactly as it was selected, and without other
+ * work in any repository of the plan. The plan that approved it is unchanged, and the queue still lets
+ * new work start. A corrected or rerouted issue also has its new label once and otherwise the metadata
+ * that its intent saved, and the allowances still lead to the same route. The run's lock is held, so
+ * nothing here saves or takes a lock. What it read decides the rest of the start too.
  */
 export const issueTarget = (
   { selected, ...readiness }: ReturnType<typeof selectedReadiness>,
-  { pickup, mayStart }: {
+  { pickup, queue, discover, plan }: {
     pickup?: PickupSource & Partial<Pick<import("./routing.ts").DecidedRoute, "again">>;
-    /** Whether the live review queue still lets new issue work start. */
-    mayStart?: (record: RunRecord) => Promise<boolean>;
+    /** What the live review queue says about new work on the issue. */
+    queue?: (
+      record: RunRecord,
+      issue: IssueRef,
+    ) => ReturnType<typeof import("./queue_run.ts").judgeIssueStart>;
+    /** What the scope of the run holds now, as far as it decides about the issue. */
+    discover?: (
+      scope: Parameters<DiscoveryProducer>[0],
+      issue: IssueRef,
+    ) => ReturnType<DiscoveryProducer>;
+    /** The judgments of the plan that approved this start, as they were saved then. */
+    plan?: () => string | undefined;
   } = {},
 ) =>
-async (record: RunRecord, key: string): Promise<void> => {
+async (record: RunRecord, key: string): Promise<LaunchEvidence> => {
   const item = activeAssignment(record, key), handoffId = item?.handoffs.at(-1)?.id;
   const workerLabel = item && launchLabel(item.worker.tool, item.worker.model);
   if (!item || !workerLabel) {
     throw new DirectorRefusal("conflict", "The assigned issue cannot be checked again");
   }
   const { repository, number } = item, repositories = plannedRepositories(record);
+  requireCandidate(record, key.toLowerCase());
+  const approved = plan?.();
+  if (approved !== undefined && approved !== JSON.stringify(record.planJudgments)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The plan that approved this start changed; select it again",
+    );
+  }
   // Read first: the wrapped source remembers the issue again on its next read.
   const before = selected(repository, number);
   const again = selectedReadiness({
@@ -313,16 +349,16 @@ async (record: RunRecord, key: string): Promise<void> => {
   const stale = record.staleIntents?.find((intent) => intent.handoffId === handoffId);
   const routed = record.routingIntents?.find((intent) => intent.handoffId === handoffId);
   const intent = stale ?? routed;
-  const [decision, open, issue, report] = await Promise.all([
+  const [decision, queued, issue, report, live] = await Promise.all([
     checkReadiness(again, { repo: repository, number, workerLabel, fableChosen: false }),
-    mayStart?.(record) ?? true,
+    queue?.(record, { repo: repository, number }),
     intent && pickup?.readIssue(repository, number),
     routed && pickup?.again?.(record),
+    discover && readDiscovery(record, (scope) => discover(scope, { repo: repository, number })),
   ]);
   if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
-  if (!open) {
-    throw new DirectorRefusal("conflict", "The review queue is at its limit or unreadable");
-  }
+  if (queued?.refusal) throw new DirectorRefusal("conflict", queued.refusal);
+  if (live && !live.ready.has(key.toLowerCase())) throw notCandidate();
   let same = before !== undefined && before === again.selected(repository, number);
   if (same && intent) {
     const { digest, normalized, validateIssue } = await import("./routing.ts");
@@ -341,17 +377,27 @@ async (record: RunRecord, key: string): Promise<void> => {
   if (stale && receipt?.key === key.toLowerCase() && receipt.evidenceRef !== stale.evidenceRef) {
     throw new DirectorRefusal("conflict", "The issue was triaged again after its correction");
   }
-  if (routed) {
-    const route = report && chooseOpusRoute(report.evidence);
+  const { readings } = queued ?? {};
+  return { ...(readings ? { readings } : {}), ...(routed ? sameRoute(routed, report) : {}) };
+
+  /** Require that the allowances still lead to the saved route, and tell how long they do. */
+  function sameRoute(saved: RoutingIntent, found: CapacityReport | undefined): LaunchEvidence {
+    const route = found && chooseOpusRoute(found.evidence);
     if (
-      route?.kind !== "worker" || route.model !== routed.workerLabel ||
-      route.reviewer !== routed.reviewer
+      route?.kind !== "worker" || route.model !== saved.workerLabel ||
+      route.reviewer !== saved.reviewer
     ) {
       throw new DirectorRefusal(
         "conflict",
         "The allowances no longer lead to this fallback worker and reviewer",
       );
     }
+    return {
+      validUntil: found!.validUntil,
+      ...(found!.endUnknown
+        ? { again: async () => sameRoute(saved, await pickup?.again?.(record)) }
+        : {}),
+    };
   }
 };
 

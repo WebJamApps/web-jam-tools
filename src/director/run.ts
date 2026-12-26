@@ -90,6 +90,7 @@ import {
   verifiedWorktreeTurn,
   verifyRoutingIntent,
 } from "./record.ts";
+import type { PullRequestReading } from "./review_queue.ts";
 import {
   type AgyProcessInfo,
   buildAllowanceReservation,
@@ -2911,6 +2912,16 @@ function releaseUnusedLaunch(
   return recordHandoffOutcome(next, key, handoffId, { notStarted: true }, now);
 }
 
+/** What the last look at a target found that the rest of its launch relies on. */
+export interface LaunchEvidence {
+  /** Newer readings of the run's pull requests, which decide what other reviews still hold. */
+  readings?: PullRequestReading[];
+  /** When the evidence ends. */
+  validUntil?: string;
+  /** Read again what may end at any time. It is asked for once the used launch was saved. */
+  again?: () => Promise<LaunchEvidence>;
+}
+
 /** What a launch relies on outside its record. The locks are held, so none of these may take one. */
 export interface LaunchChecks {
   /** Require that nobody works in the checkout, which means looking for processes. */
@@ -2920,9 +2931,25 @@ export interface LaunchChecks {
 }
 export interface LaunchGate extends LaunchChecks {
   /** Read the live issue or pull request and the selection again, once the balances were read. */
-  target?: (record: RunRecord) => Promise<unknown>;
+  target?: (record: RunRecord) => Promise<LaunchEvidence | void>;
   /** Start the worker at once, before the locks are given up. */
   start?: (saved: RunRecord) => void;
+}
+
+const unclaimed = () =>
+  new DirectorRefusal(
+    "conflict",
+    "The prepared turn no longer holds its allowance; prepare it again",
+    "launch-stale",
+  );
+
+/** Require that the latest handoff says what it claimed, even if that was released since. */
+function requireSameClaim(record: RunRecord, key: string): void {
+  const assignment = activeAssignment(record, key), handoff = assignment?.handoffs.at(-1);
+  if (
+    assignment && handoff?.allowanceReservation &&
+    handoff.allowanceClaim !== spellClaim(record, assignment, handoff)
+  ) throw unclaimed();
 }
 
 /**
@@ -2932,7 +2959,10 @@ export interface LaunchGate extends LaunchChecks {
 function requireClaim(
   record: RunRecord,
   assignment: LaunchedAssignment,
-  attempt: Pick<LaunchedHandoff, "id" | "allowanceReservation" | "allowanceClaim">,
+  attempt: Pick<
+    LaunchedHandoff,
+    "id" | "launchId" | "coordinatorGeneration" | "allowanceReservation" | "allowanceClaim"
+  >,
 ): void {
   const needed = assignmentAllowances(assignment, routedReviewer(record, assignment)) ?? [];
   const held = attempt.allowanceReservation;
@@ -2942,11 +2972,7 @@ function requireClaim(
       attempt.allowanceClaim === spellClaim(record, assignment, attempt) &&
       held.allowances.toSorted().join() === needed.toSorted().join()
   ) return;
-  throw new DirectorRefusal(
-    "conflict",
-    "The prepared turn no longer holds its allowance; prepare it again",
-    "launch-stale",
-  );
+  throw unclaimed();
 }
 
 /**
@@ -3087,10 +3113,24 @@ function consumeLaunch(
           });
         };
         const reserved = await reserve().catch(refuse);
+        /** Judge the rest of the launch by what was just read, and no longer than that holds. */
+        const rely = (found: LaunchEvidence | void) => {
+          const { approval } = reserved;
+          if (found?.validUntil !== undefined) {
+            approval.validUntil = Math.min(approval.validUntil, Date.parse(found.validUntil));
+          }
+          if (found?.readings) {
+            record.reviewQueue = { ...(record.reviewQueue as object), readings: found.readings };
+            // A reading counts only up to when its run was saved.
+            record.updatedAt = nowIso(options);
+          }
+          return found?.again;
+        };
         // Reading the balances took time. The live target is remote, so it is read only here.
-        await (async () => {
-          await target?.(record);
+        const again = await (async () => {
+          const last = rely(await target?.(record));
           await requireCurrent(reserved);
+          return last;
         })().catch(refuse);
         handoff.terminalOrigin = reserved.terminalOrigin;
         handoff.allowanceReservation = reserved.allowanceReservation;
@@ -3099,7 +3139,10 @@ function consumeLaunch(
         const saved = await save(record, options);
         used = true;
         // Saving takes time as well.
-        await requireCurrent(reserved).catch(refuse);
+        await (async () => {
+          rely(await again?.());
+          await requireCurrent(reserved);
+        })().catch(refuse);
         start?.(saved);
         return saved;
       }, options);
@@ -4215,7 +4258,15 @@ export function recordRoutingIntent(
   intent: RoutingIntent,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => addRoutingIntent(record, intent), true, options);
+  return changeRun(
+    runId,
+    (record) => {
+      requireSameClaim(record, intent.assignment);
+      return addRoutingIntent(record, intent);
+    },
+    true,
+    options,
+  );
 }
 
 /** Save a route that is about to start its worker, unless its decision expires before or meanwhile. */
@@ -4264,7 +4315,11 @@ export function recordStaleTransition(
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, intent.assignment);
         const assignment = activeAssignment(record, intent.assignment);
-        if (!assignment) throw new DirectorRefusal("conflict", "The assignment is unavailable");
+        const claimed = assignment?.handoffs.at(-1);
+        if (!assignment || !claimed) {
+          throw new DirectorRefusal("conflict", "The assignment is unavailable");
+        }
+        requireClaim(record, assignment, claimed);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -4371,6 +4426,7 @@ export function claimRoutingLaunch(
           },
           expectedMinimums: options.allowanceMinimums ?? savedPlanMinimums(record),
         });
+        requireClaim(record, assignment, assignment.handoffs.at(-1)!);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -4589,6 +4645,7 @@ export function advanceTransferIntent(
           await recheckReassignment();
         }
         if (sizing) bindTransfer(intent, sizing);
+        requireSameClaim(record, intent.assignment);
         const reserved = await reserveTerminalAndAllowance({
           identity,
           record,
@@ -4626,11 +4683,10 @@ export function advanceTransferIntent(
           if (reserved.allowanceReservation) {
             handoff.allowanceReservation = reserved.allowanceReservation;
           }
+          if (target === next && to === "launching") handoff.launchId = crypto.randomUUID();
           bindClaim(target, intent.assignment);
-          return handoff;
         };
-        const handoff = reserve(next);
-        if (to === "launching") handoff.launchId = crypto.randomUUID();
+        reserve(next);
         const apply = await edit?.prepare();
         await current();
         if (apply) {

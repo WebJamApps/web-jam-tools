@@ -57,6 +57,7 @@ import {
   confirmContinuation,
   consumeCodexLaunch,
   type DirectorOptions,
+  type LaunchEvidence,
   recheckContinuation,
   recordCodexTerminal,
   recordCodexWorkerStart,
@@ -130,7 +131,7 @@ export async function startCodexHandoff<T extends PreparedCodexHandoff>(
       launch?: LaunchCodex;
       isIdle?: typeof codexExecIdle;
       /** Read the live target and the selection again. A transfer cannot start without this. */
-      target?: (record: RunRecord, key: string) => Promise<unknown>;
+      target?: (record: RunRecord, key: string) => Promise<LaunchEvidence | void>;
     }
     & TransferCheckoutReaders = {},
 ): Promise<
@@ -281,24 +282,29 @@ export async function observeCodexExecHandoff(
     (worker.sessionRef ?? handoff.started?.sessionRef ?? sessionId) !== sessionId ||
     assignment.continuation
   ) throw new DirectorRefusal("conflict", "The Codex CLI handoff is not active");
-  const session = await verifyCodexExecSession(
-    sessionId,
-    worker.model,
-    worker.effort,
-    environment(options),
-  ).catch((error) => {
-    throw new DirectorRefusal("unreadable", (error as Error).message);
-  });
-  const [turn, ...later] = session.turns;
-  if (
-    later.length || turn.status === "running" ||
-    !await givenInstruction(assignment, turn) ||
-    !await idle(sessionId, handoffId)
-  ) {
-    throw new DirectorRefusal(
+  const unfinished = () =>
+    new DirectorRefusal(
       "unreadable",
       "The Codex session does not show this handoff's finished turn",
     );
+  const finishedTurn = async () => {
+    const { turns: [turn, ...later] } = await verifyCodexExecSession(
+      sessionId,
+      worker.model,
+      worker.effort,
+      environment(options),
+    ).catch((error) => {
+      throw new DirectorRefusal("unreadable", (error as Error).message);
+    });
+    if (
+      later.length || turn.status === "running" || !await givenInstruction(assignment, turn)
+    ) throw unfinished();
+    return { status: turn.status, effort: turn.effort, digest: await turnDigest(turn) };
+  };
+  const { status, effort, digest } = await finishedTurn();
+  // Looking for its processes takes time, and one of them could still have changed the turn.
+  if (!await idle(sessionId, handoffId) || (await finishedTurn()).digest !== digest) {
+    throw unfinished();
   }
   if (assignment.status === "dispatched") {
     await recordCodexTerminal(
@@ -306,19 +312,19 @@ export async function observeCodexExecHandoff(
       key,
       handoffId,
       sessionId,
-      turn.status,
+      status,
       options,
-      await turnDigest(turn),
+      digest,
     );
     return;
   }
   await saveResult(runId, record, { key, handoffId }, {
     sessionRef: sessionId,
     reportedModel: worker.model,
-    observedEffort: turn.effort,
+    observedEffort: effort,
     observedUltracode: "unknown",
-    turnStatus: turn.status,
-    verifiedTurn: await turnDigest(turn),
+    turnStatus: status,
+    verifiedTurn: digest,
   }, options);
 }
 

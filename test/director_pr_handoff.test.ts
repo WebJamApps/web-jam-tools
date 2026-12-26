@@ -1146,6 +1146,12 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         // The worker's session names another parent, another task of the same parent or a deeper level,
         // so nothing shows that this session started it.
         const path = fixture.sessionPath(workerSession), text = await Deno.readTextFile(path);
+        /** A saved target would keep the worker from ever getting the whole first instruction. */
+        const savedTarget = async () => {
+          const saved = await readRun(run.runId, options);
+          assert("record" in saved);
+          return activeAssignment(saved.record, prepared.key)!.handoffs.at(-1)!.verifiedTarget;
+        };
         const deliver = (director: DirectorOptions = options) =>
           directorCommand(
             ["deliver-repair-target", run.runId, prepared.key, prepared.handoffId],
@@ -1166,37 +1172,47 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
             Error,
             "Only the Codex session that started this native worker",
           );
+          assertEquals(await savedTarget(), undefined);
         }
         await Deno.writeTextFile(path, text);
-        // Another session is observed once the origin of the first one was checked.
+        // Another session is observed while the target of the first one is resolved.
         await fixture.session(SESSION_C, { model: "gpt-6.1-terra" });
-        await Deno.writeTextFile(
-          fixture.sessionPath(SESSION_C),
-          text.replaceAll(workerSession, SESSION_C),
-        );
+        const other = text.replaceAll(workerSession, SESSION_C);
         const observe = async (sessionRef: string) => {
           const saved = await readRun(run.runId, options);
           assert("record" in saved);
           const [{ worker, handoffs }] = saved.record.assignments;
           worker.sessionRef = handoffs.at(-1)!.outcome!.sessionRef = sessionRef;
-          delete handoffs.at(-1)!.verifiedTarget;
           await saveRecord(saved.record, options);
         };
-        let observed = false;
+        await Deno.writeTextFile(fixture.sessionPath(SESSION_C), other);
+        let reads = 0;
         const between: DirectorOptions = {
           ...options,
           readInvocation: async (...given) => {
-            if (!observed) await observe(SESSION_C);
-            observed = true;
+            if (++reads === 2) await observe(SESSION_C);
             return await readDirectorInvocation(...given);
           },
         };
-        await assertRejects(
-          () => deliver(between),
-          Error,
-          "The worker's session changed before delivery",
+        await assertRejects(() => deliver(between), Error, "changed during verification");
+        assertEquals([reads, await savedTarget()], [2, undefined]);
+        // It is the one that is observed from the start, and another parent started it.
+        await Deno.writeTextFile(
+          fixture.sessionPath(SESSION_C),
+          other.replaceAll(SESSION_A, SESSION_B),
         );
-        assert(observed);
+        for (const command of ["resolve-repair", "deliver-repair-target"]) {
+          await assertRejects(
+            () =>
+              directorCommand([command, run.runId, prepared.key, prepared.handoffId], {
+                director: options,
+                resolveRepairDeps: resolveDeps,
+              }),
+            Error,
+            "Only the Codex session that started this native worker",
+          );
+          assertEquals(await savedTarget(), undefined);
+        }
         await observe(workerSession);
       }
 

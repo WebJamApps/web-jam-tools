@@ -3188,21 +3188,27 @@ export function routedReviewer(record: RunRecord, assignment: Assignment): strin
 }
 
 /**
- * Spell what an attempt claimed: for which run, work, attempt, worker and reviewer, and how much of
- * each allowance. It is saved apart from the reservation, so a reservation that was changed, or that
- * belongs to other work, does not match it.
+ * Spell what an attempt claimed: for which run, work, attempt, launch, worker and reviewer, and how
+ * much of each allowance. It is saved apart from the reservation, so a reservation that was changed, or
+ * that belongs to other work, does not match it.
  */
 export function spellClaim(
   record: RunRecord,
   assignment: Assignment,
-  { id, allowanceReservation }: { id: string; allowanceReservation?: AllowanceReservation },
+  { id, launchId, coordinatorGeneration, allowanceReservation }: {
+    id: string;
+    launchId?: string;
+    coordinatorGeneration?: number;
+    allowanceReservation?: AllowanceReservation;
+  },
 ): string {
   const { key, worker: { tool, model, effort }, prAction, issueReviewer } = assignment;
   const { allowances = [], minimums = {} } = allowanceReservation ?? {};
   return JSON.stringify({
     run: record.runId,
     work: key.toLowerCase(),
-    attempt: id,
+    // A refused launch keeps its attempt, so the next one is told apart by these two.
+    attempt: [id, coordinatorGeneration ?? 0, launchId ?? ""],
     worker: [tool, model, effort ?? ""],
     reviewer: routedReviewer(record, assignment) ?? prAction?.reviewer ?? issueReviewer ?? "",
     amounts: allowances.map((name) => `${name}=${minimums[name] ?? "unsized"}`).toSorted(),
@@ -3308,6 +3314,8 @@ export function addRoutingIntent(record: RunRecord, intent: RoutingIntent): RunR
     throw new RecordRuleError("Routing intent already exists");
   }
   next.routingIntents.push({ ...intent });
+  // From here on the route names the reviewer, so the claim does too.
+  bindClaim(next, intent.assignment);
   return next;
 }
 
@@ -3486,6 +3494,7 @@ export function addTransferIntent(
     throw new RecordRuleError("Transfer id already exists");
   }
   next.transferIntents.push({ ...intent });
+  bindClaim(next, intent.assignment);
   return next;
 }
 

@@ -1,5 +1,5 @@
 /** Typed boundary for the independently owned Director discovery producer. */
-import { sameCoordinator } from "./record.ts";
+import { type RunRecord, sameCoordinator } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type DirectorOptions, updateSelection } from "./run.ts";
 import { hasPostMergeManualStep } from "./readiness.ts";
@@ -56,28 +56,17 @@ function sameIssue(a: DiscoveryIssue, b: DiscoveryIssue | undefined): boolean {
   return [...a.labels].sort().every((label, index) => label === labels[index]);
 }
 
-/** Refresh every outstanding issue, retaining the distinct dependency-clear subset for dispatch. */
-export async function refreshDirectorDiscovery(
-  runId: string,
-  producer: DiscoveryProducer | undefined,
-  options: DirectorOptions = {},
-): Promise<DiscoverySnapshot> {
-  if (!producer) throw new DirectorRefusal("unreadable", "A fresh discovery producer is required");
-  const coordinator = await verifyCoordinator(options);
-  const current = await readRun(runId, options);
-  if (
-    !("record" in current) || current.record.status !== "active" ||
-    !sameCoordinator(current.record.coordinator, coordinator)
-  ) {
-    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
-  }
-  if (current.record.scope.kind === "prs") {
+/**
+ * Read and check what the scope of a run holds now. Nothing is saved and no lock is taken, so that a
+ * start can ask the same while it holds the locks.
+ */
+export async function readDiscovery(record: RunRecord, producer: DiscoveryProducer) {
+  if (record.scope.kind === "prs") {
     throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
   }
-  const scope = discoveryScopeFor(current.record.scope, current.record.approvals);
-  let snapshot: DiscoverySnapshot;
+  const scope = discoveryScopeFor(record.scope, record.approvals);
   try {
-    snapshot = await producer(scope);
+    const snapshot = await producer(scope);
     if (
       !snapshot || !Array.isArray(snapshot.selected) || !Array.isArray(snapshot.issues) ||
       !Array.isArray(snapshot.dependencyClear) || !Array.isArray(snapshot.children) ||
@@ -222,6 +211,33 @@ export async function refreshDirectorDiscovery(
     for (const issue of snapshot.unverified) {
       if (!issues.has(key(issue.ref))) throw new Error("invalid completion evidence");
     }
+    return { snapshot, scope, issues, reachable, ready };
+  } catch (error) {
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal("unreadable", "Discovery evidence is missing, stale or inconsistent");
+  }
+}
+
+/** Refresh every outstanding issue, retaining the distinct dependency-clear subset for dispatch. */
+export async function refreshDirectorDiscovery(
+  runId: string,
+  producer: DiscoveryProducer | undefined,
+  options: DirectorOptions = {},
+): Promise<DiscoverySnapshot> {
+  if (!producer) throw new DirectorRefusal("unreadable", "A fresh discovery producer is required");
+  const coordinator = await verifyCoordinator(options);
+  const current = await readRun(runId, options);
+  if (
+    !("record" in current) || current.record.status !== "active" ||
+    !sameCoordinator(current.record.coordinator, coordinator)
+  ) {
+    throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
+  }
+  const { snapshot, scope, issues, reachable, ready } = await readDiscovery(
+    current.record,
+    producer,
+  );
+  try {
     const open = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
     await updateSelection(
       runId,

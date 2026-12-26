@@ -33,6 +33,7 @@ import { requireNativeChild } from "./native_continue.ts";
 import { readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
   activeAssignment,
+  type Assignment,
   assignmentAllowances,
   hasBlockingQuestion,
   observedRepairWorkerSession,
@@ -44,7 +45,12 @@ import {
   type WorkerRef,
 } from "./record.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import { DirectorRefusal, sameCoordinatorIdentity, verifyCoordinator } from "./identity.ts";
+import {
+  type CoordinatorIdentity,
+  DirectorRefusal,
+  sameCoordinatorIdentity,
+  verifyCoordinator,
+} from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
@@ -1072,6 +1078,48 @@ export async function verifyPrRepairTarget(
   handoffId: string,
   options: VerifyRepairTargetOptions = {},
 ): Promise<VerifiedRepairDelivery> {
+  const { prior: _, ...verified } = await verifyRepairWorker(runId, key, handoffId, options);
+  return verified;
+}
+
+/**
+ * Require that a Codex repair worker was started by this coordinator, or by its Codex CLI. One reading
+ * tells who started the session and which turn it ended with. Resuming a CLI session, which is
+ * returned, also requires that its last turn was verified.
+ */
+async function requireRepairOrigin(
+  assignment: Assignment,
+  session: string,
+  coordinator: CoordinatorIdentity,
+  director: DirectorOptions,
+): Promise<CodexExecSession | undefined> {
+  const { tool, model, effort = "" } = assignment.worker;
+  if (tool !== "codex") return undefined;
+  const prior = await startedExecSession(session, director.env).catch(() => {
+    throw new DirectorRefusal("unreadable", "The Codex worker's session cannot be verified");
+  });
+  try {
+    if (prior) requireWorkerSettings(prior, model, effort);
+    else if (coordinator.tool !== "codex") throw new Error();
+    else await requireNativeChild(assignment, coordinator.sessionId, director);
+  } catch (error) {
+    throw new DirectorRefusal(
+      "conflict",
+      prior
+        ? (error as Error).message
+        : "Only the Codex session that started this native worker can send it a target",
+    );
+  }
+  return prior;
+}
+
+/** Verify the target together with the observed worker that will receive it, then save it. */
+async function verifyRepairWorker(
+  runId: string,
+  key: string,
+  handoffId: string,
+  options: VerifyRepairTargetOptions,
+): Promise<VerifiedRepairDelivery & { prior?: CodexExecSession }> {
   const director = options.director ?? {};
   const identity = await verifyCoordinator(director);
   const call = await (director.readInvocation ?? readDirectorInvocation)(identity, director);
@@ -1104,6 +1152,7 @@ export async function verifyPrRepairTarget(
       "The repair worker session must be observed before verifying its pull request target",
     );
   }
+  const prior = await requireRepairOrigin(initialAssignment, observedSession, identity, director);
   const resolveArgs = [
     "--director-run",
     runId,
@@ -1203,6 +1252,7 @@ export async function verifyPrRepairTarget(
     );
     if (
       !currentAssignment || !currentSession || currentSession !== observedSession ||
+      JSON.stringify(currentAssignment.worker) !== JSON.stringify(initialAssignment.worker) ||
       currentAssignment.handoffs.at(-1)?.id !== handoffId || !currentAssignment.pullRequest
     ) {
       throw new DirectorRefusal("conflict", "The repair assignment changed during verification");
@@ -1271,6 +1321,7 @@ export async function verifyPrRepairTarget(
     workerSession: verifiedTarget.workerSession,
     worktree: verifiedTarget.worktree,
     deliveryPrompt: formatRepairTargetDelivery(boundTarget),
+    prior,
   };
 }
 
@@ -1301,43 +1352,7 @@ export async function deliverPrRepairTarget(
   | ({ delivered: true; mode: "codex-exec"; outcome: CodexExecOutcome } & VerifiedRepairDelivery)
 > {
   const { director } = options;
-  const saved = await readRun(runId, director);
-  const run = "record" in saved ? saved.record : undefined;
-  const assignment = run && activeAssignment(run, key);
-  const session = observedRepairWorkerSession(assignment, run?.coordinator);
-  const { tool, model, effort = "" } = assignment?.worker ?? { tool: undefined, model: "" };
-  // One reading tells who started the session and which turn it ended with. The target is resolved for
-  // the session as it is here, and only that session may receive it. Resuming it requires that its
-  // last turn was verified.
-  let prior: CodexExecSession | undefined;
-  if (assignment && tool === "codex") {
-    if (!session) {
-      throw new DirectorRefusal(
-        "conflict",
-        "The repair worker session must be observed before verifying its pull request target",
-      );
-    }
-    prior = await startedExecSession(session, director?.env).catch(() => {
-      throw new DirectorRefusal("unreadable", "The Codex worker's session cannot be verified");
-    });
-    const coordinator = await verifyCoordinator(director);
-    try {
-      if (prior) requireWorkerSettings(prior, model, effort);
-      else if (coordinator.tool !== "codex") throw new Error();
-      else await requireNativeChild(assignment, coordinator.sessionId, director ?? {});
-    } catch (error) {
-      throw new DirectorRefusal(
-        "conflict",
-        prior
-          ? (error as Error).message
-          : "Only the Codex session that started this native worker can send it a target",
-      );
-    }
-  }
-  const verified = await verifyPrRepairTarget(runId, key, handoffId, options);
-  if (tool === "codex" && verified.workerSession !== session) {
-    throw new DirectorRefusal("conflict", "The worker's session changed before delivery");
-  }
+  const { prior, ...verified } = await verifyRepairWorker(runId, key, handoffId, options);
   if (prior) {
     const outcome = await resumeCodex(runId, key, verified.deliveryPrompt, {
       ...options.codex,

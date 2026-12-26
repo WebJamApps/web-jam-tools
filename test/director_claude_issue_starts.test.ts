@@ -1,7 +1,8 @@
 /** Codex workers that a Claude Code coordinator starts for a corrected or rerouted issue. */
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
+import { discover, type DiscoverySource } from "../src/director/discovery.ts";
+import { refreshDirectorDiscovery } from "../src/director/discovery_seam.ts";
 import { type CodexExecTurn, runCodexExecTurn } from "../src/director/codex_exec.ts";
 import { activeAssignment, type Assignment } from "../src/director/record.ts";
 import type { IssueMetadata, PickupSource } from "../src/director/routing.ts";
@@ -9,13 +10,13 @@ import { claimAssignment, startRun } from "../src/director/run.ts";
 import { issueTarget, selectedReadiness } from "../src/director/dispatch.ts";
 import { githubExistingWork } from "../src/director/readiness.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import type { QueueItemEvidence } from "../src/director/review_queue.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { CodexCli } from "./support/codex_exec_fixture.ts";
-import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 const REPO = EPIC_SCOPE.repository, KEY = `${REPO}#2355`, BASE = "a".repeat(40);
@@ -67,7 +68,16 @@ for (const route of ["stale", "fallback"] as const) {
       "label",
       "expired",
       "queue",
-      route === "fallback" ? "Opus again" : "triaged again",
+      "plan",
+      "left the run",
+      "leaves the Epic",
+      "linked",
+      "linked, unreadable",
+      "reopened",
+      "claim",
+      ...(route === "fallback"
+        ? ["Opus again", "Opus soon", "Opus unannounced"] as const
+        : ["triaged again"] as const),
     ] as const
   ) {
     Deno.test(`a ${route} launch from Claude Code starts nothing after a late change (${change})`, () =>
@@ -81,13 +91,21 @@ for (const route of ["stale", "fallback"] as const) {
             models: [{ slug: "gpt-6.1-terra", supported_reasoning_levels: [{ effort }] }],
           }),
         );
+        const codex = change === "reopened" ? 0.25 : 0.9;
         let atRead = () => Promise.resolve(), late = 0;
+        /** Happens while the run is saved next. */
+        let saving = () => {};
         const director = claude.options({
           env: cli.env(SESSION_A, claude.env()),
           now: () => new Date(Date.now() + late),
+          beforeRename: () => {
+            const happen = saving;
+            saving = () => {};
+            return Promise.resolve(happen());
+          },
           readAllowanceBalances: async () => {
             await atRead();
-            return { codex: [0.9], "claude-code": stale ? [0.9, 0.9] : [0, 0.5] };
+            return { codex: [codex], "claude-code": stale ? [0.9, 0.9] : [0, 0.5] };
           },
         });
         const { runId } = await startRun(EPIC_SCOPE, director);
@@ -96,6 +114,16 @@ for (const route of ["stale", "fallback"] as const) {
         const started = await readRun(runId, director);
         assert("record" in started);
         started.record.assignments = [1, 2, 3, 4].map(delivered);
+        if (change === "reopened") {
+          const [work] = started.record.assignments, { recordedAt } = work.handoffs[0].outcome!;
+          work.issueReviewer = "Astra";
+          work.handoffs[0].allowanceReservation = {
+            allowances: ["codex"],
+            minimums: { codex: 0.2 },
+            reservedAt: recordedAt,
+            releasedAt: recordedAt,
+          };
+        }
         await saveRecord(started.record, director);
         const original: IssueMetadata = {
           repository: REPO,
@@ -109,7 +137,8 @@ for (const route of ["stale", "fallback"] as const) {
         };
         let issue = original, exists = false, opus: "exhausted" | "available" = "exhausted";
         /** What the last read of the issue leaves out, though the other reads show it. */
-        let hidden: string[] = [], unreadable = false, triaged = false;
+        let hidden: string[] = [], unreadable = false, changed = false, gone = false;
+        let linked = false, reopened = false, ends: { seconds?: number; endUnknown?: true } = {};
         const pickup: PickupSource = {
           capacity: () =>
             Promise.resolve({
@@ -123,7 +152,8 @@ for (const route of ["stale", "fallback"] as const) {
               },
               sourceRef: "report",
               observedAt: new Date(Date.now() - 1_000).toISOString(),
-              validUntil: new Date(Date.now() + 60_000).toISOString(),
+              validUntil: new Date(Date.now() + late + (ends.seconds ?? 60) * 1_000).toISOString(),
+              ...(ends.endUnknown ? { endUnknown: true as const } : {}),
             }),
           readIssue: () =>
             Promise.resolve({
@@ -141,16 +171,39 @@ for (const route of ["stale", "fallback"] as const) {
         const claudeCode = stale
           ? { status: "available" as const, remaining: [0.9, 0.9] }
           : { status: "exhausted" as const, remaining: [0, 0.5] };
+        const discoverySource: DiscoverySource = {
+          issue: (ref) =>
+            Promise.resolve({
+              ref,
+              title: "Task",
+              body: "",
+              state: "open",
+              epic: ref.number === EPIC_SCOPE.epic,
+              priority: null,
+              labels: ref.number === 2355 ? issue.labels : ["Terra"],
+            }),
+          // The delivered work may be on an open issue of the run too, so that its review is still due.
+          children: () =>
+            Promise.resolve(
+              [...(gone ? [] : [2355]), ...(change === "reopened" ? [1] : [])]
+                .map((number) => ({ repo: REPO, number })),
+            ),
+          blockers: () => Promise.resolve([]),
+          openIssues: () => Promise.reject(new Error("unused")),
+          openEpics: () => Promise.reject(new Error("unused")),
+        };
         const options = {
           director,
           pickup,
-          discover: ((scope) => discoverWithLabels(issue.labels)(scope)) as DiscoveryProducer,
+          discoverySource,
+          verifyEpic: () => Promise.resolve(true),
+          verifyClosed: () => Promise.resolve(true),
           planSource: {
             inspect: () => Promise.resolve("clean" as const),
             nativeWorkers: () => Promise.resolve([]),
             capacities: () =>
               Promise.resolve({
-                codex: { status: "available" as const, remaining: [0.9] },
+                codex: { status: "available" as const, remaining: [codex] },
                 "claude-code": claudeCode,
                 "agy-gemini": { status: "exhausted" as const, remaining: [0, 0.5] },
                 "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
@@ -171,11 +224,37 @@ for (const route of ["stale", "fallback"] as const) {
           },
           queueSource: {
             inspect: (repository: string, number: number) => {
-              if (unreadable) return Promise.reject(new Error("unreadable"));
+              if (unreadable || (number === 77 && change === "linked, unreadable")) {
+                return Promise.reject(new Error("unreadable"));
+              }
+              const open = number === 77 || (number === 1 && reopened);
               return Promise.resolve({
-                pullRequest: { ...tracked(number), repository, state: "closed" as const },
+                pullRequest: { ...tracked(number), repository, state: open ? "open" : "closed" },
+                currentBaseTip: BASE,
+                activeAuthor: null,
+                repairInProgress: null,
+                repairAccess: "unknown",
               } as QueueItemEvidence);
             },
+            // Readiness has its own history, which does not show this pull request.
+            issueHistory: () => ({
+              read: () =>
+                Promise.resolve(
+                  linked
+                    ? [{
+                      repository: REPO,
+                      number: 77,
+                      state: "open" as const,
+                      merged: false,
+                      body: `Closes ${KEY}`,
+                      headRefName: "feature-77",
+                      headSha: "b".repeat(40),
+                      headRepository: REPO,
+                      baseRefName: "dev",
+                    }]
+                    : [],
+                ),
+            }),
           },
           toolCapacity: (name: string) =>
             Promise.resolve(
@@ -183,19 +262,32 @@ for (const route of ["stale", "fallback"] as const) {
             ),
           reviewRanks: () => Promise.resolve({ terra: 1, opus: 2, astra: 3 }),
           launchCodex: async (turn: CodexExecTurn) => {
-            if (change === "triaged again" && !triaged) {
-              triaged = true;
-              const saved = await readRun(runId, director);
-              assert("record" in saved);
-              Object.assign(saved.record.staleAssessment as object, { evidenceRef: "newer" });
-              await saveRecord(saved.record, director);
+            // The worker is about to start, and nothing holds the locks yet.
+            if (!changed) {
+              changed = true;
+              if (change === "triaged again") {
+                const { record } = await assignment();
+                Object.assign(record.staleAssessment as object, { evidenceRef: "newer" });
+                await saveRecord(record, director);
+              }
+              if (change === "plan") await plan(0.5);
+              if (change === "left the run") {
+                gone = true;
+                await refreshDirectorDiscovery(
+                  runId,
+                  (scope) =>
+                    discover(discoverySource, scope, options.verifyEpic, options.verifyClosed),
+                  director,
+                );
+                gone = false;
+              }
             }
             return await runCodexExecTurn(turn, director.env);
           },
         };
         const reviewer = stale ? "claude-opus-5-6" : "Astra";
         const choice = { worker: "gpt-6.1-terra", tool: "codex", effort, reviewer };
-        const plan = async () => {
+        const plan = async (codex = 0.1) => {
           const { digest } = await directorCommand(["challenge-plan", runId], options) as {
             digest: string;
           };
@@ -204,7 +296,7 @@ for (const route of ["stale", "fallback"] as const) {
             assessmentInput: {
               digest,
               places: 2,
-              minimums: { codex: 0.1, "claude-code": 0.1 },
+              minimums: { codex, "claude-code": 0.1 },
               choices: [{
                 ...choice,
                 key: KEY.toLowerCase(),
@@ -231,6 +323,10 @@ for (const route of ["stale", "fallback"] as const) {
             },
           });
         }
+        // The first look at the queue finds the delivered pull request closed, so it holds nothing.
+        if (change === "reopened") {
+          await refreshReviewQueue(runId, options.queueSource, 4, director);
+        }
         await plan();
         const command = stale ? "stale" : "opus-fallback";
         const { id, routeId } = await directorCommand(
@@ -250,6 +346,22 @@ for (const route of ["stale", "fallback"] as const) {
           return { record, item, launching: intent.status === "launching" };
         };
         const corrected = issue;
+        if (change === "claim") {
+          // The reservation is still whole, but nothing says any more that it was claimed for this.
+          const { record, item } = await assignment(), [handoff] = item!.handoffs;
+          const { allowanceClaim } = handoff;
+          assert(allowanceClaim);
+          delete handoff.allowanceClaim;
+          await saveRecord(record, director);
+          await assertRejects(launch, Error, "no longer holds its allowance");
+          const kept = await assignment();
+          assertEquals([await cli.calls(), kept.item, kept.launching], [[], item, false]);
+          kept.item!.handoffs[0].allowanceClaim = allowanceClaim;
+          await saveRecord(kept.record, director);
+          await launch();
+          assertEquals((await cli.calls()).length, 1);
+          return;
+        }
         // It changes while the launch reads its balances, after the route was used up.
         atRead = async () => {
           if (!(await assignment()).launching) return;
@@ -260,6 +372,15 @@ for (const route of ["stale", "fallback"] as const) {
           if (change === "expired") late += 66_000;
           unreadable = change === "queue";
           if (change === "Opus again") opus = "available";
+          gone = change === "leaves the Epic";
+          linked = change.startsWith("linked");
+          reopened = change === "reopened";
+          // Opus is known to come back soon, or comes back at a time that nothing tells, while the used
+          // launch is saved.
+          if (change === "Opus soon") [ends, saving] = [{ seconds: 20 }, () => late += 30_000];
+          if (change === "Opus unannounced") {
+            [ends, saving] = [{ endUnknown: true }, () => opus = "available"];
+          }
         };
         const reasons = {
           closed: "Issue is not open",
@@ -268,7 +389,15 @@ for (const route of ["stale", "fallback"] as const) {
           label: "The issue changed after it was selected",
           expired: "The decision that chose this worker expired",
           queue: "The review queue is at its limit",
+          plan: "The plan that approved this start changed",
+          "left the run": "not an outstanding candidate in this run",
+          "leaves the Epic": "not an outstanding candidate in this run",
+          linked: "An open pull request may already do this work",
+          "linked, unreadable": "An open pull request may already do this work",
+          reopened: "20% reserved for other work",
           "Opus again": "The allowances no longer lead to this fallback worker",
+          "Opus soon": "The capacity evidence expired",
+          "Opus unannounced": "The allowances no longer lead to this fallback worker",
           "triaged again": "The issue was triaged again after its correction",
         };
         // The report of a fallback lasts a minute, and the triage of a correction ten.
@@ -280,6 +409,7 @@ for (const route of ["stale", "fallback"] as const) {
         // The issue keeps its new label, so it is started again as an ordinary Terra issue.
         [issue, exists, atRead] = [corrected, false, () => Promise.resolve()];
         [hidden, unreadable, late] = [[], false, 0];
+        [gone, linked, reopened, ends, opus] = [false, false, false, {}, "exhausted"];
         await plan();
         await directorCommand(
           ["handoff-codex", runId, REPO, "2355", fx.root, choice.worker, effort, "Work"],
@@ -307,7 +437,10 @@ Deno.test("the last look at an issue searches every repository of its plan for o
     const saved = await readRun(runId, director);
     assert("record" in saved);
     const { record } = saved, other = "WebJamApps/web-jam-back";
+    record.readyCandidates = [KEY.toLowerCase()];
+    record.selectedIssueRefs = [{ repo: REPO, number: 2355 }];
     record.issues = [
+      { key: KEY, status: "outstanding" },
       { key: `${other}#9`, status: "outstanding" },
       { key: "WebJamApps/JaMmusic#8", status: "completed" },
     ] as typeof record.issues;
@@ -350,4 +483,19 @@ Deno.test("the last look at an issue searches every repository of its plan for o
     assertEquals(read.toSorted(), [other, REPO].toSorted());
     found = true;
     await assertRejects(look, Error, "Existing work must be reconciled");
+    found = false;
+    // The run itself has to hold the issue once, outstanding, selected and ready.
+    const whole = structuredClone(record);
+    const changes: ((run: typeof record) => void)[] = [
+      (run) => run.issues[0].status = "completed",
+      (run) => run.issues.push({ ...run.issues[0] }),
+      (run) => run.readyCandidates = [],
+      (run) => run.selectedIssueRefs = [],
+      (run) => delete run.selectedIssueRefs,
+    ];
+    for (const change of changes) {
+      Object.assign(record, structuredClone(whole));
+      change(record);
+      await assertRejects(look, Error, "not an outstanding candidate");
+    }
   }));

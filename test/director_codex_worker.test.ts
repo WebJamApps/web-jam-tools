@@ -2,6 +2,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { observeCodexHandoff, verifyStoppedWorker } from "../src/director/dispatch.ts";
 import {
+  observeCodexExecHandoff,
   resumeCodex,
   startCodexHandoff,
   startReturnedHandoff,
@@ -25,12 +26,14 @@ import {
   recordAssignmentProgress,
   recordOutcome,
   recordQuestion,
+  recordRoutingIntent,
   resumeRun,
   startOrResumeRun,
   startRun,
   updateRun,
 } from "../src/director/run.ts";
 import { refreshDirectorDiscovery } from "../src/director/discovery_seam.ts";
+import { challengePlan } from "../src/director/plan_assessment.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { publishRecord, readRun, saveRecord } from "../src/director/store.ts";
 import {
@@ -264,6 +267,25 @@ Deno.test(
     }
     await assertRejects(() => observe(session, crypto.randomUUID()), Error, "not active");
     assertEquals(outcome(await assignment()), ["dispatched", undefined]);
+    // The same turn ends in another way while the processes of its session are looked for.
+    const { path, text } = await readCodexExecSession(session, options.env);
+    const aborted = text.replaceAll('"task_complete"', '"turn_aborted"');
+    assert(aborted !== text);
+    await assertRejects(
+      () =>
+        observeCodexExecHandoff(runId, key, handoffId, session, options, async () => {
+          await Deno.writeTextFile(path, aborted);
+          return true;
+        }),
+      Error,
+      "does not show this handoff's finished turn",
+    );
+    const unresolved = await assignment();
+    assertEquals([outcome(unresolved), unresolved.handoffs[0].verifiedTurn], [
+      ["dispatched", undefined],
+      undefined,
+    ]);
+    await Deno.writeTextFile(path, text);
     await observe(session);
     assertEquals(outcome(await assignment()), ["dispatched", "finished"]);
     await assertRejects(() => observe(session), Error, "already has a terminal result");
@@ -521,6 +543,34 @@ Deno.test(
       await saveRecord(saved.record, director);
       await assertRejects(() => start(prepared), Error, "no longer holds its allowance");
     }
+    // A route may not adopt a reservation that nobody claimed for this work, either.
+    const { handoffId } = await prepare(NEON, director), saved = await readRun(runId, director);
+    assert("record" in saved);
+    const whole = structuredClone(saved.record);
+    delete activeAssignment(saved.record, KEY)!.handoffs[0].allowanceClaim;
+    await saveRecord(saved.record, director);
+    const at_ = new Date().toISOString();
+    const intent = {
+      id: "route",
+      assignment: KEY,
+      handoffId,
+      originalLabel: "Opus" as const,
+      workerLabel: "Terra" as const,
+      reviewer: "Astra",
+      metadataDigest: "a".repeat(64),
+      capacitySourceRef: "report",
+      capacityObservedAt: at_,
+      capacityValidUntil: new Date(Date.now() + 60_000).toISOString(),
+      status: "intended" as const,
+      recordedAt: at_,
+    };
+    await assertRejects(
+      () => recordRoutingIntent(runId, intent, director),
+      Error,
+      "no longer holds its allowance",
+    );
+    whole.assignments = whole.assignments.filter(({ key }) => key === other.key);
+    await saveRecord(whole, director);
     assertEquals(await cli.calls(), []);
     await start(await prepare(NEON, director));
     assertEquals(outcome(await at.assignment()), ["dispatched", "finished"]);
@@ -588,6 +638,22 @@ Deno.test(
     reading = appear("pid:1", "pid:2");
     await assertRejects(() => start(again), Error, "codex reservations");
     assertEquals([jobs.length, (await cli.calls()).length], [2, 1]);
+    // The coordinator is shown the same count that its assessed plan will be judged by.
+    const { runId: seen } = await readRun(runId, next);
+    const { activeReservations } = await challengePlan(seen, discoverFixture, next, {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () => {
+        const unknown = { status: "unknown" as const, remaining: [] };
+        return Promise.resolve({
+          codex: unknown,
+          "claude-code": unknown,
+          "agy-gemini": unknown,
+          "agy-claude-gpt": unknown,
+        });
+      },
+    });
+    assertEquals(activeReservations.codex, 1);
   }),
 );
 

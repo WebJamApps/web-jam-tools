@@ -11,7 +11,13 @@ import {
   challengeOperatorLimit,
 } from "../src/director/operator_capacity.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
-import { activeAssignment, type Assignment } from "../src/director/record.ts";
+import {
+  activeAssignment,
+  type Assignment,
+  bindClaim,
+  type RunRecord,
+} from "../src/director/record.ts";
+import type { PlanningCapacities } from "../src/director/plan_assessment.ts";
 import { reconcileHeldAssignment } from "../src/director/recovery.ts";
 import type { CapacityReport, IssueMetadata, PickupSource } from "../src/director/routing.ts";
 import {
@@ -818,20 +824,28 @@ Deno.test("a transfer to Terra passes its whole assessment again when it starts"
     const cli = await CodexCli.install(fx), claude = new ClaudeSession(fx, SESSION_A);
     await claude.start("epic 2352");
     const env = cli.env(SESSION_A, claude.env());
-    const at = await verifiedTransfer(fx, { env }, claude);
+    let saving = () => {};
+    const beforeRename = () => {
+      const happen = saving;
+      saving = () => {};
+      return Promise.resolve(happen());
+    };
+    const at = await verifiedTransfer(fx, { env, beforeRename }, claude);
     const { director, runId, saved, transferId } = at;
     const source = {
       snapshot: async () => ({ ...(await at.settings.source.snapshot()), contributors: ["opus"] }),
     };
     let codex: "available" | "exhausted" = "available";
     const exhausted = { status: "exhausted" as const, remaining: [0, 0.5] };
+    /** Claude Code now: exhausted for an unknown time, until a known one, or available again. */
+    let claudeCode: PlanningCapacities["claude-code"] = exhausted;
     const sources = {
       snapshot: source,
       capacities: () =>
         Promise.resolve({
           codex: { status: codex, remaining: [0.9] },
-          "claude-code": exhausted,
-          "agy-gemini": exhausted,
+          "claude-code": claudeCode,
+          "agy-gemini": { ...exhausted, exhaustedUntil: "2100-01-01T00:00:00.000Z" },
           "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
         }),
       ranks: () => Promise.resolve({ opus: 1, neon: 2, terra: 2, astra: 3 }),
@@ -843,14 +857,16 @@ Deno.test("a transfer to Terra passes its whole assessment again when it starts"
     };
     const { digest } = await challengeTransfer(runId, KEY, pickup, director, sources);
     const terra = { neon: false, fitsNeon: false, terra: true, fitsTerra: true, fitsReview: true };
-    await attestTransfer(
-      runId,
-      KEY,
-      { ...terra, digest, minimums: { codex: 0.05 } },
-      pickup,
-      director,
-      sources,
-    );
+    const attest = (codex: number) =>
+      attestTransfer(
+        runId,
+        KEY,
+        { ...terra, digest, minimums: { codex } },
+        pickup,
+        director,
+        sources,
+      );
+    await attest(0.05);
     const start = async (before: () => unknown = () => {}) => {
       const native = await launchOpusTransfer(runId, transferId, { source, pickup, director });
       const { launchId } = native as { launchId: string };
@@ -882,6 +898,67 @@ Deno.test("a transfer to Terra passes its whole assessment again when it starts"
       externalJobs: [],
     });
     assertEquals(jobs, []);
+    // A refused launch keeps its handoff, but what an earlier one claimed for less does not serve the
+    // next one, and neither does less than its own assessment asks for.
+    type Handoff = Assignment["handoffs"][number];
+    const change = async (edit: (handoff: Handoff, run: RunRecord) => void) => {
+      const { record } = await saved();
+      edit(activeAssignment(record, KEY)!.handoffs.at(-1)!, record);
+      await saveRecord(record, director);
+    };
+    let small: Pick<Handoff, "allowanceReservation" | "allowanceClaim"> = {};
+    const keep = async () => {
+      await change(({ allowanceReservation, allowanceClaim }) =>
+        small = structuredClone({ allowanceReservation, allowanceClaim })
+      );
+      codex = "exhausted";
+    };
+    await assertRejects(() => start(keep), Error, "Transfer evidence changed");
+    codex = "available";
+    await attest(0.2);
+    const { record: refused } = await saved();
+    await assertRejects(
+      () => start(() => change((handoff) => Object.assign(handoff, small))),
+      Error,
+      "no longer holds its allowance",
+    );
+    await saveRecord(refused, director);
+    await assertRejects(
+      () =>
+        start(() =>
+          change((handoff, run) => {
+            handoff.allowanceReservation!.minimums = { codex: 0.05 };
+            bindClaim(run, KEY);
+          })
+        ),
+      Error,
+      "does not hold what its assessment asks for",
+    );
+    // Nor does a claim that was lost before the next launch renews it.
+    const { record: whole } = await saved();
+    await change((handoff) => delete handoff.allowanceClaim);
+    await assertRejects(() => start(), Error, "no longer holds its allowance");
+    await saveRecord(whole, director);
+    // Opus comes back at a time that nothing tells, or at a known one, while the launch is saved.
+    const late = (happen: () => void) => () => {
+      saving = happen;
+    };
+    await assertRejects(
+      () => start(late(() => claudeCode = { status: "available", remaining: [0.9, 0.9] })),
+      Error,
+      "Transfer evidence changed",
+    );
+    claudeCode = {
+      ...exhausted,
+      exhaustedUntil: new Date(at.clock.start + 20_000).toISOString(),
+    };
+    await assertRejects(
+      () => start(late(() => at.clock.late = 30_000)),
+      Error,
+      "The transfer assessment changed or expired",
+    );
+    [claudeCode, at.clock.late] = [exhausted, 0];
+    assertEquals([await cli.calls(), (await saved()).status], [[], "verified"]);
     // The new launch holds its share again before it starts.
     const relaunched = await start(async () => {
       const { record } = await saved();

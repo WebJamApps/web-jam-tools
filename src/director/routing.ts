@@ -278,6 +278,8 @@ export interface CapacityReport {
   sourceRef: string;
   observedAt: string;
   validUntil: string;
+  /** An exhaustion behind it has no known end, so it has to be read again after slow steps. */
+  endUnknown?: true;
   holdReason?: string;
   /** What the work and its review were assessed to need, when the assessment gave amounts. */
   minimums?: Partial<Record<"codex" | "agy-gemini", number>>;

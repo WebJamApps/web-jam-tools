@@ -87,8 +87,12 @@ Deno.test("a terminal lookup that times out ends what its command left running",
   const env = (name: string) =>
     ({ TMUX: `${dir}/socket,777,0`, TMUX_PANE: "%9", PATH: path, HOME: dir })[name];
   const running = async (pid: string) => {
-    const { stdout } = await new Deno.Command("ps", { args: ["-o", "stat=", "-p", pid] }).output();
-    const state = new TextDecoder().decode(stdout).trim();
+    const { code, stdout, stderr } = await new Deno.Command("ps", {
+      args: ["-o", "stat=", "-p", pid],
+    }).output();
+    const [state, problem] = [stdout, stderr].map((text) => new TextDecoder().decode(text).trim());
+    // It exits with 1 and says nothing when there is no such process. Anything else is no answer.
+    assert(/^[1-9]\d*$/.test(pid) && problem === "" && code === (state ? 0 : 1), `ps: ${problem}`);
     return state !== "" && !state.startsWith("Z");
   };
   try {

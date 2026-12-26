@@ -265,3 +265,91 @@ export async function discover(
     ...(heldEpics.length ? { heldEpics } : {}),
   };
 }
+
+/** What one discovery of a scope read, by what was asked, and what it found. */
+interface Remembered {
+  answers: Map<string, Promise<unknown>>;
+  snapshot: DiscoverySnapshot;
+}
+
+/**
+ * Discovery that can look at one issue again without reading its whole scope. `discover` reads
+ * everything. `recheck` judges the scope by the same rules, but reads again only what decides about
+ * the issue: the issue, whatever leads to it, what those wait for, and anything that is new there. The
+ * rest is what the last `discover` read, and without one it reads everything too.
+ */
+export function rememberDiscovery(
+  source: DiscoverySource,
+  verifyEpic: (epic: DirectorIssue) => Promise<boolean>,
+  verifyClosed: (issue: DirectorIssue) => Promise<boolean>,
+): {
+  discover: (scope: DiscoveryScope) => Promise<DiscoverySnapshot>;
+  recheck: (scope: DiscoveryScope, ref: IssueRef) => Promise<DiscoverySnapshot>;
+} {
+  const remembered = new Map<string, Remembered>();
+  const look = async (
+    scope: DiscoveryScope,
+    before?: Remembered,
+    again?: Set<string>,
+    waits?: Set<string>,
+  ) => {
+    const answers: Remembered["answers"] = new Map();
+    const read = <T>(what: string, ref: IssueRef, ask: () => Promise<T>): Promise<T> => {
+      const key = issueKey(ref), question = `${what} ${key}`;
+      let answer = answers.get(question);
+      if (!answer) {
+        const old = again?.has(key) || (what === "issue" && waits?.has(key));
+        answer = (old ? undefined : before?.answers.get(question)) ?? ask();
+        // Whoever needs it still sees its failure.
+        answer.catch(() => {});
+        answers.set(question, answer);
+      }
+      return answer as Promise<T>;
+    };
+    const from: DiscoverySource = {
+      ...source,
+      issue: (ref) => read("issue", ref, () => source.issue(ref)),
+      children: (ref) => read("children", ref, () => source.children(ref)),
+      blockers: (ref) => read("blockers", ref, () => source.blockers(ref)),
+      openIssues: (repo) => source.openIssues(repo),
+    };
+    for (const { ref, epic } of before?.snapshot.issues ?? []) {
+      // All that has to be read again is read at the same time.
+      if (again?.has(issueKey(ref)) || waits?.has(issueKey(ref))) from.issue(ref);
+      if (!again?.has(issueKey(ref))) continue;
+      from.blockers(ref);
+      if (epic) from.children(ref);
+    }
+    const snapshot = await discover(
+      from,
+      scope,
+      (epic) => read("epic", epic.ref, () => verifyEpic(epic)),
+      (issue) => read("closed", issue.ref, () => verifyClosed(issue)),
+    );
+    return { answers, snapshot };
+  };
+  return {
+    discover: async (scope) => {
+      const found = await look(scope);
+      remembered.set(JSON.stringify(scope), found);
+      return found.snapshot;
+    },
+    recheck: async (scope, ref) => {
+      const before = remembered.get(JSON.stringify(scope)), again = new Set([issueKey(ref)]);
+      const leads = [
+        ...before?.snapshot.children.map(({ parent, child }) => [parent, child]) ?? [],
+        ...before?.snapshot.dependencies.map(({ issue, blockedBy }) => [issue, blockedBy]) ?? [],
+      ].map((edge) => edge.map(issueKey));
+      for (const key of again) {
+        for (const [from, to] of leads) if (to === key) again.add(from);
+      }
+      // One of these that was closed may be open again.
+      const waits = new Set<string>();
+      for (const key of again) {
+        const blockers = await before?.answers.get(`blockers ${key}`) as IssueRef[] | undefined;
+        for (const blocker of blockers ?? []) waits.add(issueKey(blocker));
+      }
+      return (await look(scope, before, again, waits)).snapshot;
+    },
+  };
+}

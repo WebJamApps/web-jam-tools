@@ -34,6 +34,7 @@ import {
   discover,
   type DiscoverySource,
   issueKey,
+  rememberDiscovery,
 } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { pullRequestScopeFor } from "../src/director/pull_request_invocation.ts";
@@ -60,7 +61,7 @@ import {
 } from "../src/director/recovery.ts";
 import { type ClaudeCapacityCache, readClaudeCapacity } from "../src/director/claude_capacity.ts";
 import { readAgyClaudeUsage } from "../src/director/quota.ts";
-import { toolCapacity } from "../src/director/tool_capacity.ts";
+import { inspectToolCapacity } from "../src/director/tool_capacity.ts";
 import {
   captureCoordinatorLimit,
   type CoordinatorLimitEvent,
@@ -87,7 +88,7 @@ import {
   challengeStale,
 } from "../src/director/stale_assessment.ts";
 import {
-  mayAssignNewIssues,
+  judgeIssueStart,
   type QueueSource,
   refreshReviewQueue,
 } from "../src/director/queue_run.ts";
@@ -169,6 +170,7 @@ import {
   type Allowance,
   attestOperatorAvailability,
   attestOperatorLimit,
+  type CapacityReading,
   challengeOperatorLimit,
   correctOperatorLimit,
   inspectOperatorCapacity,
@@ -687,13 +689,6 @@ export async function directorCommand(
         issueHistory: () => activePass?.history ?? openPrHistory(),
       })
       : undefined);
-  /** What an issue start checks besides the issue itself, once its balances were read. */
-  const startDecision = {
-    mayStart: (record: import("../src/director/record.ts").RunRecord) => {
-      if (!queueSource) throw new Error("A current PR queue is required");
-      return mayAssignNewIssues(record, queueSource, options.director);
-    },
-  };
   interface PlanningPass {
     history: PrHistoryReader;
     discoveries: Map<
@@ -716,22 +711,23 @@ export async function directorCommand(
       }
       : {}),
   });
-  const liveCapacity = options.toolCapacity ??
-    ((allowance: Allowance) => {
-      const dir = passDirectorOptions();
-      return toolCapacity(runId, allowance, dir, {
-        provider: (name) => {
-          const override = name === "codex"
-            ? options.codexCapacity
-            : name === "agy-claude-gpt"
-            ? options.agyClaudeUsage
-            : name === "agy-gemini"
-            ? options.agyGeminiUsage
-            : undefined;
-          return override ? override() : readProviderCapacity(name, dir);
-        },
-      });
+  const liveReading = async (allowance: Allowance): Promise<CapacityReading> => {
+    if (options.toolCapacity) return { status: await options.toolCapacity(allowance) };
+    const dir = passDirectorOptions();
+    return await inspectToolCapacity(runId, allowance, dir, {
+      provider: (name) => {
+        const override = name === "codex"
+          ? options.codexCapacity
+          : name === "agy-claude-gpt"
+          ? options.agyClaudeUsage
+          : name === "agy-gemini"
+          ? options.agyGeminiUsage
+          : undefined;
+        return override ? override() : readProviderCapacity(name, dir);
+      },
     });
+  };
+  const liveCapacity = async (allowance: Allowance) => (await liveReading(allowance)).status;
   const applyCapacity = async (evidence: PlanEvidence) => {
     const dir = passDirectorOptions();
     return withReviewerEligibility(
@@ -760,8 +756,7 @@ export async function directorCommand(
       await (options.reviewRanks ?? (() => readReviewRanks(dir.env)))(),
     );
   };
-  function createPlanningPass(): PlanningPass {
-    const history = createPrHistoryReader();
+  function createPlanningPass(history: PrHistoryReader): PlanningPass {
     const codexCache = new CodexCapacityCache();
     const base = options.planSource;
     let planSource: PlanSource;
@@ -804,9 +799,12 @@ export async function directorCommand(
    * What a pass reads belongs to the run's owner as the pass began. A resume changes the owner, so
    * its pass learns the new one from the resume itself.
    */
-  async function withPlanningPass<T>(fn: () => Promise<T>): Promise<T> {
+  async function withPlanningPass<T>(
+    fn: () => Promise<T>,
+    history = createPrHistoryReader(),
+  ): Promise<T> {
     const previous = activePass;
-    const pass = createPlanningPass();
+    const pass = createPlanningPass(history);
     if (command !== "resume" && isRunId(runId ?? "")) {
       const saved = await readRun(runId, options.director);
       if ("record" in saved) pass.readUnder = saved.record.coordinator;
@@ -828,16 +826,12 @@ export async function directorCommand(
           (repo) => (activePass?.history ?? openPrHistory()).read(repo),
         ),
       );
-  const rawDiscovery: DiscoveryProducer | undefined = options.discover ??
-    (verifyEpic
-      ? (scope) =>
-        discover(
-          options.discoverySource ?? githubDiscovery(),
-          scope,
-          verifyEpic,
-          verifyClosed,
-        )
-      : undefined);
+  const ownDiscovery = verifyEpic && rememberDiscovery(
+    options.discoverySource ?? githubDiscovery(),
+    verifyEpic,
+    verifyClosed,
+  );
+  const rawDiscovery: DiscoveryProducer | undefined = options.discover ?? ownDiscovery?.discover;
   const discovery: DiscoveryProducer | undefined = rawDiscovery
     ? (scope) => {
       if (!activePass) return rawDiscovery(scope);
@@ -1022,20 +1016,44 @@ export async function directorCommand(
     await attestSmallFix(runId, ref, options.assessmentInput, queueSource, options.director);
     return { recorded: true };
   }
+  /** The judgments of the plan that was last read to approve work. */
+  let approvedPlan: string | undefined;
   const readPlan = options.readPlanEvidence
     ? async () => await applyCapacity(await options.readPlanEvidence!())
     : discovery && isRunId(runId ?? "")
-    ? async (pendingClaim?: PendingReservationRef) =>
-      await applyCapacity(
-        await readAssessedPlan(
-          runId,
-          discovery,
-          passDirectorOptions(),
-          passPlanSource(),
-          pendingClaim,
-        ),
-      )
+    ? async (pendingClaim?: PendingReservationRef) => {
+      const evidence = await readAssessedPlan(
+        runId,
+        discovery,
+        passDirectorOptions(),
+        passPlanSource(),
+        pendingClaim,
+      );
+      approvedPlan = evidence.judgments;
+      return await applyCapacity(evidence);
+    }
     : undefined;
+  /**
+   * The last look at an issue before its worker starts. All of it is read now, in one pass, so that
+   * two of its checks never judge by different histories.
+   */
+  const startTarget = (
+    readiness: ReturnType<typeof selectedReadiness>,
+    pickup?: PickupSource,
+  ) => {
+    if (!queueSource || !discovery) {
+      throw new Error("A current PR queue and discovery are required");
+    }
+    const look = issueTarget(readiness, {
+      pickup,
+      // Reading the whole scope again would keep every other command waiting for the locks.
+      discover: options.discover ?? ownDiscovery?.recheck,
+      queue: (record, issue) => judgeIssueStart(record, issue, queueSource, options.director),
+      plan: () => approvedPlan,
+    });
+    return (record: import("../src/director/record.ts").RunRecord, key: string) =>
+      withPlanningPass(() => look(record, key), openPrHistory());
+  };
   if (command === "discover" && rest.length === 1) {
     return await refreshDirectorDiscovery(rest[0], discovery, options.director);
   }
@@ -1503,7 +1521,7 @@ export async function directorCommand(
     });
     return await startReturnedHandoff(runId, launched, repoDir, {
       ...codexStart,
-      target: issueTarget(settings.readiness, { ...startDecision, pickup }),
+      target: startTarget(settings.readiness, pickup),
     });
   }
   if (
@@ -1861,7 +1879,7 @@ export async function directorCommand(
         runId,
         key,
         readPlan,
-        liveCapacity,
+        liveReading,
         passDirectorOptions(),
         pending,
       );
@@ -1873,7 +1891,7 @@ export async function directorCommand(
           // The report was read from the plan, which cannot be read again while a start holds the
           // run's lock. The allowances can.
           ...(options.capacity ? {} : {
-            recheck: (report, record) => currentRoutingCapacity(report, record, liveCapacity),
+            recheck: (report, record) => currentRoutingCapacity(report, record, liveReading),
           }),
         }
         : undefined);
@@ -1923,7 +1941,7 @@ export async function directorCommand(
     });
     return await startReturnedHandoff(runId, launched, repoDir, {
       ...codexStart,
-      target: issueTarget(readiness, { ...startDecision, pickup }),
+      target: startTarget(readiness, pickup),
     });
   }
   if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
@@ -2032,7 +2050,7 @@ export async function directorCommand(
     );
     const started = await startCodexHandoff(runId, result, repoDir, {
       ...codexStart,
-      target: issueTarget(readiness, startDecision),
+      target: startTarget(readiness),
     });
     return { selection, result: started };
   }

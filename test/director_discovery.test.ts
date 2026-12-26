@@ -5,6 +5,7 @@ import {
   type DiscoverySource,
   issueKey,
   type IssueRef,
+  rememberDiscovery,
   resolveEpic,
 } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
@@ -402,4 +403,92 @@ Deno.test("Priority requires complete and consistent selected option evidence", 
     (await read({ value: 2, single_select_option: { id: 2, name: "Urgent" } })).priority,
     "Urgent",
   );
+});
+
+Deno.test("one issue is looked at again without reading what does not decide about it", async () => {
+  // a1 holds the Epic a2 with a3, and a4 to a6. b7 has to come before a4, and a8 before a2.
+  const items = [1, 2].map((number) => issue(a(number), { epic: true }));
+  items.push(...[3, 4, 5, 6].map((number) => issue(a(number))), issue(b(7)));
+  items.push(issue(a(8), { state: "closed" }));
+  const children = { [issueKey(a(1))]: [2, 4, 5, 6].map(a), [issueKey(a(2))]: [a(3)] };
+  const blockers = { [issueKey(a(4))]: [b(7)], [issueKey(a(2))]: [a(8)] };
+  const source = fixture(items, children, blockers), asked: string[] = [];
+  const counted = (what: "issue" | "children" | "blockers") => (ref: IssueRef) => {
+    asked.push(`${what} ${ref.number}`);
+    return source[what](ref) as Promise<never>;
+  };
+  const scope = { kind: "epic" as const, ref: a(1) };
+  let designs = true;
+  const own = rememberDiscovery(
+    {
+      ...source,
+      issue: counted("issue"),
+      children: counted("children"),
+      blockers: counted("blockers"),
+    },
+    ({ ref }) => Promise.resolve(designs || ref.number !== 2),
+    yes,
+  );
+  const clear = async (ref: IssueRef) => {
+    asked.length = 0;
+    const { dependencyClear } = await own.recheck(scope, ref);
+    return dependencyClear.some((item) => issueKey(item.ref) === issueKey(ref));
+  };
+  // Without an earlier look, all of it is read.
+  assertEquals(await clear(a(3)), true);
+  assertEquals(asked.filter((read) => read.startsWith("issue")).length, 8);
+  const full = await own.discover(scope);
+  assertEquals(await own.recheck(scope, a(3)), full);
+  assertEquals(await clear(a(3)), true);
+  assertEquals(asked.toSorted(), [
+    "blockers 1",
+    "blockers 2",
+    "blockers 3",
+    "children 1",
+    "children 2",
+    "issue 1",
+    "issue 2",
+    "issue 3",
+    "issue 8",
+  ]);
+  // A prerequisite belongs to the run through the issue that waits for it.
+  assertEquals(await clear(b(7)), true);
+  assertEquals(asked.filter((read) => /[2356]$/.test(read)), []);
+  assertEquals(asked.includes("blockers 4"), true);
+  const change = async (ref: IssueRef, edit: () => void, undo: () => void) => {
+    edit();
+    const found = await clear(ref);
+    undo();
+    assertEquals(await clear(ref), true);
+    return found;
+  };
+  const put = <T>(list: Record<string, T>, key: string, value: T) => {
+    const old = list[key];
+    return [() => list[key] = value, () => list[key] = old] as const;
+  };
+  const first = issueKey(a(1)), second = issueKey(a(2));
+  // The issue leaves its Epic, the Epic leaves the run, or the waiting issue no longer needs it.
+  assertEquals(await change(a(3), ...put(children, second, [])), false);
+  assertEquals(await change(a(3), ...put(children, first, [a(4)])), false);
+  assertEquals(await change(b(7), ...put(blockers, issueKey(a(4)), [])), false);
+  // Something new has to come first, for the issue itself or for an Epic above it.
+  assertEquals(await change(a(3), ...put(blockers, issueKey(a(3)), [a(5)])), false);
+  assertEquals(await change(a(3), ...put(blockers, first, [b(7)])), false);
+  // What had to come first is open again, or the issue is closed.
+  const state = (index: number, now: "open" | "closed") =>
+    [
+      () => items[index] = { ...items[index], state: now },
+      () => items[index] = { ...items[index], state: now === "open" ? "closed" : "open" },
+    ] as const;
+  assertEquals(await change(a(3), ...state(7, "open")), false);
+  assertEquals(await change(a(3), ...state(2, "closed")), false);
+  // The Epic's requirements are judged again, and a failed read is no answer.
+  designs = false;
+  await assertRejects(() => own.recheck(scope, a(3)), Error, "requirements not verified");
+  assertEquals((await own.recheck(scope, a(5))).dependencyClear.length > 0, true);
+  designs = true;
+  const [lost] = items.splice(2, 1);
+  await assertRejects(() => own.recheck(scope, a(3)), Error, "inaccessible");
+  items.splice(2, 0, lost);
+  assertEquals(await clear(a(3)), true);
 });

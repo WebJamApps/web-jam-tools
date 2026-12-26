@@ -8,6 +8,7 @@ import { assessedPrContributors, type PrAttributionSource } from "./pr_attributi
 import { activeAssignment, type Assignment } from "./record.ts";
 import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
 import { digest, normalized, type PickupSource, validateIssue } from "./routing.ts";
+import { limitReport } from "./routing_capacity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 import { githubTransferSource, opusOrigin, type TransferSource } from "./transfer.ts";
 import { restrictionAllows } from "./urgent_selection.ts";
@@ -241,7 +242,7 @@ export async function assessedTransferCapacity(
       typeof minimum === "number" && balance.remaining.every((value) => value >= minimum));
   };
   const codex = current.capacities.codex.status, neon = current.capacities["agy-gemini"].status;
-  return {
+  return limitReport({
     evidence: {
       opus: current.capacities["claude-code"].status,
       neon: neon === "available" &&
@@ -272,5 +273,5 @@ export async function assessedTransferCapacity(
     sourceRef: `transfer:${record.coordinator.sessionId}:${receipt.digest}`,
     observedAt: now.toISOString(),
     validUntil: new Date(now.getTime() + 60_000).toISOString(),
-  };
+  }, [current.capacities["claude-code"], current.capacities["agy-gemini"]]);
 }
