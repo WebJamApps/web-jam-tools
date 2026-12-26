@@ -2,7 +2,7 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { inputLock } from "../src/agent-message/input.ts";
 import { TmuxTerminal } from "../src/agent-message/terminal.ts";
 import { inspect } from "../src/agent-message/screen.ts";
-import { type Endpoint, labelled, type Tool } from "../src/agent-message/record.ts";
+import { labelled, type Tool } from "../src/agent-message/record.ts";
 import { tmuxRunner } from "../src/agents-web/server.ts";
 import { claudeId, codexId, Owners } from "../src/agent-message/owner.ts";
 
@@ -25,7 +25,7 @@ Deno.test("each tool gets a private pane with literal input, exact cursor and no
       "-s",
       "agents",
       "-n",
-      "claude",
+      "shell",
       "-P",
       "-F",
       "#{pane_id}",
@@ -33,19 +33,14 @@ Deno.test("each tool gets a private pane with literal input, exact cursor and no
     );
     // Only the foreground program name is synthetic. Targets, coordinates,
     // text, cursor and server identities all come from the disposable server.
-    const terminal = new TmuxTerminal(async (args) => {
-      const out = await tmux(args);
-      if (args[0] === "list-panes") {
-        out.stdout = out.stdout.split("\n").map((line) => {
-          const fields = line.split("\t");
-          if (fields[1] !== caller && fields[7] === "cat") fields[7] = fields[3];
-          return fields.join("\t");
-        }).join("\n");
+    const terminal = new TmuxTerminal((args) => {
+      // The foreground command can be an absolute path or the pane's
+      // launching shell on CI. Substitute the fixture name at the source.
+      if (args[0] === "list-panes" || args[0] === "display-message") {
+        args = [...args];
+        args[args.length - 1] = args.at(-1)!.replace("#{pane_current_command}", "#{window_name}");
       }
-      if (args[0] === "display-message") {
-        out.stdout = out.stdout.replace(/ cat (claude|codex|agy)\n$/, " $1 $1\n");
-      }
-      return out;
+      return tmux(args);
     }, {
       identify: (p) =>
         Promise.resolve({ ...p, pid: p.root, start: "1", session: "synthetic" + p.pane }),
@@ -65,12 +60,7 @@ Deno.test("each tool gets a private pane with literal input, exact cursor and no
         tool,
         "cat",
       );
-      let owner: Endpoint | undefined;
-      for (let n = 0; n < 40 && !owner; n++) {
-        await terminal.sleep(25);
-        owner = await terminal.locate(index).catch(() => undefined);
-      }
-      assert(owner, "Missing synthetic foreground " + tool);
+      const owner = await terminal.locate(index);
       await terminal.type(owner, marker + " ");
       await terminal.sleep(50);
       const s = await terminal.screen(owner);
