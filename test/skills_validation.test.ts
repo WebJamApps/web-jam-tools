@@ -1590,10 +1590,65 @@ Deno.test("skills/work-issue/SKILL.md contains external-only deliverables workfl
     text,
     "Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure.",
   );
+  // The label read-back, its stop condition and the Workflow Status commands stay
+  // inline: they are step commands and a stop point, not restated prose.
+  assertStringIncludes(
+    text,
+    "gh issue view <num> --repo WebJamApps/<Repo> --json labels --jq '[.labels[].name]'",
+  );
+  assertStringIncludes(
+    text,
+    "STOP if the working model's label is missing or another model label remains",
+  );
+  assertStringIncludes(
+    text,
+    "`--add-label` for the working model's own label if absent",
+  );
+  assertStringIncludes(text, "deno task design:lint-runbook <path>");
+  assertStringIncludes(text, "deno task design:lint-doc <path>");
+  assertStringIncludes(text, "still decides eligibility");
+  assertStringIncludes(
+    text,
+    "Before starting, set Workflow Status to `In progress`",
+  );
+  assertStringIncludes(
+    text,
+    "giving the deliverable path, what it covers, the checks run and their results, and what is not verified or not done",
+  );
+  assertStringIncludes(
+    text,
+    "media work requires a model capable of ingesting its files",
+  );
+  assertStringIncludes(text, "IFSSO_kgDOBSWASg");
+  assertStringIncludes(text, "IFSSO_kgDOBSWASw");
+  assertStringIncludes(text, "updateIssueFieldValue");
+  assertStringIncludes(
+    text,
+    '.issue_field_values[] | select(.issue_field_name == "Workflow Status") | .single_select_option.name',
+  );
   assertStringIncludes(
     text,
     "**Mixed deliverables:** If an issue modifies *both* external files (e.g. Dropbox docs) *and* tracked repository files (e.g. code, tests, configs), it continues to follow the standard git worktree branch, test, and PR creation workflow.",
   );
+});
+
+Deno.test("skills/work-issue/SKILL.md keeps the unmet-blocker and Codex author stop gates inline", async () => {
+  const text = await Deno.readTextFile(`${SKILLS_DIR}work-issue/SKILL.md`);
+
+  assertStringIncludes(text, "an un-met one also means **blocked**");
+  assertStringIncludes(
+    text,
+    "Never pass a raw API slug or substitute another model if the probe refuses it.",
+  );
+  assertStringIncludes(
+    text,
+    'then runs Blocked-drift and Design-sync pre-checks and step 1 of "## Steps".',
+  );
+  assertStringIncludes(text, "`~/WebJamApps/web-jam-tools/docs/cross-ai-rules.md`");
+  assertStringIncludes(text, "[draft-pr](~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md)");
+  assertFalse(text.includes("`docs/cross-ai-rules.md`"));
+  assertFalse(text.includes("](../draft-pr/SKILL.md)"));
+  assertStringIncludes(text, "(numbered becomes `- [x]`)");
 });
 
 // --- Tier-order pin (web-jam-tools#922) ---
