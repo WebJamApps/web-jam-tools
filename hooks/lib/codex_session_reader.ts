@@ -1,4 +1,5 @@
 import { isAbsolute, join, relative } from "node:path";
+import type { MessageHistory, Uncertain } from "./agent_messages.ts";
 
 export type CodexSessionEnvOptions = {
   env?: (name: string) => string | undefined;
@@ -308,6 +309,22 @@ export function codexSkillCall(text: string): CodexSkillCall | null {
   );
   if (!match) return null;
   return { name: match[1].toLowerCase(), arguments: match[2] ?? "", text };
+}
+
+/** Select a typed skill only after attribution. Preserve the original reference and timestamp. */
+export function selectAttributedCodexSkillCall(history: MessageHistory):
+  | { kind: "human"; call: CodexSkillCall; ref: string; time: number }
+  | Uncertain
+  | null {
+  if (history.kind === "uncertain") return history;
+  for (let i = history.turns.length - 1; i >= 0; i--) {
+    const turn = history.turns[i];
+    if (turn.kind === "uncertain") return { ...turn, kind: "uncertain" };
+    if (turn.kind === "agent") continue;
+    const call = codexSkillCall(turn.text);
+    if (call) return { kind: "human", call, ref: turn.ref, time: turn.time };
+  }
+  return null;
 }
 
 /** Read a human-started terminal or VS Code session; unknown or damaged input refuses. */

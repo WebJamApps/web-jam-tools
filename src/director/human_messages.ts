@@ -6,6 +6,7 @@ import {
 } from "../../hooks/lib/codex_session_reader.ts";
 import {
   isUserTurnBoundary,
+  queuedClaudePrompt,
   type TranscriptEntry,
 } from "../../hooks/lib/select_transcript_entry.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
@@ -181,12 +182,7 @@ function claudeHumanText(
   row: TranscriptEntry,
   sessionId: string,
 ): { text: string; command: boolean } | null {
-  const attachment = row.attachment as Record<string, unknown> | undefined;
-  // A message sent while Claude is working is stored as an attachment.
-  const queued = row.type === "attachment" && attachment?.type === "queued_command" &&
-      attachment.commandMode === "prompt"
-    ? attachment
-    : undefined;
+  const queued = queuedClaudePrompt(row);
   if (!queued && (row.type !== "user" || !isUserTurnBoundary(row))) return null;
   const origin = (queued ?? row).origin as { kind?: unknown } | null | undefined;
   if (

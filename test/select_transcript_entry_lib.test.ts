@@ -5,6 +5,7 @@
 // and CLI invocation modes.
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
+import { approval, checkIn, historyFixture, json, offer } from "./fixtures/agent_messages.ts";
 import {
   conversationIdFromTranscriptPath,
   extractEntryModel,
@@ -19,6 +20,7 @@ import {
   parseAntigravityPayload,
   parseTranscriptJsonl,
   selectLastAssistantEntry,
+  selectLastAttributedPrompt,
   selectLastHumanPromptEntry,
   selectLastUserEntry,
   selectSessionModel,
@@ -959,4 +961,146 @@ Deno.test("Claude Code entries are unaffected by the Antigravity adapter", async
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+for (const tool of ["claude", "agy", "codex"] as const) {
+  Deno.test(tool + " keeps the December 24 approval and the agent's turn separate", async () => {
+    using f = historyFixture(tool);
+    const first = f.input("1", approval);
+    const d = await f.sent(checkIn, 2, [first]);
+    f.save([d, d]);
+    for (const text of [d.text, checkIn]) {
+      const history = await f.read(first, f.input(text, offer, 2));
+      if (history.kind !== "read") throw new Error(history.reason);
+      const [answer, peer] = history.turns;
+      assertEquals(peer.kind, "agent");
+      assertEquals(peer.deliveryIds, [d.id]);
+      assertEquals(peer.time - answer.time, 206000);
+      assertEquals([answer.kind, answer.ref, answer.text, answer.time], [
+        "human",
+        f.ref(1),
+        "1",
+        approval,
+      ]);
+      assertEquals(selectLastAttributedPrompt(history), answer);
+    }
+    const peerChoice = await f.sent("1");
+    f.save([peerChoice]);
+    assertEquals(selectLastAttributedPrompt(await f.read(f.input(peerChoice.text))), null);
+    assertEquals(selectLastAttributedPrompt(await f.read(f.input("1")))?.kind, "uncertain");
+    for (
+      const text of [
+        "What is running?",
+        "Cancel the override",
+        "$director resume",
+        "/director resume",
+        "1",
+      ]
+    ) {
+      const later = await f.read(f.input(peerChoice.text), f.input(text, offer + 1, 2));
+      assertEquals(selectLastAttributedPrompt(later)?.kind, "human");
+    }
+  });
+
+  Deno.test(
+    tool + " requires exact delivery evidence for complete and clipped copies",
+    async () => {
+      using f = historyFixture(tool);
+      const d = await f.sent("The plan is filed.");
+      const classify = async (text: string) => {
+        const result = await f.read(f.input(text));
+        return result.kind === "read" ? result.turns[0].kind : result.kind;
+      };
+      f.save([d]);
+      for (
+        const text of [
+          d.text,
+          d.text.slice(12),
+          d.text.split("led.")[0],
+          d.text.replace("plan is", "plan\r\n   is"),
+        ]
+      ) {
+        assertEquals(await classify(text), "agent", text);
+      }
+      for (
+        const text of [
+          "Cancel the override " + d.text,
+          d.text + " Cancel the override",
+          d.text.toUpperCase(),
+          d.text.replace("filed.", "filed!"),
+        ]
+      ) {
+        assertEquals(await classify(text), "uncertain", text);
+      }
+      for (const size of [19, 20]) {
+        const body = "😀".repeat(size);
+        f.save([await f.sent(body)]);
+        assertEquals(await classify(body), size === 19 ? "uncertain" : "agent");
+      }
+      f.save([d, { ...d, id: "another" }]);
+      assertEquals(await classify(d.text), "uncertain");
+      f.save([d, { ...d, link: { ref: "other", time: offer } }]);
+      assertEquals(await classify(d.text), "uncertain");
+      f.save([d, { ...d, id: "another", link: undefined, outcome: "pending" }]);
+      assertEquals(await classify(d.text), "uncertain");
+      f.save([{ ...d, boundary: { ...d.boundary, digest: "0".repeat(64) } }]);
+      assertEquals(await classify(d.text), "uncertain");
+    },
+  );
+}
+
+Deno.test("Claude queued prompt has its own UUID and notifications carry no authority", async () => {
+  using f = historyFixture("claude");
+  const notification = { ...f.input("1", approval), origin: { kind: "task-notification" } };
+  const d = await f.sent("1", 2, [notification]);
+  f.save([d]);
+  const queued = {
+    ...f.input("", offer, 2),
+    type: "attachment",
+    attachment: {
+      type: "queued_command",
+      commandMode: "prompt",
+      prompt: d.text,
+      origin: { kind: "human" },
+    },
+  };
+  const history = await f.read(notification, queued);
+  if (history.kind !== "read") throw new Error(history.reason);
+  assertEquals(history.turns.map((t) => [t.kind, t.ref]), [["agent", "ref2"]]);
+  assertEquals(isUserTurnBoundary(f.input(d.text)), true);
+  for (const missing of [{ uuid: undefined }, { sessionId: undefined }, { timestamp: undefined }]) {
+    assertEquals((await f.read(notification, { ...queued, ...missing })).kind, "uncertain");
+    assertEquals((await f.read({ ...f.input("1"), ...missing })).kind, "uncertain");
+  }
+});
+
+Deno.test("missing, damaged or pruned evidence never becomes an empty delivery list", async () => {
+  using f = historyFixture("agy");
+  const reply = f.input("approve all three, yes");
+  for (
+    const damage of [
+      undefined,
+      "",
+      "{broken}\n",
+      '{"coverageStart":0}',
+      json({ coverageStart: 0 }, {}),
+    ]
+  ) {
+    if (damage !== undefined) Deno.writeTextFileSync(f.path, damage, { mode: 0o600 });
+    const failure = await f.read(reply);
+    if (failure.kind !== "uncertain") throw new Error("Unverified list accepted");
+    assertStringIncludes(failure.reason, f.path);
+    assertEquals(selectLastAttributedPrompt(failure), failure);
+  }
+  f.save([], offer);
+  assertEquals(selectLastAttributedPrompt(await f.read(reply))?.kind, "human");
+  assertEquals(
+    selectLastAttributedPrompt(await f.read(f.input("1", offer - 1)))?.kind,
+    "uncertain",
+  );
+  assertEquals((await f.read({ ...reply, created_at: undefined })).kind, "uncertain");
+  assertEquals((await f.read({ ...reply, step_index: undefined })).kind, "uncertain");
+  assertEquals((await f.read({ ...reply, conversationId: "foreign" })).kind, "uncertain");
+  Deno.chmodSync(f.path, 0o644);
+  assertEquals((await f.read(reply)).kind, "uncertain");
 });

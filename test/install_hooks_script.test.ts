@@ -1416,6 +1416,23 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       const installRes = await run("bash", [`${mainRepo}/scripts/install-hooks.sh`], env);
       assertEquals(installRes.code, 0, installRes.stdout + installRes.stderr);
 
+      const gate = "opus-delegation-gate.sh";
+      const installed = `${home}/.claude/hooks/${gate}`;
+      assert((await Deno.lstat(installed)).isSymlink);
+      assertEquals(await Deno.realPath(installed), `${mainRepo}/hooks/${gate}`);
+      const agy = JSON.parse(await Deno.readTextFile(`${home}/.gemini/config/hooks.json`));
+      const commands = agy.hooks.PreToolUse.flatMap(
+        (entry: { matcher: string; hooks: { command: string }[] }) =>
+          entry.hooks.filter((h) => h.command.endsWith("/" + gate))
+            .map((h) => [entry.matcher, h.command]),
+      );
+      assertEquals(commands, [[
+        ".*",
+        `$HOME/.claude/hooks/agy-hook-shim.sh PreToolUse ${
+          btoa("Bash|Write|Edit|NotebookEdit")
+        } $HOME/.claude/hooks/${gate}`,
+      ]]);
+
       const verifyFromWorktree = async () => {
         const before = snapshotInstallation(home);
         const result = await run("bash", [`${worktree}/scripts/install-hooks.sh`, "--check"], env);

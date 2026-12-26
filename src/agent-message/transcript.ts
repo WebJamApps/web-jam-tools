@@ -3,8 +3,12 @@ import {
   hasValidHumanSessionMeta,
   humanMessages,
 } from "../director/human_messages.ts";
-import type { TranscriptEntry } from "../../hooks/lib/select_transcript_entry.ts";
-import type { Delivery, Endpoint, Link } from "./record.ts";
+import {
+  isHumanPrompt,
+  queuedClaudePrompt,
+  type TranscriptEntry,
+} from "../../hooks/lib/select_transcript_entry.ts";
+import type { Delivery, Link, Recipient } from "./record.ts";
 
 export interface Turn extends Link {
   text: string;
@@ -28,7 +32,7 @@ function agyInput(row: TranscriptEntry) {
 }
 
 /** Retain raw offsets for *all* rows, including tool output. Never use a turn count as a cursor. */
-export function transcript(owner: Endpoint, raw: string): Transcript {
+export function transcript(owner: Recipient, raw: string): Transcript {
   if (raw && !raw.endsWith("\n")) throw new Error("Incomplete transcript");
   const lines = raw ? raw.slice(0, -1).split("\n") : [];
   const rows = lines.map((line) => JSON.parse(line) as TranscriptEntry);
@@ -45,6 +49,14 @@ export function transcript(owner: Endpoint, raw: string): Transcript {
   if (owner.tool === "codex" && !hasValidHumanSessionMeta(raw, sessionId)) {
     throw new Error("Unverified Codex session");
   }
+  // Branch selection follows UUIDs. A damaged prompt must not disappear before selection.
+  if (
+    owner.tool === "claude" && rows.some((row) => {
+      const origin = queuedClaudePrompt(row)?.origin as { kind?: unknown } | undefined;
+      return (isHumanPrompt(row) || (row.isMeta !== true && origin?.kind === "human")) &&
+        (row.sessionId !== sessionId || typeof row.uuid !== "string" || !row.uuid.trim());
+    })
+  ) throw new Error("Missing Claude prompt identity");
   const messages = owner.tool === "codex"
     ? humanMessages(raw)
     : owner.tool === "claude"
@@ -107,7 +119,7 @@ export async function boundary(t: Transcript, count = t.lines.length) {
   return { count, digest: new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex() };
 }
 
-const comparable = (s: string) => s.replace(/[ \r\n\u0085\u2028\u2029]+/gu, " ");
+export const comparable = (s: string) => s.replace(/[ \r\n\u0085\u2028\u2029]+/gu, " ");
 export const matches = (d: Delivery, t: Turn) =>
   d.enter !== undefined && t.time >= d.typing && t.time <= d.enter + 60000 &&
   comparable(t.text) === comparable(d.text);
