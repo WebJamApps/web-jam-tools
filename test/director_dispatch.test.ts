@@ -267,6 +267,27 @@ Deno.test("a question before a Codex launch leaves the public command ready to r
     record.pendingQuestions[0].answer = { text: "Left", answeredAt: new Date().toISOString() };
     await saveRecord(record, director);
     await assess();
+    // The issue is closed while the launch reads its balances, after every check of the claim.
+    let state = "OPEN";
+    const closing = {
+      ...options,
+      readiness: { ...ready, issue: async () => ({ ...(await ready.issue("", 0))!, state }) },
+      director: {
+        ...director,
+        readAllowanceBalances: async () => {
+          const saved = await readRun(runId, director);
+          if ("record" in saved && activeAssignment(saved.record, key)) state = "CLOSED";
+          return balances;
+        },
+      },
+    };
+    await assertRejects(
+      () => directorCommand([...command, "Fixture"], closing),
+      Error,
+      "Issue is not open",
+    );
+    assertEquals([await cli.calls(), (await held()).counts], [[], [0, 0]]);
+    await assess();
     await directorCommand([...command, "Fixture"], options);
     assertEquals((await cli.calls()).length, 1);
     const after = await held();

@@ -4,6 +4,7 @@ import { challengeCodexOverride } from "../src/director/codex_reservation_overri
 import {
   dispatchAgy,
   dispatchClaude,
+  issueTarget,
   observeCodexHandoff,
   prepareCodexHandoff,
   resumeAgy,
@@ -1486,7 +1487,10 @@ export async function directorCommand(
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
     });
-    return await startReturnedHandoff(runId, launched, repoDir, codexStart);
+    return await startReturnedHandoff(runId, launched, repoDir, {
+      ...codexStart,
+      target: issueTarget(settings.readiness),
+    });
   }
   if (
     (command === "prepare-opus-transfer" || command === "launch-opus-transfer" ||
@@ -1893,7 +1897,10 @@ export async function directorCommand(
       verifyWorktree: options.verifyAgyWorktree,
       fingerprint: options.fingerprint,
     });
-    return await startReturnedHandoff(runId, launched, repoDir, codexStart);
+    return await startReturnedHandoff(runId, launched, repoDir, {
+      ...codexStart,
+      target: issueTarget(readiness),
+    });
   }
   if (command === "dispatch-agy" && (rest.length === 5 || rest.length === 6)) {
     const [runId, repository, numberText, repoDir, model, selectedEffort] = rest;
@@ -1999,7 +2006,11 @@ export async function directorCommand(
         withPass: withPlanningPass,
       },
     );
-    return { selection, result: await startCodexHandoff(runId, result, repoDir, codexStart) };
+    const started = await startCodexHandoff(runId, result, repoDir, {
+      ...codexStart,
+      target: issueTarget(readiness),
+    });
+    return { selection, result: started };
   }
   const usage = [
     "Usage: director resume [run-id] | resume-claude|resume-agy|resume-codex <run-id> <assignment> <instructions> [--minimums JSON]",

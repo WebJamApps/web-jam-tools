@@ -168,6 +168,8 @@ Deno.test(
     const saved = await assignment();
     assertEquals([saved.status, saved.worker.sessionRef], ["dispatched", sessionRef]);
     assertEquals(outcome(saved), ["dispatched", "finished"]);
+    const { turns } = await readCodexExecSession(sessionRef!, options.env);
+    assertEquals(turns.map(({ id }) => id), [saved.handoffs[0].verifiedTurn]);
     assertEquals(await verifyStoppedWorker(saved, options), true);
     const [call, ...more] = await cli.calls();
     assertEquals([call.args.at(-1), more], [prepared.prompt, []]);

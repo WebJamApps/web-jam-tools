@@ -1,7 +1,6 @@
 import {
   type CodexExecOutcome,
   codexExecSnapshot,
-  requireVerifiedTurn,
   requireWorkerSettings,
   runCodexExecTurn,
   runConsumedTurn,
@@ -1282,7 +1281,8 @@ export async function deliverPrRepairTarget(
   const session = observedRepairWorkerSession(assignment, run?.coordinator);
   const { tool, model, effort = "" } = assignment?.worker ?? { tool: undefined, model: "" };
   // One reading tells who started the session and which turn it ended with. The target is resolved for
-  // the session as it is here, and only that session may receive it.
+  // the session as it is here, and only that session may receive it. Resuming it requires that its
+  // last turn was verified.
   const prior = tool === "codex" && session !== undefined
     ? await codexExecSnapshot(session, director?.env).catch(() => undefined)
     : undefined;
@@ -1292,7 +1292,6 @@ export async function deliverPrRepairTarget(
     } catch (error) {
       throw new DirectorRefusal("conflict", (error as Error).message);
     }
-    requireVerifiedTurn(prior, assignment);
   }
   if (
     assignment?.worker.tool === "codex" && !prior &&

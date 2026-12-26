@@ -12,6 +12,7 @@ import {
   type Assignment,
   type HandoffRequest,
   reportedTurn,
+  type RunRecord,
   sameCoordinator,
   type UsageLimit,
   type VerifiedRepairTarget,
@@ -245,6 +246,24 @@ export async function verifyRunCandidate(
   }
   return [...candidate[0].labels];
 }
+
+/**
+ * Read an assigned issue again just before its worker starts: it is open, unblocked and still in the
+ * worker's lane. The locks are held by then, so the slow search for existing work is not repeated.
+ */
+export const issueTarget =
+  (readiness: ReadinessSource) => async (record: RunRecord, key: string): Promise<void> => {
+    const item = activeAssignment(record, key);
+    const workerLabel = item && launchLabel(item.worker.tool, item.worker.model);
+    if (!item || !workerLabel) {
+      throw new DirectorRefusal("conflict", "The assigned issue cannot be checked again");
+    }
+    const decision = await checkReadiness(
+      { ...readiness, existingWork: () => Promise.resolve(false) },
+      { repo: item.repository, number: item.number, workerLabel, fableChosen: false },
+    );
+    if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+  };
 
 export function requireMatchingLabels(discovered: string[], live: string[]): void {
   const left = [...discovered].sort();
