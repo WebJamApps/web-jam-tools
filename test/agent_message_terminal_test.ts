@@ -373,7 +373,9 @@ Deno.test("an in-process Codex thread is verified from its held writer lock with
     await assertRejects(() => codexId(home, "/test.sock,19,0", 2, "0", Deno.pid));
 
     // When multiple locks are held directly (e.g. main + in-process subagent),
-    // resolve only the unique human session and reject two human sessions.
+    // resolve only the unique human session when every other lock is a
+    // positively identified helper, and reject two human sessions or any
+    // unclassified lock (missing, duplicated, truncated, or non-helper).
     await Deno.writeTextFile(
       sessions + "rollout-" + mainId + ".jsonl",
       JSON.stringify({
@@ -381,15 +383,42 @@ Deno.test("an in-process Codex thread is verified from its held writer lock with
         payload: { id: mainId, source: "cli", originator: "codex-tui" },
       }) + "\n",
     );
-    await Deno.writeTextFile(
-      sessions + "rollout-" + subId + ".jsonl",
-      JSON.stringify({
-        type: "session_meta",
-        payload: { id: subId, source: { subagent: "collab" }, originator: "codex-tui" },
-      }) + "\n",
-    );
+    const subRollout = sessions + "rollout-" + subId + ".jsonl";
+    const subMeta = JSON.stringify({
+      type: "session_meta",
+      payload: { id: subId, source: { subagent: "collab" }, originator: "codex-tui" },
+    }) + "\n";
+    await Deno.writeTextFile(subRollout, subMeta);
     using sub = await Deno.open(locks + subId + ".lock", { create: true, write: true });
     sub.lockSync(true);
+    assertEquals(await lookup(), mainId);
+
+    // Missing second rollout fails closed.
+    await Deno.remove(subRollout);
+    await assertRejects(lookup);
+
+    // Truncated second rollout fails closed.
+    await Deno.writeTextFile(subRollout, "{");
+    await assertRejects(lookup);
+
+    // Unclassified non-helper rollout (neither human nor helper) fails closed.
+    await Deno.writeTextFile(
+      subRollout,
+      JSON.stringify({
+        type: "session_meta",
+        payload: { id: subId, source: "exec", originator: "codex_exec" },
+      }) + "\n",
+    );
+    await assertRejects(lookup);
+
+    // Duplicated second rollout fails closed.
+    await Deno.writeTextFile(subRollout, subMeta);
+    const dupDir = dir + "sessions/2026/12/27/";
+    await Deno.mkdir(dupDir, { recursive: true });
+    const dupRollout = dupDir + "rollout-" + subId + ".jsonl";
+    await Deno.writeTextFile(dupRollout, subMeta);
+    await assertRejects(lookup);
+    await Deno.remove(dupRollout);
     assertEquals(await lookup(), mainId);
 
     await Deno.writeTextFile(
@@ -407,11 +436,18 @@ Deno.test("an in-process Codex thread is verified from its held writer lock with
     await assertRejects(lookup);
     secondHuman.unlockSync();
 
-    // Non-UUID lock file in thread-writer-locks is rejected.
+    // Non-UUID and malformed 36-character lock files in thread-writer-locks are rejected.
     using bad = await Deno.open(locks + "not-a-uuid.lock", { create: true, write: true });
     bad.lockSync(true);
     await assertRejects(lookup);
     bad.unlockSync();
+    using badDashes = await Deno.open(locks + "-".repeat(36) + ".lock", {
+      create: true,
+      write: true,
+    });
+    badDashes.lockSync(true);
+    await assertRejects(lookup);
+    badDashes.unlockSync();
     sub.unlockSync();
     one.unlockSync();
 

@@ -1,8 +1,11 @@
-import { findSessionFiles } from "../../hooks/lib/codex_session_reader.ts";
+import {
+  CODEX_UUID_RE,
+  findSessionFiles,
+  isHumanStartedCodexMeta,
+} from "../../hooks/lib/codex_session_reader.ts";
 import { resolveAntigravityTokenOwnerSync } from "../../hooks/lib/agy_session_reader.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import { callByShell, callShells, readClaudeRecord } from "../director/claude_session.ts";
-import { hasValidHumanSessionMeta } from "../director/human_messages.ts";
 import { resolveTerminalOriginDetail } from "../director/terminal_capacity.ts";
 import type { Endpoint, Tool } from "./record.ts";
 import { transcript } from "./transcript.ts";
@@ -125,16 +128,52 @@ function assignment(snapshot: string, key: "TMUX" | "TMUX_PANE") {
   return values[0];
 }
 
-const CODEX_UUID = /^[a-f0-9-]{36}$/;
+function classifyCodexLock(raw: string, id: string): "human" | "helper" {
+  const metas: Record<string, unknown>[] = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new Error("Unreadable Codex rollout");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid Codex rollout");
+    }
+    const row = parsed as Record<string, unknown>;
+    if (row.type === "session_meta") {
+      if (!row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
+        throw new Error("Invalid Codex session metadata");
+      }
+      metas.push(row.payload as Record<string, unknown>);
+    }
+  }
+  if (metas.length !== 1 || metas[0].id !== id) {
+    throw new Error("Ambiguous Codex session metadata");
+  }
+  const meta = metas[0];
+  if (isHumanStartedCodexMeta(meta)) return "human";
+  const source = meta.source;
+  const subagent = typeof source === "object" && source !== null && !Array.isArray(source)
+    ? (source as Record<string, unknown>).subagent
+    : undefined;
+  const isSubagent = (typeof subagent === "string" && subagent.trim().length > 0) ||
+    (typeof subagent === "object" && subagent !== null && !Array.isArray(subagent));
+  const hasParent = typeof meta.parent_thread_id === "string" &&
+    CODEX_UUID_RE.test(meta.parent_thread_id);
+  if (isSubagent || hasParent) return "helper";
+  throw new Error("Unclassified Codex writer lock");
+}
 
 async function humanCodexSessions(root: string, ids: string[]): Promise<string[]> {
   const human: string[] = [];
   for (const id of ids) {
     const paths = await findSessionFiles(root + "/sessions", "-" + id + ".jsonl");
-    if (paths.length !== 1) continue;
-    if (!(await Deno.lstat(paths[0])).isFile) continue;
+    if (paths.length !== 1) throw new Error("Unclassified Codex writer lock");
+    if (!(await Deno.lstat(paths[0])).isFile) throw new Error("Invalid Codex rollout path");
     const raw = new TextDecoder("utf-8", { fatal: true }).decode(await Deno.readFile(paths[0]));
-    if (hasValidHumanSessionMeta(raw, id)) human.push(id);
+    if (classifyCodexLock(raw, id) === "human") human.push(id);
   }
   return human;
 }
@@ -154,7 +193,7 @@ export async function codexId(
   if (pid !== undefined) {
     const held = await heldLocks(root + "/thread-writer-locks", pid, start);
     if (held.length > 0) {
-      if (held.some((id) => !CODEX_UUID.test(id))) throw new Error("Invalid Codex lock");
+      if (held.some((id) => !CODEX_UUID_RE.test(id))) throw new Error("Invalid Codex lock");
       if (held.length === 1) return single(held);
       return single(await humanCodexSessions(root, held));
     }
@@ -162,7 +201,7 @@ export async function codexId(
   const latest = new Map<string, string>();
   for await (const file of Deno.readDir(root + "/shell_snapshots")) {
     const m = /^([a-f0-9-]{36})\.(\d+)\.sh$/.exec(file.name);
-    if (!m) continue;
+    if (!m || !CODEX_UUID_RE.test(m[1])) continue;
     if (!file.isFile || ![10, 13, 16, 19].includes(m[2].length)) {
       throw new Error("Unreadable snapshot");
     }

@@ -9,7 +9,7 @@ import {
   sameSession,
 } from "./record.ts";
 import { boundary, matches, reconcile, type Transcript } from "./transcript.ts";
-import { fits, footerRows, inspect, type Screen } from "./screen.ts";
+import { fits, inspect, sameFooter, type Screen } from "./screen.ts";
 import { inputLock } from "./input.ts";
 
 export interface Terminal {
@@ -175,7 +175,9 @@ export class Messenger {
     const text = labelled(from, body);
     const initial = await t.screen(to);
     const snapshot = await t.read(to);
-    if (inspect(initial, to.tool) !== "empty" || snapshot.active || !fits(initial, text)) {
+    if (
+      inspect(initial, to.tool) !== "empty" || snapshot.active || !fits(initial, text, to.tool)
+    ) {
       throw new Error("No readable empty input of sufficient size");
     }
     const position = await boundary(snapshot);
@@ -206,10 +208,8 @@ export class Messenger {
       const s = await t.screen(to);
       // A cursor at the expected column can still hide a second line of
       // unsent text below it. Do not submit if the surrounding rows changed.
-      const footer = footerRows(s, to.tool);
-      const prior = footerRows(initial, to.tool);
       if (
-        JSON.stringify(footer) !== JSON.stringify(prior) ||
+        !sameFooter(initial, s, to.tool) ||
         s.width !== initial.width || s.height !== initial.height ||
         s.viewers !== initial.viewers
       ) return false;

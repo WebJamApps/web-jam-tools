@@ -3,7 +3,7 @@ import { argumentsForMessage } from "../src/agent-message/cli.ts";
 import { Messenger, type Terminal } from "../src/agent-message/deliver.ts";
 import { inputLock } from "../src/agent-message/input.ts";
 import { type Endpoint, labelled, Records, type Tool } from "../src/agent-message/record.ts";
-import { inspect, type Screen } from "../src/agent-message/screen.ts";
+import { fits, inspect, sameFooter, type Screen } from "../src/agent-message/screen.ts";
 import { boundary, reconcile, transcript } from "../src/agent-message/transcript.ts";
 
 const from: Endpoint = {
@@ -641,6 +641,134 @@ Deno.test("Codex word-wrapped drafts with two-space indent and hidden shortcut h
     const wrapped = renderCodex(labelled(from, body));
     wrapped.lines[1] = wrapped.lines[1].slice(2);
     assertEquals(inspect(wrapped, "codex", labelled(from, body)), "draft");
+  }));
+
+Deno.test("Codex withholds Enter on ambiguous full-width wrap boundaries that can hide a space", () =>
+  exercise(async (f, m) => {
+    const width = 60;
+    const withSpace = labelled(from, "a".repeat(58) + " xyz");
+    const withoutSpace = labelled(from, "a".repeat(58) + "xyz");
+    const capture: Screen = {
+      lines: [
+        "› [Message from claude in tab 4, not Josh]",
+        "  " + "a".repeat(58),
+        "  xyz [End of message from claude in tab 4, not Josh]",
+        "",
+        "  GPT-6.3 Astra high · ~ · Main [default]",
+        "                                      ⚠ 1 warning",
+        ...Array(6).fill(""),
+      ],
+      width,
+      height: 12,
+      x: 53,
+      y: 2,
+      viewers: "0",
+    };
+    assert(inspect(capture, "codex", withSpace) !== "exact");
+    assert(inspect(capture, "codex", withoutSpace) !== "exact");
+
+    const idle: Screen = {
+      lines: [
+        "› ",
+        "",
+        "  GPT-6.3 Astra high · ~ · Main [default]",
+        "  ← for agents · ? for shortcuts      ⚠ 1 warning",
+        ...Array(8).fill(""),
+      ],
+      width,
+      height: 12,
+      x: 2,
+      y: 0,
+      viewers: "0",
+    };
+    f.screen = () => Promise.resolve(f.draft ? capture : idle);
+    await assertRejects(() => m.send(2, "a".repeat(58) + " xyz"), Error, "Enter withheld");
+    assertEquals(f.keys, [withSpace]);
+  }));
+
+Deno.test("Codex allows only the original shortcut hint to disappear and rejects added hint-shaped lines", () =>
+  exercise(async (f, m) => {
+    const idleNoWarning: Screen = {
+      lines: [
+        "› ",
+        "",
+        "  GPT-6.3 Astra high · ~ · Main [default]",
+        "  ← for agents · ? for shortcuts",
+        ...Array(8).fill(""),
+      ],
+      width: 110,
+      height: 12,
+      x: 2,
+      y: 0,
+      viewers: "0",
+    };
+    const typedNoWarning = (text: string): Screen => ({
+      lines: [
+        "› " + text,
+        "",
+        "  GPT-6.3 Astra high · ~ · Main [default]",
+        "",
+        ...Array(8).fill(""),
+      ],
+      width: 110,
+      height: 12,
+      x: 2 + text.length,
+      y: 0,
+      viewers: "0",
+    });
+    assert(sameFooter(idleNoWarning, typedNoWarning("hi"), "codex"));
+
+    // An extra hint-shaped line inserted immediately below the cursor must be rejected.
+    const addedHintLine = (text: string): Screen => ({
+      lines: [
+        "› " + text,
+        "  ? for shortcuts",
+        "  GPT-6.3 Astra high · ~ · Main [default]",
+        "  ← for agents · ? for shortcuts",
+        ...Array(8).fill(""),
+      ],
+      width: 110,
+      height: 12,
+      x: 2 + text.length,
+      y: 0,
+      viewers: "0",
+    });
+    assertEquals(sameFooter(idleNoWarning, addedHintLine("hi"), "codex"), false);
+
+    // Genuine hint disappearance (without warning) still submits cleanly.
+    f.screen = () => Promise.resolve(f.draft ? typedNoWarning(f.draft) : idleNoWarning);
+    const sent = await m.send(2, "ok");
+    assertEquals(sent.outcome, "sent");
+    assertEquals(f.keys, [labelled(from, "ok"), "Enter"]);
+
+    // Inserted hint-shaped line below the cursor withholds Enter.
+    f.keys = [];
+    f.screen = () => Promise.resolve(f.draft ? addedHintLine(f.draft) : idleNoWarning);
+    await assertRejects(() => m.send(2, "stop"), Error, "Enter withheld");
+    assertEquals(f.keys, [labelled(from, "stop")]);
+  }));
+
+Deno.test("Codex preflight fits() accounts for word-wrapping before typing", () =>
+  exercise(async (f, m) => {
+    const longWords = Array(13).fill("a".repeat(31)).join(" ");
+    const idle: Screen = {
+      lines: [
+        "",
+        "",
+        "› ",
+        ...Array(9).fill(""),
+      ],
+      width: 60,
+      height: 12,
+      x: 2,
+      y: 2,
+      viewers: "0",
+    };
+    assertEquals(fits(idle, longWords, "codex"), false);
+    assertEquals(fits(idle, labelled(from, longWords), "codex"), false);
+    f.screen = () => Promise.resolve(idle);
+    await assertRejects(() => m.send(2, longWords), Error, "sufficient size");
+    assertEquals(f.keys, []);
   }));
 
 Deno.test("the command rejects invalid UTF-8 before looking for a terminal", async () => {
