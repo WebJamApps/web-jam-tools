@@ -3,7 +3,11 @@ import {
   hasValidHumanSessionMeta,
   humanMessages,
 } from "../director/human_messages.ts";
-import type { TranscriptEntry } from "../../hooks/lib/select_transcript_entry.ts";
+import {
+  isHumanPrompt,
+  queuedClaudePrompt,
+  type TranscriptEntry,
+} from "../../hooks/lib/select_transcript_entry.ts";
 import type { Delivery, Link, Recipient } from "./record.ts";
 
 export interface Turn extends Link {
@@ -45,6 +49,14 @@ export function transcript(owner: Recipient, raw: string): Transcript {
   if (owner.tool === "codex" && !hasValidHumanSessionMeta(raw, sessionId)) {
     throw new Error("Unverified Codex session");
   }
+  // Branch selection follows UUIDs. A damaged prompt must not disappear before selection.
+  if (
+    owner.tool === "claude" && rows.some((row) => {
+      const origin = queuedClaudePrompt(row)?.origin as { kind?: unknown } | undefined;
+      return (isHumanPrompt(row) || (row.isMeta !== true && origin?.kind === "human")) &&
+        (row.sessionId !== sessionId || typeof row.uuid !== "string" || !row.uuid.trim());
+    })
+  ) throw new Error("Missing Claude prompt identity");
   const messages = owner.tool === "codex"
     ? humanMessages(raw)
     : owner.tool === "claude"

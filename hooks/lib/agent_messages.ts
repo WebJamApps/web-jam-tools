@@ -25,7 +25,6 @@ export type Uncertain = Evidence & { kind: "uncertain" };
 export type AttributedMessage = Turn & Evidence & { kind: "human" | "agent" | "uncertain" };
 export type MessageHistory = Uncertain | { kind: "read"; turns: AttributedMessage[] };
 
-const label = /\[(?:Message|End of message) from (?:codex|agy|claude) in tab \d+, not Josh\]/;
 const word = /[\p{L}\p{M}\p{N}_]/u;
 
 function wholePhrase(text: string, phrase: string) {
@@ -44,7 +43,8 @@ type Match = "agent" | "mixed" | "possible" | "none";
 function compare(d: Delivery, value: string): Match {
   const typed = comparable(d.text);
   if (typed.includes(value)) {
-    if (label.test(value) || [...value].length >= 20) return "agent";
+    // Either complete label is longer than the minimum for an unlabelled cut.
+    if ([...value].length >= 20) return "agent";
     return wholePhrase(typed, value) ? "possible" : "none";
   }
   const [first, last] = labels(d.from);
@@ -81,8 +81,8 @@ function candidate(
   text: string,
 ): Match {
   if (original) return original === turn ? "agent" : "none";
-  if (d.link?.ref === turn.ref) return "possible";
-  if (turn.time < d.typing || turn.index < d.boundary.count) return "none";
+  if (d.link?.ref === turn.ref) return compare(d, text) === "mixed" ? "mixed" : "possible";
+  if (turn.time < d.typing) return "none";
   if (releasedAt !== undefined && turn.index > releasedAt) return "none";
   // A pending Enter or text left in the box cannot time out into a human instruction.
   if (d.outcome === "sent" && d.enter !== undefined && turn.time > d.enter + 60000) return "none";
@@ -119,7 +119,11 @@ function classify(
   if (matches[0] === "mixed") return result("uncertain", "Restate the instruction separately");
   if (matches[0]) return result("uncertain", "Cannot verify a unique delivery and original entry");
   // Quoting a label in a question does not make the question an agent message.
-  if (text.startsWith("[Message from ") || text.includes("[End of message from ")) {
+  if (
+    text.trimStart().startsWith("[Message from ") ||
+    (text.includes("[End of message from ") && (text.includes("[Message from ") ||
+      text.trimEnd().endsWith(", not Josh]")))
+  ) {
     return result("uncertain", "Labelled message without a verified delivery");
   }
   return result("human", "Genuine input with no matching delivery");
@@ -149,7 +153,7 @@ export async function readAgentMessages(
   } catch {
     return uncertain("Cannot read or verify " + path);
   }
-  if (!owner.session.trim()) return uncertain("Missing receiving conversation");
+  if (!owner.session?.trim()) return uncertain("Missing receiving conversation");
   let t: Transcript;
   try {
     t = transcript(owner, raw);
