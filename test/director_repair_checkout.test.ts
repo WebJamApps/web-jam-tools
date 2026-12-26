@@ -1,6 +1,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { initRealRepairFixtureRepo, runRealGit } from "./support/director_repair_git.ts";
+import {
+  idleRepairCheckout,
+  initRealRepairFixtureRepo,
+  runRealGit,
+} from "./support/director_repair_git.ts";
 import { directorCommand } from "../scripts/director.ts";
 import type { PrHandoffSource } from "../src/director/pr_handoff.ts";
 import type { RunRecord } from "../src/director/record.ts";
@@ -1174,16 +1178,7 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       undefined,
       verifyRepairCheckout,
       undefined,
-      // Simulate an idle editor independently of the host's process visibility.
-      // Still verify the real checkout and its saved digest on each inspection.
-      async (path, expectedDigest) => {
-        assertEquals(path, checkoutPath);
-        assertEquals(
-          await verifyRepairCheckout(repo, number, path, oldHead, director),
-          expectedDigest,
-        );
-        return oldHead;
-      },
+      idleRepairCheckout(repo, number, oldHead),
     );
     const queue = await refreshReviewQueue(run.runId, normalQueueSource, undefined, director);
     assertEquals(
