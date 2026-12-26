@@ -92,10 +92,17 @@ async function verifyBump(
   }
 }
 
-export class ReplayConflict extends Error {}
+export class ReplayConflict extends Error {
+  constructor(message = "Conflicting replay", readonly output = "") {
+    super(message);
+  }
+}
 
-/** Identify each original line in the target. Repeated lines are safe only
- * when the edited region has the same boundaries in both alignments. */
+const sameLines = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((line, i) => line === b[i]);
+
+/** Identify each original line in the target. Pure insertions accept both
+ * sides in either order; modifications require exact boundary survival. */
 function preservedEdit(before: string[], after: string[], target: string[], actual: string[]) {
   let start = 0, suffix = 0;
   while (start < before.length && before[start] === after[start]) start++;
@@ -104,7 +111,30 @@ function preservedEdit(before: string[], after: string[], target: string[], actu
     before.at(-1 - suffix) === after.at(-1 - suffix)
   ) suffix++;
   const end = before.length - suffix;
-  if (start === end) return false;
+  if (start === end) {
+    const inserted = after.slice(start, after.length - suffix);
+    if (inserted.length === 0) return false;
+    let pEnd = 0;
+    for (let i = 0; i < start; i++) {
+      const idx = target.indexOf(before[i], pEnd);
+      if (idx < 0) return false;
+      pEnd = idx + 1;
+    }
+    let sStart = target.length - 1;
+    for (let i = before.length - 1; i >= end; i--) {
+      if (sStart < 0) return false;
+      const idx = target.lastIndexOf(before[i], sStart);
+      if (idx < 0) return false;
+      sStart = idx - 1;
+    }
+    const gapEnd = sStart + 1;
+    if (gapEnd < pEnd) return false;
+    const prefix = target.slice(0, pEnd);
+    const devAdded = target.slice(pEnd, gapEnd);
+    const rest = target.slice(gapEnd);
+    return sameLines(actual, prefix.concat(devAdded, inserted, rest)) ||
+      sameLines(actual, prefix.concat(inserted, devAdded, rest));
+  }
   let left = 0, right = target.length - 1;
   for (let i = 0; i < start; i++) {
     left = target.indexOf(before[i], left);
@@ -127,7 +157,157 @@ function preservedEdit(before: string[], after: string[], target: string[], actu
     after.slice(start, after.length - suffix),
     target.slice(first + end - start),
   );
-  return expected.length === actual.length && expected.every((line, i) => line === actual[i]);
+  return sameLines(expected, actual);
+}
+
+interface ConflictHunk {
+  ours: string[];
+  base: string[];
+  theirs: string[];
+}
+
+interface ParsedConflictFile {
+  segments: string[][];
+  hunks: ConflictHunk[];
+}
+
+const HUNK_OPEN = /^<{7} /;
+const HUNK_BASE = /^\|{7} /;
+const HUNK_MID = /^={7}$/;
+const HUNK_CLOSE = /^>{7} /;
+
+function parseConflictLines(lines: string[]): ParsedConflictFile | null {
+  const segments: string[][] = [];
+  const hunks: ConflictHunk[] = [];
+  let current: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (HUNK_BASE.test(line) || HUNK_MID.test(line) || HUNK_CLOSE.test(line)) return null;
+    if (!HUNK_OPEN.test(line)) {
+      current.push(line);
+      i++;
+      continue;
+    }
+    segments.push(current);
+    current = [];
+    i++;
+    const ours: string[] = [];
+    while (
+      i < lines.length && !HUNK_BASE.test(lines[i]) && !HUNK_MID.test(lines[i]) &&
+      !HUNK_CLOSE.test(lines[i]) && !HUNK_OPEN.test(lines[i])
+    ) ours.push(lines[i++]);
+    const base: string[] = [];
+    if (i < lines.length && HUNK_BASE.test(lines[i])) {
+      i++;
+      while (
+        i < lines.length && !HUNK_MID.test(lines[i]) && !HUNK_CLOSE.test(lines[i]) &&
+        !HUNK_OPEN.test(lines[i]) && !HUNK_BASE.test(lines[i])
+      ) base.push(lines[i++]);
+    } else {
+      return null;
+    }
+    if (i >= lines.length || !HUNK_MID.test(lines[i])) return null;
+    i++;
+    const theirs: string[] = [];
+    while (
+      i < lines.length && !HUNK_CLOSE.test(lines[i]) && !HUNK_OPEN.test(lines[i]) &&
+      !HUNK_BASE.test(lines[i]) && !HUNK_MID.test(lines[i])
+    ) theirs.push(lines[i++]);
+    if (i >= lines.length || !HUNK_CLOSE.test(lines[i])) return null;
+    i++;
+    hunks.push({ ours, base, theirs });
+  }
+  segments.push(current);
+  return hunks.length > 0 ? { segments, hunks } : null;
+}
+
+function matchesAt(haystack: string[], pos: number, needle: string[]): boolean {
+  if (pos + needle.length > haystack.length) return false;
+  for (let i = 0; i < needle.length; i++) {
+    if (haystack[pos + i] !== needle[i]) return false;
+  }
+  return true;
+}
+
+function splitBlobLines(text: string): { lines: string[]; trailingNewline: boolean } {
+  if (/[\0\uFFFD]/u.test(text)) throw new Error("Unverified conflict text");
+  const trailingNewline = text.endsWith("\n");
+  const body = trailingNewline ? text.slice(0, -1) : text;
+  return { lines: body.length === 0 ? [] : body.split("\n"), trailingNewline };
+}
+
+function replaceVersionValue(
+  lines: string[],
+  version: string,
+  maxReplacements = 1,
+): string[] | null {
+  let replaced = 0;
+  const out = lines.map((line) =>
+    line.replace(/("version"\s*:\s*)"\d+\.\d+\.\d+"/g, (_m, prefix) => {
+      replaced++;
+      return `${prefix}"${version}"`;
+    })
+  );
+  return replaced >= 1 && replaced <= maxReplacements ? out : null;
+}
+
+function matchResolvedHunks(
+  parsed: ParsedConflictFile,
+  actual: string[],
+  checkHunk: (hunk: ConflictHunk, resolution: string[]) => boolean,
+): boolean {
+  const { segments, hunks } = parsed;
+  function step(segIdx: number, pos: number): boolean {
+    const seg = segments[segIdx];
+    if (!matchesAt(actual, pos, seg)) return false;
+    const afterSeg = pos + seg.length;
+    if (segIdx === hunks.length) return afterSeg === actual.length;
+    const nextSeg = segments[segIdx + 1];
+    const hunk = hunks[segIdx];
+    if (segIdx === hunks.length - 1 && nextSeg.length === 0) {
+      return checkHunk(hunk, actual.slice(afterSeg));
+    }
+    let search = afterSeg;
+    while (search <= actual.length - nextSeg.length) {
+      if (
+        (nextSeg.length === 0 || matchesAt(actual, search, nextSeg)) &&
+        checkHunk(hunk, actual.slice(afterSeg, search)) &&
+        step(segIdx + 1, search)
+      ) {
+        return true;
+      }
+      search++;
+    }
+    return false;
+  }
+  return step(0, 0);
+}
+
+function validManifestHunk(
+  hunk: ConflictHunk,
+  resolution: string[],
+  nextVersion: string,
+  isLockfile: boolean,
+): boolean {
+  const max = isLockfile ? 2 : 1;
+  const fromOurs = replaceVersionValue(hunk.ours, nextVersion, max);
+  const fromTheirs = replaceVersionValue(hunk.theirs, nextVersion, max);
+  return (fromOurs !== null && sameLines(resolution, fromOurs)) ||
+    (fromTheirs !== null && sameLines(resolution, fromTheirs));
+}
+
+function parseConflictOutput(output: string): { tree: string; files: string[] } {
+  const lines = output.split(/\r?\n/);
+  const tree = oid((lines[0] ?? "").trim());
+  const files: string[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) break;
+    files.push(line);
+  }
+  if (files.length === 0) throw new Error("Unverified rebase conflict");
+  return { tree, files: [...new Set(files)] };
 }
 
 async function verifyConflict(
@@ -136,47 +316,103 @@ async function verifyConflict(
   next: Change,
   base: string,
   canAdjust: boolean,
+  conflictOutput: string,
 ) {
-  const changes = async (change: Change) =>
-    (await git(
-      "diff-tree",
-      "--no-commit-id",
-      "--no-renames",
-      "--no-abbrev",
-      "-r",
-      "--raw",
-      change.parent,
-      change.id,
-    )).split("\n");
-  const source = await changes(old), replay = await changes(next);
-  if (source.length !== replay.length) throw new Error("Unverified rebase conflict");
+  const { tree: conflictTree, files: conflictedFiles } = parseConflictOutput(conflictOutput);
+  const conflicted = new Set(conflictedFiles);
+  const actualTree = oid(await git("rev-parse", next.id + "^{tree}"));
+  const differing = (await git(
+    "diff-tree",
+    "-r",
+    "--no-commit-id",
+    "--name-only",
+    "--no-renames",
+    conflictTree,
+    actualTree,
+  )).split("\n").filter(Boolean);
+  for (const path of differing) {
+    if (!conflicted.has(path)) throw new Error("Unverified rebase conflict");
+  }
   let adjust = false;
-  const lines = async (id: string) => {
-    const text = await git("cat-file", "blob", id);
-    if (!text.endsWith("\n") || /[\0\uFFFD]/u.test(text)) {
-      throw new Error("Unverified conflict text");
-    }
-    return text.slice(0, -1).split("\n");
+  let nextVersion: string | undefined;
+  let baseManifest: Manifest | undefined;
+  const readBlob = async (tree: string, path: string) => {
+    const entry = await git("ls-tree", tree, "--", path);
+    if (!entry.startsWith("100644 blob ")) throw new Error("Unverified rebase conflict");
+    return splitBlobLines(await git("cat-file", "blob", `${tree}:${path}`));
   };
-  const edit = /^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M\t([\w./-]+)$/;
-  for (let i = 0; i < source.length; i++) {
-    if (source[i] === replay[i]) continue;
-    const a = edit.exec(source[i]), b = edit.exec(replay[i]);
-    if (!a || !b || a[3] !== b[3]) throw new Error("Unverified rebase conflict");
-    if (canAdjust && (a[3] === "package.json" || a[3] === "package-lock.json")) {
-      adjust = true;
-      continue;
-    }
+  for (const path of conflicted) {
+    const mergedEntry = await git("ls-tree", conflictTree, "--", path);
+    if (!mergedEntry.startsWith("100644 blob ")) throw new Error("Unverified rebase conflict");
+    const merged = splitBlobLines(await git("cat-file", "blob", `${conflictTree}:${path}`));
+    const actual = await readBlob(actualTree, path);
     if (
-      !preservedEdit(await lines(a[1]), await lines(a[2]), await lines(b[1]), await lines(b[2]))
+      actual.lines.some((line) =>
+        HUNK_OPEN.test(line) || HUNK_BASE.test(line) || HUNK_MID.test(line) ||
+        HUNK_CLOSE.test(line)
+      )
     ) {
       throw new Error("Unverified rebase conflict");
     }
+    const parsed = parseConflictLines(merged.lines);
+    if (!parsed) throw new Error("Unverified rebase conflict");
+    if (
+      parsed.segments.at(-1)!.length > 0 && merged.trailingNewline !== actual.trailingNewline
+    ) {
+      throw new Error("Unverified rebase conflict");
+    }
+    if (canAdjust && (path === "package.json" || path === "package-lock.json")) {
+      if (!baseManifest) {
+        baseManifest = await manifest(git, base);
+        const oldManifest = await manifest(git, old.id);
+        if (versionState(baseManifest, oldManifest) !== "needs-bump") {
+          throw new Error("Unnecessary version adjustment");
+        }
+        const [major, minor, patch] = baseManifest.version.split(".").map(Number);
+        nextVersion = [major, minor, patch + 1].join(".");
+      }
+      const ok = matchResolvedHunks(
+        parsed,
+        actual.lines,
+        (hunk, resolution) =>
+          validManifestHunk(hunk, resolution, nextVersion!, path === "package-lock.json") ||
+          preservedEdit(hunk.base, hunk.theirs, hunk.ours, resolution),
+      );
+      if (!ok) throw new Error("Unexpected version file edits");
+      const actualManifest = await manifest(git, actualTree, path);
+      if (actualManifest.version !== nextVersion) {
+        throw new Error("Unexpected version file edits");
+      }
+      if (
+        path === "package-lock.json" && actualManifest.packages?.[""] &&
+        actualManifest.packages[""].version !== nextVersion
+      ) {
+        throw new Error("Inconsistent lockfile");
+      }
+      adjust = true;
+      continue;
+    }
+    const ok = matchResolvedHunks(
+      parsed,
+      actual.lines,
+      (hunk, resolution) => preservedEdit(hunk.base, hunk.theirs, hunk.ours, resolution),
+    );
+    if (!ok) throw new Error("Unverified rebase conflict");
   }
-  if (adjust) {
-    // Both manifest changes must be version-only. Other paths were checked above.
-    await verifyBump(git, old.parent, old.id, old.parent, true);
-    await verifyBump(git, next.parent, next.id, base, true);
+  if (adjust && baseManifest && nextVersion) {
+    const pkg = await manifest(git, actualTree, "package.json");
+    if (versionState(baseManifest, pkg) !== "current" || pkg.version !== nextVersion) {
+      throw new Error("Unexpected version file edits");
+    }
+    if (await git("ls-tree", actualTree, "--", "package-lock.json")) {
+      const lock = await manifest(git, actualTree, "package-lock.json");
+      if (
+        lock.version !== nextVersion ||
+        (lock.packages?.[""] && lock.packages[""].version !== nextVersion)
+      ) {
+        throw new Error("Missing matching lockfile version adjustment");
+      }
+    }
   }
   return adjust;
 }
@@ -185,8 +421,11 @@ type Change = { parent: string; id: string };
 async function replayTree(git: ReadGit, old: Change, parent: string) {
   return oid(
     await git(
+      "-c",
+      "merge.conflictStyle=diff3",
       "merge-tree",
       "--write-tree",
+      "--name-only",
       "--no-messages",
       "--merge-base=" + old.parent,
       parent,
@@ -219,7 +458,7 @@ export async function verifyRebaseRange(range: RebaseRange, read: ReadGit) {
       tree = await replayTree(git, old, parent);
     } catch (e) {
       if (!(e instanceof ReplayConflict) || !next) throw e;
-      const bumped = await verifyConflict(git, old, next, base, node && !adjusted);
+      const bumped = await verifyConflict(git, old, next, base, node && !adjusted, e.output);
       adjusted ||= bumped;
       tree = oid(await git("rev-parse", next.id + "^{tree}"));
     }
