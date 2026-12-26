@@ -18,6 +18,7 @@ import {
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
 import type { RunRecord } from "./record.ts";
+import { checkoutPublicationHold } from "./checkout_publication.ts";
 
 export type QueueRead = (
   command: string,
@@ -123,7 +124,8 @@ async function localOwnership(
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,
   finishingLinked = false,
-): Promise<boolean | null> {
+  settledCheckouts?: ReadonlyArray<{ path: string; head: string }>,
+): Promise<boolean | null | string> {
   if (
     (pr.draft && !finishingLinked && !stoppedCheckout && !stoppedRepairCheckout &&
       !(claimedCheckout && claimedCheckoutHead)) ||
@@ -150,6 +152,16 @@ async function localOwnership(
     record.includes(`branch refs/heads/${headBranch}`) || record.includes(`HEAD ${pr.head}`) ||
     record.includes(`branch refs/heads/fix-pr/${pr.number}`)
   );
+  if (
+    !pr.draft &&
+    settledCheckouts?.some(({ path }) =>
+      !matching.some((row) =>
+        row.includes(`worktree ${path}`) &&
+        (row.includes(`branch refs/heads/${headBranch}`) ||
+          row.includes(`branch refs/heads/fix-pr/${pr.number}`))
+      )
+    )
+  ) return "The registered checkout or its branch changed";
   if (!matching.length) return false;
   const clean = async (path: string) => {
     const status = await run(
@@ -166,6 +178,21 @@ async function localOwnership(
       record.includes(`HEAD ${claimedCheckoutHead ?? pr.head}`)
     ) return true;
     const path = record[0].slice("worktree ".length);
+    if (!pr.draft) {
+      const proofs = settledCheckouts?.filter((item) => item.path === path) ?? [];
+      if (proofs.length !== 1 || !record.includes(`HEAD ${proofs[0].head}`)) {
+        return "Stopped checkout ownership and pending writes are not settled";
+      }
+      const hold = await checkoutPublicationHold(run, {
+        path,
+        localHead: proofs[0].head,
+        liveHead: pr.head,
+        number: pr.number,
+        ownerAndWritesSettled: true,
+        separatePatchesSettled: true,
+      });
+      return hold ?? true;
+    }
     if (
       stoppedCheckout && [stoppedCheckout].flat().includes(path) &&
       record.includes(`branch refs/heads/${headBranch}`)
@@ -180,8 +207,8 @@ async function localOwnership(
     ) return await clean(stoppedRepairCheckout);
     return false;
   }));
-  if (exempt.every(Boolean)) return false;
-  return true;
+  if (exempt.every((item) => item === true)) return false;
+  return exempt.find((item): item is string => typeof item === "string") ?? true;
 }
 
 /** All positive facts are checked against the same independently reread head and base. */
@@ -196,6 +223,7 @@ export async function githubQueueFacts(
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,
   finishingLinked = false,
+  settledCheckouts?: ReadonlyArray<{ path: string; head: string }>,
 ): Promise<Partial<QueueItemEvidence>> {
   if (
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
@@ -248,14 +276,16 @@ export async function githubQueueFacts(
     stoppedRepairCheckout,
     claimedCheckoutHead,
     finishingLinked,
+    settledCheckouts,
   );
   if (active !== false) {
     return {
       pullRequest,
-      activeAuthor: active,
-      repairInProgress: active,
+      activeAuthor: typeof active === "string" ? true : active,
+      repairInProgress: typeof active === "string" ? true : active,
       repairAccess: "unknown",
       ...(active === null ? { obstacle: "Local branch ownership could not be verified" } : {}),
+      ...(typeof active === "string" ? { obstacle: active } : {}),
     };
   }
   const compare = await json(

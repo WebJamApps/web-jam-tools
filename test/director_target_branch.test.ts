@@ -652,16 +652,25 @@ for (const queueMode of ["prs", "urgent"] as const) {
           assertEquals(a13?.pullRequest?.baseTip, gitRepo.relB);
         }
 
-        const makeQueueSource = (allowOwn = false) =>
+        const makeQueueSource = (allowOwn = false, owner = director) =>
           githubQueueSource(
             run.runId,
-            director,
+            owner,
             pullRequestSource,
             () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
             allowOwn,
             (pr, tip, rec, h, _run, sc, cc, src) =>
               githubQueueFacts(pr, tip, rec, h, queueRead, sc, cc, src),
             (p) => Promise.resolve(String(p)),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            (path) => {
+              if (path === "/tmp/fix-pr-11") return Promise.resolve(gitRepo.headRepaired);
+              const number = Number(path.split("-").at(-1)) - 100;
+              return Promise.resolve(number === 11 ? gitRepo.headBehind : prs.get(number)!.head);
+            },
           );
 
         // 1. FIRST PICKUP (dev advanced A -> B, release/1.0 advanced relA -> relB, all PRs report stale A/relA)
@@ -1066,16 +1075,7 @@ for (const queueMode of ["prs", "urgent"] as const) {
         await fx.session(SESSION_B);
         await fx.invocation(SESSION_B, `resume ${run.runId}`);
         const resumedDirector = fx.options(SESSION_B);
-        const resumedQueueSource = githubQueueSource(
-          run.runId,
-          resumedDirector,
-          pullRequestSource,
-          () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
-          false,
-          (pr, tip, rec, h, _run, sc, cc, src) =>
-            githubQueueFacts(pr, tip, rec, h, queueRead, sc, cc, src),
-          (p) => Promise.resolve(String(p)),
-        );
+        const resumedQueueSource = makeQueueSource(false, resumedDirector);
         const reconciled = await resumeAndReconcile(
           run.runId,
           {

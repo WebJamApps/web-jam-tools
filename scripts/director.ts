@@ -1053,6 +1053,7 @@ export async function directorCommand(
       const prQueueSource = options.queueSource ??
         (options.prHandoffSource
           ? {
+            stoppedHandoffs: () => options.prHandoffSource!,
             ...(options.prHandoffSource.pullRequests
               ? { pullRequests: options.prHandoffSource.pullRequests }
               : {}),
@@ -1067,6 +1068,25 @@ export async function directorCommand(
         const queue = options.checkRecoveryPlan
           ? undefined
           : await refreshReviewQueue(rest[0], prQueueSource!, undefined, dir);
+        // Refresh can settle a dispatched attempt under the owning locks. Do not
+        // subsequently try to clear that attempt as an unstarted launch.
+        if (queue && savedForRecovery && "record" in savedForRecovery) {
+          const key = rest[1].toLowerCase();
+          const prior = savedForRecovery.record.assignments.find((a) =>
+            a.status === "dispatched" && a.key.toLowerCase() === key
+          );
+          if (
+            prior && savedForRecovery.record.recoveryHolds?.some((h) => h.toLowerCase() === key)
+          ) {
+            const { record } = await requireOwnedRun(rest[0], dir);
+            const last = record.assignments.findLast((a) => a.key.toLowerCase() === key);
+            if (
+              last && last.handoffs.at(-1)?.id === prior.handoffs.at(-1)?.id &&
+              ["released", "completed", "failed"].includes(last.status) &&
+              !record.recoveryHolds?.some((h) => h.toLowerCase() === key)
+            ) return record;
+          }
+        }
         const prSource = options.prHandoffSource ??
           githubPrHandoffSource(rest[0], dir, {
             attribution: options.prAttributionSource,

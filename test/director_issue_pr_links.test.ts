@@ -409,6 +409,8 @@ async function linkedReview(fx: DirectorFixture, { claude = false, draft = false
     undefined,
     undefined,
     () => Promise.resolve("c".repeat(64)),
+    undefined,
+    () => Promise.resolve(data.pr.head),
   );
   const source = {
     inspect: () => live.inspect(repo, 11, [local, remote]),

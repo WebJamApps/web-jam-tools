@@ -16,6 +16,7 @@ import {
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
   refreshPullRequestRun,
+  releaseStoppedReviewer,
 } from "./run.ts";
 import { ownershipLockPath, readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
 import {
@@ -56,6 +57,8 @@ import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_
 import { hasPostedReviewForHead } from "./pr_handoff_source.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
+import { refusedBeforePosting } from "./worker_notices.ts";
+import { signature } from "./pr_attribution.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
 import {
   type DirectorBoundRepairTarget,
@@ -99,7 +102,11 @@ export interface PrHandoffSource extends QueueSource {
   /** Independently verify that the recorded worker has stopped. */
   stopped(assignment: import("./record.ts").Assignment, terminal?: true): Promise<boolean>;
   /** Complete review and ownership evidence for a stopped terminal handoff. */
-  terminalReviewUnposted?(assignment: import("./record.ts").Assignment): Promise<boolean>;
+  terminalReviewUnposted?(
+    assignment: import("./record.ts").Assignment,
+    refusedAuthor?: string,
+  ): Promise<boolean>;
+  historicalPost?(assignment: import("./record.ts").Assignment, author: string): Promise<boolean>;
   workerAuthor?: typeof verifiedWorkerAuthor;
   reviewed?: (
     assignment: import("./record.ts").Assignment,
@@ -124,6 +131,67 @@ export function independentSelection(worker: WorkerRef, selection: PrSelection):
   return selection.skill === "pr-review" ? same : !same;
 }
 
+/** Only the original posting evidence can release the attempt. */
+async function settleStoppedReview(
+  record: RunRecord,
+  assignment: RunRecord["assignments"][number],
+  source: PrHandoffSource,
+  options: DirectorOptions,
+) {
+  const { repository, number, prAction: action } = assignment;
+  const prs = source.pullRequests;
+  const link = savedLink(record, repository, number);
+  const posted = record.reviewPosts?.some((post) =>
+    post.handoffId === assignment.handoffs.at(-1)?.id && post.status === "posted"
+  );
+  if (
+    !prs || !action || action.directReview || action.sourceUnknown ||
+    !(posted ? source.historicalPost : source.terminalReviewUnposted) ||
+    !action.worktreeDigest || assignment.pullRequest?.number !== number ||
+    (action.linkedIssues && !matchesLink(record, repository, number, action)) ||
+    (!posted && !await refusedBeforePosting(assignment, options.env))
+  ) throw new DirectorRefusal("conflict", "The original posting refusal cannot be verified");
+  const confirmed = new ConfirmedSource(action.headBranch, link?.headBranch);
+  const read = async () => {
+    const pr = await confirmed.read(prs, repository, number);
+    if (
+      pr.repository.toLowerCase() !== repository.toLowerCase() || pr.number !== number ||
+      pr.headRepository?.toLowerCase() !== repository.toLowerCase() ||
+      !confirmed.confirms(pr.headBranch) || pr.baseBranch !== action.baseBranch ||
+      !["open", "closed", "merged"].includes(pr.state) || !/^[a-f0-9]{40}$/i.test(pr.head)
+    ) return;
+    const base = pr.state === "open" ? await prs.baseTip(repository, pr.baseBranch) : pr.base;
+    if (!/^[a-f0-9]{40}$/i.test(base)) return;
+    return { head: pr.head, state: pr.state, draft: pr.draft, base, reported: pr.base };
+  };
+  const before = await read();
+  if (!before) throw new DirectorRefusal("conflict", "The stopped review target changed");
+  if (
+    posted && before.state === "open" && before.head === action.head &&
+    before.base === action.baseTip
+  ) return false;
+  await releaseStoppedReviewer(record, assignment, async () => {
+    const author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
+    if (
+      !author || !await source.stopped(assignment) ||
+      !(posted
+        ? await source.historicalPost!(assignment, author)
+        : await source.terminalReviewUnposted!(assignment, author)) ||
+      JSON.stringify(await read()) !== JSON.stringify(before) ||
+      !await source.stopped(assignment) ||
+      (!posted && !await refusedBeforePosting(assignment, options.env))
+    ) return;
+    const next = before.state !== "open" || (link && !stillSelected(record, link))
+      ? "recheck linked issues without dispatch"
+      : `reassess ${before.head} against ${before.base}`;
+    const outcome = posted
+      ? "Verified superseded post for"
+      : "Stopped before posting the review of";
+    return `${outcome} ${action.head}. Next check: ${next}`;
+  }, options);
+  return true;
+}
+
 /** Finish a stopped turn only after its actual review or repair outcome can be read. */
 export async function finishPrHandoff(
   runId: string,
@@ -131,7 +199,8 @@ export async function finishPrHandoff(
   handoffId: string,
   source: PrHandoffSource,
   options: DirectorOptions = {},
-): Promise<{ status: "completed" | "failed" }> {
+  automatic = false,
+): Promise<{ status: "completed" | "failed" | "released" }> {
   await reconcileWorkerNotices(runId, options);
   const saved = await readRun(runId, options);
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
@@ -151,6 +220,18 @@ export async function finishPrHandoff(
       "conflict",
       "A pending question needs resolution before finishing this handoff",
     );
+  }
+  if (
+    "record" in saved && assignment.skill === "pr-review" &&
+    ((assignment.handoffs.at(-1)?.notices?.length &&
+      !saved.record.reviewPosts?.some((post) => post.handoffId === handoffId)) ||
+      (automatic && source.historicalPost &&
+        saved.record.reviewPosts?.some((post) =>
+          post.handoffId === handoffId && post.status === "posted"
+        ))) &&
+    await settleStoppedReview(saved.record, assignment, source, options)
+  ) {
+    return { status: "released" };
   }
   // Inspect ownership against the original issues even if discovery has moved on.
   const link = action.linkedIssues && "record" in saved
@@ -382,6 +463,20 @@ export async function finishPrHandoff(
       };
     }
   } else if (assignment.skill === "fix-pr") {
+    if (automatic) {
+      const comments = (item.review.findings as { comments?: { body: string }[] }).comments;
+      if (
+        !Array.isArray(comments) ||
+        comments.filter(({ body }) =>
+            signature(body, "Fixed") === author &&
+            [...body.matchAll(/(?<![\w-])[0-9a-f]{7,40}(?![\w-])/gi)].some(([oid]) =>
+              pr.head.startsWith(oid.toLowerCase())
+            )
+          ).length !== 1
+      ) {
+        throw new DirectorRefusal("conflict", "The signed repair comment has not been verified");
+      }
+    }
     if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }

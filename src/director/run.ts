@@ -4173,6 +4173,80 @@ export function finishAssignment(
   );
 }
 
+function clearSettledPrHold(record: RunRecord, assignment: RunRecord["assignments"][number]) {
+  const key = assignment.key.toLowerCase();
+  if (!record.recoveryHolds?.some((held) => held.toLowerCase() === key)) return;
+  if (
+    record.recoveryReceiptHolds?.some((h) => h.key.toLowerCase() === key) ||
+    record.transferIntents?.some((t) =>
+      t.assignment.toLowerCase() === key && t.status !== "completed"
+    ) ||
+    [...record.routingIntents ?? [], ...record.staleIntents ?? []].some((t) =>
+      t.assignment.toLowerCase() === key && t.handoffId !== assignment.handoffs.at(-1)?.id
+    ) ||
+    hasPendingWriteForPr(
+      record,
+      assignment.repository,
+      assignment.number,
+      assignment.pullRequest?.verifiedHead ?? assignment.prAction?.head,
+    ) ||
+    record.repairCheckouts?.some((c) =>
+      !["consumed", "cancelled"].includes(c.status) &&
+      c.number === assignment.number &&
+      c.repository.toLowerCase() === assignment.repository.toLowerCase()
+    )
+  ) throw new DirectorRefusal("conflict", "The pull request still has a pending operation");
+  record.recoveryHolds = record.recoveryHolds.filter((held) => held.toLowerCase() !== key);
+}
+
+/** A refusal is neither a failed launch nor a completed review. */
+export function releaseStoppedReviewer(
+  snapshot: RunRecord,
+  assignment: RunRecord["assignments"][number],
+  confirm: () => Promise<string | undefined>,
+  options: DirectorOptions,
+) {
+  const { key } = assignment;
+  return withFileLock(
+    ownershipLockPath(options),
+    () =>
+      changeRun(
+        snapshot.runId,
+        async (record) => {
+          const current = activeAssignment(record, key);
+          if (
+            JSON.stringify(snapshot) !== JSON.stringify(record) || !current ||
+            JSON.stringify(current) !== JSON.stringify(assignment) ||
+            current.skill !== "pr-review" || current.status !== "dispatched" ||
+            !current.prAction || current.continuation ||
+            hasBlockingQuestion(record, key, assignmentAllowances(current)) ||
+            record.pendingQuestions.some((q) =>
+              q.assignment?.toLowerCase() === key.toLowerCase() &&
+              q.answer && Date.parse(q.askedAt) >= Date.parse(current.handoffs.at(-1)!.intendedAt)
+            ) ||
+            record.recoveryReceiptHolds?.some((hold) =>
+              hold.key.toLowerCase() === key.toLowerCase()
+            ) ||
+            hasPendingWriteForPr(record, current.repository, current.number, current.prAction.head)
+          ) {
+            throw new DirectorRefusal(
+              "conflict",
+              "The review owner, decision or pending write changed",
+            );
+          }
+          const reason = await confirm();
+          if (!reason) throw new DirectorRefusal("conflict", "The stopped review is unresolved");
+          const next = endAssignment(record, key, current.handoffs.at(-1)!.id, "released", reason);
+          clearSettledPrHold(next, current);
+          return next;
+        },
+        true,
+        { ...options, readUnder: snapshot.coordinator },
+      ),
+    options,
+  );
+}
+
 /** End a verified PR turn only while its owner and pending questions still match the inspection. */
 export function finishVerifiedPrAssignment(
   runId: string,
@@ -4242,6 +4316,9 @@ export function finishVerifiedPrAssignment(
           throw new DirectorRefusal("conflict", "The repair target is unavailable");
         }
         finished.pullRequest.verifiedHead = verifiedHead;
+        clearSettledPrHold(next, finished);
+      } else if (receipt || confirmTerminal) {
+        clearSettledPrHold(next, current);
       }
       if (receipt) {
         const action = assignment.prAction;

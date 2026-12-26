@@ -30,7 +30,7 @@ export interface ReviewEvidence {
   onlySmallSuggestions?: boolean;
 }
 
-function signedReviewer(body: string): string | undefined {
+export function signedReviewer(body: string): string | undefined {
   const lines = stripFencedCodeBlocks(body).trim().split(/\r?\n/);
   const signatures = lines.filter((line) => /^🤖 Reviewed by /u.test(line));
   if (signatures.length !== 1 || signatures[0] !== lines.at(-1)) return undefined;
