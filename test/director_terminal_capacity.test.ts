@@ -1650,7 +1650,7 @@ wait "$child"
       TMUX: `${p1.socketPath},${p1.serverPid},0`,
       TMUX_PANE: p1.paneId,
       PATH: `${slowSsDir}:${basePath}`,
-      TEST_PROBE_TIMEOUT_MS: "250",
+      TEST_PROBE_TIMEOUT_MS: "1000",
     });
     assert(performance.now() - slowStart < 3_500, "stalled ss probe should time out promptly");
     assertEquals(slowSs.origin, undefined);
@@ -1696,7 +1696,7 @@ wait "$child"
       TMUX: `${p1.socketPath},${p1.serverPid},0`,
       TMUX_PANE: p1.paneId,
       PATH: `${slowTmuxDir}:${basePath}`,
-      TEST_PROBE_TIMEOUT_MS: "250",
+      TEST_PROBE_TIMEOUT_MS: "1000",
     });
     assertEquals(slowTmux.origin, undefined);
     assertStringIncludes(slowTmux.failureReason ?? "", "timed out");
