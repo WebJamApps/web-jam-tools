@@ -7,9 +7,11 @@
 // 3. The exit status
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { withAgyIdentityFixture } from "./support/agy_identity_fixture.ts";
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const SCRIPT_PATH = `${REPO_ROOT}scripts/agy-skill-run.sh`;
+const IDENTITY_MODULE_URL = new URL("../hooks/lib/agy_identity.ts", import.meta.url).href;
 
 interface RunResult {
   code: number;
@@ -180,3 +182,64 @@ for (const flags of [[], ["--conversation-id", "this-call"]]) {
     assertEquals(new TextDecoder().decode(result.stderr), "");
   });
 }
+
+Deno.test("agy-skill-run.sh: exported identity flags pass verifyAgyIdentity and partial/missing flags fail closed", async () => {
+  await withAgyIdentityFixture(async (fx) => {
+    const transcriptPath = `${fx.root}/conv-script.jsonl`;
+    assert(
+      (await fx.publish(
+        {
+          conversationId: "conv-script",
+          modelName: "gemini-4-carbon-high",
+          transcriptPath,
+        },
+        { now: () => new Date() },
+      )).ok,
+    );
+    const verifyCmd =
+      `deno eval --no-config --allow-read --allow-env 'import { verifyAgyIdentity } from ${
+        JSON.stringify(IDENTITY_MODULE_URL)
+      }; const r = await verifyAgyIdentity(); if (!r.ok) { console.error(r.reason); Deno.exit(1); }'`;
+    const baseEnv = {
+      PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin",
+      HOME: fx.home,
+      AGY_HOOK_RECORD_PATH: fx.recordPath,
+      // Seed valid parent env vars that must be cleared when flags are missing or partial.
+      AGY_CONVERSATION_ID: "conv-script",
+      AGY_MODEL_NAME: "gemini-4-carbon-high",
+      AGY_TRANSCRIPT_PATH: transcriptPath,
+    };
+
+    const okRes = await new Deno.Command("bash", {
+      args: [
+        SCRIPT_PATH,
+        "--conversation-id",
+        "conv-script",
+        "--model-name",
+        "gemini-4-carbon-high",
+        "--transcript-path",
+        transcriptPath,
+        verifyCmd,
+      ],
+      env: { ...baseEnv, AGY_CONVERSATION_ID: "stale-parent", AGY_MODEL_NAME: "stale-model" },
+      clearEnv: true,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(okRes.code, 0, new TextDecoder().decode(okRes.stderr));
+
+    for (const flags of [[], ["--conversation-id", "conv-script"]]) {
+      const failRes = await new Deno.Command("bash", {
+        args: [SCRIPT_PATH, ...flags, verifyCmd],
+        env: baseEnv,
+        clearEnv: true,
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(failRes.code, 1, `expected failure for flags ${JSON.stringify(flags)}`);
+      assertStringIncludes(new TextDecoder().decode(failRes.stderr), "Missing");
+    }
+  });
+});
