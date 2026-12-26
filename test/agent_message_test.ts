@@ -1,0 +1,617 @@
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { argumentsForMessage } from "../src/agent-message/cli.ts";
+import { Messenger, type Terminal } from "../src/agent-message/deliver.ts";
+import { inputLock } from "../src/agent-message/input.ts";
+import { type Endpoint, labelled, Records, type Tool } from "../src/agent-message/record.ts";
+import { inspect, type Screen } from "../src/agent-message/screen.ts";
+import { boundary, reconcile, transcript } from "../src/agent-message/transcript.ts";
+
+const from: Endpoint = {
+  tool: "claude",
+  session: "source",
+  tab: 4,
+  pane: 0,
+  pid: 123,
+  start: "44",
+  tty: "/dev/pts/4",
+  server: 8,
+};
+const to: Endpoint = {
+  ...from,
+  tool: "codex",
+  session: "dest",
+  tab: 2,
+  pane: 1,
+  pid: 234,
+  tty: "/dev/pts/5",
+};
+const mark = { claude: "❯", codex: "›", agy: ">" };
+const json = (...rows: unknown[]) => rows.map((row) => JSON.stringify(row) + "\n").join("");
+const iso = (time: number) => new Date(time).toISOString();
+
+function setup(tool: Tool) {
+  if (tool === "codex") {
+    return json({
+      type: "session_meta",
+      payload: { id: "dest", source: "cli", originator: "codex-tui" },
+    });
+  }
+  return "";
+}
+
+function row(tool: Tool, text: string, time: number, n = 1) {
+  const id = "ref" + n;
+  const timestamp = iso(time);
+  if (tool === "agy") {
+    return {
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      created_at: timestamp,
+      status: "DONE",
+      step_index: n,
+      content: "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>",
+    };
+  }
+  if (tool === "claude") {
+    return {
+      type: "user",
+      message: { role: "user", content: text },
+      entrypoint: "cli",
+      origin: { kind: "human" },
+      sessionId: "dest",
+      timestamp,
+      uuid: id,
+      parentUuid: n > 1 ? "ref" + (n - 1) : null,
+    };
+  }
+  return {
+    type: "response_item",
+    timestamp,
+    payload: {
+      type: "message",
+      role: "user",
+      id,
+      internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+      content: [{ type: "input_text", text }],
+    },
+  };
+}
+
+function view(tool: Tool, text = "", width = 110): Screen {
+  const value = mark[tool] + " " + text;
+  const lines = [];
+  for (let i = 0; i < value.length; i += width) lines.push(value.slice(i, i + width).trimEnd());
+  const y = lines.length - 1;
+  while (lines.length < 12) lines.push("");
+  return { lines, width, height: 12, x: value.length % width, y, viewers: "0" };
+}
+
+class Fixture implements Terminal {
+  time = 1000;
+  sender = { ...from };
+  dest = { ...to };
+  keys: string[] = [];
+  raw = setup("codex");
+  draft = "";
+  delay = 0;
+  notices = 0;
+  count = 0;
+  mutate = (_s: Screen) => {};
+  afterText = () => {};
+  afterEnter = () => {
+    this.raw += json(row(this.dest.tool, this.draft, this.time));
+  };
+  now = () => this.time;
+  sleep = (ms: number) => {
+    this.time += ms;
+    return Promise.resolve();
+  };
+  caller = () => Promise.resolve({ ...this.sender });
+  locate = (_target: number | Endpoint) => Promise.resolve({ ...this.dest });
+  read = (o: Endpoint) => Promise.resolve(transcript(o, this.raw));
+  screen = (o: Endpoint) => {
+    this.count++;
+    const s = view(o.tool, this.draft);
+    if (this.time < this.delay) s.lines[6] = "Working (18m 06s • esc to interrupt)";
+    this.mutate(s);
+    return Promise.resolve(s);
+  };
+  type = (_o: Endpoint, text?: string) => {
+    this.keys.push(text ?? "Enter");
+    if (text === undefined) {
+      this.afterEnter();
+      this.draft = "";
+    } else {
+      this.draft = text;
+      this.afterText();
+    }
+    return Promise.resolve();
+  };
+  warn = () => {
+    this.notices++;
+    return Promise.resolve();
+  };
+}
+
+async function exercise(fn: (f: Fixture, m: Messenger) => Promise<void>) {
+  const root = await Deno.makeTempDir();
+  try {
+    const f = new Fixture();
+    const records = new Records(root + "/state");
+    await records.install(f.now());
+    await fn(f, new Messenger(f, records, root + "/keys"));
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+}
+
+for (const tool of ["claude", "codex", "agy"] as const) {
+  Deno.test(
+    tool + " waits nine minutes, types a wrapped literal message and confirms the original turn",
+    () =>
+      exercise(async (f, m) => {
+        f.dest.tool = tool;
+        f.raw = setup(tool);
+        f.delay = 541000;
+        const body = "Can I help?\r\nReply through the message command.";
+        const sent = await m.send(2, body);
+        assertEquals(f.keys, [labelled(from, body), "Enter"]);
+        assertEquals(sent.typing, 541000);
+        assertEquals(sent.enter, 541000);
+        assertEquals(sent.link, { ref: tool === "agy" ? "1" : "ref1", time: 541000 });
+        assertEquals(sent.outcome, "sent");
+        assertEquals((await m.records.read()).deliveries, [sent]);
+      }),
+  );
+  Deno.test(
+    tool + " rejects a clipped or oversized draft and an uncertain cursor",
+    () =>
+      exercise(async (f, m) => {
+        f.dest.tool = tool;
+        f.raw = setup(tool);
+        await assertRejects(() => m.send(2, "x".repeat(7900)));
+        assertEquals(f.keys, []);
+        const text = labelled(from, "x".repeat(200));
+        const s = view(tool, text);
+        assertEquals(inspect(s, tool, text), "exact");
+        s.lines[0] = "";
+        assert(inspect(s, tool, text) !== "exact");
+        const altered = view(tool, text + " ");
+        assert(inspect(altered, tool, text) !== "exact");
+        assertEquals(inspect(view(tool, "half typed"), tool), "draft");
+      }),
+  );
+  Deno.test(tool + " reconciles only a unique complete original after the boundary", async () => {
+    const owner = { ...to, tool };
+    const text = labelled(from, "hello");
+    const raw = setup(tool) + json(row(tool, "original", 900));
+    const d = {
+      id: "a",
+      from,
+      to: owner,
+      text,
+      typing: 1000,
+      enter: 1100,
+      outcome: "pending" as const,
+      boundary: await boundary(transcript(owner, raw)),
+    };
+    const at = (...rows: unknown[]) => reconcile(d, transcript(owner, raw + json(...rows)));
+    assertEquals(
+      (await at(row(tool, "stop", 1200, 2), row(tool, text, 61100, 3))).link?.time,
+      61100,
+    );
+    assertEquals((await at(row(tool, text, 61101, 2))).link, undefined);
+    assertEquals((await at(row(tool, text, 1110, 2), row(tool, text, 1120, 3))).link, undefined);
+    assertEquals((await at(row(tool, "quoted " + text, 1110, 2))).link, undefined);
+    await assertRejects(() => reconcile(d, transcript(owner, setup(tool))));
+    assertThrows(() => transcript(owner, raw + json(row(tool, text, 1100))));
+    assertThrows(() =>
+      transcript(owner, raw + json({ ...row(tool, text, 1100, 2), sessionId: "other" }))
+    );
+  });
+}
+
+Deno.test("queued Claude input excludes task notifications and metadata; Codex skips setup text", () => {
+  const input = row("claude", "ignore", 1001);
+  const queued = {
+    ...row("claude", "", 1002, 2),
+    type: "attachment",
+    attachment: {
+      type: "queued_command",
+      commandMode: "prompt",
+      prompt: "hello",
+      origin: { kind: "human" },
+    },
+  };
+  const raw = json({ ...input, origin: { kind: "task-notification" } }, queued, {
+    ...row("claude", "meta", 1003, 3),
+    isMeta: true,
+  });
+  assertEquals(transcript({ ...to, tool: "claude" }, raw).turns, [{
+    ref: "ref2",
+    text: "hello",
+    time: 1002,
+    index: 1,
+  }]);
+  const setupRow = row("codex", "setup", 1001);
+  const block = {
+    ...setupRow,
+    payload: {
+      ...setupRow.payload,
+      internal_chat_message_metadata_passthrough: {
+        content_item_kinds: ["agents_md.instructions"],
+      },
+    },
+  };
+  assertEquals(
+    transcript(to, setup("codex") + json(block, row("codex", "hi", 1002, 2))).turns.map((t) =>
+      t.text
+    ),
+    ["hi"],
+  );
+});
+
+Deno.test("busy timeout never takes the keyboard or writes a reservation", () =>
+  exercise(async (f, m) => {
+    f.delay = 999999;
+    await assertRejects(() => m.send(2, "Hi"), Error, "busy");
+    assertEquals(f.time, 601000);
+    assertEquals(f.keys, []);
+    assertEquals((await m.records.read()).deliveries, []);
+  }));
+
+Deno.test("prompt or menu always wins over busy text and empty marker", () => {
+  for (
+    const text of [
+      "Do you want to proceed? esc to cancel",
+      "Press enter to confirm or esc to cancel",
+      "tab Amend",
+      "enter Confirm",
+    ]
+  ) {
+    const s = view("claude");
+    s.lines[3] = text;
+    assertEquals(inspect(s, "claude"), "prompt");
+  }
+  const s = view("agy");
+  s.lines[0] = "$";
+  assertEquals(inspect(s, "agy"), "unknown");
+});
+
+Deno.test("old conversation text cannot mask an idle composer or a current prompt", () => {
+  const s = view("codex");
+  s.y = 8;
+  s.lines[0] = "The tool asked (y/n) or choose one.";
+  s.lines[4] = "Working (usage limit, esc to interrupt)";
+  s.lines[8] = "›";
+  assertEquals(inspect(s, "codex"), "empty");
+  s.lines[6] = "Working (2s • esc to interrupt)";
+  assertEquals(inspect(s, "codex"), "busy");
+  s.lines[9] = "Press enter to confirm";
+  assertEquals(inspect(s, "codex"), "prompt");
+  s.lines[9] = "";
+  s.cursorVisible = false;
+  assertEquals(inspect(s, "codex"), "prompt");
+});
+
+Deno.test("a delayed empty box and prefix can settle into the exact draft before Enter", () =>
+  exercise(async (f, m) => {
+    f.afterText = () => {
+      f.mutate = (s) => {
+        if (f.time === 1000) Object.assign(s, view("codex"));
+        if (f.time === 1025) Object.assign(s, view("codex", f.draft.slice(0, 8)));
+      };
+    };
+    await m.send(2, "hello");
+    assertEquals(f.time, 1050);
+    assertEquals(f.keys, [labelled(from, "hello"), "Enter"]);
+  }));
+
+for (
+  const danger of ["timeout", "prompt", "session", "transcript", "viewer", "size", "draft", "busy"]
+) {
+  Deno.test(
+    "redraw aborts on " + danger + " without a second typing attempt",
+    () =>
+      exercise(async (f, m) => {
+        f.afterText = () => {
+          f.mutate = (s) => {
+            if (f.time === 1000 || danger === "timeout") {
+              Object.assign(s, view("codex"));
+              if (danger === "session") f.dest.pid++;
+              if (danger === "transcript") f.raw += json(row("codex", "another turn", f.time));
+            } else {
+              if (danger === "viewer") s.viewers = "2";
+              if (danger === "size") s.width++;
+              if (danger === "prompt") s.lines[1] = "Allow once";
+              if (danger === "busy") s.lines[1] = "esc to cancel";
+              if (danger === "draft") s.lines[0] = "› changed";
+            }
+          };
+        };
+        await assertRejects(() => m.send(2, "hello"), Error, "Enter withheld");
+        assertEquals(f.time, danger === "timeout" ? 1500 : 1025);
+        assertEquals(f.keys, [labelled(from, "hello")]);
+        assertEquals((await m.records.read()).deliveries[0].outcome, "typed, not entered");
+      }),
+  );
+}
+
+Deno.test("prompt after reservation before first key proves no input", () =>
+  exercise(async (f, m) => {
+    f.mutate = (s) => {
+      if (f.count === 3) s.lines[1] = "enter Confirm";
+    };
+    await assertRejects(() => m.send(2, "hi"));
+    assertEquals(f.keys, []);
+    assertEquals((await m.records.read()).deliveries[0].outcome, "not typed");
+  }));
+
+for (
+  const change of [
+    "prompt",
+    "viewer",
+    "resize",
+    "changed text",
+    "paste",
+    "extra line",
+    "identity",
+    "sender tab",
+  ]
+) {
+  Deno.test(
+    change + " before Enter withholds it and keeps the evidence",
+    () =>
+      exercise(async (f, m) => {
+        f.afterText = () => {
+          if (change === "identity") f.dest.session = "replaced";
+          if (change === "sender tab") f.sender.tab++;
+          f.mutate = (s) => {
+            if (change === "prompt") s.lines[1] = "enter Confirm";
+            if (change === "viewer") s.viewers = "1";
+            if (change === "resize") s.width++;
+            if (change === "changed text") s.lines[0] += " ";
+            if (change === "extra line") s.lines[s.y + 1] = "unsent addition";
+            if (change === "paste") s.lines[0] = "› [Pasted text]";
+          };
+        };
+        await assertRejects(() => m.send(2, "hello"), Error, "Enter withheld");
+        assertEquals(f.keys.length, 1);
+        assertEquals(f.notices, change === "prompt" ? 1 : 0);
+        assertEquals((await m.records.read()).deliveries[0].outcome, "typed, not entered");
+      }),
+  );
+}
+
+Deno.test("missing initial save, failed Enter save and failed final outcome never retry", async () => {
+  for (const fail of [1, 2, 3]) {
+    await exercise(async (f, m) => {
+      const save = m.records.update.bind(m.records);
+      let calls = 0;
+      m.records.update = (edit, now) =>
+        ++calls === fail ? Promise.reject(new Error("disk")) : save(edit, now);
+      await assertRejects(() => m.send(2, "hello"));
+      assertEquals(f.keys.length, fail - 1);
+      const [record] = (await m.records.read()).deliveries;
+      assertEquals(record?.outcome, [undefined, "typed, not entered", "pending"][fail - 1]);
+    });
+  }
+});
+
+Deno.test("unconfirmed Enter holds until a delayed update settles that ID", () =>
+  exercise(async (f, m) => {
+    const original = f.afterEnter;
+    f.afterEnter = () => {};
+    await assertRejects(() => m.send(2, "Hello"), Error, "Uncertain");
+    f.time += 120000;
+    await assertRejects(() => m.send(2, "next"), Error, "uncertain");
+    assertEquals(f.keys.length, 2);
+    const [pending] = (await m.records.read()).deliveries;
+    f.raw += json(row("codex", pending.text, pending.enter! + 100));
+    f.afterEnter = original;
+    f.mutate = (s) => {
+      s.lines[0] = "› draft";
+    };
+    await assertRejects(() => m.send(2, "next"), Error, "typing");
+    const [resolved] = (await m.records.read()).deliveries;
+    assertEquals(resolved.id, pending.id);
+    assertEquals(resolved.outcome, "sent");
+    assertEquals(f.keys.length, 2);
+  }));
+
+Deno.test("an agent cannot acquire a phone lock; two senders cannot interleave", () =>
+  exercise(async (f, m) => {
+    {
+      using _phone = inputLock(m.lockDir, to);
+      await assertRejects(() => m.send(2, "Hello"), Error, "busy");
+      assertEquals(f.keys, []);
+    }
+    const results = await Promise.allSettled([m.send(2, "one"), m.send(2, "two")]);
+    assertEquals(results.filter((r) => r.status === "fulfilled").length, 1);
+    assertEquals(f.keys.length, 2);
+  }));
+
+Deno.test("reply address follows the original identity after renumbering and refuses replacement", () =>
+  exercise(async (f, m) => {
+    const sent = await m.send(2, "hello in tab 9");
+    const sourceRaw = f.raw;
+    f.sender = { ...to };
+    f.dest = { ...from, tab: 7 };
+    f.read = (o) => Promise.resolve(transcript(o, o.session === "dest" ? sourceRaw : f.raw));
+    f.raw = "";
+    f.afterEnter = () => {
+      f.raw = json({ ...row("claude", f.draft, f.time), sessionId: "source" });
+    };
+    const reply = await m.send("reply", "ack");
+    assertEquals(reply.to.tab, 7);
+    assertEquals(reply.to.session, sent.from.session);
+    f.dest.session = "new";
+    await assertRejects(() => m.send("reply", "again"), Error, "changed");
+    assertEquals(f.keys.length, 4);
+  }));
+
+Deno.test("strict message arguments never let a reply override its address", () => {
+  assertEquals(argumentsForMessage(["--reply", "--body-file", "x"]), {
+    target: "reply",
+    file: "x",
+  });
+  for (
+    const args of [
+      ["--reply", "--to", "3", "--body-file", "x"],
+      ["--to", "-1", "--body-file", "x"],
+      ["--to", "2", "--body-file", "x", "--reply"],
+    ]
+  ) assertThrows(() => argumentsForMessage(args));
+});
+
+Deno.test("a stale snapshot cannot clear a possible draft; a completed independent turn can", () =>
+  exercise(async (f, m) => {
+    f.afterText = () => {
+      throw new Error("lost writer");
+    };
+    await assertRejects(() => m.send(2, "Hello"), Error, "uncertain");
+    f.time += 120000;
+    f.draft = "";
+    await assertRejects(() => m.send(2, "Again"), Error, "uncertain");
+    assertEquals(f.keys.length, 1);
+    f.raw += json(row("codex", "independent request", f.time));
+    await assertRejects(() => m.send(2, "Again"), Error, "uncertain");
+    f.raw += json({
+      type: "event_msg",
+      timestamp: iso(f.time + 10),
+      payload: { type: "task_complete" },
+    });
+    f.time += 20;
+    f.afterText = () => {};
+    f.afterEnter = () => {
+      f.raw += json(row("codex", f.draft, f.time, 2));
+    };
+    await m.send(2, "Again");
+    const [original, next] = (await m.records.read()).deliveries;
+    assertEquals(original.released, { ref: "ref1", time: 121000 });
+    assertEquals(original.outcome, "pending");
+    assertEquals(next.outcome, "sent");
+    assertEquals(f.keys.length, 3);
+  }));
+
+Deno.test("changed recipient after Enter leaves the original unresolved", () =>
+  exercise(async (f, m) => {
+    const submit = f.afterEnter;
+    f.afterEnter = () => {
+      submit();
+      f.dest.session = "replaced";
+    };
+    await assertRejects(() => m.send(2, "Hi"), Error, "Uncertain");
+    const [pending] = (await m.records.read()).deliveries;
+    assertEquals(pending.to.session, "dest");
+    assertEquals(pending.outcome, "pending");
+    assertEquals(pending.link, undefined);
+  }));
+
+Deno.test("a reply requires a linked current input and refuses a later quote", () =>
+  exercise(async (f, m) => {
+    await assertRejects(() => m.send("reply", "hi"), Error, "reply address");
+    const sent = await m.send(2, "hi");
+    f.raw += json(row("codex", "quote " + sent.text, 1010, 2));
+    f.sender = { ...to };
+    f.dest = { ...from };
+    await assertRejects(() => m.send("reply", "reply"), Error, "reply address");
+    assertEquals(f.keys.length, 2);
+  }));
+
+Deno.test("a changed transcript after the save prevents all keys", () =>
+  exercise(async (f, m) => {
+    const update = m.records.update.bind(m.records);
+    m.records.update = async (edit, now) => {
+      await update(edit, now);
+      f.raw += json(row("codex", "stop", now));
+    };
+    await assertRejects(() => m.send(2, "Hi"), Error, "before typing");
+    assertEquals(f.keys, []);
+    assertEquals((await m.records.read()).deliveries[0].outcome, "not typed");
+  }));
+
+Deno.test("a second sender holding neither lock cannot claim an unresolved delivery", () =>
+  exercise(async (f, m) => {
+    f.afterEnter = () => {};
+    await assertRejects(() => m.send(2, "one"));
+    f.sender = { ...from, session: "other", pane: 7, tab: 6 };
+    await assertRejects(() => m.send(2, "two"), Error, "uncertain");
+    assertEquals(f.keys.length, 2);
+    assertEquals((await m.records.read()).deliveries.length, 1);
+  }));
+
+Deno.test("a cancelled Enter needs fresh evidence of clearance, even with an empty box", () =>
+  exercise(async (f, m) => {
+    f.raw += json(row("codex", "earlier", 900));
+    f.afterText = () => {
+      f.draft += " changed";
+    };
+    await assertRejects(() => m.send(2, "Hi"), Error, "withheld");
+    f.draft = "";
+    await assertRejects(() => m.send(2, "next"), Error, "uncertain");
+    f.time += 100;
+    f.raw += json({
+      type: "event_msg",
+      timestamp: iso(f.time),
+      payload: { type: "task_complete" },
+    });
+    f.afterText = () => {};
+    f.afterEnter = () => {
+      f.raw += json(row("codex", f.draft, f.time, 2));
+    };
+    await m.send(2, "next");
+    const [original, next] = (await m.records.read()).deliveries;
+    assertEquals(original.released, "cleared");
+    assertEquals(next.outcome, "sent");
+    assertEquals(f.keys.length, 3);
+  }));
+
+Deno.test("a verified new owner releases the pane but keeps uncertain history", () =>
+  exercise(async (f, m) => {
+    f.afterEnter = () => {};
+    await assertRejects(() => m.send(2, "old"), Error, "Uncertain");
+    f.dest = { ...f.dest, session: "replacement", pid: 456, start: "77" };
+    f.raw = setup("codex").replace("dest", "replacement");
+    f.afterEnter = () => {
+      f.raw += json(row("codex", f.draft, f.time));
+    };
+    await m.send(2, "new");
+    const [first, second] = (await m.records.read()).deliveries;
+    assertEquals(first.released, "closed");
+    assertEquals(first.outcome, "pending");
+    assertEquals(second.to.session, "replacement");
+    assertEquals(second.outcome, "sent");
+  }));
+
+Deno.test("the command rejects invalid UTF-8 before looking for a terminal", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const path = root + "/body";
+    await Deno.writeFile(path, new Uint8Array([0xc3, 0x28]));
+    const command = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-read=" + root,
+        "src/agent-message/cli.ts",
+        "--to",
+        "2",
+        "--body-file",
+        path,
+      ],
+      clearEnv: true,
+      env: {
+        HOME: root,
+        DENO_DIR: Deno.env.get("DENO_DIR") ?? Deno.env.get("HOME") + "/.cache/deno",
+      },
+      stdin: "null",
+    }).output();
+    assertEquals(command.code, 1);
+    assertEquals(
+      new TextDecoder().decode(command.stderr).trim(),
+      "Cannot read a valid UTF-8 message",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});

@@ -251,6 +251,12 @@ if [ "$HOOKS_DEST_IS_DEFAULT" = "1" ] && [ "$FORCE" != "1" ]; then
   fi
 fi
 
+# Follow isolated settings overrides. Never recreate history in an existing directory.
+MESSAGE_STATE="$(dirname "$SETTINGS_PATH")/state/agent-messages"
+mkdir -p "$(dirname "$MESSAGE_STATE")"
+deno run --no-config --allow-read="$MESSAGE_STATE" --allow-write="$MESSAGE_STATE" \
+  "$REPO_DIR/src/agent-message/record.ts" "$MESSAGE_STATE"
+
 mkdir -p "$HOOKS_DEST"
 
 for src in "$HOOKS_SRC"/*.sh; do
