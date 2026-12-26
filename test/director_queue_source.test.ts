@@ -379,7 +379,9 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
 
     let checkoutDigestValid = true;
     let stoppedValid = true;
-    let settled: ReadonlyArray<{ path: string; head: string; unused?: true }> | undefined;
+    let settled:
+      | ReadonlyArray<{ path: string; head: string; digest?: string; unused?: true }>
+      | undefined;
     const observedStoppedRepairs: Record<number, string | undefined> = {};
     const postRelease = githubQueueSource(
       run.runId,
@@ -440,7 +442,7 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
     );
     const queue = await refreshReviewQueue(run.runId, postRelease, undefined, options);
     assertEquals(observedStoppedRepairs[7], "/tmp/fix-pr-7");
-    assertEquals(settled, [{ path: "/tmp/fix-pr-7", head: oldHead, unused: true }]);
+    assertEquals(settled, [{ path: "/tmp/fix-pr-7", head: oldHead, digest, unused: true }]);
     assertEquals(
       queue.items.map((item) => [item.number, item.action]),
       [[6, "review"], [7, "review"], [8, "review"]],
@@ -460,6 +462,11 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
     stoppedValid = true;
     const checkpoints = join(runPaths(run.runId, options).dir, "checkpoints");
     await Deno.mkdir(checkpoints, { recursive: true });
+    await Deno.writeTextFile(join(checkpoints, "fix-pr-70.patch"), "other PR\n");
+    assertEquals((await postRelease.inspect(repository, 7)).activeAuthor, false);
+    await Deno.writeTextFile(join(checkpoints, "fix-pr-7-copy.patch"), "this PR\n");
+    assertEquals((await postRelease.inspect(repository, 7)).activeAuthor, true);
+    await Deno.remove(join(checkpoints, "fix-pr-7-copy.patch"));
     await Deno.writeTextFile(join(checkpoints, "unregistered.patch"), "pending\n");
     const patchHold = await postRelease.inspect(repository, 7);
     assertEquals(patchHold.activeAuthor, true);

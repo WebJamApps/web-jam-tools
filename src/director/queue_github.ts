@@ -125,6 +125,7 @@ async function localOwnership(
   claimedCheckoutHead?: string,
   finishingLinked = false,
   settledCheckouts?: ReadonlyArray<{ path: string; head: string; unused?: true }>,
+  repairDirectory?: string,
 ): Promise<boolean | null | string> {
   if (
     (pr.draft && !finishingLinked && !stoppedCheckout && !stoppedRepairCheckout &&
@@ -191,7 +192,7 @@ async function localOwnership(
         number: pr.number,
         ownerAndWritesSettled: true,
         separatePatchesSettled: true,
-      });
+      }, repairDirectory);
       return hold ?? true;
     }
     if (
@@ -225,6 +226,7 @@ export async function githubQueueFacts(
   claimedCheckoutHead?: string,
   finishingLinked = false,
   settledCheckouts?: ReadonlyArray<{ path: string; head: string; unused?: true }>,
+  repairDirectory?: string,
 ): Promise<Partial<QueueItemEvidence>> {
   if (
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
@@ -278,6 +280,7 @@ export async function githubQueueFacts(
     claimedCheckoutHead,
     finishingLinked,
     settledCheckouts,
+    repairDirectory,
   );
   if (active !== false) {
     return {

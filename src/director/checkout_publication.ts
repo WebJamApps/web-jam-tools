@@ -46,6 +46,7 @@ export interface CheckoutPublicationProof {
 export async function checkoutPublicationHold(
   run: QueueRead,
   proof: CheckoutPublicationProof,
+  repairDirectory = "/tmp",
 ): Promise<string | undefined> {
   if (
     proof.ownerAndWritesSettled !== true || proof.separatePatchesSettled !== true ||
@@ -68,15 +69,17 @@ export async function checkoutPublicationHold(
     };
     const before = await state();
     if (before) return before;
-    // Repair tooling stores separate patches and pending result artifacts beside its checkout.
+    // Issue worktrees can be nested, while fix-pr writes directly into /tmp.
     const prefix = `fix-pr-${proof.number}`;
-    for await (const entry of Deno.readDir(dirname(proof.path))) {
-      if (
-        entry.name === `${prefix}.patch` ||
-        (entry.name.startsWith(`${prefix}-`) && entry.name.endsWith(".patch"))
-      ) return "A separate repair patch requires reconciliation";
-      if (entry.name === `${prefix}-comment.md` || entry.name === `${prefix}-checks.json`) {
-        return "A pending repair artifact requires reconciliation";
+    for (const directory of new Set([dirname(proof.path), repairDirectory])) {
+      for await (const entry of Deno.readDir(directory)) {
+        if (
+          entry.name === `${prefix}.patch` ||
+          (entry.name.startsWith(`${prefix}-`) && entry.name.endsWith(".patch"))
+        ) return "A separate repair patch requires reconciliation";
+        if (entry.name === `${prefix}-comment.md` || entry.name === `${prefix}-checks.json`) {
+          return "A pending repair artifact requires reconciliation";
+        }
       }
     }
     // An unused reservation preserves a previously published SHA. A later edit by

@@ -80,7 +80,24 @@ Deno.test("stopped checkout publication accounts for rebased patches and the ful
       ownerAndWritesSettled: true,
       separatePatchesSettled: true,
     };
-    assertEquals(await checkoutPublicationHold(run, proof), undefined);
+    // Isolate the standard repair directory from the nested author's parent.
+    const repairs = join(root, "repairs");
+    await Deno.mkdir(repairs);
+    const checkPublication = (read: QueueRead, evidence: CheckoutPublicationProof) =>
+      checkoutPublicationHold(read, evidence, repairs);
+    assertEquals(await checkPublication(run, proof), undefined);
+    for (
+      const [name, reason] of [
+        ["fix-pr-7.patch", "separate repair patch"],
+        ["fix-pr-7-comment.md", "pending repair artifact"],
+        ["fix-pr-7-checks.json", "pending repair artifact"],
+      ]
+    ) {
+      const artifact = join(repairs, name);
+      await Deno.writeTextFile(artifact, "pending");
+      assertStringIncludes((await checkPublication(run, proof))!, reason);
+      await Deno.remove(artifact);
+    }
     assertEquals(await git("rev-parse", "HEAD"), local);
     assertEquals(await git("rev-parse", "published"), live);
     const repository = "WebJamApps/web-jam-tools";
@@ -163,6 +180,7 @@ Deno.test("stopped checkout publication accounts for rebased patches and the ful
         undefined,
         false,
         proofPaths,
+        repairs,
       );
       assertEquals(facts.activeAuthor, false);
       assertEquals(facts.review?.reviewedHead, "");
@@ -196,6 +214,7 @@ Deno.test("stopped checkout publication accounts for rebased patches and the ful
         undefined,
         false,
         [{ path: repo, head: local }],
+        repairs,
       )).activeAuthor,
       false,
     );
@@ -210,7 +229,7 @@ Deno.test("stopped checkout publication accounts for rebased patches and the ful
     assertEquals(whitespaceCommit.code, 0);
     const whitespaceHead = (await run("git", ["rev-parse", "HEAD"], whitespace)).stdout.trim();
     assertStringIncludes(
-      (await checkoutPublicationHold(run, {
+      (await checkPublication(run, {
         ...proof,
         path: whitespace,
         localHead: whitespaceHead,
@@ -222,27 +241,27 @@ Deno.test("stopped checkout publication accounts for rebased patches and the ful
       whitespaceHead,
     );
     await Deno.writeTextFile(join(root, "WebJamApps", "fix-pr-7-saved.patch"), "saved patch\n");
-    assertStringIncludes((await checkoutPublicationHold(run, proof))!, "separate repair patch");
+    assertStringIncludes((await checkPublication(run, proof))!, "separate repair patch");
     await Deno.remove(join(root, "WebJamApps", "fix-pr-7-saved.patch"));
     await Deno.writeTextFile(join(root, "WebJamApps", "fix-pr-7-comment.md"), "pending result\n");
-    assertStringIncludes((await checkoutPublicationHold(run, proof))!, "pending repair artifact");
+    assertStringIncludes((await checkPublication(run, proof))!, "pending repair artifact");
     await Deno.remove(join(root, "WebJamApps", "fix-pr-7-comment.md"));
     await Deno.writeTextFile(join(repo, "untracked"), "new\n");
-    assertStringIncludes((await checkoutPublicationHold(run, proof))!, "untracked");
+    assertStringIncludes((await checkPublication(run, proof))!, "untracked");
     await Deno.remove(join(repo, "untracked"));
     await Deno.writeTextFile(join(repo, "file"), "stashed\n");
     await git("stash", "push");
-    assertStringIncludes((await checkoutPublicationHold(run, proof))!, "stash");
+    assertStringIncludes((await checkPublication(run, proof))!, "stash");
     await git("stash", "drop");
     const unavailable: QueueRead = (command, args, cwd) =>
       args[0] === "rev-list" ? Promise.resolve({ code: 1, stdout: "" }) : run(command, args, cwd);
-    assertStringIncludes((await checkoutPublicationHold(unavailable, proof))!, "unreadable");
+    assertStringIncludes((await checkPublication(unavailable, proof))!, "unreadable");
     await Deno.writeTextFile(join(repo, "unpublished"), "new commit\n");
     await git("add", "unpublished");
     await git("commit", "-m", "unpublished");
     const unpublished = await git("rev-parse", "HEAD");
     assertStringIncludes(
-      (await checkoutPublicationHold(run, { ...proof, localHead: unpublished }))!,
+      (await checkPublication(run, { ...proof, localHead: unpublished }))!,
       "unpublished",
     );
     assertEquals(await git("rev-parse", "HEAD"), unpublished);

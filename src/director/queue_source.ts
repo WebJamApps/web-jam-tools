@@ -52,6 +52,27 @@ export interface StoppedCheckoutProof {
 
 class CheckoutHold extends Error {}
 
+// A missing path supplies no exemption. The live Git listing still holds any
+// registered checkout without a matching proof, including a prunable entry.
+async function presentPath(path: string, realPath: typeof Deno.realPath) {
+  try {
+    return await realPath(path);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    try {
+      await Deno.lstat(path);
+    } catch (statError) {
+      if (statError instanceof Deno.errors.NotFound) return undefined;
+      throw statError;
+    }
+    throw new CheckoutHold("The checkout path is dangling or changed");
+  }
+}
+
+function unattributedPatch(name: string) {
+  return /\.patch$/i.test(name) && !/^fix-pr-[1-9]\d*(?:-[^/]+)?\.patch$/i.test(name);
+}
+
 async function verifyStoppedCheckout(
   path: string,
   expectedDigest: string,
@@ -315,7 +336,7 @@ export function githubQueueSource(
             )
             : []
         );
-        if (!owned && completedAuthors.length === 1) {
+        if (pullRequest.draft && !owned && completedAuthors.length === 1) {
           const former = completedAuthors[0];
           try {
             const observed = await inspectWorker(former);
@@ -359,7 +380,7 @@ export function githubQueueSource(
             )
             : []
         );
-        if (!owned && (completedRepairs.length || releasedUnused.length)) {
+        if (pullRequest.draft && !owned && (completedRepairs.length || releasedUnused.length)) {
           const paths = new Set<string>();
           for (const former of completedRepairs) {
             try {
@@ -391,7 +412,8 @@ export function githubQueueSource(
         }
         // Publication evidence is valid only after every run's competing ownership and pending
         // writes have been checked. A preserved checkout alone is never a release receipt.
-        const settledCheckouts: Array<{ path: string; head: string; unused?: true }> = [];
+        const settledCheckouts: Array<StoppedCheckoutProof & { unused?: true }> = [];
+        const observedPaths = new Map<string, string | undefined>();
         let settlementHold: string | undefined;
         if (
           !pullRequest.draft && !owned &&
@@ -423,7 +445,7 @@ export function githubQueueSource(
                   if (
                     ids.some((id) => matchesPrCheckpoint(entry.name, id, repository, number)) ||
                     matchesPrCheckpoint(entry.name, "", repository, number) ||
-                    entry.name.toLowerCase().endsWith(".patch")
+                    unattributedPatch(entry.name)
                   ) {
                     throw new CheckoutHold(
                       "A separate checkpoint or patch requires reconciliation",
@@ -434,43 +456,79 @@ export function githubQueueSource(
                 if (!(error instanceof Deno.errors.NotFound)) throw error;
               }
             }
-            const collect = async (path: string, expectedDigest: string, expectedHead?: string) => {
-              const canonical = await realPath(path);
-              const head = await verifyStopped(canonical, expectedDigest, options);
-              if (!/^[0-9a-f]{40}$/i.test(head) || (expectedHead && head !== expectedHead)) {
+            // A repair path can outlive several workers and unused reservations.
+            // Match its current contents rather than selecting by run order.
+            const groups = new Map<string, {
+              workers: typeof completedRepairs;
+              claims: typeof releasedUnused;
+            }>();
+            const group = async (path: string) => {
+              if (!observedPaths.has(path)) {
+                observedPaths.set(path, await presentPath(path, realPath));
+              }
+              const canonical = observedPaths.get(path);
+              if (!canonical) return;
+              if (!groups.has(canonical)) groups.set(canonical, { workers: [], claims: [] });
+              return groups.get(canonical);
+            };
+            for (const worker of [...completedAuthors, ...completedRepairs]) {
+              (await group(worker.worktree!))?.workers.push(worker);
+            }
+            for (const claim of releasedUnused) {
+              (await group(claim.path))?.claims.push(claim);
+            }
+            for (const [path, { workers, claims }] of groups) {
+              const matches = [];
+              for (const worker of workers) {
+                const observed = await inspectWorker(worker);
+                if (observed.worker === "running") {
+                  throw new CheckoutHold("A worker is still editing the checkout");
+                }
+                if (observed.worktree === "changed") continue;
+                if (observed.worker !== "stopped" || observed.worktree !== "unchanged") {
+                  throw new CheckoutHold(
+                    "A worker or checkout has not been verified stopped and unchanged",
+                  );
+                }
+                matches.push(worker);
+              }
+              if (matches.length > 1) throw new CheckoutHold("Checkout ownership is ambiguous");
+              const owner = matches[0];
+              // Always require publication evidence for a worker's checkout, even
+              // if an older unused reservation recorded the same commit.
+              let digest = owner?.worktreeDigest;
+              let unusedHead: string | undefined;
+              if (!owner) {
+                for (const claim of claims) {
+                  const verified = await verifyCheckout(
+                    repository,
+                    number,
+                    claim.path,
+                    claim.head,
+                    options,
+                  )
+                    .catch(() => undefined);
+                  if (!verified || verified !== claim.digest) continue;
+                  if (digest && (digest !== verified || unusedHead !== claim.head)) {
+                    throw new CheckoutHold("Checkout evidence conflicts");
+                  }
+                  digest = verified;
+                  unusedHead = claim.head;
+                }
+              }
+              if (!digest) throw new CheckoutHold("The saved checkout changed");
+              const head = await verifyStopped(path, digest, options);
+              if (!/^[0-9a-f]{40}$/i.test(head) || (unusedHead && head !== unusedHead)) {
                 throw new CheckoutHold("The saved checkout head changed");
               }
-              const previous = settledCheckouts.find((item) => item.path === canonical);
-              if (previous && previous.head !== head) {
-                throw new CheckoutHold("Checkout evidence conflicts");
-              }
-              if (!previous) {
-                settledCheckouts.push({
-                  path: canonical,
-                  head,
-                  ...(expectedHead ? { unused: true as const } : {}),
-                });
-              }
-            };
-            for (const former of [...completedAuthors, ...completedRepairs]) {
-              const observed = await inspectWorker(former);
-              if (observed.worker !== "stopped" || observed.worktree !== "unchanged") {
-                throw new CheckoutHold(
-                  "A worker or checkout has not been verified stopped and unchanged",
-                );
-              }
-              await collect(former.worktree!, former.worktreeDigest!);
-            }
-            for (const unused of releasedUnused) {
-              const digest = await verifyCheckout(
-                repository,
-                number,
-                unused.path,
-                unused.head,
-                options,
-              );
-              if (digest !== unused.digest) throw new CheckoutHold("The released checkout changed");
-              await collect(unused.path, unused.digest!, unused.head);
+              settledCheckouts.push({
+                path,
+                head,
+                digest,
+                ...(unusedHead ? { unused: true as const } : {}),
+              });
+              if (owner?.skill === "work-issue") stoppedCheckout = path;
+              else stoppedRepairCheckout = path;
             }
           } catch (error) {
             settledCheckouts.length = 0;
@@ -726,22 +784,24 @@ export function githubQueueSource(
         ) {
           throw new Error("The standalone draft author changed during queue inspection");
         }
-        if (settledCheckouts.length) {
+        if (!settlementHold && observedPaths.size) {
           // Discovery is advisory. Do not publish it even provisionally if a competing
           // coordinator, a writer or the checkout changed while reading GitHub.
           const fresh = await listRuns(options);
           if (JSON.stringify(fresh) !== JSON.stringify(allRuns)) {
             settlementHold = "Director ownership changed during checkout verification";
           } else {
-            for (const { path, head } of settledCheckouts) {
-              const match = [...completedAuthors, ...completedRepairs].find((a) =>
-                a.worktree === path
-              );
-              const digest = match?.worktreeDigest ?? releasedUnused.find((c) =>
-                c.path === path
-              )?.digest;
+            for (const [original, canonical] of observedPaths) {
               if (
-                !digest ||
+                await presentPath(original, realPath).catch(() =>
+                  null
+                ) !== canonical
+              ) {
+                settlementHold = "The checkout path changed during verification";
+              }
+            }
+            for (const { path, head, digest } of settledCheckouts) {
+              if (
                 await verifyStopped(path, digest, options).catch(() => undefined) !== head
               ) {
                 settlementHold = "The worker or checkout changed during verification";

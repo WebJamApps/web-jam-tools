@@ -27,9 +27,8 @@ export async function independentFindings(
   );
   if (
     review.independent === true || attempt?.status !== "released" ||
-    !attempt.handoffs.at(-1)?.notices?.length || !attempt.prAction ||
-    attempt.prAction.baseBranch !== pr.baseBranch || attempt.prAction.baseTip !== review.baseTip ||
-    pr.base !== review.baseTip || review.head !== pr.head || review.baseBranch !== pr.baseBranch ||
+    !attempt.prAction || attempt.prAction.baseBranch !== pr.baseBranch ||
+    review.head !== pr.head || review.baseBranch !== pr.baseBranch ||
     !attempt.prAction.headBranch || attempt.prAction.headBranch !== pr.headBranch
   ) return review;
 
@@ -55,6 +54,8 @@ export async function independentFindings(
   };
   if (!reviewer) return pending;
   try {
+    // The released attempt may predate the current base. Bind findings to the
+    // freshly assessed range, never to the old attempt or GitHub's cached base.
     const current = await contributors(
       record.runId,
       { repo: pr.repository, number: pr.number },
