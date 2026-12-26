@@ -9,13 +9,17 @@ export async function checkoutIdle(path: string): Promise<boolean> {
   // no matching process and an existing directory. Unsupported hosts stay on hold.
   try {
     if (!(await Deno.stat(path)).isDirectory) return false;
+    // Use one process. The helper lsof normally forks can spend minutes closing
+    // descriptors in containers with very high limits. Bound the scan ourselves.
+    const signal = AbortSignal.timeout(10_000);
     const result = await new Deno.Command("lsof", {
-      args: ["-nP", "-F", "p", "+D", path],
+      args: ["-nPO", "-F", "p", "+D", path],
+      signal,
       stdin: "null",
       stdout: "piped",
       stderr: "piped",
     }).output();
-    return result.code === 1 && !result.stdout.length && !result.stderr.length;
+    return !signal.aborted && result.code === 1 && !result.stdout.length && !result.stderr.length;
   } catch {
     return false;
   }

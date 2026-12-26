@@ -1169,6 +1169,21 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
       false,
       fakeGhFacts,
+      Deno.realPath,
+      undefined,
+      undefined,
+      verifyRepairCheckout,
+      undefined,
+      // Simulate an idle editor independently of the host's process visibility.
+      // Still verify the real checkout and its saved digest on each inspection.
+      async (path, expectedDigest) => {
+        assertEquals(path, checkoutPath);
+        assertEquals(
+          await verifyRepairCheckout(repo, number, path, oldHead, director),
+          expectedDigest,
+        );
+        return oldHead;
+      },
     );
     const queue = await refreshReviewQueue(run.runId, normalQueueSource, undefined, director);
     assertEquals(

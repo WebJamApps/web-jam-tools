@@ -14,13 +14,15 @@ Deno.test("stopped checkout publication accounts for rebased patches and the ful
   try {
     const repo = join(root, "WebJamApps", "web-jam-tools");
     await Deno.mkdir(repo, { recursive: true });
-    // The installed laptop can prove an idle checkout. Hosts without lsof must hold.
+    // A version check alone doesn't establish visibility. A running Docker
+    // container can make lsof report unreadable mounts even in an empty directory.
     const available = await new Deno.Command("lsof", {
-      args: ["-v"],
-      stdout: "null",
-      stderr: "null",
+      args: ["-nPO", "-F", "p", "+d", repo],
+      signal: AbortSignal.timeout(10_000),
     })
-      .output().then((r) => r.success).catch(() => false);
+      .output().then((r) => r.code === 1 && !r.stdout.length && !r.stderr.length).catch(() =>
+        false
+      );
     assertEquals(await checkoutIdle(repo), available);
     const editor = await Deno.open(join(repo, "editing"), { write: true, create: true });
     try {
