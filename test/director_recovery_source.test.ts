@@ -1,5 +1,11 @@
 import { completedAgy } from "./support/completed_agy.ts";
-import { withDirectorFixture } from "./support/director_fixture.ts";
+import {
+  ASTRA_MODEL,
+  SESSION_B,
+  SESSION_C,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
 import { runPaths, saveRecord } from "../src/director/store.ts";
 import { assertEquals } from "@std/assert";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
@@ -363,6 +369,25 @@ Deno.test("a completed publication survives hook rotation without recreating ide
     await check(undefined);
   }));
 
+Deno.test("compaction accepts only a completed system checkpoint between tool calls", () =>
+  withDirectorFixture(async (fx) => {
+    const { a, inspect, author, steps, write } = await completedAgy(fx);
+    const checkpoint = { type: "CHECKPOINT", source: "SYSTEM", status: "DONE" };
+    const result = { type: "GENERIC", status: "DONE" };
+    // Use a synchronous result so its position can change without altering a background task ID.
+    steps.splice(2, 2, result, checkpoint);
+    await write();
+    assertEquals((await inspect(a)).publication?.author, author);
+    for (const invalid of [{ source: "MODEL" }, { status: "RUNNING" }]) {
+      steps[3] = { ...checkpoint, ...invalid };
+      await write();
+      assertEquals((await inspect(a)).worker, "unknown");
+    }
+    steps.splice(2, 2, checkpoint, result);
+    await write();
+    assertEquals((await inspect(a)).worker, "unknown");
+  }));
+
 Deno.test("a finished continuation survives coordinator transfer but an uncertain turn holds", () =>
   withDirectorFixture(async (fx) => {
     const { inspect, a, h, record, options, steps, write, author } = await completedAgy(fx);
@@ -425,6 +450,22 @@ Deno.test("completed evidence never substitutes for a live caller or an unpublis
       ]
     ) assertEquals((await inspect(changed)).worker, "unknown");
     assertEquals(calls, 4);
+    await fx.session(SESSION_B);
+    const claude = new ClaudeSession(fx, SESSION_C);
+    await claude.start();
+    const verify = localRecoverySource(options, { idle: () => Promise.resolve(true) });
+    for (
+      const worker of [
+        { tool: "codex", model: ASTRA_MODEL, sessionRef: SESSION_B },
+        { tool: "claude-code", model: claude.model, sessionRef: SESSION_C },
+      ] as const
+    ) {
+      assertEquals(await verify({ ...a, worker }), { worker: "stopped", worktree: "unchanged" });
+      const mismatch = { ...worker, model: "wrong-model" };
+      assertEquals((await verify({ ...a, worker: mismatch })).worker, "unknown");
+      assertEquals((await inspect({ ...a, worker })).worker, "unknown");
+    }
+    assertEquals(calls, 6);
     const busy = localRecoverySource(options, { checkoutIdle: () => Promise.resolve(false) });
     assertEquals((await busy(a)).worker, "running");
   }));

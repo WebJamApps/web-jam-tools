@@ -166,6 +166,8 @@ function verifySteps(text: string, a: Assignment, request: string) {
         );
         pending.add(id);
       } else requireEvidence(step.status === "DONE" || step.status === "ERROR");
+    } else if (step.type === "CHECKPOINT") {
+      requireEvidence(step.source === "SYSTEM" && step.status === "DONE" && !calls);
     } else if (step.type === "SYSTEM_MESSAGE") {
       requireEvidence(
         step.source === "SYSTEM" && step.status === "DONE" && typeof step.content === "string",

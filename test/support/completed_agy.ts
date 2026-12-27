@@ -211,8 +211,8 @@ export async function publicationQueue(fx: DirectorFixture) {
   const options = fx.options(SESSION_B);
   const { runId } = await startRun({ kind: "prs", repository, goal: "PRs" }, options);
   await refreshPullRequestRun(runId, pulls, options);
-  const queue = (own = true, recovery = inspect) =>
-    githubQueueSource(runId, options, pulls, recovery, own, (...args) => {
+  const queue = (own = true, recovery = inspect, coordinator = options) =>
+    githubQueueSource(runId, coordinator, pulls, recovery, own, (...args) => {
       args[4] = read;
       return githubQueueFacts(...args);
     }, async (path) => String(path) === "/tmp/fix-pr-7" ? String(path) : await Deno.realPath(path));
