@@ -1,5 +1,7 @@
 /** A human can accept overlap with earlier Codex estimates for one Director invocation. */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { requireOwnedRun } from "./authority.ts";
+import { latestHumanSkillCall } from "./human_messages.ts";
 import { invocationDigest } from "./invocation.ts";
 import { readCoordinatorMessages } from "./operator_capacity.ts";
 import type { RunRecord } from "./record.ts";
@@ -13,6 +15,14 @@ async function evidence(record: RunRecord, options: DirectorOptions, maxAge: num
   const { sessionId, generation, invocation } = record.coordinator;
   const messages = await readCoordinatorMessages(sessionId, options);
   const message = messages.at(-1);
+  const original = latestHumanSkillCall(messages);
+  if (
+    !original || original.cancelled || original.messageId !== invocation?.messageId ||
+    original.timestamp !== invocation.timestamp ||
+    await invocationDigest(original.text) !== invocation.digest
+  ) {
+    throw new Error("The original Director invocation cannot be verified");
+  }
   const now = (options.now?.() ?? new Date()).getTime();
   const at = Date.parse(message?.timestamp ?? "");
   if (
@@ -64,7 +74,8 @@ export async function codexOverride(record: RunRecord, options: DirectorOptions)
   try {
     const current = await evidence(record, options, HOUR);
     if (current.digest === saved.digest && current.messageId === saved.messageId) return current;
-  } catch {
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) throw error;
     // An unreadable or superseded instruction grants no exception.
   }
 }
@@ -80,9 +91,8 @@ export async function launchReservations(
   ...args: Parameters<typeof activeAllowanceReservations>
 ) {
   const total = activeAllowanceReservations(...args);
-  if (!total.minimums.codex || total.unsized.codex) return total;
   const approval = await codexOverride(record, options);
-  if (!approval) return total;
+  if (!approval || !total.minimums.codex || total.unsized.codex) return total;
   const cutoff = Date.parse(approval.observedAt);
   const [runs, exclude, live] = args;
   const later = runs.map((run) => ({

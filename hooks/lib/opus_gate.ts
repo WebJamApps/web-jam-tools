@@ -1,3 +1,4 @@
+import { authorizationEntries, UncertainAuthorship } from "./agent_messages.ts";
 /**
  * Delegation gate decisions (web-jam-tools#965, web-jam-tools#1781).
  *
@@ -87,7 +88,17 @@ export const FABLE_TASK_LABEL = "fable";
 export const LABEL_CACHE_TTL_MS = 10 * 60 * 1000;
 
 /** Reads a file as text, returning null when it is missing or unreadable. */
-export type ReadText = (path: string) => string | null;
+export type ReadText = ((path: string) => string | null) & { home?: string };
+
+function attributedPrompts(path: string, raw: string, read: ReadText) {
+  const session = path.split("/").at(-1)?.replace(/\.jsonl$/, "") ?? "";
+  return authorizationEntries(
+    { tool: "claude", session },
+    raw,
+    parseTranscriptJsonl(raw, true),
+    read.home,
+  );
+}
 
 export interface IssueRef {
   /** `Owner/Name` */
@@ -680,7 +691,7 @@ function findSpawningContext(
 
   const raw = read(files.mainTranscriptPath);
   if (raw === null) return null;
-  const entries = parseTranscriptJsonl(raw);
+  const entries = attributedPrompts(files.mainTranscriptPath, raw, read);
   const spawnIndex = entries.findIndex((entry) =>
     entry.isSidechain !== true && toolUseIds(entry).includes(toolUseId)
   );
@@ -1165,13 +1176,13 @@ export function decideMainThreadEdit(
       "The session transcript could not be read, so the session model is unknown.",
     );
   }
-  const entries = parseTranscriptJsonl(raw);
-  const info = getOpusGateInfo(entries);
+  const info = getOpusGateInfo(parseTranscriptJsonl(raw));
   if (!info.model) {
     return allow("main", "The session model could not be determined from the transcript.");
   }
   // Revision 1.3.0: Opus, and every model other than Fable, edits directly with no grant.
   if (!isFableModel(info.model)) return allow("main");
+  const entries = attributedPrompts(transcriptPath, raw, read);
   if (fableEditApprovalActive(entries)) return allow("main");
   const repos = taskGrantRepos(entries, lookupLabels, repoOf);
   if (repos.some((repo) => writesStayIn(repo, targets, repoOf, replacedEntries))) {
@@ -1331,6 +1342,12 @@ export function decide(
     }
     return decision;
   } catch (err) {
+    if (err instanceof UncertainAuthorship) {
+      return allow(
+        payload.agent_id ? "subagent" : "main",
+        err.message + " Proceeding by workflow default.",
+      );
+    }
     return allow(
       "main",
       `The gate's checker threw an error (${

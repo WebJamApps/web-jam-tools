@@ -1904,7 +1904,11 @@ Deno.test("agy: a reply in a turn the transcript attributes to another conversat
       { env: session.env, log: () => {}, errorLog: (m) => err.push(m) },
     );
     assertEquals(code, 1);
-    assertEquals(err.join("\n").includes("does not appear word for word"), true, err.join("\n"));
+    assertEquals(
+      err.join("\n").includes("Cannot verify the receiving session"),
+      true,
+      err.join("\n"),
+    );
     assertEquals((await getGate1Status(docPath, { stateDir })).status, "open");
   } finally {
     await Deno.remove(tempDir, { recursive: true });

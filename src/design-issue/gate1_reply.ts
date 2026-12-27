@@ -23,11 +23,12 @@
 
 import { join } from "@std/path";
 import {
-  extractEntryText,
-  isHumanPrompt,
-  isOwnSessionUserTurnBoundary,
+  humanTurns,
+  readAgentMessages,
+  UncertainAuthorship,
+} from "../../hooks/lib/agent_messages.ts";
+import {
   parseTranscriptJsonl,
-  tagAntigravityEntries,
   type TranscriptEntry,
 } from "../../hooks/lib/select_transcript_entry.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
@@ -110,14 +111,6 @@ function parseStrict(text: string, path: string): TranscriptEntry[] {
 
 // ---------------------------------------------------------------- Claude Code
 
-/** Josh's own turns in a Claude Code transcript: prompts a person sent, nothing else. */
-export function claudeCodeJoshTurns(entries: readonly TranscriptEntry[]): JoshTurn[] {
-  return entries.filter((e) => isHumanPrompt(e)).map((e) => ({
-    text: extractEntryText(e),
-    at: parseTime(e.timestamp),
-  }));
-}
-
 async function claudeCodeSession(
   sessionId: string,
   env: (name: string) => string | undefined,
@@ -155,8 +148,13 @@ async function claudeCodeSession(
     );
   }
   const transcriptPath = matches[0];
-  const entries = parseStrict(await readText(transcriptPath), transcriptPath);
-  return { surface: "Claude Code", transcriptPath, turns: claudeCodeJoshTurns(entries) };
+  const raw = await readText(transcriptPath);
+  parseStrict(raw, transcriptPath);
+  return {
+    surface: "Claude Code",
+    transcriptPath,
+    turns: verified("claude", sessionId, raw, home, transcriptPath),
+  };
 }
 
 // ---------------------------------------------------------------- agy / Antigravity
@@ -165,17 +163,6 @@ async function claudeCodeSession(
 export function agyUserRequestText(content: string): string {
   const match = content.match(/<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/);
   return match ? match[1] : "";
-}
-
-/** Josh's own turns in an agy transcript: this conversation's prompts, never another's. */
-export function agyJoshTurns(
-  entries: readonly TranscriptEntry[],
-  conversationId: string,
-): JoshTurn[] {
-  return entries.filter((e) => isOwnSessionUserTurnBoundary(e, conversationId)).map((e) => ({
-    text: agyUserRequestText(extractEntryText(e)),
-    at: parseTime(e.created_at),
-  }));
 }
 
 async function agySession(
@@ -213,10 +200,11 @@ async function agySession(
       `agy conversation ${sessionId} is a subagent's (or cannot be shown not to be); its prompts were written by its parent, not typed by Josh: ${transcriptPath}`,
     );
   }
-  // The shared tagging helper keeps an entry's own conversation id, so a turn the transcript
-  // attributes to another conversation stays excluded.
-  const tagged = tagAntigravityEntries(context.entries, { conversationId });
-  return { surface: "agy", transcriptPath, turns: agyJoshTurns(tagged, conversationId) };
+  return {
+    surface: "agy",
+    transcriptPath,
+    turns: verified("agy", sessionId, context.source!.raw, env("HOME"), transcriptPath),
+  };
 }
 
 // ---------------------------------------------------------------- Codex
@@ -227,37 +215,6 @@ export function isCodexInjectedText(text: string): boolean {
   if (t.startsWith("# AGENTS.md instructions")) return true;
   const open = t.match(/^<([A-Za-z_][\w-]*)(?:\s[^>]*)?>/);
   return open !== null && t.endsWith(`</${open[1]}>`);
-}
-
-/** Josh's own turns in a Codex rollout: user messages, minus the blocks Codex injects. */
-export function codexJoshTurns(
-  records: readonly Record<string, unknown>[],
-  path: string,
-): JoshTurn[] {
-  const turns: JoshTurn[] = [];
-  for (const record of records) {
-    if (record.type !== "response_item" || !isRecord(record.payload)) continue;
-    const message = record.payload;
-    if (message.type !== "message" || message.role !== "user") continue;
-    if (!Array.isArray(message.content)) {
-      throw new Gate1ReplyRefusal(
-        `Cannot parse a user message in the session transcript at ${path}`,
-      );
-    }
-    const parts: string[] = [];
-    for (const part of message.content) {
-      if (!isRecord(part)) {
-        throw new Gate1ReplyRefusal(
-          `Cannot parse a user message in the session transcript at ${path}`,
-        );
-      }
-      if (part.type === "input_text" && typeof part.text === "string") {
-        if (!isCodexInjectedText(part.text)) parts.push(part.text);
-      }
-    }
-    if (parts.length > 0) turns.push({ text: parts.join("\n"), at: parseTime(record.timestamp) });
-  }
-  return turns;
 }
 
 async function codexSession(
@@ -295,7 +252,8 @@ async function codexSession(
     );
   }
   const transcriptPath = matches[0];
-  const records = parseStrict(await readText(transcriptPath), transcriptPath) as Record<
+  const raw = await readText(transcriptPath);
+  const records = parseStrict(raw, transcriptPath) as Record<
     string,
     unknown
   >[];
@@ -309,7 +267,32 @@ async function codexSession(
       `Codex session ${sessionId} is not one Josh started; its prompts were not typed by him: ${transcriptPath}`,
     );
   }
-  return { surface: "Codex", transcriptPath, turns: codexJoshTurns(records, transcriptPath) };
+  return {
+    surface: "Codex",
+    transcriptPath,
+    turns: verified("codex", sessionId, raw, env("HOME"), transcriptPath).filter((t) =>
+      !isCodexInjectedText(t.text)
+    ),
+  };
+}
+
+function verified(
+  tool: "codex" | "claude" | "agy",
+  session: string,
+  raw: string,
+  home: string | undefined,
+  path: string,
+): JoshTurn[] {
+  try {
+    return humanTurns(readAgentMessages({ tool, session }, raw, home ?? "")).map((
+      { text, time },
+    ) => ({ text, at: time }));
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) {
+      throw new Gate1ReplyRefusal(error.message + " in " + path);
+    }
+    throw error;
+  }
 }
 
 // ---------------------------------------------------------------- the check

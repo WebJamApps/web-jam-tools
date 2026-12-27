@@ -1,3 +1,4 @@
+import { emptyHistory } from "./fixtures/agent_messages.ts";
 /**
  * test/fix_run.test.ts
  *
@@ -26,6 +27,7 @@ const DENO_CONFIG_PATH = new URL("../deno.json", import.meta.url).pathname;
 function agyTranscriptLine(text: string, stepIndex = 0): string {
   return JSON.stringify({
     type: "USER_INPUT",
+    created_at: "2026-11-18T01:10:57.943Z",
     timestamp: "2026-11-18T01:10:57.943Z",
     source: "USER_EXPLICIT",
     step_index: stepIndex,
@@ -45,6 +47,7 @@ interface AgyHarness {
 
 async function setupAgyHarness(): Promise<AgyHarness> {
   const root = await Deno.makeTempDir({ prefix: "fix-run-1845-" });
+  emptyHistory(root);
   const brainRoot = join(root, ".gemini", "antigravity-cli", "brain");
   const convATranscript = join(
     brainRoot,
@@ -370,6 +373,7 @@ Deno.test("web-jam-tools#1845: all 12 agy strict conversation-binding cases in r
       }
 
       const envReader = makeEnvReader({
+        HOME: harness.root,
         AGY_HOOK_RECORD_PATH: harness.recordPath,
         AGY_CONVERSATION_ID: c.conversationId,
         AGY_TRANSCRIPT_PATH: c.transcriptPath,
@@ -506,6 +510,7 @@ Deno.test("resolveAntigravityWriteContext(true): fails closed when damaged lines
     await Deno.writeTextFile(harness.recordPath, `${convARow}\n`);
     const call = await readTypedSkillCall(
       makeEnvReader({
+        HOME: harness.root,
         AGY_HOOK_RECORD_PATH: harness.recordPath,
         AGY_CONVERSATION_ID: "conv-a",
         AGY_TRANSCRIPT_PATH: "",
@@ -1274,6 +1279,7 @@ Deno.test("readTypedSkillCall refuses a Claude Code helper's turn, so --from-ses
   const home = await Deno.makeTempDir();
   const id = "12345678-1234-5678-abcd-123456789abc";
   try {
+    emptyHistory(home);
     await Deno.mkdir(`${home}/.claude/projects/probe`, { recursive: true });
     const write = (sidechain: boolean) =>
       Deno.writeTextFile(
@@ -1281,6 +1287,9 @@ Deno.test("readTypedSkillCall refuses a Claude Code helper's turn, so --from-ses
         JSON.stringify({
           type: "user",
           timestamp: "2026-11-26T01:00:00Z",
+          uuid: "request",
+          entrypoint: "cli",
+          sessionId: id,
           origin: { kind: "human" },
           isSidechain: sidechain,
           message: { role: "user", content: "/fix-pr web-jam-tools#1907" },

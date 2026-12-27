@@ -1,3 +1,5 @@
+import { claudeRows, hookTestHome, json } from "./fixtures/agent_messages.ts";
+const home = hookTestHome();
 // opus_delegation_gate_hook.test.ts — web-jam-tools#641
 //
 // Exercises hooks/opus-delegation-gate.sh end-to-end by shelling out to it
@@ -33,6 +35,7 @@ async function runHook(
     // CircleCI's Bash startup file can prepend real binaries ahead of the test fixtures,
     // and live ~/.claude/state/workflow-switch.json must not release unrelated test cases.
     env: {
+      HOME: home,
       WORKFLOW_SWITCH_PATH: "/nonexistent/workflow-switch.json",
       WORKFLOW_SWITCH_LOG_PATH: "/nonexistent/workflow-switch.log",
       ...env,
@@ -60,7 +63,10 @@ async function withTranscript(
 ): Promise<void> {
   const path = await Deno.makeTempFile({ suffix: ".jsonl" });
   try {
-    await Deno.writeTextFile(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    await Deno.writeTextFile(
+      path,
+      json(...claudeRows(path.split("/").at(-1)!.slice(0, -6), lines)),
+    );
     await fn(path);
   } finally {
     await Deno.remove(path);
@@ -212,7 +218,7 @@ async function withSession(
     lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
   try {
     await Deno.mkdir(subagentsDir, { recursive: true });
-    await Deno.writeTextFile(`${root}/sess.jsonl`, toJsonl(main));
+    await Deno.writeTextFile(`${root}/sess.jsonl`, json(...claudeRows("sess", main)));
     for (const agent of agents) {
       if (agent.meta) {
         await Deno.writeTextFile(

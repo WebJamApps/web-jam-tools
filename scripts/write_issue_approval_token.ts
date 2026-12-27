@@ -50,6 +50,7 @@
  *     --title "Title 3"
  */
 
+import {authorizationEntries,UncertainAuthorship} from "../hooks/lib/agent_messages.ts";
 import { dirname } from "@std/path";
 import { parseArgs } from "@std/cli/parse-args";
 import { readCodexTypedSession } from "../hooks/lib/codex_session_reader.ts";
@@ -64,7 +65,7 @@ import {
 import {
   conversationIdFromTranscriptPath,
   loadTranscript,
-  readTranscriptFile,
+  parseTranscriptJsonl, tagAntigravityEntries,
   type TranscriptEntry,
 } from "../hooks/lib/select_transcript_entry.ts";
 import {
@@ -369,6 +370,7 @@ export function writeApprovalTokenSync(
  * whose conversation counts as "own", and whether this call is itself a subagent's turn.
  */
 export interface ResolvedWriteContext {
+  source?: {raw:string;tool:"claude"|"agy"};
   entries: TranscriptEntry[];
   ownConversationId: string | null;
   isSubagentInvocation: boolean;
@@ -387,10 +389,11 @@ export interface ResolvedWriteContext {
 export async function resolveClaudeCodeWriteContext(
   sessionId: string,
   strict = false,
+  home = Deno.env.get("HOME") || Deno.env.get("USERPROFILE") || "",
 ): Promise<ResolvedWriteContext | null> {
   if (!sessionId) return null;
   if (strict && !isSafeSessionId(sessionId)) return null;
-  const home = Deno.env.get("HOME") || Deno.env.get("USERPROFILE") || "/home/joshua";
+
   const projectsDir = `${home}/.claude/projects`;
   let matchPath: string | null = null;
   try {
@@ -411,12 +414,11 @@ export async function resolveClaudeCodeWriteContext(
     return null;
   }
   if (!matchPath) return null;
-  const entries = strict
-    ? await readTranscriptFile(matchPath, null, true)
-    : await loadTranscript(matchPath);
+  const raw=await Deno.readTextFile(matchPath);
+  const entries=parseTranscriptJsonl(raw,strict);
   return {
-    entries,
-    ownConversationId: sessionId,
+    entries,source:{tool:"claude",raw},
+    ownConversationId:sessionId,
     isSubagentInvocation: tailIsCurrentlySidechain(entries),
   };
 }
@@ -501,14 +503,16 @@ export async function resolveAntigravityWriteContext(
       return null;
     }
     let entries: TranscriptEntry[];
+    let raw:string;
     try {
-      entries = await readTranscriptFile(targetTranscriptPath, null, true);
+      raw=await Deno.readTextFile(targetTranscriptPath);
+      entries=tagAntigravityEntries(parseTranscriptJsonl(raw,true),{conversationId:conversationIdFromTranscriptPath(targetTranscriptPath)});
     } catch {
       return null;
     }
     return {
       entries,
-      ownConversationId: targetConversationId,
+      source:{tool:"agy",raw},ownConversationId: targetConversationId,
       isSubagentInvocation: await antigravityTranscriptIsSubagent(
         targetTranscriptPath,
         targetConversationId,
@@ -617,8 +621,10 @@ export async function resolveWriteContext(
 ): Promise<ResolvedWriteContext> {
   if (options.transcriptPath) {
     let entries: TranscriptEntry[];
+    let raw:string|undefined;
     try {
-      entries = await loadTranscript(options.transcriptPath);
+      raw=await Deno.readTextFile(options.transcriptPath);
+      entries=tagAntigravityEntries(parseTranscriptJsonl(raw,true),{conversationId:conversationIdFromTranscriptPath(options.transcriptPath)});
     } catch {
       entries = [];
     }
@@ -626,7 +632,7 @@ export async function resolveWriteContext(
     const isAntigravityTranscript = antigravityBrainRoot(options.transcriptPath) !== null;
     return {
       entries,
-      ownConversationId,
+      ownConversationId, source:raw?{raw, tool:isAntigravityTranscript?"agy":"claude"}:undefined,
       isSubagentInvocation: tailIsCurrentlySidechain(entries) ||
         (isAntigravityTranscript &&
           await antigravityTranscriptIsSubagent(options.transcriptPath, ownConversationId || "")),
@@ -649,7 +655,7 @@ export async function resolveWriteContext(
     };
   }
 
-  const claudeCode = await resolveClaudeCodeWriteContext(options.sessionId);
+  const claudeCode = await resolveClaudeCodeWriteContext(options.sessionId,true);
   if (claudeCode) return claudeCode;
 
   // The conversation the skill-run hook handed this command, read in strict mode: never the newest
@@ -664,6 +670,13 @@ export async function resolveWriteContext(
   return { entries: [], ownConversationId: null, isSubagentInvocation: false };
 }
 
+/** Serve token and fix-pr checks from the same original transcript snapshot. */
+export function attributedContext(context:ResolvedWriteContext,home?:string) {
+  const {source,ownConversationId:session}=context;
+  if (!source||!session||context.isSubagentInvocation) return context;
+  return {...context,entries:authorizationEntries({tool:source.tool,session},source.raw,context.entries,home)};
+}
+
 /** Runs the decision 21 authorization check for one CLI invocation. Exported for testing. */
 export async function authorizeWrite(
   options: {
@@ -671,10 +684,16 @@ export async function authorizeWrite(
     transcriptPath?: string;
     conversationId?: string;
     titles?: readonly string[];
+    home?:string;
   },
 ): Promise<TokenWriteAuthorizationResult> {
-  const context = await resolveWriteContext(options);
-  return checkTokenWriteAuthorization({ ...context, titles: options.titles });
+  try{
+    const context = attributedContext(await resolveWriteContext(options),options.home);
+    return checkTokenWriteAuthorization({ ...context, titles: options.titles });
+  }catch(error){
+    if(error instanceof UncertainAuthorship)return {ok:false,reason:error.message};
+    throw error;
+  }
 }
 
 if (import.meta.main) {

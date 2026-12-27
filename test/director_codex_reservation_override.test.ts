@@ -14,18 +14,9 @@ import {
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 
+import { earlierIssue as issue, replay } from "./support/director_delivery_fixture.ts";
+import { approval, checkIn, iso, json, offer } from "./fixtures/agent_messages.ts";
 const repository = "WebJamApps/web-jam-tools";
-const issue = (number: number) => ({
-  repository,
-  number,
-  skill: "work-issue" as const,
-  worker: {
-    tool: "claude-code" as const,
-    model: "claude-opus-5-6",
-    effort: "high",
-    ultracode: false,
-  },
-});
 
 async function setup(fx: DirectorFixture) {
   await fx.session(SESSION_A);
@@ -288,3 +279,135 @@ Deno.test("an instruction older than the invocation grants nothing and unsized w
     assertEquals(total.minimums.codex, 0.44);
     assertEquals(then > invokedAt, true);
   }));
+
+for (const tool of ["codex", "claude"] as const) {
+  for (const kind of ["control", "verified", "clipped"] as const) {
+    Deno.test(
+      tool + " " + kind + " check-in preserves one approval and one issue claim",
+      () =>
+        withDirectorFixture(async (fx) => {
+          const f = await replay(fx, tool);
+          const saved = await f.authorize();
+          assertEquals(saved.observedAt, iso(approval));
+          assertEquals(saved.expiresAt, iso(approval + 3600000));
+          if (kind !== "control") {
+            const first = await f.deliver(checkIn, kind === "clipped" ? checkIn : undefined);
+            Deno.writeTextFileSync(f.history, json(first), { append: true });
+            await f.deliver(checkIn);
+            await f.deliver("1");
+          }
+          let starts = 0;
+          const launch = async () => {
+            await claimAssignment(f.run.runId, issue(2355), f.director);
+            starts++;
+          };
+          await Promise.allSettled([launch(), launch()]);
+          await assertRejects(launch);
+          await assertRejects(launch);
+          assertEquals(starts, 1);
+          const active = await f.read();
+          assertEquals(active.codexReservationOverride, saved);
+          assertEquals(active.assignments.length, 1);
+          assertEquals(await f.read(f.priorRecord.runId), f.priorRecord);
+          const runs = [f.priorRecord, active];
+          assertEquals(activeAllowanceReservations(runs).minimums.codex, 0.64);
+          for (const offset of [-1000, 0, 1000]) {
+            f.at(approval + 3600000 + offset);
+            assertEquals(
+              (await launchReservations(active, f.director, runs)).minimums.codex,
+              offset < 0 ? 0.1 : 0.64,
+            );
+          }
+        }),
+    );
+  }
+
+  Deno.test(
+    tool + " peer choice neither grants permission nor survives a change before saving",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const f = await replay(fx, tool);
+        await f.deliver("1", undefined, approval);
+        await assertRejects(f.challenge, Error, "recent direct instruction");
+        await f.say("1", offer);
+        const proof = await f.challenge();
+        await f.deliver("1", "1");
+        await assertRejects(() => f.attest(proof.digest), Error, "Cannot tell who sent");
+        assertEquals((await f.read()).codexReservationOverride, undefined);
+        assertEquals((await f.read()).assignments, []);
+      }),
+  );
+
+  Deno.test(
+    tool + " uncertain choice under lock holds even at 90% and for missing or unknown estimates",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const f = await replay(fx, tool);
+        const saved = await f.authorize();
+        await assertRejects(
+          () =>
+            claimAssignment(f.run.runId, issue(2355), {
+              ...f.director,
+              readAllowanceBalances: async () => {
+                await f.deliver("1", "1");
+                return { ...await f.director.readAllowanceBalances(), codex: [0.9] };
+              },
+            }),
+          Error,
+          "Cannot tell who sent",
+        );
+        const active = await f.read();
+        const unknown = structuredClone(f.priorRecord);
+        delete unknown.assignments[0].handoffs[0].allowanceReservation!.minimums!.codex;
+        for (const when of [offer, offer + 61000, approval + 3600000]) {
+          f.at(when);
+          for (const runs of [[], [active], [unknown], [f.priorRecord]]) {
+            await assertRejects(
+              () => launchReservations(active, f.director, runs),
+              Error,
+              "Cannot tell who sent",
+            );
+          }
+        }
+        assertEquals(active.codexReservationOverride, saved);
+        assertEquals(active.assignments, []);
+        Deno.removeSync(f.history);
+        await assertRejects(() => codexOverride(active, f.director), Error, f.history);
+      }),
+  );
+
+  for (
+    const next of [
+      "What is running?",
+      "Cancel the override",
+      "Do not start this worker",
+      "1",
+      "resume",
+    ]
+  ) {
+    Deno.test(
+      tool + " rechecks the original exception after " + next,
+      () =>
+        withDirectorFixture(async (fx) => {
+          const f = await replay(fx, tool);
+          const saved = await f.authorize();
+          if (["1", "Do not start this worker", "resume"].includes(next)) await f.deliver("1", "1");
+          f.at(offer + 61000);
+          if (next === "resume") await f.invoke(next, offer + 61000);
+          else await f.say(next, offer + 61000);
+          const active = await f.read();
+          assertEquals(await codexOverride(active, f.director), undefined);
+          assertEquals(active.codexReservationOverride, saved);
+          if (next === "1") {
+            await f.attest((await f.challenge()).digest);
+            const fresh = (await f.read()).codexReservationOverride!;
+            assertEquals(fresh.observedAt, iso(offer + 61000));
+            assertEquals(fresh.expiresAt, iso(offer + 61000 + 3600000));
+          } else {
+            await assertRejects(() => claimAssignment(f.run.runId, issue(2355), f.director));
+            assertEquals((await f.read()).assignments, []);
+          }
+        }),
+    );
+  }
+}

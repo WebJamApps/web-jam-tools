@@ -1,3 +1,4 @@
+import { UncertainAuthorship } from "./agent_messages.ts";
 import {
   type CodexSkillCall,
   codexSkillCall,
@@ -14,6 +15,7 @@ import {
   isOwnSessionUserTurnBoundary,
 } from "./select_transcript_entry.ts";
 import {
+  attributedContext,
   resolveAntigravityWriteContext,
   resolveClaudeCodeWriteContext,
   type ResolvedWriteContext,
@@ -81,14 +83,15 @@ export async function readTypedSkillCall(
     const surface = env("WJT_SURFACE");
     if (surface === "codex" || (surface === "claude" && !claudeId)) return null;
     const context = claudeId
-      ? await resolveClaudeCodeWriteContext(claudeId, true)
+      ? await resolveClaudeCodeWriteContext(claudeId, true, env("HOME") ?? "")
       : await resolveAntigravityWriteContext(true, {
         conversationId: env("AGY_CONVERSATION_ID"),
         transcriptPath: env("AGY_TRANSCRIPT_PATH"),
         recordPath: env("AGY_HOOK_RECORD_PATH"),
       });
-    return context ? latestTypedSkillCall(context) : null;
-  } catch {
+    return context ? latestTypedSkillCall(attributedContext(context, env("HOME") ?? "")) : null;
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) throw error;
     return null;
   }
 }

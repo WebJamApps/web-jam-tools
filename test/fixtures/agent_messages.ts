@@ -76,6 +76,48 @@ export function row(tool: Tool, text: string, time: number, n = 1) {
   };
 }
 
+/** For stateless hook suites. The module owns one private, read-only, empty fixture. */
+export function hookTestHome() {
+  const home = Deno.makeTempDirSync();
+  emptyHistory(home);
+  globalThis.addEventListener("unload", () => Deno.removeSync(home, { recursive: true }), {
+    once: true,
+  });
+  return home;
+}
+
+export function claudeRows(sessionId: string, entries: unknown[]) {
+  let parentUuid: string | null = null;
+  return entries.map((value, i) => {
+    const entry = value as Record<string, unknown>;
+    const result = {
+      sessionId,
+      uuid: "row-" + i,
+      parentUuid,
+      timestamp: iso(approval + i),
+      entrypoint: "cli",
+      ...entry,
+    };
+    if (!entry.isSidechain) parentUuid = result.uuid;
+    return result;
+  });
+}
+export function codexFields() {
+  return {
+    id: crypto.randomUUID(),
+    internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+  };
+}
+
+/** Install a valid, empty delivery history in a disposable test home. */
+export function emptyHistory(home: string) {
+  const dir = home + "/.claude/state/agent-messages";
+  Deno.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = dir + "/sent.jsonl";
+  Deno.writeTextFileSync(path, json({ coverageStart: 0 }), { mode: 0o600 });
+  return path;
+}
+
 export const approval = Date.parse("2026-12-24T21:38:56-05:00");
 export const offer = approval + 206000;
 export const checkIn =

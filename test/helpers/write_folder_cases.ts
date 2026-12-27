@@ -1,3 +1,4 @@
+import { claudeRows, emptyHistory, json } from "../fixtures/agent_messages.ts";
 // The 17 folder-table rows in hooks design revision 2.27.0. Commands are hook input, never run.
 import { assert, assertEquals } from "@std/assert";
 import { analyzeBashWrites } from "../../hooks/lib/bash_write_targets.ts";
@@ -160,10 +161,11 @@ export async function verifyFolderRow(
     const init = await new Deno.Command("git", { args: ["-C", repo, "init", "-q", "-b", "dev"] })
       .output();
     assertEquals(init.code, 0);
+    emptyHistory(home);
     const transcript = `${root}/session.jsonl`;
     await Deno.writeTextFile(
       transcript,
-      [
+      json(...claudeRows("session", [
         {
           type: "user",
           origin: { kind: "human" },
@@ -179,7 +181,7 @@ export async function verifyFolderRow(
             content: "ok",
           },
         },
-      ].map((entry) => JSON.stringify(entry)).join("\n"),
+      ])),
     );
     const row = folderCases(repo, scratch, home)[index];
     assertEquals(analyzeBashWrites(row.command, { cwd: row.cwd, home }), {

@@ -1,5 +1,12 @@
+import { isHumanStartedCodexMeta } from "../../src/agent-message/prompts.ts";
+export { isHumanStartedCodexMeta };
 import { isAbsolute, join, relative } from "node:path";
-import type { MessageHistory, Uncertain } from "./agent_messages.ts";
+import {
+  type MessageHistory,
+  readAgentMessages,
+  type Uncertain,
+  UncertainAuthorship,
+} from "./agent_messages.ts";
 
 export type CodexSessionEnvOptions = {
   env?: (name: string) => string | undefined;
@@ -26,8 +33,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** The tool no longer has this session. Any other failure means its record cannot be trusted. */
 export class SessionGoneError extends Error {}
-
-const supportedSources = ["cli", "vscode"];
 
 /** Recursively list files ending with `suffix` under `dir`. */
 export function findSessionFilesSync(dir: string, suffix: string): string[] {
@@ -185,15 +190,6 @@ function extractSessionMeta(
   return metadata[0].payload;
 }
 
-/** Returns true if `meta` describes a direct human-started Codex CLI or VS Code TUI session. */
-export function isHumanStartedCodexMeta(meta: Record<string, unknown>): boolean {
-  return typeof meta.source === "string" &&
-    supportedSources.includes(meta.source) &&
-    meta.originator === "codex-tui" &&
-    (meta.thread_source === undefined || meta.thread_source === "user") &&
-    (meta.parent_thread_id === undefined || meta.parent_thread_id === null);
-}
-
 function extractNestedParentThreadId(meta: Record<string, unknown>, path: string): string {
   if (!isRecord(meta.source) || !isRecord(meta.source.subagent)) {
     throw new Error(`Not a supported human-started or direct helper Codex session: ${path}`);
@@ -337,30 +333,19 @@ export async function readCodexTypedSession(
   if (meta.id !== threadId || !isHumanStartedCodexMeta(meta)) {
     throw new Error(`Not a supported human-started Codex session: ${path}`);
   }
-  let latestSkillCall: CodexSkillCall | null = null;
-  for (const record of records) {
-    if (record.type !== "response_item" || !isRecord(record.payload)) continue;
-    const message = record.payload;
-    if (message.type !== "message" || message.role !== "user") continue;
-    if (!Array.isArray(message.content) || message.content.length === 0) {
-      throw new Error(`Unreadable user message in ${path}`);
+  const home = options.env ? options.env("HOME") ?? "" : Deno.env.get("HOME");
+  const history = readAgentMessages({ tool: "codex", session: threadId }, text, home);
+  const selected = selectAttributedCodexSkillCall(history);
+  if (selected?.kind === "uncertain") throw new UncertainAuthorship(selected);
+  const latestSkillCall = selected
+    ? {
+      ...selected.call,
+      timestamp: records.find((row) =>
+        row.type === "response_item" && isRecord(row.payload) && row.payload.role === "user" &&
+        row.payload.id === selected.ref
+      )
+        ?.timestamp as string,
     }
-    const parts: string[] = [];
-    for (const part of message.content) {
-      if (!isRecord(part)) throw new Error(`Invalid user content in ${path}`);
-      if (part.type === "input_text") {
-        if (typeof part.text !== "string") throw new Error(`Unreadable user text in ${path}`);
-        parts.push(part.text);
-      } else if (part.type !== "input_image") {
-        throw new Error(`Unknown user content type in ${path}`);
-      }
-    }
-    const call = codexSkillCall(parts.join("\n"));
-    if (call) {
-      latestSkillCall = typeof record.timestamp === "string"
-        ? { ...call, timestamp: record.timestamp }
-        : call;
-    }
-  }
+    : null;
   return { threadId, path, latestSkillCall };
 }

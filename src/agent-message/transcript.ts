@@ -1,8 +1,5 @@
-import {
-  claudeHumanMessages,
-  hasValidHumanSessionMeta,
-  humanMessages,
-} from "../director/human_messages.ts";
+import { createHash } from "node:crypto";
+import { claudeHumanText, codexInput, currentBranch, hasValidHumanSessionMeta } from "./prompts.ts";
 import {
   isHumanPrompt,
   queuedClaudePrompt,
@@ -64,9 +61,14 @@ export function transcript(owner: Recipient, raw: string): Transcript {
     })
   ) throw new Error("Missing Claude prompt identity");
   const messages = owner.tool === "codex"
-    ? humanMessages(raw)
+    ? rows.flatMap((row) => codexInput(row, true) ?? [])
     : owner.tool === "claude"
-    ? claudeHumanMessages({ sessionId, rows: main, path: "" })
+    ? currentBranch(main).flatMap((row) => {
+      const sent = claudeHumanText(row, sessionId);
+      return sent
+        ? [{ text: sent.text, messageId: row.uuid as string, timestamp: row.timestamp as string }]
+        : [];
+    })
     : rows.filter((row) => row.type === "USER_INPUT" && row.source === "USER_EXPLICIT").map(
       agyInput,
     );
@@ -79,7 +81,7 @@ export function transcript(owner: Recipient, raw: string): Transcript {
     const ref = owner.tool === "codex"
       ? (p?.role === "user" ? p.id : undefined)
       : owner.tool === "agy"
-      ? String(row.step_index)
+      ? (row.step_index === undefined ? undefined : String(row.step_index))
       : row.uuid;
     if (typeof ref === "string") {
       if (positions.has(ref)) throw new Error("Replayed transcript entry");
@@ -120,10 +122,10 @@ export function transcript(owner: Recipient, raw: string): Transcript {
   return { lines, turns, completed, active };
 }
 
-export async function boundary(t: Transcript, count = t.lines.length) {
+export function boundary(t: Transcript, count = t.lines.length) {
   if (count > t.lines.length) throw new Error("Missing transcript boundary");
   const bytes = new TextEncoder().encode(t.lines.slice(0, count).join("\n"));
-  return { count, digest: new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).toHex() };
+  return { count, digest: createHash("sha256").update(bytes).digest("hex") };
 }
 
 export const comparable = (s: string) => s.replace(/[ \r\n\u0085\u2028\u2029]+/gu, " ");

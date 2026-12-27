@@ -1,3 +1,5 @@
+import { claudeRows, hookTestHome, json } from "./fixtures/agent_messages.ts";
+const home = hookTestHome();
 // opus_gate_lib.test.ts — web-jam-tools#965
 //
 // Unit tests for hooks/lib/opus_gate.ts (design decisions D-6 and D-7). Files are supplied through
@@ -153,11 +155,11 @@ function spawn(toolUseId: string): TranscriptEntry {
 }
 
 function jsonl(entries: unknown[]): string {
-  return entries.map((e) => JSON.stringify(e)).join("\n");
+  return json(...claudeRows("sess", entries));
 }
 
 function reader(files: Record<string, string>): ReadText {
-  return (path) => (path in files ? files[path] : null);
+  return Object.assign((path: string) => (path in files ? files[path] : null), { home });
 }
 
 function meta(id: string, fields: Record<string, unknown>): Record<string, string> {
@@ -713,7 +715,7 @@ Deno.test("fix-pr: only a named PR in a typed skill call approves, including wra
   for (const [calls, expected] of [[approves, "allow"], [refuses, "deny"]] as const) {
     for (const call of calls) {
       // A bare number names the repository of the folder Josh typed the call in.
-      const typed = { ...human(call), cwd: "/work/web-jam-tools" };
+      const typed = { ...human(call), promptSource: "typed", cwd: "/work/web-jam-tools" };
       const read = reader({ [MAIN]: jsonl([typed, assistant("claude-fable-5-2")]) });
       assertEquals(
         decideMainThreadEdit(MAIN, read, labels, [TOOLS_FILE], twoRepos).decision,
@@ -1539,7 +1541,7 @@ async function runCli(
       "--allow-write",
       new URL("../hooks/lib/opus_gate.ts", import.meta.url).pathname,
     ],
-    env,
+    env: { HOME: home, ...env },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -1571,8 +1573,7 @@ Deno.test("CLI: prints a decision for a payload and allows by workflow default o
 // --- Workflow switch unit tests (web-jam-tools#1046) ---
 
 Deno.test("decide: switchChecker releasing allows an otherwise-denied edit", () => {
-  const read: ReadText = (p) =>
-    p === "sess.jsonl" ? jsonl([human("no phrase"), assistant("claude-fable-5-2")]) : null;
+  const read = reader({ "sess.jsonl": jsonl([human("no phrase"), assistant("claude-fable-5-2")]) });
 
   const releasedChecker = (guard: string) => ({
     released: guard === "opus-delegation-gate",

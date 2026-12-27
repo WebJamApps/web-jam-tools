@@ -1,3 +1,4 @@
+import { claudeRows, emptyHistory, json } from "./fixtures/agent_messages.ts";
 // write_issue_approval_token_chat_approval.test.ts — web-jam-tools#1054 (design decision D-35)
 //
 // The token writer recognises Josh's approval given in chat: his latest reply follows the agent
@@ -254,10 +255,11 @@ async function runWriter(
   titles: readonly string[] = TITLES,
 ): Promise<{ code: number; stdout: string; stderr: string; tokenPath: string; dir: string }> {
   const dir = await Deno.makeTempDir();
+  emptyHistory(dir);
   const transcript = `${dir}/transcript.jsonl`;
   const tokenPath = `${dir}/token.json`;
   if (entries) {
-    await Deno.writeTextFile(transcript, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    await Deno.writeTextFile(transcript, json(...claudeRows("sess-chat-1", entries)));
   }
   const cmd = new Deno.Command("deno", {
     args: [
@@ -278,6 +280,7 @@ async function runWriter(
     stderr: "piped",
     env: {
       ...Deno.env.toObject(),
+      HOME: dir,
       WRITE_ISSUE_APPROVAL_TOKEN_TEST_TRANSCRIPT_PATH: transcript,
       WRITE_ISSUE_APPROVAL_TOKEN_TEST_CONVERSATION_ID: "sess-chat-1",
     },
