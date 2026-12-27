@@ -34,6 +34,7 @@ import {
   claimPullRequestAction,
   completePrRun,
   consumePrLaunch,
+  recheckContinuation,
   recordAnswer,
   recordAssignmentProgress,
   recordContinuation,
@@ -2408,6 +2409,12 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
 
     // Once a native attempt exists, a worker identity and summary cannot bypass observation.
     const next = await claimContinuation(run.runId, codexClaim.key, director);
+    const approval = await recheckContinuation(
+      run.runId,
+      codexClaim.key,
+      next.continuationId,
+      director,
+    );
     const pending = await recordNativeContinuation(run.runId, codexClaim.key, next.continuationId, {
       coordinatorSessionId: SESSION_A,
       sessionId: SESSION_B,
@@ -2416,6 +2423,10 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
       promptDigest: "c".repeat(64),
       noticeDigest: "e".repeat(64),
       worktreeDigest: digestAfter,
+    }, {
+      approval,
+      checkout: async () => assert((await Deno.stat(codexWorktree)).isDirectory),
+      worker: async () => assert((await Deno.stat(fixture.sessionPath(SESSION_B))).isFile),
     }, director);
     await assertRejects(
       () =>
