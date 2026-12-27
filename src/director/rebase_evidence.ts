@@ -40,6 +40,22 @@ async function manifest(git: ReadGit, tree: string, file = "package.json"): Prom
   return JSON.parse(await git("show", tree + ":" + file));
 }
 
+function nextPatch(previous: Manifest) {
+  const [major, minor, patch] = previous.version.split(".").map(Number);
+  return [major, minor, patch + 1].join(".");
+}
+
+/** Change only the package version and the lockfile's copy of that root version. */
+function setRootVersion(file: Manifest, path: string, version: string) {
+  if (typeof file.version !== "string") throw new Error("Missing manifest version");
+  if (path === "package-lock.json" && file.packages?.[""]) {
+    if (file.packages[""].version !== file.version) throw new Error("Inconsistent lockfile");
+    file.packages[""].version = version;
+  }
+  file.version = version;
+  return file;
+}
+
 /** Permit only a needed patch bump, including the matching root lockfile fields. */
 async function verifyBump(
   git: ReadGit,
@@ -74,16 +90,11 @@ async function verifyBump(
   if (versionState(previous, before) !== "needs-bump") {
     throw new Error("Unnecessary version adjustment");
   }
-  const [major, minor, patch] = previous.version.split(".").map(Number);
-  const next = [major, minor, patch + 1].join(".");
+  const next = nextPatch(previous);
   for (const file of files) {
     const left = await manifest(git, expected, file), right = await manifest(git, actual, file);
     if (left.version !== before.version) throw new Error("Inconsistent version adjustment");
-    left.version = next;
-    if (file === "package-lock.json" && left.packages?.[""]) {
-      if (left.packages[""].version !== before.version) throw new Error("Inconsistent lockfile");
-      left.packages[""].version = next;
-    }
+    setRootVersion(left, file, next);
     if (
       JSON.stringify(left) !== JSON.stringify(right) || versionState(previous, right) !== "current"
     ) {
@@ -237,21 +248,6 @@ function splitBlobLines(text: string): { lines: string[]; trailingNewline: boole
   return { lines: body.length === 0 ? [] : body.split("\n"), trailingNewline };
 }
 
-function replaceVersionValue(
-  lines: string[],
-  version: string,
-  maxReplacements = 1,
-): string[] | null {
-  let replaced = 0;
-  const out = lines.map((line) =>
-    line.replace(/("version"\s*:\s*)"\d+\.\d+\.\d+"/g, (_m, prefix) => {
-      replaced++;
-      return `${prefix}"${version}"`;
-    })
-  );
-  return replaced >= 1 && replaced <= maxReplacements ? out : null;
-}
-
 function matchResolvedHunks(
   parsed: ParsedConflictFile,
   actual: string[],
@@ -284,17 +280,52 @@ function matchResolvedHunks(
   return step(0, 0);
 }
 
-function validManifestHunk(
-  hunk: ConflictHunk,
-  resolution: string[],
-  nextVersion: string,
-  isLockfile: boolean,
-): boolean {
-  const max = isLockfile ? 2 : 1;
-  const fromOurs = replaceVersionValue(hunk.ours, nextVersion, max);
-  const fromTheirs = replaceVersionValue(hunk.theirs, nextVersion, max);
-  return (fromOurs !== null && sameLines(resolution, fromOurs)) ||
-    (fromTheirs !== null && sameLines(resolution, fromTheirs));
+/** After root versions agree, keep every independent edit. A shared key whose
+ * value both sides replaced differently has no provable resolution. */
+function preservedValues(base: unknown, ours: unknown, theirs: unknown, actual: unknown): boolean {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  if (same(ours, theirs) || same(base, theirs)) return same(ours, actual);
+  if (same(base, ours)) return same(theirs, actual);
+  const object = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  if (!object(base) || !object(ours) || !object(theirs) || !object(actual)) return false;
+  const keys = new Set([base, ours, theirs, actual].flatMap(Object.keys));
+  for (const key of keys) {
+    const field = (obj: Record<string, unknown>) => Object.hasOwn(obj, key) ? obj[key] : undefined;
+    if (!preservedValues(field(base), field(ours), field(theirs), field(actual))) return false;
+  }
+  return true;
+}
+
+async function verifyManifestConflict(
+  git: ReadGit,
+  old: Change,
+  next: Change,
+  path: string,
+  version: string,
+) {
+  const normalized = async (id: string) =>
+    setRootVersion(await manifest(git, id, path), path, version);
+  if (
+    !preservedValues(
+      await normalized(old.parent),
+      await normalized(next.parent),
+      await normalized(old.id),
+      await manifest(git, next.id, path),
+    )
+  ) throw new Error("Unexpected version file edits");
+}
+
+/** The parsed comparison above verifies every value, including dependency versions.
+ * Here we also require the original line layout and edits around the version fields. */
+function validManifestHunk(hunk: ConflictHunk, resolution: string[]): boolean {
+  const layout = (lines: string[]) =>
+    lines.map((line) => line.replace(/("version"\s*:\s*)"\d+\.\d+\.\d+"/g, '$1""'));
+  const base = layout(hunk.base), ours = layout(hunk.ours), theirs = layout(hunk.theirs);
+  const actual = layout(resolution);
+  if (sameLines(base, theirs) || sameLines(ours, theirs)) return sameLines(actual, ours);
+  if (sameLines(base, ours)) return sameLines(actual, theirs);
+  return preservedEdit(base, theirs, ours, actual);
 }
 
 function parseConflictOutput(output: string): { tree: string; files: string[] } {
@@ -330,22 +361,19 @@ async function verifyConflict(
     conflictTree,
     actualTree,
   )).split("\n").filter(Boolean);
-  for (const path of differing) {
-    if (!conflicted.has(path)) throw new Error("Unverified rebase conflict");
+  const isManifest = (path: string) => path === "package.json" || path === "package-lock.json";
+  const cleanEdits = differing.filter((path) => !conflicted.has(path));
+  if (cleanEdits.length && (!canAdjust || !cleanEdits.every(isManifest))) {
+    throw new Error("Unverified rebase conflict");
   }
-  let adjust = false;
-  let nextVersion: string | undefined;
-  let baseManifest: Manifest | undefined;
-  const readBlob = async (tree: string, path: string) => {
-    const entry = await git("ls-tree", tree, "--", path);
-    if (!entry.startsWith("100644 blob ")) throw new Error("Unverified rebase conflict");
-    return splitBlobLines(await git("cat-file", "blob", `${tree}:${path}`));
-  };
+  let versions: { base: Manifest; next: string } | undefined;
   for (const path of conflicted) {
     const mergedEntry = await git("ls-tree", conflictTree, "--", path);
-    if (!mergedEntry.startsWith("100644 blob ")) throw new Error("Unverified rebase conflict");
+    const actualEntry = await git("ls-tree", actualTree, "--", path);
+    const mode = /^(100644|100755) blob /.exec(mergedEntry)?.[0];
+    if (!mode || !actualEntry.startsWith(mode)) throw new Error("Unverified rebase conflict");
     const merged = splitBlobLines(await git("cat-file", "blob", `${conflictTree}:${path}`));
-    const actual = await readBlob(actualTree, path);
+    const actual = splitBlobLines(await git("cat-file", "blob", `${actualTree}:${path}`));
     if (
       actual.lines.some((line) =>
         HUNK_OPEN.test(line) || HUNK_BASE.test(line) || HUNK_MID.test(line) ||
@@ -361,35 +389,20 @@ async function verifyConflict(
     ) {
       throw new Error("Unverified rebase conflict");
     }
-    if (canAdjust && (path === "package.json" || path === "package-lock.json")) {
-      if (!baseManifest) {
-        baseManifest = await manifest(git, base);
-        const oldManifest = await manifest(git, old.id);
-        if (versionState(baseManifest, oldManifest) !== "needs-bump") {
-          throw new Error("Unnecessary version adjustment");
-        }
-        const [major, minor, patch] = baseManifest.version.split(".").map(Number);
-        nextVersion = [major, minor, patch + 1].join(".");
+    if (canAdjust && isManifest(path)) {
+      if (!versions) {
+        const previous = await manifest(git, base);
+        const original = await manifest(git, old.id);
+        const state = versionState(previous, original);
+        if (state === "unknown") throw new Error("Unverified manifest version");
+        versions = {
+          base: previous,
+          next: state === "current" ? original.version : nextPatch(previous),
+        };
       }
-      const ok = matchResolvedHunks(
-        parsed,
-        actual.lines,
-        (hunk, resolution) =>
-          validManifestHunk(hunk, resolution, nextVersion!, path === "package-lock.json") ||
-          preservedEdit(hunk.base, hunk.theirs, hunk.ours, resolution),
-      );
+      await verifyManifestConflict(git, old, next, path, versions.next);
+      const ok = matchResolvedHunks(parsed, actual.lines, validManifestHunk);
       if (!ok) throw new Error("Unexpected version file edits");
-      const actualManifest = await manifest(git, actualTree, path);
-      if (actualManifest.version !== nextVersion) {
-        throw new Error("Unexpected version file edits");
-      }
-      if (
-        path === "package-lock.json" && actualManifest.packages?.[""] &&
-        actualManifest.packages[""].version !== nextVersion
-      ) {
-        throw new Error("Inconsistent lockfile");
-      }
-      adjust = true;
       continue;
     }
     const ok = matchResolvedHunks(
@@ -399,7 +412,19 @@ async function verifyConflict(
     );
     if (!ok) throw new Error("Unverified rebase conflict");
   }
-  if (adjust && baseManifest && nextVersion) {
+  if (versions) {
+    const { base: baseManifest, next: nextVersion } = versions;
+    // One manifest can merge cleanly while the other conflicts. The clean
+    // partner must still match Git's tree apart from the required patch.
+    for (const path of cleanEdits) {
+      const before = await manifest(git, conflictTree, path);
+      const after = await manifest(git, actualTree, path);
+      if (
+        versionState(baseManifest, before) !== "needs-bump" ||
+        nextVersion !== nextPatch(baseManifest) ||
+        JSON.stringify(setRootVersion(before, path, nextVersion)) !== JSON.stringify(after)
+      ) throw new Error("Unexpected version file edits");
+    }
     const pkg = await manifest(git, actualTree, "package.json");
     if (versionState(baseManifest, pkg) !== "current" || pkg.version !== nextVersion) {
       throw new Error("Unexpected version file edits");
@@ -413,8 +438,10 @@ async function verifyConflict(
         throw new Error("Missing matching lockfile version adjustment");
       }
     }
+  } else if (cleanEdits.length) {
+    await verifyBump(git, conflictTree, actualTree, base, true);
   }
-  return adjust;
+  return !!versions || cleanEdits.length > 0;
 }
 
 type Change = { parent: string; id: string };

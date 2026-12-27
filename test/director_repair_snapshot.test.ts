@@ -894,21 +894,164 @@ Deno.test("conflict verification accepts additive insertions in either order and
         "app.ts": "1-pr\n2\n3\n4\n5\n6-dev\n",
       }),
     );
-    await git("switch", "-c", "n-bad", nDev);
+    for (const dep of ["evil", undefined]) {
+      await git("switch", "--detach", nDev);
+      const lossy = await commit({
+        "package.json": pkg("1.0.3", dep),
+        "package-lock.json": lock("1.0.3", dep),
+        "app.ts": "1-pr\n2\n3\n4\n5\n6-dev\n",
+      });
+      await assertRejects(
+        () => check("WebJamApps/JaMmusic", nBase, nDev, nPr, lossy),
+        Error,
+        "Unexpected version",
+      );
+    }
+  }));
+
+type Files = Record<string, string>;
+
+async function nodeReplay(
+  git: (...args: string[]) => Promise<string>,
+  commit: (files: Files) => Promise<string>,
+  initial: Files,
+  pr: Files,
+  target: Files,
+) {
+  const reportedBase = await commit(initial);
+  await git("switch", "-c", "pr");
+  const remoteCommit = await commit(pr);
+  await git("switch", "target");
+  const baseCommit = await commit(target);
+  return async (files: Files) => {
+    await git("switch", "--detach", baseCommit);
+    const localCommit = await commit(files);
+    return verifyRebaseRange({
+      repository: "WebJamApps/JaMmusic",
+      reportedBase,
+      remoteCommit,
+      baseCommit,
+      localCommit,
+    }, git);
+  };
+}
+
+function nodeFiles(version: string, description = "old", dependency = "2.0.0") {
+  const pkg = { version, description };
+  const lock = {
+    version,
+    packages: { "": { version }, "node_modules/foo": { version: dependency } },
+  };
+  return {
+    "package.json": JSON.stringify(pkg, null, 2) + "\n",
+    "package-lock.json": JSON.stringify(lock) + "\n",
+  };
+}
+
+Deno.test("manifest conflicts keep the target description and reject nested lockfile version loss", () =>
+  withHistory(async (git, commit) => {
+    const check = await nodeReplay(
+      git,
+      commit,
+      nodeFiles("1.0.0"),
+      nodeFiles("1.0.1", "old", "2.1.0"),
+      nodeFiles("1.0.2", "from-dev"),
+    );
+    await check(nodeFiles("1.0.3", "from-dev", "2.1.0"));
     await assertRejects(
-      async () =>
-        await check(
-          "WebJamApps/JaMmusic",
-          nBase,
-          nDev,
-          nPr,
-          await commit({
-            "package.json": pkg("1.0.3", "evil"),
-            "package-lock.json": lock("1.0.3", "evil"),
-            "app.ts": "1-pr\n2\n3\n4\n5\n6-dev\n",
-          }),
-        ),
+      () => check(nodeFiles("1.0.3", "old", "2.1.0")),
       Error,
       "Unexpected version",
     );
+    await assertRejects(() => check(nodeFiles("1.0.3", "from-dev")), Error, "Unexpected version");
+  }));
+
+Deno.test("a clean lockfile follows the required patch when the package description conflicts", () =>
+  withHistory(async (git, commit) => {
+    const check = await nodeReplay(
+      git,
+      commit,
+      nodeFiles("1.0.0"),
+      nodeFiles("1.0.1"),
+      nodeFiles("1.0.1", "from-dev"),
+    );
+    await check(nodeFiles("1.0.2", "from-dev"));
+    await assertRejects(
+      () => check(nodeFiles("1.0.2", "from-dev", "9.0.0")),
+      Error,
+      "Unexpected version",
+    );
+  }));
+
+Deno.test("a clean manifest bump alongside a code conflict allows only the required patch", () =>
+  withHistory(async (git, commit) => {
+    const replay = await nodeReplay(
+      git,
+      commit,
+      { ...nodeFiles("1.0.0"), "app.ts": "a\nb\n" },
+      { ...nodeFiles("1.0.1"), "app.ts": "a\npr\nb\n" },
+      { ...nodeFiles("1.0.1"), "app.ts": "a\ndev\nb\n" },
+    );
+    const check = (files: Files) => replay({ "app.ts": "a\ndev\npr\nb\n", ...files });
+    await check(nodeFiles("1.0.2"));
+    await assertRejects(() => check(nodeFiles("1.0.3")), Error, "Unexpected version");
+    await assertRejects(() => check(nodeFiles("1.0.2", "extra")), Error, "Unexpected version");
+    await assertRejects(() => check({ ...nodeFiles("1.0.2"), other: "extra" }), Error, "conflict");
+    await assertRejects(
+      () => check({ ...nodeFiles("1.0.2"), "app.ts": "a\npr\nb\n" }),
+      Error,
+      "conflict",
+    );
+  }));
+
+Deno.test("a conflicted PR version already ahead of the target must stay unchanged and match its lock", () =>
+  withHistory(async (git, commit) => {
+    const check = await nodeReplay(
+      git,
+      commit,
+      nodeFiles("1.0.0"),
+      nodeFiles("1.1.0"),
+      nodeFiles("1.0.1"),
+    );
+    await check(nodeFiles("1.1.0"));
+    await assertRejects(() => check(nodeFiles("1.1.1")), Error, "Unexpected version");
+    await assertRejects(
+      () => check({ "package.json": nodeFiles("1.1.0")["package.json"] }),
+      Error,
+      "Unexpected version",
+    );
+  }));
+
+Deno.test("conflicted executable scripts retain their mode and cannot become links or gitlinks", () =>
+  withHistory(async (git, commit) => {
+    const path = (await git("rev-parse", "--show-toplevel")) + "/run.sh";
+    const script = (lines: string) => ({ "run.sh": "#!/bin/sh\n" + lines + "exit 0\n" });
+    await Deno.writeTextFile(path, "", { mode: 0o755 });
+    const reportedBase = await commit(script(""));
+    await git("switch", "-c", "pr");
+    const remoteCommit = await commit(script("echo pr\n"));
+    await git("switch", "target");
+    const baseCommit = await commit(script("echo dev\n"));
+    const check = (localCommit: string) =>
+      verifyRebaseRange({
+        repository: "WebJamApps/web-jam-tools",
+        reportedBase,
+        remoteCommit,
+        baseCommit,
+        localCommit,
+      }, git);
+    const merged = script("echo dev\necho pr\n");
+    await check(await commit(merged));
+    await git("switch", "--detach", baseCommit);
+    await Deno.chmod(path, 0o644);
+    await assertRejects(() => commit(merged).then(check), Error, "conflict");
+    await git("switch", "--detach", baseCommit);
+    await Deno.remove(path);
+    await Deno.symlink("other", path);
+    await assertRejects(() => commit({}).then(check), Error, "conflict");
+    await git("switch", "--detach", baseCommit);
+    await git("update-index", "--cacheinfo", "160000," + remoteCommit + ",run.sh");
+    await git("commit", "-qm", "test change");
+    const gitlink = await git("rev-parse", "HEAD");
+    await assertRejects(() => check(gitlink), Error, "conflict");
   }));
