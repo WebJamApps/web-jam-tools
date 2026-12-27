@@ -735,11 +735,18 @@ console.log(JSON.stringify(result));
 let conn: Deno.UnixConn | undefined;
 async function connectOnce() {
   for (let i = 0; i < 100; i++) {
+    let client: Deno.UnixConn;
     try {
-      return await Deno.connect({ transport: "unix", path: socketPath });
+      client = await Deno.connect({ transport: "unix", path: socketPath });
     } catch {
       await new Promise((resolve) => setTimeout(resolve, 25));
+      continue;
     }
+    // A queued connection can complete before the server owns its end of the socket.
+    // Publish readiness only after the server has accepted and retained this connection.
+    const ack = new Uint8Array(1);
+    if (await client.read(ack) !== 1 || ack[0] !== 1) throw new Error("Missing server acknowledgement");
+    return client;
   }
   Deno.exit(1);
 }
@@ -826,6 +833,7 @@ const conns: Deno.Conn[] = [];
 (async () => {
   for await (const conn of listener) {
     conns.push(conn);
+    await conn.write(Uint8Array.of(1));
   }
 })().catch(() => {});
 await Deno.writeTextFile(reqDir + "/server-ready", String(Deno.pid));
@@ -1198,30 +1206,28 @@ sleep 120`,
       }
     };
 
-    // 1. Both connected tmux panes resolve for their own bound requests!
-    const res1 = await probeFromServer({
-      CODEX_THREAD_ID: thread1,
-      TMUX: `${p1.socketPath},${p1.serverPid},0`,
-      TMUX_PANE: p1.paneId,
-    });
-    assertEquals(
-      res1.origin?.id,
-      `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
-      res1.failureReason ?? "expected verified origin for pane 1",
-    );
-    assertEquals(res1.failureReason, undefined);
-
-    const res2 = await probeFromServer({
-      CODEX_THREAD_ID: thread2,
-      TMUX: `${p2.socketPath},${p2.serverPid},0`,
-      TMUX_PANE: p2.paneId,
-    });
-    assertEquals(
-      res2.origin?.id,
-      `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`,
-      res2.failureReason ?? "expected verified origin for pane 2",
-    );
-    assertEquals(res2.failureReason, undefined);
+    // Only the initial positive controls can take a fresh two-pass observation.
+    // A changed observation must first prove it released no capacity. All deliberate
+    // mismatches below (including a reconnect between passes) remain single probes.
+    for (const [thread, pane] of [[thread1, p1], [thread2, p2]] as const) {
+      const request = {
+        CODEX_THREAD_ID: thread,
+        TMUX: `${pane.socketPath},${pane.serverPid},0`,
+        TMUX_PANE: pane.paneId,
+      };
+      let result = await probeFromServer(request);
+      if (result.failureReason === "interactive Codex client verification changed during check") {
+        assertNoPrivateLeak(result.failureReason);
+        await assertCountsAllSix(result);
+        result = await probeFromServer(request);
+      }
+      assertEquals(
+        result.origin?.id,
+        `tmux:${pane.socketPath}:${pane.serverPid}:${pane.paneId}`,
+        result.failureReason ?? "expected verified origin for the connected pane",
+      );
+      assertEquals(result.failureReason, undefined);
+    }
 
     // 1b. Swapping pane claims between two live connected clients fails closed on BOTH sides!
     const swap1to2 = await probeFromServer({
