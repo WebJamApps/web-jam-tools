@@ -139,7 +139,11 @@ import {
   registerPatch,
   retirePatch,
 } from "../src/director/inventory.ts";
-import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
+import {
+  localPrWorktreeSource,
+  observePrWorktree,
+  type PrWorktreeSource,
+} from "../src/director/pr_worktree_progress.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
@@ -262,6 +266,7 @@ interface CommandOptions {
   stoppedRepairDependencies?: import("../src/director/stopped_repair.ts").StoppedRepairDependencies;
   externalObservationDependencies?: ExternalObservationDependencies;
   operationalBlockerSource?: OperationalBlockerSource;
+  issueHistory?: () => import("../src/director/pr_history.ts").PrHistoryReader;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
   resolveRepairTarget?: typeof resolveTargetCli;
@@ -561,6 +566,9 @@ export async function directorCommand(
     const source = options.operationalBlockerSource ?? defaultOperationalBlockerSource({
       discoveryIssue: options.discoverySource?.issue,
       pullRequests: options.pullRequests,
+      issueHistory: options.issueHistory ?? options.prHandoffSource?.issueHistory ??
+        options.queueSource?.issueHistory,
+      prWorktree: options.prWorktreeSource ?? localPrWorktreeSource(options.director),
     });
     if (command === "challenge-operational-blocker") {
       return await challengeOperationalBlocker(blockerRunId, request, options.director, source);

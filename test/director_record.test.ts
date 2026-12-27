@@ -1461,10 +1461,22 @@ Deno.test("operational blockers validate, survive takeover, reject private logs,
       { key: secondAffected, status: "outstanding" },
       { key: "WebJamApps/web-jam-back#13", status: "completed" },
     ],
+    dependencies: [
+      { issue: affectedIssue, blockedBy: "WebJamApps/web-jam-back#14" },
+    ],
   };
   assert(isRunTrackedIssue(tracked, affectedIssue));
+  assert(isRunTrackedIssue(tracked, "WebJamApps/web-jam-back#14"));
   assertFalse(isRunTrackedIssue(tracked, "WebJamApps/web-jam-back#13"));
   assertFalse(isRunTrackedIssue(tracked, "WebJamApps/web-jam-back#999"));
+  // An assignment alone must NOT qualify when issues, selectedIssueRefs, and dependencies are empty.
+  const assignmentOnly: RunRecord = {
+    ...tracked,
+    issues: [],
+    selectedIssueRefs: undefined,
+    dependencies: [],
+  };
+  assertFalse(isRunTrackedIssue(assignmentOnly, affectedIssue));
 
   const validBlocker: OperationalBlocker = {
     id: "ob-1",
@@ -1500,27 +1512,72 @@ Deno.test("operational blockers validate, survive takeover, reject private logs,
   assertEquals(operationalBlockersFor(withBlocker), [validBlocker]);
   assertEquals(parseRunRecord(JSON.parse(JSON.stringify(withBlocker)), RUN_ID), withBlocker);
 
-  // Two distinct affected tasks may share one upstream tooling issue.
+  // Two distinct affected tasks may share one upstream tooling issue with distinct observations.
   const { pullRequest: _pr, assignment: _asgn, handoffId: _hid, ...baseBlocker } = validBlocker;
   const sharedTooling = addOperationalBlocker(withBlocker, {
     ...baseBlocker,
     id: "ob-2",
     issue: secondAffected,
+    observation: {
+      ...baseBlocker.observation,
+      ref: "handoff:handoff-repair-2",
+      digest: "6".repeat(64),
+    },
+    judgmentDigest: "7".repeat(64),
   });
   assertEquals(operationalBlockersFor(sharedTooling).length, 2);
 
+  // An independent failure (distinct check/observation) on the same issue is preserved.
+  const independentFailure = addOperationalBlocker(sharedTooling, {
+    ...baseBlocker,
+    id: "ob-3",
+    operation: "review",
+    observation: {
+      ...baseBlocker.observation,
+      ref: "handoff:handoff-review-1",
+      check: "review_post.guard",
+      digest: "8".repeat(64),
+    },
+    blockerIssue: "WebJamApps/web-jam-tools#19",
+    judgmentDigest: "9".repeat(64),
+  });
+  assertEquals(operationalBlockersFor(independentFailure).length, 3);
+
   // Generation 1 operational blockers remain valid after takeover to generation 2.
-  const handedOff = takeOver(sharedTooling, { sessionId: SESSION_B, author: ASTRA_AUTHOR }, LATER);
+  const handedOff = takeOver(
+    independentFailure,
+    { sessionId: SESSION_B, author: ASTRA_AUTHOR },
+    LATER,
+  );
   assertEquals(parseRunRecord(JSON.parse(JSON.stringify(handedOff)), RUN_ID), handedOff);
 
-  // Duplicate id or duplicate active (issue, operation, blockerIssue) are refused.
+  // Duplicate id, duplicate link, and contradictory second selection for the same evidence are refused.
   rule(() => addOperationalBlocker(withBlocker, validBlocker), "already recorded");
   rule(
     () => addOperationalBlocker(withBlocker, { ...validBlocker, id: "ob-dup" }),
     "already recorded",
   );
+  rule(
+    () =>
+      addOperationalBlocker(withBlocker, {
+        ...validBlocker,
+        id: "ob-contradict-digest",
+        blockerIssue: "WebJamApps/web-jam-tools#18",
+      }),
+    "already recorded",
+  );
+  rule(
+    () =>
+      addOperationalBlocker(withBlocker, {
+        ...validBlocker,
+        id: "ob-contradict-obs",
+        blockerIssue: "WebJamApps/web-jam-tools#18",
+        judgmentDigest: "f".repeat(64),
+      }),
+    "already recorded",
+  );
 
-  // Stale owner/generation, PR-list scope, untracked/completed issue, and mismatched assignment fail.
+  // Stale owner/generation, PR-list scope, untracked/completed issue, mismatched operation, and superseded handoff fail.
   rule(
     () => addOperationalBlocker(handedOff, { ...validBlocker, id: "ob-stale" }),
     "current run coordinator and generation",
@@ -1551,6 +1608,16 @@ Deno.test("operational blockers validate, survive takeover, reject private logs,
     "does not belong",
   );
   rule(
+    () => addOperationalBlocker(tracked, { ...validBlocker, operation: "review" }),
+    "does not match current step",
+  );
+  const completedTracked = structuredClone(tracked);
+  completedTracked.assignments[0].status = "completed";
+  rule(
+    () => addOperationalBlocker(completedTracked, validBlocker),
+    "no longer a current stopped attempt",
+  );
+  rule(
     () =>
       addOperationalBlocker(tracked, {
         ...validBlocker,
@@ -1560,7 +1627,7 @@ Deno.test("operational blockers validate, survive takeover, reject private logs,
     "requires its assignment",
   );
 
-  // Tampered or raw-log-bearing persisted entries fail closed in parseRunRecord.
+  // Tampered, raw-log-bearing, or reference-invalid persisted entries fail closed in parseRunRecord.
   const corruptions: Array<(copy: RunRecord) => void> = [
     (copy) => {
       (copy.operationalBlockers![0] as unknown as Record<string, unknown>).rawLog = "full stderr";
@@ -1601,6 +1668,54 @@ Deno.test("operational blockers validate, survive takeover, reject private logs,
       copy.operationalBlockers![0].coordinatorGeneration = 2;
     },
     (copy) => {
+      // Unknown coordinator session at current generation.
+      copy.operationalBlockers![0].coordinatorSessionId = "unknown-session";
+    },
+    (copy) => {
+      // Nonexistent handoff on reload.
+      copy.operationalBlockers![0].handoffId = "nonexistent-handoff";
+    },
+    (copy) => {
+      // Nonexistent assignment on reload.
+      copy.operationalBlockers![0].assignment = "pr:WebJamApps/web-jam-back#999";
+    },
+    (copy) => {
+      // Unrelated PR on reload (mismatched with assignment).
+      copy.operationalBlockers![0].pullRequest = {
+        repository: "WebJamApps/web-jam-back",
+        number: 999,
+      };
+    },
+    (copy) => {
+      // Unrelated PR on reload when assignment is omitted.
+      copy.operationalBlockers![0].assignment = undefined;
+      copy.operationalBlockers![0].handoffId = undefined;
+      copy.operationalBlockers![0].pullRequest = {
+        repository: "WebJamApps/web-jam-back",
+        number: 999,
+      };
+    },
+    (copy) => {
+      // Operation incompatible with referenced assignment skill on reload.
+      copy.operationalBlockers![0].operation = "review";
+    },
+    (copy) => {
+      // Contradictory active link reusing the same observation on reload.
+      copy.operationalBlockers!.push({
+        ...structuredClone(copy.operationalBlockers![0]),
+        id: "ob-contradict-reload",
+        blockerIssue: "WebJamApps/web-jam-tools#18",
+        judgmentDigest: "e".repeat(64),
+      });
+    },
+    (copy) => {
+      // Affected issue not in run's current or historical issues.
+      copy.operationalBlockers![0].assignment = undefined;
+      copy.operationalBlockers![0].handoffId = undefined;
+      copy.operationalBlockers![0].pullRequest = undefined;
+      copy.operationalBlockers![0].issue = "WebJamApps/web-jam-back#888";
+    },
+    (copy) => {
       copy.operationalBlockers![0].lastCheckedAt = "2026-12-18T08:00:00.000Z";
     },
     (copy) => {
@@ -1623,6 +1738,11 @@ Deno.test("operational blockers validate, survive takeover, reject private logs,
     corrupt(bad);
     assertThrows(() => parseRunRecord(bad, RUN_ID));
   }
+
+  // Unknown coordinator session for a historical generation also fails reload after takeover.
+  const badHistoricalCoord = structuredClone(handedOff);
+  badHistoricalCoord.operationalBlockers![0].coordinatorSessionId = "forged-gen-1-session";
+  assertThrows(() => parseRunRecord(badHistoricalCoord, RUN_ID));
 
   // Credential-shaped text inside operational blocker evidence is refused before saving.
   const secretBlocker = structuredClone(withBlocker);

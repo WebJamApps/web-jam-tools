@@ -891,7 +891,78 @@ export function operationalBlockersFor(record: RunRecord): readonly OperationalB
   return record.operationalBlockers ?? [];
 }
 
-/** Whether `key` (`Owner/Repo#number`) is an active/tracked issue or prerequisite of `record`. */
+/** Derive the operational blocker step that corresponds to an assignment's current state. */
+export function currentOperationalBlockerStep(
+  assignment: Assignment,
+): OperationalBlockerStep | undefined {
+  if (assignment.continuation && assignment.continuation.outcome?.status !== "observed") {
+    return "continuation";
+  }
+  if (assignment.skill === "fix-pr") {
+    if (assignment.targetKind !== "pr" || assignment.prAction?.action === "review") {
+      return undefined;
+    }
+    return "repair";
+  }
+  if (assignment.skill === "pr-review") {
+    if (assignment.targetKind !== "pr") return undefined;
+    return "review";
+  }
+  if (assignment.skill === "work-issue") {
+    if (assignment.targetKind === "pr") return undefined;
+    return "issue";
+  }
+  return undefined;
+}
+
+/** Whether a historical/saved operational blocker step is compatible with `assignment`'s skill. */
+function assignmentAllowsOperationalStep(
+  assignment: Assignment,
+  operation: OperationalBlockerStep,
+): boolean {
+  if (assignment.skill === "fix-pr") {
+    return assignment.targetKind === "pr" && assignment.prAction?.action !== "review" &&
+      (operation === "repair" || operation === "continuation");
+  }
+  if (assignment.skill === "pr-review") {
+    return assignment.targetKind === "pr" &&
+      (operation === "review" || operation === "continuation");
+  }
+  if (assignment.skill === "work-issue") {
+    return assignment.targetKind !== "pr" &&
+      (operation === "issue" || operation === "continuation");
+  }
+  return false;
+}
+
+function reachableDependencyIssues(
+  roots: Iterable<string>,
+  dependencies: ReadonlyArray<{ issue: string; blockedBy: string }>,
+): Set<string> {
+  const visited = new Set<string>();
+  const queue: string[] = [];
+  for (const root of roots) {
+    const key = root.toLowerCase();
+    if (!visited.has(key)) {
+      visited.add(key);
+      queue.push(key);
+    }
+  }
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const edge of dependencies) {
+      if (edge.issue.toLowerCase() !== current) continue;
+      const dep = edge.blockedBy.toLowerCase();
+      if (!visited.has(dep)) {
+        visited.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+  return visited;
+}
+
+/** Whether `key` (`Owner/Repo#number`) is an active/tracked issue or verified prerequisite of `record`. */
 export function isRunTrackedIssue(record: RunRecord, key: string): boolean {
   if (record.scope.kind === "prs" || !ISSUE_KEY_RE.test(key)) return false;
   const target = key.toLowerCase();
@@ -900,18 +971,12 @@ export function isRunTrackedIssue(record: RunRecord, key: string): boolean {
   if (
     record.selectedIssueRefs?.some((ref) => `${ref.repo}#${ref.number}`.toLowerCase() === target)
   ) return true;
-  if (
-    record.dependencies.some((edge) =>
-      edge.issue.toLowerCase() === target || edge.blockedBy.toLowerCase() === target
-    )
-  ) return true;
-  return record.assignments.some((assignment) =>
-    isActive(assignment) && (
-      (assignment.targetKind !== "pr" && assignment.key.toLowerCase() === target) ||
-      (assignment.prAction?.linkedIssues?.some((linked) => linked.toLowerCase() === target) ??
-        false)
-    )
-  );
+  const roots = [
+    ...record.issues.filter((item) => item.status === "outstanding").map((item) => item.key),
+    ...(record.selectedIssueRefs ?? []).map((ref) => `${ref.repo}#${ref.number}`),
+  ];
+  if (roots.length === 0) return false;
+  return reachableDependencyIssues(roots, record.dependencies).has(target);
 }
 const TOOLS: readonly WorkerTool[] = ["codex", "claude-code", "agy"];
 const SKILLS: readonly WorkerSkill[] = ["work-issue", "fix-pr", "pr-review"];
@@ -2643,9 +2708,55 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       "reason",
       "continuationId",
     ]);
-    const currentGeneration = (value.coordinator as Obj).generation as number;
+    const currentCoordinator = value.coordinator as CoordinatorRecord;
+    const previousCoordinators = (value.previousCoordinators as CoordinatorRecord[]) ?? [];
+    const allCoordinators = [...previousCoordinators, currentCoordinator];
+    const currentGeneration = currentCoordinator.generation;
+    const parsedAssignments = value.assignments as Assignment[];
+    const parsedIssues = value.issues as Array<{ key: string; status: string }>;
+    const parsedSelected = (value.selectedIssueRefs as Array<{ repo: string; number: number }>) ??
+      [];
+    const parsedDependencies = value.dependencies as Array<{ issue: string; blockedBy: string }>;
+    const knownIssues = reachableDependencyIssues(
+      [
+        ...parsedIssues.map((item) => item.key),
+        ...parsedSelected.map((ref) => `${ref.repo}#${ref.number}`),
+      ],
+      parsedDependencies,
+    );
+    const rawReviewQueue = isObj(value.reviewQueue) ? value.reviewQueue : undefined;
+    const rawIssueLinks = Array.isArray(rawReviewQueue?.issueLinks)
+      ? rawReviewQueue.issueLinks.filter(isObj)
+      : [];
+    const prLinkedInRun = (prRepoLower: string, prNumber: number, issueLower: string): boolean => {
+      if (
+        rawIssueLinks.some((link) =>
+          typeof link.repository === "string" &&
+          link.repository.toLowerCase() === prRepoLower &&
+          link.number === prNumber &&
+          Array.isArray(link.issues) &&
+          link.issues.some((ref) =>
+            isObj(ref) && typeof ref.repo === "string" && typeof ref.number === "number" &&
+            `${ref.repo}#${ref.number}`.toLowerCase() === issueLower
+          )
+        )
+      ) return true;
+      return parsedAssignments.some((assignment) =>
+        assignment.repository.toLowerCase() === prRepoLower && (
+          (assignment.targetKind === "pr" && assignment.number === prNumber &&
+            (assignment.prAction?.linkedIssues?.some((linked) =>
+              linked.toLowerCase() === issueLower
+            ) ?? false)) ||
+          (assignment.targetKind !== "pr" && assignment.key.toLowerCase() === issueLower &&
+            assignment.pullRequest?.number === prNumber)
+        )
+      );
+    };
     const ids = new Set<string>();
     const activeLinks = new Set<string>();
+    const activeJudgments = new Set<string>();
+    const activeObsDigests = new Set<string>();
+    const activeObsChecks = new Set<string>();
     const checkIssueKey = (raw: unknown, where: string): string => {
       const key = text(raw, where);
       if (!ISSUE_KEY_RE.test(key)) fail(where, "must be Owner/Repo#number");
@@ -2683,29 +2794,35 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (ids.has(id)) fail(`${where}.id`, "duplicate operational blocker id");
       ids.add(id);
       const issue = checkIssueKey(item.issue, `${where}.issue`);
+      const issueLower = issue.toLowerCase();
+      if (!knownIssues.has(issueLower)) {
+        fail(`${where}.issue`, "must reference a selected or prerequisite issue in this run");
+      }
       const blockerIssue = checkIssueKey(item.blockerIssue, `${where}.blockerIssue`);
       const [blockerRepo] = blockerIssue.split("#");
       if (!supportedRepository(blockerRepo)) {
         fail(`${where}.blockerIssue`, "must be in a supported WebJamApps repository");
       }
-      if (issue.toLowerCase() === blockerIssue.toLowerCase()) {
+      if (issueLower === blockerIssue.toLowerCase()) {
         fail(`${where}.blockerIssue`, "cannot point to the affected issue itself");
       }
       const operation = oneOf(item.operation, OPERATIONAL_BLOCKER_STEPS, `${where}.operation`);
+      let prRepo: string | undefined;
+      let prNumber: number | undefined;
       if (item.pullRequest !== undefined) {
         const pr = item.pullRequest;
         if (!isObj(pr)) fail(`${where}.pullRequest`, "must be an object");
         for (const key of Object.keys(pr)) {
           if (!allowedPrKeys.has(key)) fail(`${where}.pullRequest.${key}`, "unexpected field");
         }
-        const prRepo = text(pr.repository, `${where}.pullRequest.repository`);
+        prRepo = text(pr.repository, `${where}.pullRequest.repository`);
         if (
           !REPOSITORY_RE.test(prRepo) ||
           prRepo.split("/").some((part) => part === "." || part === "..")
         ) {
           fail(`${where}.pullRequest.repository`, "must be Owner/Repo");
         }
-        positiveInt(pr.number, `${where}.pullRequest.number`);
+        prNumber = positiveInt(pr.number, `${where}.pullRequest.number`);
         if (pr.head !== undefined && !SHA1_RE.test(text(pr.head, `${where}.pullRequest.head`))) {
           fail(`${where}.pullRequest.head`, "must be a commit SHA");
         }
@@ -2721,15 +2838,72 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           fail(`${where}.pullRequest.baseTip`, "must be a commit SHA");
         }
       }
+      let refAssignment: Assignment | undefined;
+      let assignmentKeyText: string | undefined;
       if (item.assignment !== undefined) {
-        const assignment = text(item.assignment, `${where}.assignment`);
-        if (!KEY_RE.test(assignment)) fail(`${where}.assignment`, "must be an assignment key");
+        assignmentKeyText = text(item.assignment, `${where}.assignment`);
+        if (!KEY_RE.test(assignmentKeyText)) {
+          fail(`${where}.assignment`, "must be an assignment key");
+        }
       }
+      let handoffIdText: string | undefined;
       if (item.handoffId !== undefined) {
-        if (item.assignment === undefined) {
+        if (assignmentKeyText === undefined) {
           fail(`${where}.handoffId`, "requires an assignment");
         }
-        checkToken(item.handoffId, `${where}.handoffId`);
+        handoffIdText = checkToken(item.handoffId, `${where}.handoffId`);
+      }
+      if (assignmentKeyText !== undefined) {
+        const matchedAssignments = parsedAssignments.filter((assignment) =>
+          assignment.key.toLowerCase() === assignmentKeyText!.toLowerCase()
+        );
+        if (matchedAssignments.length === 0) {
+          fail(`${where}.assignment`, "does not reference an assignment in this run");
+        }
+        refAssignment = handoffIdText !== undefined
+          ? matchedAssignments.find((assignment) =>
+            assignment.handoffs.some((handoff) => handoff.id === handoffIdText)
+          )
+          : matchedAssignments.at(-1);
+        if (!refAssignment) {
+          fail(`${where}.handoffId`, "does not reference a handoff on that assignment");
+        }
+        if (refAssignment.targetKind !== "pr") {
+          if (refAssignment.key.toLowerCase() !== issueLower) {
+            fail(`${where}.assignment`, "issue assignment does not match affected issue");
+          }
+        } else {
+          const linkedIssues = refAssignment.prAction?.linkedIssues ?? [];
+          if (!linkedIssues.some((linked) => linked.toLowerCase() === issueLower)) {
+            fail(`${where}.assignment`, "pull request assignment is not linked to affected issue");
+          }
+        }
+        if (!assignmentAllowsOperationalStep(refAssignment, operation)) {
+          fail(`${where}.operation`, "does not match the referenced assignment's skill");
+        }
+      }
+      if (prRepo !== undefined && prNumber !== undefined) {
+        const prRepoLower = prRepo.toLowerCase();
+        if (refAssignment) {
+          if (refAssignment.targetKind === "pr") {
+            if (
+              refAssignment.repository.toLowerCase() !== prRepoLower ||
+              refAssignment.number !== prNumber
+            ) {
+              fail(`${where}.pullRequest`, "does not match the referenced PR assignment");
+            }
+          } else {
+            if (
+              !refAssignment.pullRequest ||
+              refAssignment.repository.toLowerCase() !== prRepoLower ||
+              refAssignment.pullRequest.number !== prNumber
+            ) {
+              fail(`${where}.pullRequest`, "does not match the referenced issue assignment's PR");
+            }
+          }
+        } else if (!prLinkedInRun(prRepoLower, prNumber, issueLower)) {
+          fail(`${where}.pullRequest`, "is not linked to the affected issue in this run");
+        }
       }
       const observation = item.observation;
       if (!isObj(observation)) fail(`${where}.observation`, "must be an object");
@@ -2738,25 +2912,28 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           fail(`${where}.observation.${key}`, "unexpected field; keep raw logs out");
         }
       }
-      checkToken(observation.ref, `${where}.observation.ref`);
-      checkSingleLine(observation.check, `${where}.observation.check`, 256);
-      checkSingleLine(observation.target, `${where}.observation.target`, 256);
+      const obsRef = checkToken(observation.ref, `${where}.observation.ref`);
+      const obsCheck = checkSingleLine(observation.check, `${where}.observation.check`, 256);
+      const obsTarget = checkSingleLine(observation.target, `${where}.observation.target`, 256);
       const observedAt = text(observation.observedAt, `${where}.observation.observedAt`);
       const observedMs = Date.parse(observedAt);
       if (!Number.isFinite(observedMs)) {
         fail(`${where}.observation.observedAt`, "must be a valid timestamp");
       }
-      if (!SHA256_RE.test(text(observation.digest, `${where}.observation.digest`))) {
+      const obsDigest = text(observation.digest, `${where}.observation.digest`);
+      if (!SHA256_RE.test(obsDigest)) {
         fail(`${where}.observation.digest`, "must be a SHA-256 digest");
       }
       if (!SHA1_RE.test(text(item.toolRevision, `${where}.toolRevision`))) {
         fail(`${where}.toolRevision`, "must be a 40-character git revision");
       }
       checkSingleLine(item.reason, `${where}.reason`, 500);
-      if (!SHA256_RE.test(text(item.judgmentDigest, `${where}.judgmentDigest`))) {
+      const judgmentDigest = text(item.judgmentDigest, `${where}.judgmentDigest`);
+      if (!SHA256_RE.test(judgmentDigest)) {
         fail(`${where}.judgmentDigest`, "must be a SHA-256 digest");
       }
-      if (text(item.coordinatorSessionId, `${where}.coordinatorSessionId`).trim().length === 0) {
+      const coordinatorSessionId = text(item.coordinatorSessionId, `${where}.coordinatorSessionId`);
+      if (coordinatorSessionId.trim().length === 0) {
         fail(`${where}.coordinatorSessionId`, "must not be blank");
       }
       const generation = positiveInt(
@@ -2765,6 +2942,18 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       );
       if (generation > currentGeneration) {
         fail(`${where}.coordinatorGeneration`, "exceeds the run's current generation");
+      }
+      const ownersForGeneration = allCoordinators.filter((coord) =>
+        coord.generation === generation
+      );
+      if (
+        ownersForGeneration.length !== 1 ||
+        ownersForGeneration[0].sessionId !== coordinatorSessionId
+      ) {
+        fail(
+          `${where}.coordinatorSessionId`,
+          "does not match the run's current or historical coordinator for that generation",
+        );
       }
       const lastCheckedAt = text(item.lastCheckedAt, `${where}.lastCheckedAt`);
       const checkedMs = Date.parse(lastCheckedAt);
@@ -2808,11 +2997,26 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         fail(`${where}.nextStep`, "retired operational blocker requires a returnOutcome");
       }
       if (nextStep !== "retired") {
-        const linkKey = `${issue.toLowerCase()}\0${operation}\0${blockerIssue.toLowerCase()}`;
+        const linkKey = `${issueLower}\0${operation}\0${blockerIssue.toLowerCase()}`;
         if (activeLinks.has(linkKey)) {
           fail(where, "duplicate active operational blocker link");
         }
         activeLinks.add(linkKey);
+        const judgmentKey = judgmentDigest.toLowerCase();
+        if (activeJudgments.has(judgmentKey)) {
+          fail(where, "duplicate active operational blocker for the same judgment digest");
+        }
+        activeJudgments.add(judgmentKey);
+        const obsDigestKey = `${issueLower}\0${operation}\0${obsDigest.toLowerCase()}`;
+        if (activeObsDigests.has(obsDigestKey)) {
+          fail(where, "contradictory active operational blocker for the same observation");
+        }
+        activeObsDigests.add(obsDigestKey);
+        const obsCheckKey = `${issueLower}\0${operation}\0${obsRef}\0${obsCheck}\0${obsTarget}`;
+        if (activeObsChecks.has(obsCheckKey)) {
+          fail(where, "contradictory active operational blocker for the same stopped check");
+        }
+        activeObsChecks.add(obsCheckKey);
       }
     });
   }
@@ -4768,13 +4972,24 @@ export function addOperationalBlocker(
         `Assignment ${blocker.assignment} does not belong to run ${record.runId}`,
       );
     }
-    const targetAssignment = blocker.handoffId
-      ? matched.find((item) => item.handoffs.some((h) => h.id === blocker.handoffId))
-      : matched.at(-1);
-    if (!targetAssignment) {
+    const targetAssignment = matched.at(-1)!;
+    if (targetAssignment.status === "completed" || targetAssignment.status === "released") {
       throw new RecordRuleError(
-        `Handoff ${blocker.handoffId} does not belong to assignment ${blocker.assignment}`,
+        `Assignment ${targetAssignment.key} is ${targetAssignment.status} and is no longer a current stopped attempt`,
       );
+    }
+    if (blocker.handoffId !== undefined) {
+      const currentHandoff = targetAssignment.handoffs.at(-1);
+      if (!currentHandoff || currentHandoff.id !== blocker.handoffId) {
+        const knownHistorical = matched.some((item) =>
+          item.handoffs.some((h) => h.id === blocker.handoffId)
+        );
+        throw new RecordRuleError(
+          knownHistorical
+            ? `Handoff ${blocker.handoffId} is no longer the current handoff on assignment ${blocker.assignment}`
+            : `Handoff ${blocker.handoffId} does not belong to assignment ${blocker.assignment}`,
+        );
+      }
     }
     if (
       targetAssignment.targetKind !== "pr" &&
@@ -4786,28 +5001,44 @@ export function addOperationalBlocker(
     }
     if (
       targetAssignment.targetKind === "pr" &&
-      targetAssignment.prAction?.linkedIssues?.length &&
-      !targetAssignment.prAction.linkedIssues.some((linked) =>
+      !(targetAssignment.prAction?.linkedIssues?.some((linked) =>
         linked.toLowerCase() === blocker.issue.toLowerCase()
-      )
+      ))
     ) {
       throw new RecordRuleError(
         `Pull request assignment ${targetAssignment.key} is not linked to affected issue ${blocker.issue}`,
       );
     }
+    const derivedStep = currentOperationalBlockerStep(targetAssignment);
+    if (!derivedStep || derivedStep !== blocker.operation) {
+      throw new RecordRuleError(
+        `Operation ${blocker.operation} does not match current step ${
+          derivedStep ?? "unknown"
+        } on assignment ${targetAssignment.key}`,
+      );
+    }
     if (blocker.pullRequest) {
-      const expectedNumber = targetAssignment.targetKind === "pr"
-        ? targetAssignment.number
-        : targetAssignment.pullRequest?.number;
-      if (
-        expectedNumber !== undefined &&
-        (targetAssignment.repository.toLowerCase() !==
+      if (targetAssignment.targetKind === "pr") {
+        if (
+          targetAssignment.repository.toLowerCase() !==
             blocker.pullRequest.repository.toLowerCase() ||
-          expectedNumber !== blocker.pullRequest.number)
-      ) {
-        throw new RecordRuleError(
-          `Pull request ${blocker.pullRequest.repository}#${blocker.pullRequest.number} does not match assignment ${targetAssignment.key}`,
-        );
+          targetAssignment.number !== blocker.pullRequest.number
+        ) {
+          throw new RecordRuleError(
+            `Pull request ${blocker.pullRequest.repository}#${blocker.pullRequest.number} does not match assignment ${targetAssignment.key}`,
+          );
+        }
+      } else {
+        if (
+          !targetAssignment.pullRequest ||
+          targetAssignment.repository.toLowerCase() !==
+            blocker.pullRequest.repository.toLowerCase() ||
+          targetAssignment.pullRequest.number !== blocker.pullRequest.number
+        ) {
+          throw new RecordRuleError(
+            `Pull request ${blocker.pullRequest.repository}#${blocker.pullRequest.number} does not match assignment ${targetAssignment.key}`,
+          );
+        }
       }
     }
   }
@@ -4815,17 +5046,42 @@ export function addOperationalBlocker(
   if (existing.some((item) => item.id === blocker.id)) {
     throw new RecordRuleError(`Operational blocker ${blocker.id} is already recorded`);
   }
-  if (
-    blocker.nextStep !== "retired" && existing.some((item) =>
-      item.nextStep !== "retired" &&
-      item.issue.toLowerCase() === blocker.issue.toLowerCase() &&
-      item.operation === blocker.operation &&
-      item.blockerIssue.toLowerCase() === blocker.blockerIssue.toLowerCase()
-    )
-  ) {
-    throw new RecordRuleError(
-      `An active operational blocker for ${blocker.issue} (${blocker.operation}) -> ${blocker.blockerIssue} is already recorded`,
-    );
+  if (blocker.nextStep !== "retired") {
+    const issueLower = blocker.issue.toLowerCase();
+    const blockerLower = blocker.blockerIssue.toLowerCase();
+    const judgmentLower = blocker.judgmentDigest.toLowerCase();
+    const obsDigestLower = blocker.observation.digest.toLowerCase();
+    for (const item of existing) {
+      if (item.nextStep === "retired") continue;
+      if (
+        item.issue.toLowerCase() === issueLower &&
+        item.operation === blocker.operation &&
+        item.blockerIssue.toLowerCase() === blockerLower
+      ) {
+        throw new RecordRuleError(
+          `An active operational blocker for ${blocker.issue} (${blocker.operation}) -> ${blocker.blockerIssue} is already recorded`,
+        );
+      }
+      if (item.judgmentDigest.toLowerCase() === judgmentLower) {
+        throw new RecordRuleError(
+          "An active operational blocker is already recorded for this challenge judgment",
+        );
+      }
+      if (
+        item.issue.toLowerCase() === issueLower &&
+        item.operation === blocker.operation && (
+          item.observation.digest.toLowerCase() === obsDigestLower || (
+            item.observation.ref === blocker.observation.ref &&
+            item.observation.check === blocker.observation.check &&
+            item.observation.target === blocker.observation.target
+          )
+        )
+      ) {
+        throw new RecordRuleError(
+          `An active operational blocker is already recorded for ${blocker.issue} (${blocker.operation}) observation ${blocker.observation.ref}`,
+        );
+      }
+    }
   }
   const next = copy(record);
   next.operationalBlockers = [...(next.operationalBlockers ?? []), structuredClone(blocker)];

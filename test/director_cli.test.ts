@@ -4,9 +4,12 @@ import { directorCommand } from "../scripts/director.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   addHandoffIntent,
+  NOTICE_SCHEMA,
   type OperationalBlocker,
   operationalBlockersFor,
+  RECORD_SCHEMA,
   recordHandoffOutcome,
+  type RunRecord,
   type WorkerRef,
 } from "../src/director/record.ts";
 import type {
@@ -354,6 +357,8 @@ Deno.test("operational blocker CLI enforces literal fixture cases for permitted,
       assert("record" in saved);
       let seeded = saved.record;
       if (scopeKind !== "prs") {
+        const linkedIssueNum = scenario.untrackedIssue ? 99 : AFFECTED_NUMBER;
+        const linkedIssueKey = `${AFFECTED_REPO}#${linkedIssueNum}`;
         seeded = {
           ...addHandoffIntent(
             seeded,
@@ -365,10 +370,9 @@ Deno.test("operational blocker CLI enforces literal fixture cases for permitted,
               worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
               pullRequest: { number: PR_NUMBER },
               prAction: {
-                linkedIssues: [
-                  (scenario.untrackedIssue ? `${AFFECTED_REPO}#99` : AFFECTED_KEY).toLowerCase(),
-                ],
+                linkedIssues: [linkedIssueKey.toLowerCase()],
                 head: HEAD,
+                headBranch: `fix-${PR_NUMBER}`,
                 baseBranch: "dev",
                 baseTip: BASE_TIP,
                 promptDigest: "c".repeat(64),
@@ -381,9 +385,24 @@ Deno.test("operational blocker CLI enforces literal fixture cases for permitted,
             HANDOFF_ID,
             OBSERVED_AT,
           ),
-          issues: scenario.untrackedIssue
-            ? [{ key: `${AFFECTED_REPO}#99`, status: "outstanding" }]
-            : [{ key: AFFECTED_KEY, status: "outstanding" }],
+          selectedIssueRefs: [{ repo: AFFECTED_REPO, number: linkedIssueNum }],
+          issues: [{ key: linkedIssueKey, status: "outstanding" }],
+          reviewQueue: {
+            refreshedAt: OBSERVED_AT,
+            issueLinks: [{
+              issues: [{ repo: AFFECTED_REPO, number: linkedIssueNum }],
+              repository: AFFECTED_REPO,
+              number: PR_NUMBER,
+              head: HEAD,
+              headBranch: `fix-${PR_NUMBER}`,
+              headRepository: AFFECTED_REPO,
+              baseBranch: "dev",
+              reportedBase: BASE_TIP,
+              baseTip: BASE_TIP,
+              draft: true,
+              owners: [],
+            }],
+          },
           recoveryHolds: [PR_KEY],
         };
         await saveRecord(seeded, directorA);
@@ -1002,7 +1021,36 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
       [13, 43, { tool: "agy", model: "gemini-4-neon-high", effort: "high" }],
     ];
     let seeded = loaded.record;
+    seeded.selectedIssueRefs = workers.map(([n]) => ({ repo: AFFECTED_REPO, number: n }));
     seeded.issues = workers.map(([n]) => ({ key: `${AFFECTED_REPO}#${n}`, status: "outstanding" }));
+    seeded.reviewQueue = {
+      refreshedAt: NOW,
+      issueLinks: workers.map(([issueNum, prNum]) => ({
+        issues: [{ repo: AFFECTED_REPO, number: issueNum }],
+        repository: AFFECTED_REPO,
+        number: prNum,
+        head: HEAD,
+        headBranch: `fix-${prNum}`,
+        headRepository: AFFECTED_REPO,
+        baseBranch: "dev",
+        reportedBase: OLD_BASE,
+        baseTip: OLD_BASE,
+        draft: true,
+        owners: [],
+      })),
+    };
+    seeded.repairCheckouts = workers.map(([, prNum]) => ({
+      id: `00000000-0000-4000-8000-${String(prNum).padStart(12, "0")}`,
+      repository: AFFECTED_REPO,
+      number: prNum,
+      head: HEAD,
+      headBranch: `fix-${prNum}`,
+      baseBranch: "dev",
+      baseTip: OLD_BASE,
+      path: `/tmp/fix-pr-${prNum}`,
+      status: "consumed" as const,
+      digest: "2".repeat(64),
+    }));
     for (const [issueNum, prNum, worker] of workers) {
       const handoffId = `h-${issueNum}`;
       seeded = addHandoffIntent(
@@ -1017,6 +1065,7 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
           prAction: {
             linkedIssues: [`${AFFECTED_REPO.toLowerCase()}#${issueNum}`],
             head: HEAD,
+            headBranch: `fix-${prNum}`,
             baseBranch: "dev",
             baseTip: OLD_BASE,
             promptDigest: "1".repeat(64),
@@ -1046,7 +1095,8 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
     }
     await saveRecord(seeded, claudeOpts);
 
-    // Exercise the defaultOperationalBlockerSource via simulated GitHub discoverySource & pullRequests.
+    // Exercise the defaultOperationalBlockerSource via simulated GitHub discoverySource,
+    // pullRequests, issueHistory, and prWorktreeSource.
     const pullRequests = {
       open: () => Promise.resolve([]),
       read: (repository: string, number: number) =>
@@ -1065,6 +1115,28 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
         }),
       baseTip: () => Promise.resolve(NEW_BASE),
     };
+    const issueHistory = () => ({
+      read: (repository: string) =>
+        Promise.resolve(
+          workers.map(([issueNum, prNum]) => ({
+            repository,
+            number: prNum,
+            state: "open" as const,
+            merged: false,
+            body: `Closes #${issueNum}`,
+            headRefName: `fix-${prNum}`,
+            headSha: HEAD,
+            headRepository: repository,
+            baseRefName: "dev",
+          })),
+        ),
+    });
+    const prWorktreeSource = {
+      pullRequests,
+      stopped: () => Promise.resolve(true),
+      head: () => Promise.resolve(HEAD),
+      verify: () => Promise.resolve("2".repeat(64)),
+    };
     const discoverySource = {
       issue: (ref: { repo: string; number: number }) =>
         Promise.resolve({
@@ -1082,47 +1154,60 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
       openEpics: () => Promise.resolve([]),
     };
 
-    // Claude Code coordinator verifies and records blocker for the agy worker's stopped repair.
-    const agyArgs = [
+    const sharedSources = {
+      discoverySource,
+      pullRequests,
+      issueHistory,
+      prWorktreeSource,
+    };
+
+    // Claude Code coordinator verifies and records blocker for the agy worker's stopped repair,
+    // omitting optional --pr/--assignment/--handoff flags to prove identifiers are resolved and persisted.
+    const agyMinimalArgs = [
       run.runId,
       AFFECTED_REPO,
       "13",
       "repair",
       TOOL_REPO,
       "17",
-      "--pr",
-      AFFECTED_REPO,
-      "43",
-      "--assignment",
-      `pr:${AFFECTED_REPO}#43`,
-      "--handoff",
-      "h-13",
     ];
-    // Without a stopped failure condition (matching baseTip, no hold/refusal/notice), default observe fails closed.
+    // Without a stopped failure condition (matching baseTip, no refusal), default observe fails closed.
     await assertRejects(
       () =>
-        directorCommand(["challenge-operational-blocker", ...agyArgs], {
+        directorCommand(["challenge-operational-blocker", ...agyMinimalArgs], {
           director: claudeOpts,
-          discoverySource,
+          ...sharedSources,
           pullRequests: { ...pullRequests, baseTip: () => Promise.resolve(OLD_BASE) },
         }),
       DirectorRefusal,
       "observation is missing",
     );
+    // If the worker is still running (not verified stopped), pr_worktree_progress.baseTip fails closed.
+    await assertRejects(
+      () =>
+        directorCommand(["challenge-operational-blocker", ...agyMinimalArgs], {
+          director: claudeOpts,
+          ...sharedSources,
+          prWorktreeSource: { ...prWorktreeSource, stopped: () => Promise.resolve(false) },
+        }),
+      DirectorRefusal,
+      "observation is missing",
+    );
 
-    const challenge = await directorCommand(["challenge-operational-blocker", ...agyArgs], {
+    const challenge = await directorCommand(["challenge-operational-blocker", ...agyMinimalArgs], {
       director: claudeOpts,
-      discoverySource,
-      pullRequests,
+      ...sharedSources,
     }) as OperationalBlockerChallenge;
     assertEquals(challenge.coordinatorTool, "claude-code");
     assertEquals(challenge.observation.check, "pr_worktree_progress.baseTip");
     assertEquals(challenge.liveTarget, `dev:${NEW_BASE}@${HEAD}`);
+    assertEquals(challenge.assignment, `pr:${AFFECTED_REPO}#43`);
+    assertEquals(challenge.handoffId, "h-13");
+    assertEquals(challenge.pullRequest?.number, 43);
 
-    const recorded = await directorCommand(["attest-operational-blocker", ...agyArgs], {
+    const recorded = await directorCommand(["attest-operational-blocker", ...agyMinimalArgs], {
       director: claudeOpts,
-      discoverySource,
-      pullRequests,
+      ...sharedSources,
       assessmentInput: {
         digest: challenge.digest,
         matches: [{ repo: TOOL_REPO, number: 17 }],
@@ -1131,32 +1216,101 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
     }) as OperationalBlocker;
     assertEquals(recorded.blockerIssue, `${TOOL_REPO}#17`);
     assertEquals(recorded.coordinatorGeneration, 1);
+    assertEquals(recorded.assignment, `pr:${AFFECTED_REPO}#43`);
+    assertEquals(recorded.handoffId, "h-13");
+    assertEquals(recorded.pullRequest?.number, 43);
+
+    // Claude Code coordinator also challenges and attests the Claude Code worker's stopped repair.
+    const claudeWorkerArgs = [
+      run.runId,
+      AFFECTED_REPO,
+      "12",
+      "repair",
+      TOOL_REPO,
+      "17",
+      "--pr",
+      AFFECTED_REPO,
+      "42",
+      "--assignment",
+      `pr:${AFFECTED_REPO}#42`,
+      "--handoff",
+      "h-12",
+    ];
+    const claudeWorkerChallenge = await directorCommand(
+      ["challenge-operational-blocker", ...claudeWorkerArgs],
+      { director: claudeOpts, ...sharedSources },
+    ) as OperationalBlockerChallenge;
+    assertEquals(claudeWorkerChallenge.observation.check, "pr_worktree_progress.baseTip");
+    assertEquals(claudeWorkerChallenge.assignment, `pr:${AFFECTED_REPO}#42`);
+    assertEquals(claudeWorkerChallenge.handoffId, "h-12");
+
+    const claudeWorkerRecorded = await directorCommand(
+      ["attest-operational-blocker", ...claudeWorkerArgs],
+      {
+        director: claudeOpts,
+        ...sharedSources,
+        assessmentInput: {
+          digest: claudeWorkerChallenge.digest,
+          matches: [{ repo: TOOL_REPO, number: 17 }],
+          reason: "Same ancestor baseTip refusal blocks Claude Code repair on PR #42",
+        },
+      },
+    ) as OperationalBlocker;
+    assertEquals(claudeWorkerRecorded.blockerIssue, `${TOOL_REPO}#17`);
+    assertEquals(claudeWorkerRecorded.coordinatorGeneration, 1);
 
     // An Antigravity/worker session claiming the environment cannot invoke the coordinator check.
     const beforeDenied = await snapshot(fx.stateDir);
     await assertRejects(
       () =>
-        directorCommand(["challenge-operational-blocker", ...agyArgs], {
+        directorCommand(["challenge-operational-blocker", ...agyMinimalArgs], {
           director: {
             ...claudeOpts,
             env: (name) =>
               name === "AGY_CONVERSATION_ID" ? "agy-worker-conv" : claudeOpts.env?.(name),
           },
-          discoverySource,
-          pullRequests,
+          ...sharedSources,
         }),
       DirectorRefusal,
       "Antigravity",
     );
     assertEquals(await snapshot(fx.stateDir), beforeDenied);
 
-    // Codex coordinator takes over (generation 2), preserves generation 1's blocker, and verifies a second task.
+    // Codex coordinator takes over (generation 2), preserves generation 1's blockers,
+    // rechecks the original stopped operation (#13 / PR #43) with the successor, and attests Codex (#11).
     await fx.session(SESSION_B);
     await fx.invocation(SESSION_B, `resume ${run.runId}`);
     const codexOpts = fx.options(SESSION_B, { now: () => new Date(NOW) });
     const { resumeRun } = await import("../src/director/run.ts");
     const resumed = await resumeRun(run.runId, codexOpts);
     assertEquals(resumed.kind, "resumed");
+
+    const recheckAgyChallenge = await directorCommand(
+      ["challenge-operational-blocker", ...agyMinimalArgs],
+      { director: codexOpts, ...sharedSources },
+    ) as OperationalBlockerChallenge;
+    assertEquals(recheckAgyChallenge.coordinatorTool, "codex");
+    assertEquals(recheckAgyChallenge.coordinatorGeneration, 2);
+    assert(recheckAgyChallenge.digest !== challenge.digest);
+    // Re-attesting a contradictory blocker on the already-attested observation is refused.
+    const beforeContradict = await snapshot(fx.stateDir);
+    await assertRejects(
+      () =>
+        directorCommand(
+          ["attest-operational-blocker", ...agyMinimalArgs, TOOL_REPO, "18"],
+          {
+            director: codexOpts,
+            ...sharedSources,
+            assessmentInput: {
+              digest: recheckAgyChallenge.digest,
+              matches: [{ repo: TOOL_REPO, number: 18 }],
+              reason: "Attempt conflicting match after takeover",
+            },
+          },
+        ),
+      DirectorRefusal,
+    );
+    assertEquals(await snapshot(fx.stateDir), beforeContradict);
 
     const codexArgs = [
       run.runId,
@@ -1175,16 +1329,14 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
     ];
     const challenge2 = await directorCommand(["challenge-operational-blocker", ...codexArgs], {
       director: codexOpts,
-      discoverySource,
-      pullRequests,
+      ...sharedSources,
     }) as OperationalBlockerChallenge;
     assertEquals(challenge2.coordinatorTool, "codex");
     assertEquals(challenge2.coordinatorGeneration, 2);
 
     const recorded2 = await directorCommand(["attest-operational-blocker", ...codexArgs], {
       director: codexOpts,
-      discoverySource,
-      pullRequests,
+      ...sharedSources,
       assessmentInput: {
         digest: challenge2.digest,
         matches: [{ repo: TOOL_REPO, number: 17 }],
@@ -1197,6 +1349,506 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
     assert("record" in finalRead);
     assertEquals(operationalBlockersFor(finalRead.record).map((item) => item.issue), [
       `${AFFECTED_REPO}#13`,
+      `${AFFECTED_REPO}#12`,
       `${AFFECTED_REPO}#11`,
     ]);
+  }));
+
+Deno.test("operational blocker default source enforces evidence, current attempt, live PR links, contradictory matches, and post-read ownership", () =>
+  withDirectorFixture(async (fx) => {
+    const AFFECTED_REPO = "WebJamApps/web-jam-back";
+    const TOOL_REPO = "WebJamApps/web-jam-tools";
+    const HEAD = "a".repeat(40);
+    const NEW_HEAD = "f".repeat(40);
+    const OLD_BASE = "b".repeat(40);
+    const NEW_BASE = "c".repeat(40);
+    const NOW = "2026-12-27T05:20:00.000Z";
+
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "urgent issues web-jam-back");
+    const directorA = fx.options(SESSION_A, { now: () => new Date(NOW) });
+
+    const run = await directorCommand(["start-urgent", AFFECTED_REPO, "Urgent queue"], {
+      director: directorA,
+    }) as { runId: string };
+
+    const basePullRequests = {
+      open: () => Promise.resolve([]),
+      read: (repository: string, number: number) =>
+        Promise.resolve({
+          repository,
+          number,
+          title: `Repair PR #${number}`,
+          state: "open" as const,
+          draft: true,
+          owner: "author",
+          headRepository: repository,
+          headBranch: `fix-${number}`,
+          head: HEAD,
+          base: OLD_BASE,
+          baseBranch: "dev",
+        }),
+      baseTip: () => Promise.resolve(NEW_BASE),
+    };
+    const makeHistory =
+      (entries: Array<{ number: number; body: string; headSha?: string }>) => () => ({
+        read: (repository: string) =>
+          Promise.resolve(
+            entries.map((entry) => ({
+              repository,
+              number: entry.number,
+              state: "open" as const,
+              merged: false,
+              body: entry.body,
+              headRefName: `fix-${entry.number}`,
+              headSha: entry.headSha ?? HEAD,
+              headRepository: repository,
+              baseRefName: "dev",
+            })),
+          ),
+      });
+    const prWorktreeSource = {
+      pullRequests: basePullRequests,
+      stopped: () => Promise.resolve(true),
+      head: () => Promise.resolve(HEAD),
+      verify: () => Promise.resolve("2".repeat(64)),
+    };
+    const makeDiscovery = (onIssue?: () => Promise<void>) => ({
+      issue: async (ref: { repo: string; number: number }) => {
+        if (onIssue) await onIssue();
+        return {
+          ref,
+          title: `Tooling fix #${ref.number}`,
+          body: "Fix ancestor baseTip handling.",
+          state: "open" as const,
+          epic: false,
+          priority: "High",
+          labels: ["Neon"],
+        };
+      },
+      children: () => Promise.resolve([]),
+      blockers: () => Promise.resolve([]),
+      openIssues: () => Promise.resolve([]),
+      openEpics: () => Promise.resolve([]),
+    });
+
+    // Helper to reset the run record cleanly for each edge-case check.
+    const seedRun = async (mutate: (rec: RunRecord) => RunRecord) => {
+      const loaded = await readRun(run.runId, directorA);
+      assert("record" in loaded);
+      const base: RunRecord = {
+        ...loaded.record,
+        schema: RECORD_SCHEMA,
+        selectedIssueRefs: [{ repo: AFFECTED_REPO, number: 11 }],
+        issues: [{ key: `${AFFECTED_REPO}#11`, status: "outstanding" }],
+        assignments: [],
+        repairCheckouts: [{
+          id: "00000000-0000-4000-8000-000000000041",
+          repository: AFFECTED_REPO,
+          number: 41,
+          head: HEAD,
+          headBranch: "fix-41",
+          baseBranch: "dev",
+          baseTip: OLD_BASE,
+          path: "/tmp/fix-pr-41",
+          status: "consumed",
+          digest: "2".repeat(64),
+        }],
+        reviewQueue: {
+          refreshedAt: NOW,
+          issueLinks: [{
+            issues: [{ repo: AFFECTED_REPO, number: 11 }],
+            repository: AFFECTED_REPO,
+            number: 41,
+            head: HEAD,
+            headBranch: "fix-41",
+            headRepository: AFFECTED_REPO,
+            baseBranch: "dev",
+            reportedBase: OLD_BASE,
+            baseTip: OLD_BASE,
+            draft: true,
+            owners: [],
+          }],
+        },
+        recoveryHolds: undefined,
+        operationalBlockers: undefined,
+      };
+      const next = mutate(base);
+      await saveRecord(next, directorA);
+      return next;
+    };
+
+    const addRepair = (rec: RunRecord, handoffId: string, withOutcome = true): RunRecord => {
+      let next = addHandoffIntent(
+        rec,
+        {
+          repository: AFFECTED_REPO,
+          number: 41,
+          targetKind: "pr",
+          skill: "fix-pr",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          pullRequest: { number: 41 },
+          prAction: {
+            linkedIssues: [`${AFFECTED_REPO.toLowerCase()}#11`],
+            head: HEAD,
+            headBranch: "fix-41",
+            baseBranch: "dev",
+            baseTip: OLD_BASE,
+            promptDigest: "1".repeat(64),
+            worktreeDigest: "2".repeat(64),
+            worktree: "/tmp/fix-pr-41",
+            action: "repair-base",
+            reviewer: "Astra",
+          },
+        },
+        handoffId,
+        NOW,
+      );
+      if (withOutcome) {
+        next = recordHandoffOutcome(
+          next,
+          `pr:${AFFECTED_REPO}#41`,
+          handoffId,
+          {
+            reportedModel: "gpt-6.1-terra",
+            sessionRef: "worker-41",
+            observedEffort: "high",
+            turnStatus: "finished",
+          },
+          NOW,
+        );
+      }
+      return next;
+    };
+
+    const history41 = makeHistory([{ number: 41, body: "Closes #11" }]);
+    const repairArgs = [run.runId, AFFECTED_REPO, "11", "repair", TOOL_REPO, "17"];
+
+    // 1a. Intended handoff with no outcome + changed baseTip must NOT become pr_worktree_progress.baseTip.
+    await seedRun((rec) => addRepair(rec, "h-intended", false));
+    await assertRejects(
+      () =>
+        directorCommand(["challenge-operational-blocker", ...repairArgs], {
+          director: directorA,
+          discoverySource: makeDiscovery(),
+          pullRequests: basePullRequests,
+          issueHistory: history41,
+          prWorktreeSource,
+        }),
+      DirectorRefusal,
+      "observation is missing",
+    );
+
+    // 1b. Worker permission notice + recovery hold alone must NOT produce a tooling blocker observation.
+    await seedRun((rec) => {
+      const next = addRepair(rec, "h-perm", true);
+      next.schema = NOTICE_SCHEMA;
+      next.assignments[0].handoffs[0].notices = [{
+        id: "notice-perm-1",
+        turn: "handoff:h-perm",
+        reason: "permission",
+        recordedAt: NOW,
+        worker: next.assignments[0].worker,
+        evidence: {
+          reportedModel: "gpt-6.1-terra",
+          sessionRef: "worker-41",
+          observedEffort: "high",
+          turnStatus: "blocked",
+        },
+      }];
+      next.recoveryHolds = [`pr:${AFFECTED_REPO}#41`];
+      return next;
+    });
+    const beforePerm = await snapshot(fx.stateDir);
+    await assertRejects(
+      () =>
+        directorCommand(["challenge-operational-blocker", ...repairArgs], {
+          director: directorA,
+          discoverySource: makeDiscovery(),
+          pullRequests: basePullRequests,
+          issueHistory: history41,
+          prWorktreeSource,
+        }),
+      DirectorRefusal,
+      "observation is missing",
+    );
+    assertEquals(await snapshot(fx.stateDir), beforePerm);
+
+    // 2a. Recording a fix-pr handoff as "review" is refused.
+    await seedRun((rec) => addRepair(rec, "h-cur", true));
+    await assertRejects(
+      () =>
+        directorCommand(
+          [
+            "challenge-operational-blocker",
+            run.runId,
+            AFFECTED_REPO,
+            "11",
+            "review",
+            TOOL_REPO,
+            "17",
+            "--assignment",
+            `pr:${AFFECTED_REPO}#41`,
+            "--handoff",
+            "h-cur",
+          ],
+          {
+            director: directorA,
+            discoverySource: makeDiscovery(),
+            pullRequests: basePullRequests,
+            issueHistory: history41,
+            prWorktreeSource,
+          },
+        ),
+      DirectorRefusal,
+      'does not match current attempt step "repair"',
+    );
+
+    // 2b. Recording a superseded/completed handoff after a newer handoff replaced it is refused.
+    await seedRun((rec) => {
+      let next = addRepair(rec, "h-old", true);
+      next.assignments[0].status = "completed";
+      next = addRepair(next, "h-new", true);
+      return next;
+    });
+    await assertRejects(
+      () =>
+        directorCommand(
+          [
+            "challenge-operational-blocker",
+            ...repairArgs,
+            "--assignment",
+            `pr:${AFFECTED_REPO}#41`,
+            "--handoff",
+            "h-old",
+          ],
+          {
+            director: directorA,
+            discoverySource: makeDiscovery(),
+            pullRequests: basePullRequests,
+            issueHistory: history41,
+            prWorktreeSource,
+          },
+        ),
+      DirectorRefusal,
+      "superseded",
+    );
+
+    // 3a. Unlinked PR assignment (no linkedIssues) is refused.
+    await seedRun((rec) => {
+      const next = addRepair(rec, "h-unlinked", true);
+      next.assignments[0].prAction!.linkedIssues = undefined;
+      return next;
+    });
+    await assertRejects(
+      () =>
+        directorCommand(
+          [
+            "challenge-operational-blocker",
+            ...repairArgs,
+            "--assignment",
+            `pr:${AFFECTED_REPO}#41`,
+            "--handoff",
+            "h-unlinked",
+          ],
+          {
+            director: directorA,
+            discoverySource: makeDiscovery(),
+            pullRequests: basePullRequests,
+            issueHistory: history41,
+            prWorktreeSource,
+          },
+        ),
+      DirectorRefusal,
+      "not linked to affected issue",
+    );
+
+    // 3b. Issue assignment with no PR rejects an unrelated open PR supplied via --pr.
+    await seedRun((rec) =>
+      addHandoffIntent(
+        rec,
+        {
+          repository: AFFECTED_REPO,
+          number: 11,
+          targetKind: "issue",
+          skill: "work-issue",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+        },
+        "h-issue-1",
+        NOW,
+      )
+    );
+    await assertRejects(
+      () =>
+        directorCommand(
+          [
+            "challenge-operational-blocker",
+            run.runId,
+            AFFECTED_REPO,
+            "11",
+            "issue",
+            TOOL_REPO,
+            "17",
+            "--pr",
+            AFFECTED_REPO,
+            "999",
+            "--assignment",
+            `${AFFECTED_REPO}#11`,
+            "--handoff",
+            "h-issue-1",
+          ],
+          {
+            director: directorA,
+            discoverySource: makeDiscovery(),
+            pullRequests: basePullRequests,
+            issueHistory: history41,
+            prWorktreeSource,
+          },
+        ),
+      DirectorRefusal,
+      "has no linked pull request",
+    );
+
+    // 3c. Changed source head must NOT pass as a base-tip failure.
+    await seedRun((rec) => addRepair(rec, "h-head", true));
+    await assertRejects(
+      () =>
+        directorCommand(["challenge-operational-blocker", ...repairArgs], {
+          director: directorA,
+          discoverySource: makeDiscovery(),
+          pullRequests: {
+            ...basePullRequests,
+            read: (repository: string, number: number) =>
+              Promise.resolve({
+                repository,
+                number,
+                title: `Repair PR #${number}`,
+                state: "open" as const,
+                draft: true,
+                owner: "author",
+                headRepository: repository,
+                headBranch: `fix-${number}`,
+                head: NEW_HEAD,
+                base: OLD_BASE,
+                baseBranch: "dev",
+              }),
+          },
+          issueHistory: history41,
+          prWorktreeSource,
+        }),
+      DirectorRefusal,
+      "source head changed",
+    );
+
+    // 3d. Live issue-to-PR link dropped in PR body is caught via issue_pr_links.ts.
+    await assertRejects(
+      () =>
+        directorCommand(["challenge-operational-blocker", ...repairArgs], {
+          director: directorA,
+          discoverySource: makeDiscovery(),
+          pullRequests: basePullRequests,
+          issueHistory: makeHistory([{ number: 41, body: "No issue link anymore" }]),
+          prWorktreeSource,
+        }),
+      DirectorRefusal,
+      "issue-to-PR link",
+    );
+
+    // 4. Challenging with two candidates [17, 18], attesting #17, then reusing the same digest
+    //    for #18 is rejected under the lock; state remains unchanged.
+    const twoCandidateArgs = [
+      run.runId,
+      AFFECTED_REPO,
+      "11",
+      "repair",
+      TOOL_REPO,
+      "17",
+      TOOL_REPO,
+      "18",
+    ];
+    const twoChallenge = await directorCommand(
+      ["challenge-operational-blocker", ...twoCandidateArgs],
+      {
+        director: directorA,
+        discoverySource: makeDiscovery(),
+        pullRequests: basePullRequests,
+        issueHistory: history41,
+        prWorktreeSource,
+      },
+    ) as OperationalBlockerChallenge;
+    const attested17 = await directorCommand(
+      ["attest-operational-blocker", ...twoCandidateArgs],
+      {
+        director: directorA,
+        discoverySource: makeDiscovery(),
+        pullRequests: basePullRequests,
+        issueHistory: history41,
+        prWorktreeSource,
+        assessmentInput: {
+          digest: twoChallenge.digest,
+          matches: [{ repo: TOOL_REPO, number: 17 }],
+          reason: "Verified #17 fixes pr_worktree_progress.baseTip",
+        },
+      },
+    ) as OperationalBlocker;
+    assertEquals(attested17.blockerIssue, `${TOOL_REPO}#17`);
+    const after17 = await snapshot(fx.stateDir);
+    await assertRejects(
+      () =>
+        directorCommand(["attest-operational-blocker", ...twoCandidateArgs], {
+          director: directorA,
+          discoverySource: makeDiscovery(),
+          pullRequests: basePullRequests,
+          issueHistory: history41,
+          prWorktreeSource,
+          assessmentInput: {
+            digest: twoChallenge.digest,
+            matches: [{ repo: TOOL_REPO, number: 18 }],
+            reason: "Contradictory second choice reusing the same challenge digest",
+          },
+        }),
+      DirectorRefusal,
+      "already recorded",
+    );
+    assertEquals(await snapshot(fx.stateDir), after17);
+
+    // 5. Appending a new Director invocation in the same session DURING the candidate read
+    //    refuses the stale request immediately before saving and leaves state unchanged.
+    await seedRun((rec) => addRepair(rec, "h-race", true));
+    const raceChallenge = await directorCommand(
+      ["challenge-operational-blocker", ...repairArgs],
+      {
+        director: directorA,
+        discoverySource: makeDiscovery(),
+        pullRequests: basePullRequests,
+        issueHistory: history41,
+        prWorktreeSource,
+      },
+    ) as OperationalBlockerChallenge;
+    const beforeRace = await snapshot(fx.stateDir);
+    let appendedDuringRead = false;
+    const raceErr = await assertRejects(
+      () =>
+        directorCommand(["attest-operational-blocker", ...repairArgs], {
+          director: directorA,
+          discoverySource: makeDiscovery(async () => {
+            if (!appendedDuringRead) {
+              appendedDuringRead = true;
+              await fx.invocation(SESSION_A, "urgent issues web-jam-tools");
+            }
+          }),
+          pullRequests: basePullRequests,
+          issueHistory: history41,
+          prWorktreeSource,
+          assessmentInput: {
+            digest: raceChallenge.digest,
+            matches: [{ repo: TOOL_REPO, number: 17 }],
+            reason: "Should be refused because a new Director invocation arrived mid-read",
+          },
+        }),
+      DirectorRefusal,
+      "invocation changed",
+    );
+    assertEquals(raceErr.kind, "conflict");
+    assertEquals(await snapshot(fx.stateDir), beforeRace);
   }));

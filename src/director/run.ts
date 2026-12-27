@@ -65,6 +65,7 @@ import {
   type ContinuationRecoveryDecision,
   type ContinuationRecoveryKind,
   type CoordinatorRecord,
+  currentOperationalBlockerStep,
   endAssignment,
   findFinalContinuationRecovery,
   type HandoffEvidence,
@@ -151,7 +152,21 @@ import {
 } from "./store.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { githubDiscovery } from "./discovery_github.ts";
-import { matchesLink, savedLink, stillSelected } from "./issue_pr_links.ts";
+import {
+  type IssuePrLink,
+  matchesLink,
+  savedLink,
+  stillSelected,
+  verifyIssueLink,
+  verifyLinkedAction,
+} from "./issue_pr_links.ts";
+import {
+  matchingPullRequests,
+  openPrHistory,
+  type PrHistoryReader,
+  referencesIssue,
+} from "./pr_history.ts";
+import type { PrWorktreeSource } from "./pr_worktree_progress.ts";
 import { spelled } from "./pr_reading.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
@@ -5310,6 +5325,7 @@ export interface OperationalBlockerSource {
   liveTarget(context: OperationalBlockerContext): Promise<string>;
   toolRevision(): Promise<string>;
   issue(ref: IssueRef): Promise<OperationalBlockerCandidateIssue>;
+  verifyIssuePrLink?(context: OperationalBlockerContext): Promise<void>;
 }
 
 export interface OperationalBlockerChallenge {
@@ -5458,44 +5474,314 @@ function validateObservationInput(
   };
 }
 
+type ResolvedOperationalBlockerAttempt =
+  | {
+    kind: "assignment";
+    assignment: Assignment;
+    handoff: Assignment["handoffs"][number];
+    assignmentKey: string;
+    handoffId: string;
+    pullRequest?: { repository: string; number: number };
+    link?: IssuePrLink;
+  }
+  | {
+    kind: "checkout";
+    checkout: NonNullable<RunRecord["repairCheckouts"]>[number];
+    pullRequest: { repository: string; number: number };
+    link: IssuePrLink;
+  };
+
+function resolveCurrentOperationalAttempt(
+  record: RunRecord,
+  canonicalIssue: string,
+  request: OperationalBlockerRequest,
+): ResolvedOperationalBlockerAttempt {
+  const issueLower = canonicalIssue.toLowerCase();
+  if (request.handoffId !== undefined && request.assignment === undefined) {
+    throw new DirectorRefusal("conflict", "A stopped handoff requires its assignment");
+  }
+  if (request.operation === "checkout" && request.assignment === undefined) {
+    const activeCheckouts = (record.repairCheckouts ?? []).filter((rc) =>
+      ["reserved", "fetching", "creating", "created"].includes(rc.status)
+    );
+    const matches: Array<{
+      checkout: NonNullable<RunRecord["repairCheckouts"]>[number];
+      link: IssuePrLink;
+    }> = [];
+    for (const rc of activeCheckouts) {
+      if (
+        request.pullRequest && (
+          rc.repository.toLowerCase() !== request.pullRequest.repository.toLowerCase() ||
+          rc.number !== request.pullRequest.number
+        )
+      ) continue;
+      const link = savedLink(record, rc.repository, rc.number);
+      if (
+        !link || link.unverified || !stillSelected(record, link) ||
+        !link.issues.some((item) => issueKey(item) === issueLower)
+      ) continue;
+      matches.push({ checkout: rc, link });
+    }
+    if (matches.length === 0) {
+      throw new DirectorRefusal(
+        "conflict",
+        `No active repair checkout linked to ${canonicalIssue} was found`,
+      );
+    }
+    if (matches.length > 1) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Multiple active repair checkouts match ${canonicalIssue}; specify --pr`,
+      );
+    }
+    const { checkout, link } = matches[0];
+    return {
+      kind: "checkout",
+      checkout,
+      pullRequest: { repository: checkout.repository, number: checkout.number },
+      link,
+    };
+  }
+
+  // Only the latest assignment entry for a given key can be a current attempt.
+  const latestByKey = new Map<string, Assignment>();
+  for (const item of record.assignments) {
+    latestByKey.set(item.key.toLowerCase(), item);
+  }
+
+  let targetAssignment: Assignment;
+  if (request.assignment !== undefined) {
+    const requestedLower = request.assignment.toLowerCase();
+    const allForKey = record.assignments.filter((item) =>
+      item.key.toLowerCase() === requestedLower
+    );
+    if (allForKey.length === 0) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Assignment ${request.assignment} does not belong to run ${record.runId}`,
+      );
+    }
+    const latest = latestByKey.get(requestedLower)!;
+    if (latest.status === "completed" || latest.status === "released") {
+      throw new DirectorRefusal(
+        "conflict",
+        `Assignment ${latest.key} is ${latest.status} and is no longer a current stopped attempt`,
+      );
+    }
+    if (request.handoffId !== undefined) {
+      const latestHandoff = latest.handoffs.at(-1);
+      if (!latestHandoff || latestHandoff.id !== request.handoffId) {
+        const knownEarlier = allForKey.some((item) =>
+          item.handoffs.some((h) => h.id === request.handoffId)
+        );
+        throw new DirectorRefusal(
+          "conflict",
+          knownEarlier
+            ? `Handoff ${request.handoffId} is superseded and is no longer the current handoff on assignment ${latest.key}`
+            : `Handoff ${request.handoffId} does not belong to assignment ${request.assignment}`,
+        );
+      }
+    }
+    targetAssignment = latest;
+  } else {
+    const currentCandidates = [...latestByKey.values()].filter((item) => {
+      if (item.status === "completed" || item.status === "released") return false;
+      const matchesIssue = item.targetKind !== "pr"
+        ? item.key.toLowerCase() === issueLower
+        : (item.prAction?.linkedIssues?.some((linked) => linked.toLowerCase() === issueLower) ??
+          false);
+      if (!matchesIssue) return false;
+      if (!request.pullRequest) return true;
+      if (item.targetKind === "pr") {
+        return item.repository.toLowerCase() === request.pullRequest.repository.toLowerCase() &&
+          item.number === request.pullRequest.number;
+      }
+      return item.pullRequest !== undefined &&
+        item.repository.toLowerCase() === request.pullRequest.repository.toLowerCase() &&
+        item.pullRequest.number === request.pullRequest.number;
+    });
+    if (currentCandidates.length === 0) {
+      throw new DirectorRefusal(
+        "conflict",
+        `No current stopped assignment found for affected issue ${canonicalIssue}`,
+      );
+    }
+    if (currentCandidates.length > 1) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Multiple current assignments match affected issue ${canonicalIssue}; specify --assignment`,
+      );
+    }
+    targetAssignment = currentCandidates[0];
+  }
+
+  const currentHandoff = targetAssignment.handoffs.at(-1);
+  if (!currentHandoff) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Assignment ${targetAssignment.key} has no current handoff`,
+    );
+  }
+  if (request.handoffId !== undefined && currentHandoff.id !== request.handoffId) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Handoff ${request.handoffId} is not the current handoff on assignment ${targetAssignment.key}`,
+    );
+  }
+
+  const derivedStep = currentOperationalBlockerStep(targetAssignment);
+  if (!derivedStep || derivedStep !== request.operation) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Operation "${request.operation}" does not match current attempt step "${
+        derivedStep ?? "unknown"
+      }" on assignment ${targetAssignment.key}`,
+    );
+  }
+
+  let resolvedPr: { repository: string; number: number } | undefined;
+  let link: IssuePrLink | undefined;
+  if (targetAssignment.targetKind === "pr") {
+    const linkedIssues = targetAssignment.prAction?.linkedIssues ?? [];
+    if (!linkedIssues.some((linked) => linked.toLowerCase() === issueLower)) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pull request assignment ${targetAssignment.key} is not linked to affected issue ${canonicalIssue}`,
+      );
+    }
+    resolvedPr = { repository: targetAssignment.repository, number: targetAssignment.number };
+    if (
+      request.pullRequest && (
+        request.pullRequest.repository.toLowerCase() !== resolvedPr.repository.toLowerCase() ||
+        request.pullRequest.number !== resolvedPr.number
+      )
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pull request ${request.pullRequest.repository}#${request.pullRequest.number} does not match assignment ${targetAssignment.key}`,
+      );
+    }
+    const saved = savedLink(record, resolvedPr.repository, resolvedPr.number);
+    if (
+      !saved || saved.unverified || !targetAssignment.prAction ||
+      !matchesLink(record, resolvedPr.repository, resolvedPr.number, targetAssignment.prAction) ||
+      !stillSelected(record, saved) ||
+      !saved.issues.some((item) => issueKey(item) === issueLower)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pull request assignment ${targetAssignment.key} lacks a verified current issue-to-PR link for ${canonicalIssue}`,
+      );
+    }
+    link = saved;
+  } else {
+    if (targetAssignment.key.toLowerCase() !== issueLower) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Issue assignment ${targetAssignment.key} does not match affected issue ${canonicalIssue}`,
+      );
+    }
+    if (targetAssignment.pullRequest) {
+      resolvedPr = {
+        repository: targetAssignment.repository,
+        number: targetAssignment.pullRequest.number,
+      };
+      if (
+        request.pullRequest && (
+          request.pullRequest.repository.toLowerCase() !== resolvedPr.repository.toLowerCase() ||
+          request.pullRequest.number !== resolvedPr.number
+        )
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          `Pull request ${request.pullRequest.repository}#${request.pullRequest.number} does not match assignment ${targetAssignment.key}`,
+        );
+      }
+      link = savedLink(record, resolvedPr.repository, resolvedPr.number);
+    } else if (request.pullRequest) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Issue assignment ${targetAssignment.key} has no linked pull request; refusing unrelated pull request ${request.pullRequest.repository}#${request.pullRequest.number}`,
+      );
+    }
+  }
+
+  return {
+    kind: "assignment",
+    assignment: targetAssignment,
+    handoff: currentHandoff,
+    assignmentKey: targetAssignment.key,
+    handoffId: currentHandoff.id,
+    ...(resolvedPr ? { pullRequest: resolvedPr } : {}),
+    ...(link ? { link } : {}),
+  };
+}
+
 /** Read-only default evidence source for verifying a stopped operation against live GitHub & git. */
 export function defaultOperationalBlockerSource(deps: {
   discoveryIssue?: (ref: IssueRef) => Promise<OperationalBlockerCandidateIssue>;
   pullRequests?: PullRequestSource;
+  issueHistory?: () => PrHistoryReader;
+  prWorktree?: PrWorktreeSource;
   repoDir?: string;
 } = {}): OperationalBlockerSource {
   const readIssue = deps.discoveryIssue ?? githubDiscovery().issue;
   const prs = deps.pullRequests ?? githubPullRequests();
+  const readHistory = () => (deps.issueHistory ? deps.issueHistory() : openPrHistory());
   const repoDir = deps.repoDir ?? fromFileUrl(new URL("../..", import.meta.url));
-  const resolvePr = (ctx: OperationalBlockerContext) => {
-    if (ctx.pullRequest) return ctx.pullRequest;
-    const assigned = ctx.assignment
-      ? ctx.record.assignments.findLast((item) =>
-        item.key.toLowerCase() === ctx.assignment!.toLowerCase()
-      )
-      : ctx.record.assignments.findLast((item) =>
-        item.targetKind === "pr" &&
-        item.prAction?.linkedIssues?.some((linked) =>
-          linked.toLowerCase() === ctx.issue.toLowerCase()
-        )
-      );
-    if (!assigned) return undefined;
-    const prNumber = assigned.targetKind === "pr" ? assigned.number : assigned.pullRequest?.number;
-    return prNumber !== undefined
-      ? { repository: assigned.repository, number: prNumber }
-      : undefined;
+  const resolveAssignment = (ctx: OperationalBlockerContext): Assignment | undefined => {
+    if (!ctx.assignment) return undefined;
+    const latest = ctx.record.assignments.findLast((item) =>
+      item.key.toLowerCase() === ctx.assignment!.toLowerCase()
+    );
+    if (!latest || latest.status === "completed" || latest.status === "released") return undefined;
+    if (ctx.handoffId && latest.handoffs.at(-1)?.id !== ctx.handoffId) return undefined;
+    return latest;
   };
-  async function livePrTarget(prRef: { repository: string; number: number }) {
+  async function livePrTarget(
+    ctx: OperationalBlockerContext,
+    prRef: { repository: string; number: number },
+    assignment?: Assignment,
+  ) {
     const pr = await prs.read(prRef.repository, prRef.number);
     if (
       pr.state !== "open" || pr.repository.toLowerCase() !== prRef.repository.toLowerCase() ||
-      pr.number !== prRef.number
+      pr.number !== prRef.number ||
+      pr.headRepository?.toLowerCase() !== pr.repository.toLowerCase()
     ) {
-      throw new Error("The linked pull request is not open");
+      throw new DirectorRefusal(
+        "conflict",
+        "The linked pull request is not open in this repository",
+      );
+    }
+    const saved = savedLink(ctx.record, pr.repository, pr.number);
+    const expectedBaseBranch = assignment?.prAction?.baseBranch ?? saved?.baseBranch ??
+      assignment?.pullRequest?.baseBranch;
+    const expectedHead = assignment?.prAction?.head ?? saved?.head ??
+      assignment?.pullRequest?.verifiedHead;
+    const expectedHeadBranch = assignment?.prAction?.headBranch ?? saved?.headBranch;
+    if (expectedBaseBranch && pr.baseBranch !== expectedBaseBranch) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pull request base branch changed; reconcile before attributing an operational blocker",
+      );
+    }
+    if (expectedHead && pr.head !== expectedHead) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pull request source head changed; reconcile before attributing an operational blocker",
+      );
+    }
+    if (expectedHeadBranch && pr.headBranch !== expectedHeadBranch) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pull request source branch changed; reconcile before attributing an operational blocker",
+      );
     }
     const baseTip = await prs.baseTip(pr.repository, pr.baseBranch);
     return {
       target: `${pr.baseBranch}:${baseTip}@${pr.head}`,
+      livePr: pr,
       pullRequest: {
         repository: pr.repository,
         number: pr.number,
@@ -5507,6 +5793,38 @@ export function defaultOperationalBlockerSource(deps: {
   }
   return {
     issue: readIssue,
+    async verifyIssuePrLink(ctx) {
+      const assignment = resolveAssignment(ctx);
+      if (assignment?.targetKind === "pr") {
+        await verifyLinkedAction(ctx.record, assignment, readHistory());
+        return;
+      }
+      if (ctx.pullRequest) {
+        const saved = savedLink(ctx.record, ctx.pullRequest.repository, ctx.pullRequest.number);
+        if (saved) {
+          await verifyIssueLink(ctx.record, saved, readHistory());
+          return;
+        }
+        const affected = parseIssueKeyRef(ctx.issue, "Affected issue");
+        const openEntries = (await readHistory().read(ctx.pullRequest.repository)).filter((item) =>
+          item.state === "open"
+        );
+        const matches = matchingPullRequests(openEntries, affected.repo, affected.number);
+        const matched = matches.find((entry) =>
+          entry.repository.toLowerCase() === ctx.pullRequest!.repository.toLowerCase() &&
+          entry.number === ctx.pullRequest!.number
+        );
+        if (
+          matches.length !== 1 || !matched ||
+          !referencesIssue(matched.body, matched.repository, affected)
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            `Pull request ${ctx.pullRequest.repository}#${ctx.pullRequest.number} is not uniquely linked to ${ctx.issue}`,
+          );
+        }
+      }
+    },
     async toolRevision() {
       const result = await new Deno.Command("git", {
         args: ["-C", repoDir, "rev-parse", "HEAD"],
@@ -5520,76 +5838,115 @@ export function defaultOperationalBlockerSource(deps: {
       return sha;
     },
     async liveTarget(ctx) {
-      const prRef = resolvePr(ctx);
-      if (prRef) return (await livePrTarget(prRef)).target;
+      const assignment = resolveAssignment(ctx);
+      if (ctx.pullRequest) return (await livePrTarget(ctx, ctx.pullRequest, assignment)).target;
       const issueRef = parseIssueKeyRef(ctx.issue, "Affected issue");
       const issue = await readIssue(issueRef);
       if (issueKey(issue.ref) !== issueKey(issueRef)) {
         throw new Error("GitHub returned a different affected issue");
       }
-      const assigned = ctx.assignment
-        ? ctx.record.assignments.findLast((item) =>
-          item.key.toLowerCase() === ctx.assignment!.toLowerCase()
-        )
-        : undefined;
       return `${issue.ref.repo}#${issue.ref.number}:${issue.state}${
-        assigned?.worktreeDigest ? `@${assigned.worktreeDigest}` : ""
+        assignment?.worktreeDigest ? `@${assignment.worktreeDigest}` : ""
       }`;
     },
     async observe(ctx) {
-      const candidates = ctx.assignment
-        ? ctx.record.assignments.filter((item) =>
-          item.key.toLowerCase() === ctx.assignment!.toLowerCase()
-        )
-        : ctx.record.assignments.filter((item) => {
-          const matchesIssue = item.key.toLowerCase() === ctx.issue.toLowerCase() ||
-            (item.prAction?.linkedIssues?.some((linked) =>
-              linked.toLowerCase() === ctx.issue.toLowerCase()
-            ) ?? false);
-          if (!matchesIssue) return false;
-          if (!ctx.pullRequest) return true;
-          const prNum = item.targetKind === "pr" ? item.number : item.pullRequest?.number;
-          return item.repository.toLowerCase() === ctx.pullRequest.repository.toLowerCase() &&
-            prNum === ctx.pullRequest.number;
-        });
-      const assignment = ctx.handoffId
-        ? candidates.find((item) => item.handoffs.some((h) => h.id === ctx.handoffId))
-        : candidates.at(-1);
+      const assignment = resolveAssignment(ctx);
       if (!assignment) return null;
-      const handoff = ctx.handoffId
-        ? assignment.handoffs.find((h) => h.id === ctx.handoffId)
-        : assignment.handoffs.at(-1);
-      const prRef = resolvePr(ctx);
-      const livePr = prRef ? await livePrTarget(prRef) : undefined;
-      const target = livePr ? livePr.target : await this.liveTarget(ctx);
-      const held =
-        ctx.record.recoveryHolds?.some((key) =>
-          key.toLowerCase() === assignment.key.toLowerCase()
-        ) ?? false;
-      const baseMoved = Boolean(
-        assignment.prAction && livePr && assignment.prAction.baseTip !== livePr.pullRequest.baseTip,
-      );
-      const stoppedCheck = baseMoved
-        ? "pr_worktree_progress.baseTip"
-        : handoff?.launchRefusal
-        ? "launch.refusal"
-        : assignment.continuation?.outcome?.status === "uncertain"
-        ? "continuation.uncertain"
-        : handoff?.notices?.length
-        ? "worker.notice"
-        : handoff?.outcome && handoff.outcome.status !== "dispatched"
-        ? `handoff.${handoff.outcome.status}`
-        : held
-        ? "recovery.hold"
+      const handoff = assignment.handoffs.at(-1);
+      if (!handoff) return null;
+      if (ctx.handoffId && handoff.id !== ctx.handoffId) return null;
+      const livePr = ctx.pullRequest
+        ? await livePrTarget(ctx, ctx.pullRequest, assignment)
         : undefined;
-      if (!stoppedCheck) return null;
-      const observedAt = handoff?.launchRefusal?.recordedAt ??
-        assignment.continuation?.outcome?.recordedAt ?? handoff?.outcome?.recordedAt ??
-        ctx.record.updatedAt;
-      const ref = handoff ? `handoff:${handoff.id}` : `assignment:${assignment.key}`;
+      const target = livePr ? livePr.target : await this.liveTarget(ctx);
+
+      // Preserve permission holds and recovery holds without treating them as proof of a tooling defect.
+      let stoppedCheck: string | undefined;
+      let observedAt: string | undefined;
+      let ref: string | undefined;
+
+      if (ctx.operation === "continuation") {
+        if (
+          assignment.continuation?.outcome?.status === "observed" &&
+          assignment.continuation.outcome.turnStatus === "failed"
+        ) {
+          stoppedCheck = "continuation.failed";
+          observedAt = assignment.continuation.outcome.recordedAt;
+          ref = `continuation:${assignment.continuation.id}:outcome`;
+        }
+      } else if (
+        handoff.launchRefusal &&
+        handoff.launchRefusal.tool === assignment.worker.tool &&
+        handoff.launchRefusal.reason.trim().length > 0
+      ) {
+        stoppedCheck = "launch.refusal";
+        observedAt = handoff.launchRefusal.recordedAt;
+        ref = `handoff:${handoff.id}:launch-refusal`;
+      } else if (
+        handoff.outcome &&
+        (handoff.outcome.status === "failed" || handoff.outcome.status === "identity-mismatch")
+      ) {
+        stoppedCheck = `handoff.${handoff.outcome.status}`;
+        observedAt = handoff.outcome.recordedAt;
+        ref = `handoff:${handoff.id}:outcome`;
+      } else if (
+        ctx.operation === "repair" &&
+        assignment.targetKind === "pr" &&
+        assignment.skill === "fix-pr" &&
+        assignment.status === "dispatched" &&
+        assignment.prAction &&
+        assignment.pullRequest &&
+        assignment.worker.sessionRef &&
+        assignment.worktree &&
+        assignment.worktree === assignment.prAction.worktree &&
+        handoff.outcome?.status === "dispatched" &&
+        handoff.outcome.turnStatus === "finished" &&
+        !handoff.notices?.some((notice) => notice.reason === "permission") &&
+        (!assignment.continuation || assignment.continuation.outcome?.status === "observed") &&
+        livePr &&
+        livePr.pullRequest.baseBranch === assignment.prAction.baseBranch &&
+        livePr.pullRequest.head === assignment.prAction.head &&
+        livePr.pullRequest.baseTip !== assignment.prAction.baseTip
+      ) {
+        // Safely repeat the read-only pr_worktree_progress preconditions to prove baseTip
+        // is the specific check stopping this repair operation.
+        const claims = consumedCheckouts(ctx.record, assignment, "any");
+        if (claims.length === 1) {
+          const confirmed = new ConfirmedSource(
+            assignment.prAction.headBranch,
+            handoff.verifiedTarget?.branch,
+            claims[0].headBranch,
+          );
+          if (confirmed.confirms(livePr.livePr.headBranch)) {
+            const prWorktree = deps.prWorktree ??
+              (await import("./pr_worktree_progress.ts")).localPrWorktreeSource();
+            if (await prWorktree.stopped(assignment)) {
+              const localHead = await prWorktree.head(assignment.worktree);
+              const localDigest = await prWorktree.verify(
+                assignment.repository,
+                assignment.pullRequest.number,
+                assignment.worktree,
+                localHead,
+              );
+              const recheckedHead = await prWorktree.head(assignment.worktree);
+              if (
+                OB_SHA256_RE.test(localDigest) &&
+                recheckedHead === localHead &&
+                [assignment.prAction.head, localHead].includes(livePr.livePr.head)
+              ) {
+                stoppedCheck = "pr_worktree_progress.baseTip";
+                observedAt = handoff.outcome.recordedAt;
+                ref = `handoff:${handoff.id}:pr_worktree_progress.baseTip`;
+              }
+            }
+          }
+        }
+      }
+
+      if (!stoppedCheck || !observedAt || !ref) return null;
       const digest = await invocationDigest(JSON.stringify({
         assignment: assignment.key,
-        handoffId: handoff?.id,
+        handoffId: handoff.id,
         operation: ctx.operation,
         check: stoppedCheck,
         target,
@@ -5633,9 +5990,6 @@ async function evaluateOperationalBlockerChallenge(
   if (!OPERATIONAL_BLOCKER_STEPS.includes(request.operation)) {
     throw new DirectorRefusal("conflict", `Unsupported stopped operation: ${request.operation}`);
   }
-  if (request.handoffId !== undefined && request.assignment === undefined) {
-    throw new DirectorRefusal("conflict", "A stopped handoff requires its assignment");
-  }
   if (request.pullRequest) {
     const { repository, number } = request.pullRequest;
     if (
@@ -5646,63 +6000,10 @@ async function evaluateOperationalBlockerChallenge(
       throw new DirectorRefusal("conflict", "Linked pull request reference is invalid");
     }
   }
-  if (request.assignment !== undefined) {
-    const matched = record.assignments.filter((item) =>
-      item.key.toLowerCase() === request.assignment!.toLowerCase()
-    );
-    if (matched.length === 0) {
-      throw new DirectorRefusal(
-        "conflict",
-        `Assignment ${request.assignment} does not belong to run ${record.runId}`,
-      );
-    }
-    const targetAssignment = request.handoffId
-      ? matched.find((item) => item.handoffs.some((h) => h.id === request.handoffId))
-      : matched.at(-1);
-    if (!targetAssignment) {
-      throw new DirectorRefusal(
-        "conflict",
-        `Handoff ${request.handoffId} does not belong to assignment ${request.assignment}`,
-      );
-    }
-    if (
-      targetAssignment.targetKind !== "pr" &&
-      targetAssignment.key.toLowerCase() !== canonicalIssue.toLowerCase()
-    ) {
-      throw new DirectorRefusal(
-        "conflict",
-        `Issue assignment ${targetAssignment.key} does not match affected issue ${canonicalIssue}`,
-      );
-    }
-    if (
-      targetAssignment.targetKind === "pr" &&
-      targetAssignment.prAction?.linkedIssues?.length &&
-      !targetAssignment.prAction.linkedIssues.some((linked) =>
-        linked.toLowerCase() === canonicalIssue.toLowerCase()
-      )
-    ) {
-      throw new DirectorRefusal(
-        "conflict",
-        `Pull request assignment ${targetAssignment.key} is not linked to affected issue ${canonicalIssue}`,
-      );
-    }
-    if (request.pullRequest) {
-      const expectedNumber = targetAssignment.targetKind === "pr"
-        ? targetAssignment.number
-        : targetAssignment.pullRequest?.number;
-      if (
-        expectedNumber !== undefined &&
-        (targetAssignment.repository.toLowerCase() !==
-            request.pullRequest.repository.toLowerCase() ||
-          expectedNumber !== request.pullRequest.number)
-      ) {
-        throw new DirectorRefusal(
-          "conflict",
-          `Pull request ${request.pullRequest.repository}#${request.pullRequest.number} does not match assignment ${targetAssignment.key}`,
-        );
-      }
-    }
-  }
+  const resolved = resolveCurrentOperationalAttempt(record, canonicalIssue, request);
+  const resolvedAssignment = resolved.kind === "assignment" ? resolved.assignmentKey : undefined;
+  const resolvedHandoffId = resolved.kind === "assignment" ? resolved.handoffId : undefined;
+  const resolvedPr = resolved.pullRequest;
   if (!Array.isArray(request.candidates) || request.candidates.length === 0) {
     throw new DirectorRefusal(
       "conflict",
@@ -5744,10 +6045,23 @@ async function evaluateOperationalBlockerChallenge(
     record,
     issue: canonicalIssue,
     operation: request.operation,
-    ...(request.pullRequest ? { pullRequest: request.pullRequest } : {}),
-    ...(request.assignment !== undefined ? { assignment: request.assignment } : {}),
-    ...(request.handoffId !== undefined ? { handoffId: request.handoffId } : {}),
+    ...(resolvedPr ? { pullRequest: resolvedPr } : {}),
+    ...(resolvedAssignment !== undefined ? { assignment: resolvedAssignment } : {}),
+    ...(resolvedHandoffId !== undefined ? { handoffId: resolvedHandoffId } : {}),
   };
+  if (source.verifyIssuePrLink) {
+    try {
+      await source.verifyIssuePrLink(context);
+    } catch (error) {
+      if (error instanceof DirectorRefusal) throw error;
+      throw new DirectorRefusal(
+        "conflict",
+        `The live issue-to-PR link cannot be verified: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
   let rawObservation: OperationalBlockerObservationInput | null | undefined;
   try {
     rawObservation = await source.observe(context);
@@ -5762,8 +6076,14 @@ async function evaluateOperationalBlockerChallenge(
   }
   const { observation, pullRequest } = validateObservationInput(
     rawObservation,
-    request.pullRequest,
+    resolvedPr,
   );
+  if (!resolvedPr && pullRequest) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Observed pull request ${pullRequest.repository}#${pullRequest.number} is not linked to the resolved attempt`,
+    );
+  }
   let liveTarget: string;
   try {
     liveTarget = await source.liveTarget(context);
@@ -5868,8 +6188,8 @@ async function evaluateOperationalBlockerChallenge(
     issue: canonicalIssue,
     operation: request.operation,
     ...(pullRequest ? { pullRequest } : {}),
-    ...(request.assignment !== undefined ? { assignment: request.assignment } : {}),
-    ...(request.handoffId !== undefined ? { handoffId: request.handoffId } : {}),
+    ...(resolvedAssignment !== undefined ? { assignment: resolvedAssignment } : {}),
+    ...(resolvedHandoffId !== undefined ? { handoffId: resolvedHandoffId } : {}),
     observation,
     liveTarget,
     toolRevision: toolRevision.toLowerCase(),
@@ -5883,8 +6203,8 @@ async function evaluateOperationalBlockerChallenge(
     issue: canonicalIssue,
     operation: request.operation,
     ...(pullRequest ? { pullRequest } : {}),
-    ...(request.assignment !== undefined ? { assignment: request.assignment } : {}),
-    ...(request.handoffId !== undefined ? { handoffId: request.handoffId } : {}),
+    ...(resolvedAssignment !== undefined ? { assignment: resolvedAssignment } : {}),
+    ...(resolvedHandoffId !== undefined ? { handoffId: resolvedHandoffId } : {}),
     observation,
     liveTarget,
     toolRevision: toolRevision.toLowerCase(),
@@ -6045,6 +6365,26 @@ export function attestOperationalBlocker(
             `Matched tooling issue ${matchRef.repo}#${matchRef.number} is not in the verified challenge`,
           );
         }
+        // Recheck coordinator identity, owning invocation, and run record immediately before
+        // saving while both the ownership lock and run lock are held, after all async reads.
+        await recheckIdentity(identity, options);
+        const latestCall = await invocation(identity, options);
+        if (!sameInvocation(call, latestCall)) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while verifying operational blocker evidence",
+          );
+        }
+        const latestRecord = await readOwned(runId, identity, options, latestCall);
+        if (
+          latestRecord.coordinator.generation !== record.coordinator.generation ||
+          latestRecord.updatedAt !== record.updatedAt
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Run state changed while verifying operational blocker evidence; reassess before recording",
+          );
+        }
         const now = nowIso(options);
         const observedMs = Date.parse(challenge.observation.observedAt);
         const checkedAt = Number.isFinite(observedMs) && Date.parse(now) < observedMs
@@ -6062,12 +6402,12 @@ export function attestOperationalBlocker(
           blockerIssue: `${matched.ref.repo}#${matched.ref.number}`,
           reason: reason.trim(),
           judgmentDigest: challenge.digest,
-          coordinatorSessionId: record.coordinator.sessionId,
-          coordinatorGeneration: record.coordinator.generation,
+          coordinatorSessionId: latestRecord.coordinator.sessionId,
+          coordinatorGeneration: latestRecord.coordinator.generation,
           lastCheckedAt: checkedAt,
           nextStep: "follow-upstream",
         };
-        const next = addOperationalBlocker(record, blocker);
+        const next = addOperationalBlocker(latestRecord, blocker);
         await save(next, options);
         return blocker;
       }, options);
