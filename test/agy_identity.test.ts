@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertFalse, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertFalse,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import {
   checkTimestampFreshness,
@@ -92,13 +98,24 @@ Deno.test("resolveAgyIdentityDir: disabled values (trimmed/case-folded) and inva
     assertFalse(pubInvalid.ok);
     assertFalse(pubInvalid.disabled);
 
+    const unreadable = await fx.publish(CANONICAL_ALPHA, {
+      recordPath: undefined,
+      env: (key) => {
+        if (key === "AGY_HOOK_RECORD_PATH") throw new Deno.errors.NotCapable("denied");
+        return fx.home;
+      },
+    });
+    assertFalse(unreadable.ok);
+    assertFalse(unreadable.disabled);
+    assertStringIncludes(unreadable.reason, "AGY_HOOK_RECORD_PATH");
+
     let liveExists = true;
     try {
       await Deno.lstat(join(fx.home, ".claude/state/agy-identities"));
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) liveExists = false;
     }
-    assertFalse(liveExists, "disabled or invalid AGY_HOOK_RECORD_PATH must not touch live state");
+    assertFalse(liveExists, "a refused AGY_HOOK_RECORD_PATH must not touch live state");
   });
 });
 
@@ -418,6 +435,12 @@ Deno.test("Filesystem security: rejects symlinks, non-regular files, unexpected 
     });
     assertFalse(badFileMode.ok);
     assertStringIncludes(badFileMode.reason, "0600");
+    const original = await Deno.readTextFile(filePath);
+    const refused = await fx.publish({ ...CANONICAL_ALPHA, modelName: "replacement" });
+    assertFalse(refused.ok);
+    assertStringIncludes(refused.reason, "0600");
+    assertEquals(await Deno.readTextFile(filePath), original);
+    assertEquals(((await Deno.lstat(filePath)).mode ?? 0) & 0o777, 0o644);
     await Deno.chmod(filePath, 0o600);
 
     // Non-0700 directory permissions rejected on both verify and publish.
@@ -487,35 +510,80 @@ Deno.test("Filesystem security: rejects symlinks, non-regular files, unexpected 
   });
 });
 
-Deno.test("Reader privilege boundary: verifyAgyIdentity succeeds in a subprocess WITHOUT --allow-sys", async () => {
+Deno.test("Identity publication enforces the UTF-8 byte limit including the trailing newline", async () => {
   await withAgyIdentityFixture(async (fx) => {
-    assert((await fx.publish(CANONICAL_ALPHA)).ok);
+    const record = { ...CANONICAL_ALPHA, modelName: "é" };
+    const size = new TextEncoder().encode(JSON.stringify(record) + "\n").length;
+    record.modelName += "x".repeat(MAX_IDENTITY_FILE_BYTES - size);
+    const exact = await fx.publish(record);
+    assert(exact.ok);
+    assertEquals((await Deno.stat(exact.path)).size, MAX_IDENTITY_FILE_BYTES);
+    assert((await fx.verify(record)).ok);
+    const oversized = await fx.publish({ ...record, modelName: record.modelName + "x" });
+    assertFalse(oversized.ok);
+    assertStringIncludes(oversized.reason, "size limit");
+    assertEquals(await Deno.readTextFile(exact.path), JSON.stringify(record) + "\n");
+  });
+});
 
-    const script = `
+Deno.test("Reader needs no UID permission and refuses unreadable identity environment variables", async () => {
+  await withAgyIdentityFixture(async (fx) => {
+    // Seed a matching record in the disposable HOME so an incorrect fallback would succeed.
+    const env = fx.envFor(CANONICAL_ALPHA);
+    delete env.AGY_HOOK_RECORD_PATH;
+    const seed = await fx.publish(CANONICAL_ALPHA, {
+      recordPath: undefined,
+      env: (key) => env[key],
+    });
+    assert(seed.ok);
+    const script = join(fx.root, "verify.mjs");
+    await Deno.writeTextFile(
+      script,
+      `
       import { verifyAgyIdentity } from ${JSON.stringify(IDENTITY_MODULE_URL)};
+      const uid = await Deno.permissions.query({ name: "sys", kind: "uid" });
+      if (uid.state !== "denied") throw new Error("Expected UID access to be denied");
+      const [variable] = Deno.args;
+      if (variable) {
+        const permission = await Deno.permissions.query({ name: "env", variable });
+        if (permission.state !== "denied") throw new Error("Expected denied environment lookup");
+      }
       const res = await verifyAgyIdentity({
         now: () => new Date(${JSON.stringify(FIXED_IDENTITY_TIME)}),
       });
       console.log(JSON.stringify(res));
-    `;
-    const out = await new Deno.Command(Deno.execPath(), {
-      args: [
-        "eval",
-        "--no-config",
-        `--allow-read=${fx.identityDir}`,
-        "--allow-env=AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,AGY_HOOK_RECORD_PATH,CODEX_THREAD_ID,CLAUDE_CODE_SESSION_ID,HOME",
-        script,
-      ],
-      env: fx.envFor(CANONICAL_ALPHA),
-      clearEnv: true,
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
-    const parsed = JSON.parse(new TextDecoder().decode(out.stdout).trim());
-    assert(parsed.ok, JSON.stringify(parsed));
-    assertEquals(parsed.record, CANONICAL_ALPHA);
+    `,
+    );
+    const verify = async (variable?: string) => {
+      const out = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--no-config",
+          "--no-prompt",
+          "--deny-sys=uid",
+          `--allow-read=${fx.root},${HOOKS_DIR}`,
+          "--allow-env",
+          ...(variable ? [`--deny-env=${variable}`] : []),
+          script,
+          ...(variable ? [variable] : []),
+        ],
+        env: variable
+          ? { ...env, [variable]: variable === "AGY_HOOK_RECORD_PATH" ? "off" : "other-session" }
+          : env,
+        clearEnv: true,
+        stdin: "null",
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+      return JSON.parse(new TextDecoder().decode(out.stdout));
+    };
+    const unset = await verify();
+    assert(unset.ok);
+    assertEquals(unset.record, CANONICAL_ALPHA);
+    for (const name of ["AGY_HOOK_RECORD_PATH", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"]) {
+      const denied = await verify(name);
+      assertFalse(denied.ok);
+      assertStringIncludes(denied.reason, name);
+    }
   });
 });
 
@@ -610,6 +678,10 @@ Deno.test("Expiry and automatic cleanup: exact millisecond boundary checks and p
       { conversationId: "gamma", modelName: "gemini-4-neon-high", transcriptPath: "/tmp/g.jsonl" },
       { now: () => new Date("2026-12-16T06:00:00.000Z") },
     );
+    const hidden = await fx.publish({ ...CANONICAL_ALPHA, conversationId: ".peer" });
+    assert(hidden.ok);
+    const tempPath = join(fx.identityDir, ".write-unfinished");
+    await Deno.writeTextFile(tempPath, JSON.stringify(CANONICAL_ALPHA), { mode: 0o600 });
     const unrelatedPath = join(fx.identityDir, "notes.txt");
     await Deno.writeTextFile(unrelatedPath, "unrelated", { mode: 0o600 });
     const malformedPath = await fx.writeRawIdentity("corrupt", "{bad");
@@ -635,13 +707,14 @@ Deno.test("Expiry and automatic cleanup: exact millisecond boundary checks and p
     const symlinkPeerPath = join(fx.identityDir, "linked.json");
     await Deno.symlink(unrelatedPath, symlinkPeerPath);
 
-    // Next writer publishes beta at 2026-12-16T12:00:00.000Z: removes expired alpha, keeps gamma
+    // Next writer publishes beta at 2026-12-16T12:00:00.000Z: removes expired alpha and .peer, keeps gamma
     // and all non-qualifying entries, and leaves transcript & diagnostic log untouched.
     const pubBeta = await fx.publish(CANONICAL_BETA, {
       now: () => new Date("2026-12-16T12:00:00.000Z"),
     });
     assert(pubBeta.ok);
-    assertEquals(pubBeta.cleaned, ["alpha"]);
+    assertEquals(pubBeta.cleaned.sort(), [".peer", "alpha"]);
+    await assertRejects(() => Deno.lstat(hidden.path), Deno.errors.NotFound);
 
     let alphaExists = true;
     try {
@@ -655,6 +728,7 @@ Deno.test("Expiry and automatic cleanup: exact millisecond boundary checks and p
       const preserved of [
         join(fx.identityDir, "beta.json"),
         join(fx.identityDir, "gamma.json"),
+        tempPath,
         unrelatedPath,
         malformedPath,
         mismatchPath,
@@ -693,15 +767,17 @@ Deno.test("Concurrency: two real writer processes serialize under the directory 
 
     const writerScript = `
       import { publishAgyIdentity } from ${JSON.stringify(IDENTITY_MODULE_URL)};
-      const [recordPath, convId, modelName, transcriptPath, isoNow, holdMs] = Deno.args;
+      const [recordPath, convId, modelName, transcriptPath, isoNow, action] = Deno.args;
       const res = await publishAgyIdentity(
         { conversationId: convId, modelName, transcriptPath },
         {
           recordPath,
           now: () => new Date(isoNow),
           onLockAcquired: async () => {
-            const ms = Number(holdMs);
-            if (ms > 0) await new Promise((r) => setTimeout(r, ms));
+            if (action !== "hold") return;
+            await Deno.stdout.write(new Uint8Array([1]));
+            // The parent releases the lock holder by closing its input.
+            await Deno.stdin.read(new Uint8Array(1));
           },
         },
       );
@@ -709,7 +785,6 @@ Deno.test("Concurrency: two real writer processes serialize under the directory 
         console.error(res.reason);
         Deno.exit(1);
       }
-      console.log(JSON.stringify(res));
     `;
 
     const spawnWriter = (
@@ -717,7 +792,7 @@ Deno.test("Concurrency: two real writer processes serialize under the directory 
       modelName: string,
       transcriptPath: string,
       isoNow: string,
-      holdMs: number,
+      hold = false,
     ) =>
       new Deno.Command(Deno.execPath(), {
         args: [
@@ -733,9 +808,10 @@ Deno.test("Concurrency: two real writer processes serialize under the directory 
           modelName,
           transcriptPath,
           isoNow,
-          String(holdMs),
+          hold ? "hold" : "publish",
         ],
-        stdin: "null",
+        signal: AbortSignal.timeout(10_000),
+        stdin: hold ? "piped" : "null",
         stdout: "piped",
         stderr: "piped",
       }).spawn();
@@ -746,25 +822,31 @@ Deno.test("Concurrency: two real writer processes serialize under the directory 
       "gemini-4-neon-high",
       "/tmp/alpha.jsonl",
       "2026-12-16T11:00:00.000Z",
-      150,
+      true,
     );
-    await new Promise((r) => setTimeout(r, 40));
-    // Writer 2 arrives while Writer 1 holds the lock, writes beta at 2026-12-16T12:00:00.000Z.
-    const w2 = spawnWriter(
-      "beta",
-      CANONICAL_BETA.modelName,
-      CANONICAL_BETA.transcriptPath,
-      "2026-12-16T12:00:00.000Z",
-      0,
-    );
-
-    const [out1, out2] = await Promise.all([w1.output(), w2.output()]);
+    // This process is the second writer. Prove contention before allowing alpha to finish.
+    const betaNow = () => new Date("2026-12-16T12:00:00.000Z");
+    const ready = w1.stdout.getReader();
+    try {
+      assertEquals((await ready.read()).value, new Uint8Array([1]));
+      const blocked = await fx.publish(CANONICAL_BETA, { now: betaNow, lockWaitMs: 0 });
+      assertFalse(blocked.ok);
+      assertStringIncludes(blocked.reason, "timed out waiting for identity directory lock");
+      await assertRejects(
+        () => Deno.lstat(join(fx.identityDir, "beta.json")),
+        Deno.errors.NotFound,
+      );
+    } finally {
+      ready.releaseLock();
+      await w1.stdin.close();
+    }
+    const [out1, res2] = await Promise.all([
+      w1.output(),
+      fx.publish(CANONICAL_BETA, { now: betaNow }),
+    ]);
     assertEquals(out1.code, 0, new TextDecoder().decode(out1.stderr));
-    assertEquals(out2.code, 0, new TextDecoder().decode(out2.stderr));
-
-    const res2 = JSON.parse(new TextDecoder().decode(out2.stdout).trim());
-    // Because Writer 2 rechecked alpha's timestamp under the lock AFTER Writer 1 finished,
-    // alpha was NOT deleted during cleanup!
+    assert(res2.ok);
+    // After acquiring the lock, beta must see the refreshed timestamp and retain alpha.
     assertEquals(res2.cleaned, []);
 
     const verifyAlpha = await fx.verify({
@@ -790,9 +872,8 @@ Deno.test("Concurrency: two real writer processes serialize under the directory 
         "gemini-4-carbon-high",
         "/tmp/alpha.jsonl",
         "2026-12-16T12:01:00.000Z",
-        0,
       ),
-      spawnWriter("alpha", "gemini-4-neon-high", "/tmp/alpha.jsonl", "2026-12-16T12:01:00.000Z", 0),
+      spawnWriter("alpha", "gemini-4-neon-high", "/tmp/alpha.jsonl", "2026-12-16T12:01:00.000Z"),
     ];
     for (let i = 0; i < 10; i++) {
       const text = await Deno.readTextFile(join(fx.identityDir, "alpha.json"));

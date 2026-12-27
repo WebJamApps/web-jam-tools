@@ -96,11 +96,12 @@ export type VerifyAgyIdentityResult =
   | { ok: true; record: AgyIdentityRecord; path: string }
   | { ok: false; reason: string; conversationId?: string; path?: string };
 
-function defaultEnv(name: string): string | undefined {
+// Only an unset variable permits a default. Null means the lookup failed.
+function readEnv(options: AgyIdentityLocationOptions, name: string): string | undefined | null {
   try {
-    return Deno.env.get(name);
+    return options.env ? options.env(name) : Deno.env.get(name);
   } catch {
-    return undefined;
+    return null;
   }
 }
 
@@ -134,8 +135,6 @@ export function identityDirForRecordPath(recordPath: string): string {
 export function resolveAgyIdentityDir(
   options: AgyIdentityLocationOptions = {},
 ): ResolveIdentityDirResult {
-  const env = options.env ?? defaultEnv;
-
   if (options.identityDir !== undefined) {
     if (isDisabledRecordPath(options.identityDir)) {
       return {
@@ -156,7 +155,10 @@ export function resolveAgyIdentityDir(
 
   const rawRecord = options.recordPath !== undefined
     ? options.recordPath
-    : env("AGY_HOOK_RECORD_PATH");
+    : readEnv(options, "AGY_HOOK_RECORD_PATH");
+  if (rawRecord === null) {
+    return { ok: false, disabled: false, reason: "Cannot read AGY_HOOK_RECORD_PATH" };
+  }
 
   if (rawRecord !== undefined) {
     if (isDisabledRecordPath(rawRecord)) {
@@ -176,7 +178,7 @@ export function resolveAgyIdentityDir(
     return { ok: true, dir: identityDirForRecordPath(rawRecord), isCustom: true };
   }
 
-  const home = env("HOME");
+  const home = readEnv(options, "HOME");
   if (!isValidAbsoluteFilePath(home)) {
     return {
       ok: false,
@@ -490,7 +492,7 @@ async function sweepExpiredIdentitiesLocked(
 
   for (const entry of entries) {
     if (entry.name === callerFileName) continue;
-    if (entry.name.startsWith(".") || !entry.name.endsWith(".json")) continue;
+    if (!entry.name.endsWith(".json")) continue;
     const candidateId = entry.name.slice(0, -".json".length);
     if (!isSafeAgyConversationId(candidateId)) continue;
 
@@ -584,18 +586,18 @@ export async function publishAgyIdentity(
       await options.onLockAcquired(resolved.dir);
     }
 
-    // Refuse if destination already exists as a symlink, non-regular file, or wrong owner.
+    // Replace only a private regular file owned by this user.
     try {
       const destStat = await Deno.lstat(destPath);
       if (
         destStat.isSymlink || !destStat.isFile ||
-        destStat.uid === null || destStat.uid !== expectedUid
+        destStat.uid === null || destStat.uid !== expectedUid || !hasExactMode(destStat.mode, 0o600)
       ) {
         return {
           ok: false,
           disabled: false,
           reason:
-            `Refused to overwrite non-regular or foreign identity path for ${input.conversationId}: ${destPath}`,
+            `Refused to replace identity file: expected a user-owned regular file with mode 0600 at ${destPath}`,
           path: destPath,
         };
       }
@@ -629,6 +631,14 @@ export async function publishAgyIdentity(
       timestamp: nowDate.toISOString(),
     };
     const bytes = new TextEncoder().encode(JSON.stringify(record) + "\n");
+    if (bytes.length > MAX_IDENTITY_FILE_BYTES) {
+      return {
+        ok: false,
+        disabled: false,
+        reason: "identity file exceeds size limit",
+        path: destPath,
+      };
+    }
 
     tempFile = await Deno.open(tempPath, {
       write: true,
@@ -705,29 +715,30 @@ export async function publishAgyIdentity(
 export async function verifyAgyIdentity(
   options: VerifyAgyIdentityOptions = {},
 ): Promise<VerifyAgyIdentityResult> {
-  const env = options.env ?? defaultEnv;
-
-  const codexThread = env("CODEX_THREAD_ID")?.trim() ?? "";
-  const claudeSession = env("CLAUDE_CODE_SESSION_ID")?.trim() ?? "";
-  if (codexThread.length > 0 || claudeSession.length > 0) {
-    const otherTools = [
-      ...(codexThread ? ["CODEX_THREAD_ID"] : []),
-      ...(claudeSession ? ["CLAUDE_CODE_SESSION_ID"] : []),
-    ].join(", ");
+  const otherTools: string[] = [];
+  for (const name of ["CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"]) {
+    const marker = readEnv(options, name);
+    if (marker === null) return { ok: false, reason: `Cannot read ${name}` };
+    if (marker?.trim()) otherTools.push(name);
+  }
+  if (otherTools.length > 0) {
     return {
       ok: false,
-      reason:
-        `Ambiguous session origin: ${otherTools} set alongside Antigravity invocation context`,
+      reason: `Ambiguous session origin: ${
+        otherTools.join(", ")
+      } set alongside Antigravity invocation context`,
     };
   }
 
   const rawConversationId = options.conversationId !== undefined
     ? options.conversationId
-    : env("AGY_CONVERSATION_ID");
-  const rawModelName = options.modelName !== undefined ? options.modelName : env("AGY_MODEL_NAME");
+    : readEnv(options, "AGY_CONVERSATION_ID");
+  const rawModelName = options.modelName !== undefined
+    ? options.modelName
+    : readEnv(options, "AGY_MODEL_NAME");
   const rawTranscriptPath = options.transcriptPath !== undefined
     ? options.transcriptPath
-    : env("AGY_TRANSCRIPT_PATH");
+    : readEnv(options, "AGY_TRANSCRIPT_PATH");
 
   if (typeof rawConversationId !== "string" || rawConversationId.length === 0) {
     return {
