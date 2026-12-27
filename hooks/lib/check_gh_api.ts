@@ -1,119 +1,236 @@
-/**
- * gh-api-guard decisions (R-6 consent rules), using the shared shell parser before the legacy fallback.
- * - Deny (exit 2) if method is DELETE (-X DELETE / --method DELETE).
- * - Deny (exit 2) any write to an issue's dependency path, on every tool, naming
- *   `deno task block-issue` for an add and `deno task unblock-issue` for a removal
- *   ("Raw writes to an issue's dependency path" in github-write-guards-design.md).
- * - Force prompt (JSON ask) if method is POST/PUT/PATCH or field flags are passed.
- */
+/** A single reader for gh-api-guard and the merge guard. Never run the supplied command. */
 import {
   ASSIGN_RE,
   MAX_WRAPPER_RECURSION_DEPTH,
   resolveThroughWrappers,
   splitOnOperators,
   splitShellTokens,
+  stripHeredocs,
 } from "./normalize_command.ts";
 
 export type GhApiDecision = "allow" | "ask" | "deny";
-/** The link command a refused dependency-path write is pointed at. */
 export type LinkCommand = "block-issue" | "unblock-issue";
 export interface GhApiVerdict {
   decision: GhApiDecision;
   link?: LinkCommand;
+  reason?: "unreadable" | "wrapped";
 }
 
-const DELETE_TEXT = /(-x|--method)\s+delete|(-xdelete|--method=delete)/;
-const WRITE_TEXT =
-  /(-x|--method)\s+(post|put|patch)|(-xpost|-xput|-xpatch|--method=post|--method=put|--method=patch)|(^|\s)-f([\s=$]|$)|--field|--raw-field|--input/;
-// An issue's dependency path, as an endpoint argument or anywhere in unparsed text.
-const DEPENDENCY_PATH =
-  /(^|\/|\s)repos\/[^/\s]+\/[^/\s]+\/issues\/[^/\s]+\/dependencies(\/|\?|\s|$)/;
-const SHELLS = new Set(["bash", "sh", "zsh", "ksh", "dash", "ash"]);
+const DEPENDENCY_PATH = /(^|\/)repos\/[^/]+\/[^/]+\/issues\/[^/]+\/dependencies(\/|\?|$)/;
 const CONTROL_WORDS = new Set(["if", "then", "else", "elif", "while", "until", "do", "!"]);
+const SWITCHES = new Set([
+  "--include",
+  "-i",
+  "--paginate",
+  "--slurp",
+  "--silent",
+  "--verbose",
+  "--help",
+  "-h",
+]);
+const VALUES = new Set([
+  "--jq",
+  "-q",
+  "--template",
+  "-t",
+  "--header",
+  "-H",
+  "--preview",
+  "-p",
+  "--hostname",
+  "--cache",
+]);
+const FIELDS = new Set(["--field", "-F", "--raw-field", "-f", "--input"]);
 
-function normalizedText(command: string): string {
-  return command.toLowerCase().replace(/["']/g, "");
+export interface GhApiCall {
+  endpoint: string;
+  methods: string[];
+  args: string[];
+  /** Argument positions containing unknown shell output, for lookup consumers. */
+  dynamic: number[];
+  redirected: boolean;
+  change: boolean;
+  unreadable: boolean;
 }
 
-// The shared tokenizer does not evaluate substitutions. Use the conservative
-// text fallback when executable expansion prevents a positional decision.
-function hasExecutableExpansion(segment: string): boolean {
+// Preserve shell syntax that would otherwise be lost on quote removal. Markers never
+// come from the submitted text. A substitution's commands are checked independently.
+const DYNAMIC = "\u0001";
+const REDIRECT = "\u0002";
+const OPEN = "\u0003";
+const CLOSE = "\u0004";
+
+function substitutionEnd(text: string, start: number): number {
+  const tick = text[start] === "`";
+  let depth = 1;
   let quote = "";
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i];
-    if (ch === "\\" && quote !== "'") {
-      i++;
-      continue;
-    }
-    if (quote !== "'" && (ch === "`" || (ch === "$" && segment[i + 1] === "("))) {
-      return true;
-    }
-    if (quote) {
+  for (let i = start + (tick ? 1 : 2); i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && quote !== "'") i++;
+    else if (tick && ch === "`") return i;
+    else if (quote) {
       if (ch === quote) quote = "";
     } else if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "(") depth++;
+    else if (ch === ")" && --depth === 0) return i;
   }
-  return false;
+  throw new Error("Unterminated substitution");
 }
 
-// The shared splitter cuts an unquoted word at a brace. gh's own endpoint placeholders,
-// `repos/{owner}/{repo}/...`, are rewritten to plain words first so the endpoint reaches
-// the guard whole. Any other unquoted brace inside a word (brace expansion such as
-// `issues/{1,2}`, or `xargs -I{}`) is swapped for a marker so the splitter keeps the word
-// whole; only a `gh api` call carrying a marker is judged by the text fallback, on its own
-// text. Quoted text, such as a JSON example, is data and is never touched.
-const GH_PLACEHOLDER = /\{(owner|repo|branch)\}/g;
-const OPEN_MARK = "\u0001";
-const CLOSE_MARK = "\u0002";
-
-function markBracesInWords(command: string): string {
+function prepareShell(text: string) {
   let out = "";
   let quote = "";
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
+  let plain = true;
+  const nested: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
     if (ch === "\\" && quote !== "'") {
-      out += ch + (command[i + 1] ?? "");
-      i++;
+      out += ch + (text[++i] ?? "");
+      continue;
+    }
+    if (quote !== "'" && (ch === "`" || text.startsWith("$(", i))) {
+      const end = substitutionEnd(text, i);
+      nested.push(text.slice(i + (ch === "`" ? 1 : 2), end));
+      out += DYNAMIC;
+      plain = false;
+      i = end;
+      continue;
+    }
+    if (quote !== "'" && ch === "$" && text[i + 1] !== "'") {
+      out += DYNAMIC;
+      plain = false;
       continue;
     }
     if (quote) {
       if (ch === quote) quote = "";
     } else if (ch === "'" || ch === '"') quote = ch;
-    else if (ch === "$" && command[i + 1] === "{") {
-      const close = command.indexOf("}", i);
-      const end = close < 0 ? command.length : close + 1;
-      out += command.slice(i, end);
+    else if (ch === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
+      const end = text.indexOf("\n", i);
+      if (end === -1) break;
       i = end - 1;
       continue;
-    } else if (ch === "{" && i + 1 < command.length && !/\s/.test(command[i + 1])) {
-      out += OPEN_MARK;
+    } else if (ch === "<" || ch === ">" || text.startsWith("&>", i)) {
+      const op = text.slice(i).match(/^(?:&>>?|<<<|<<-?|<>|>>|>\||[<>]&?)/)![0];
+      // An adjacent file descriptor belongs to the redirection, not to argv.
+      out = out.replace(/(^|[\s;&|])\d+$/, "$1") + " " + REDIRECT + " ";
+      plain = false;
+      i += op.length - 1;
       continue;
-    } else if (ch === "}" && i > 0 && !/[\s;]/.test(command[i - 1])) {
-      out += CLOSE_MARK;
+    } else if (ch === "{" && text[i + 1] && !/\s/.test(text[i + 1])) {
+      // Keep gh placeholders and xargs replacement strings in the same shell word.
+      out += OPEN;
+      if (!/^\{(owner|repo|branch)\}/.test(text.slice(i))) plain = false;
       continue;
-    }
+    } else if (ch === "}" && i && !/[\s;]/.test(text[i - 1])) {
+      out += CLOSE;
+      continue;
+    } else if (/[;&|()*?\[\]\n]/.test(ch)) plain = false;
     out += ch;
   }
-  return out;
+  return { out, nested, plain };
 }
 
-function unmark(text: string): string {
-  return text.replaceAll(OPEN_MARK, "{").replaceAll(CLOSE_MARK, "}");
+function restoreBraces(word: string): string {
+  return word.replaceAll(OPEN, "{").replaceAll(CLOSE, "}");
 }
 
-function apiCalls(rawCommand: string, depth = 0): GhApiVerdict[] {
+function unmark(word: string): string {
+  return restoreBraces(word).replaceAll(DYNAMIC, "$");
+}
+
+/** Consume each option's value immediately. It can look exactly like another option. */
+function readOptions(words: string[], redirected: boolean): GhApiCall {
+  const args = words.map(unmark);
+  const dynamic = words.flatMap((word, index) => word.includes(DYNAMIC) ? [index] : []);
+  const call: GhApiCall = {
+    args,
+    redirected,
+    dynamic,
+    methods: [],
+    endpoint: "",
+    change: false,
+    unreadable: false,
+  };
+  let options = true;
+  let help = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (words[i].startsWith(DYNAMIC)) call.unreadable = true;
+    if (options && arg === "--") {
+      options = false;
+      continue;
+    }
+    if (!options || !arg.startsWith("-") || arg === "-") {
+      if (!arg || call.endpoint) call.unreadable = true;
+      else call.endpoint = arg;
+      if (arg === "graphql") call.change = true;
+      continue;
+    }
+    const long = arg.startsWith("--");
+    const equal = arg.indexOf("=");
+    for (let j = 1; j < arg.length; j++) {
+      const name = long ? (equal < 0 ? arg : arg.slice(0, equal)) : "-" + arg[j];
+      if (SWITCHES.has(name)) {
+        if (name === "--help" || name === "-h") help = true;
+        if (long) break;
+        continue;
+      }
+      const method = name === "-X" || name === "--method";
+      if (!method && !FIELDS.has(name) && !VALUES.has(name)) {
+        call.change = true;
+        if (long) break;
+        continue;
+      }
+      const attached = long ? equal >= 0 : j + 1 < arg.length;
+      const suffix = long ? arg.slice(equal) : arg.slice(j + 1);
+      const value = attached ? suffix.replace(/^=/, "") : args[++i];
+      if (value === undefined) call.unreadable = true;
+      if (FIELDS.has(name)) call.change = true;
+      if (method) {
+        const verb = value?.toUpperCase();
+        if (!verb || dynamic.includes(i)) call.unreadable = true;
+        if (verb) call.methods.push(verb);
+        if (verb !== "GET" && verb !== "HEAD") call.change = true;
+      }
+      break;
+    }
+  }
+  if (!help && !call.endpoint) call.unreadable = true;
+  return call;
+}
+
+// A replacement can occur inside a known address or value. Without a replacement
+// string, xargs can append any number of words, including additional options.
+function readWrappedCall(prefix: string[], args: string[], redirected: boolean): GhApiCall {
+  const xargs = prefix.findIndex((word) => /(^|\/)xargs$/.test(word));
+  if (xargs < 0) return readOptions(args, redirected);
+
+  const flags = prefix.slice(xargs + 1).map(restoreBraces);
+  const replace = flags.findIndex((word) => word.startsWith("-I") || word.startsWith("--replace"));
+  const flag = flags[replace];
+  const marker = flag === "-I" ? flags[replace + 1] : flag?.replace(/^(?:-I|--replace=?)/, "");
+  if (!marker) return { ...readOptions(args, redirected), unreadable: true };
+  return readOptions(
+    args.map((word) => restoreBraces(word).replaceAll(marker, DYNAMIC)),
+    redirected,
+  );
+}
+
+function scanCalls(command: string, depth: number, calls: GhApiCall[]): boolean {
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) throw new Error("Wrapper recursion limit");
-  const command = markBracesInWords(rawCommand.replace(GH_PLACEHOLDER, "_$1_"));
-  const { segments, unterminated } = splitOnOperators(command);
+  const { out, nested, plain } = prepareShell(stripHeredocs(command));
+  const { segments, unterminated } = splitOnOperators(out);
   if (unterminated) throw new Error("Unterminated shell syntax");
-  const calls: GhApiVerdict[] = [];
+  for (const sub of nested) scanCalls(sub, depth + 1, calls);
   for (const segment of segments) {
-    if (hasExecutableExpansion(segment)) throw new Error("Executable expansion");
-    const tokens = splitShellTokens(segment);
+    const words = splitShellTokens(segment);
+    const redirected = words.includes(REDIRECT);
+    const tokens = words.filter((word, i) => word !== REDIRECT && words[i - 1] !== REDIRECT);
     while (CONTROL_WORDS.has(tokens[0])) tokens.shift();
     const resolved = resolveThroughWrappers(tokens);
     if (resolved.kind === "cap-exceeded") throw new Error("Wrapper iteration limit");
     if (resolved.kind === "nested") {
-      calls.push(...apiCalls(unmark(resolved.command), depth + 1));
+      scanCalls(unmark(resolved.command), depth + 1, calls);
       continue;
     }
     const argv = resolved.argv;
@@ -122,99 +239,59 @@ function apiCalls(rawCommand: string, depth = 0): GhApiVerdict[] {
     const program = argv[i]?.split("/").pop();
     if (program === "gh") {
       if (argv[i + 1] !== "api") continue;
-      // A brace-expanded word can become several endpoints: this call alone takes the text check.
-      const marked = segment.includes(OPEN_MARK) || segment.includes(CLOSE_MARK);
-      calls.push(marked ? textFallback(unmark(segment)) : callDecision(argv.slice(i + 2)));
-    } else if (
-      SHELLS.has(program ?? "") ||
-      (tokens.length > 0 && argv.length === 0) ||
-      // Known text emitters consume arguments as data. Other programs carrying
-      // a recognizable command may be unsupported wrappers: keep the fallback.
-      (!["echo", "printf"].includes(program ?? "") &&
-        argv.some((word, j) =>
-          (word === "gh" && argv[j + 1] === "api") || /gh +api( |$)/.test(word)
-        ))
-    ) {
-      throw new Error("Unresolved wrapper");
+      const prefix = tokens.slice(0, tokens.length - argv.length);
+      calls.push(readWrappedCall(prefix, argv.slice(i + 2), redirected));
+    } else if (!["echo", "printf"].includes(program ?? "")) {
+      // Retain the conservative check for commands carried by unresolved wrappers.
+      const pos = tokens.findIndex((word, j) => /(^|\/)gh$/.test(word) && tokens[j + 1] === "api");
+      if (pos >= 0) calls.push(readOptions(tokens.slice(pos + 2), redirected));
+      else {
+        for (const word of tokens) {
+          if (/\bgh\s+api\b/.test(word)) scanCalls(unmark(word), depth + 1, calls);
+        }
+      }
     }
   }
-  return calls;
+  return plain && segments.length === 1 &&
+    /^(?:(?:env|command) +gh|gh|\/usr\/bin\/gh) +api(?: |$)/.test(command);
 }
 
-const VALUE_OPTIONS = [
-  "-H",
-  "--header",
-  "--hostname",
-  "--jq",
-  "-q",
-  "--template",
-  "-t",
-  "--cache",
-  "-p",
-  "--preview",
-];
-
-function callDecision(args: string[]): GhApiVerdict {
-  let write = false;
-  let fields = false;
-  let method = "";
-  let endpoint = "";
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i].toLowerCase();
-    if (["-f", "--field", "--raw-field", "--input"].includes(arg)) {
-      write = fields = true;
-      i++; // The next token is data, even if it resembles a method flag.
-      continue;
-    }
-    if (/^(-f|--field=|--raw-field=|--input=)/.test(arg)) {
-      write = fields = true;
-      continue;
-    }
-    if (VALUE_OPTIONS.includes(args[i])) {
-      i++;
-      continue;
-    }
-    let value = "";
-    if (arg === "-x" || arg === "--method") value = args[++i]?.toLowerCase() ?? "";
-    else if (arg.startsWith("--method=")) value = arg.slice(9);
-    else if (arg.startsWith("-x")) value = arg.slice(2);
-    else if (!arg.startsWith("-") && !endpoint) endpoint = args[i];
-    if (value) method = value;
-    if (["post", "put", "patch"].includes(value)) write = true;
-  }
-  // gh sends a request carrying parameters as POST unless a method is named.
-  const effective = method || (fields ? "post" : "get");
-  const path = endpoint.replace(/^https?:\/\/[^/]+/i, "");
-  if (DEPENDENCY_PATH.test(path) && effective !== "get") {
-    return { decision: "deny", link: effective === "delete" ? "unblock-issue" : "block-issue" };
-  }
-  if (method === "delete") return { decision: "deny" };
-  return { decision: write ? "ask" : "allow" };
-}
-
-function textFallback(command: string): GhApiVerdict {
-  if (!/gh +api( |$)/.test(command)) return { decision: "allow" };
-  const text = normalizedText(command);
-  const deleting = DELETE_TEXT.test(text);
-  const writing = WRITE_TEXT.test(text);
-  if (DEPENDENCY_PATH.test(text) && (deleting || writing)) {
-    return { decision: "deny", link: deleting ? "unblock-issue" : "block-issue" };
-  }
-  if (deleting) return { decision: "deny" };
-  return { decision: writing ? "ask" : "allow" };
-}
-
-/** The decision, and for a dependency-path write the link command to name. */
-export function ghApiVerdict(command: string): GhApiVerdict {
-  let verdicts: GhApiVerdict[];
+function inspect(command: string) {
+  const calls: GhApiCall[] = [];
   try {
-    verdicts = apiCalls(command);
+    if ([OPEN, CLOSE, DYNAMIC, REDIRECT].some((marker) => command.includes(marker))) {
+      throw new Error("Reserved shell marker");
+    }
+    const plain = scanCalls(command, 0, calls);
+    return { calls, plain, malformed: false };
   } catch {
-    verdicts = [textFallback(command)];
+    return { calls, plain: false, malformed: /\bgh\b[\s\S]*\bapi\b/.test(command) };
   }
-  const denied = verdicts.filter((verdict) => verdict.decision === "deny");
-  if (denied.length > 0) return denied.find((verdict) => verdict.link) ?? denied[0];
-  return { decision: verdicts.some((verdict) => verdict.decision === "ask") ? "ask" : "allow" };
+}
+
+export function readGhApiCalls(command: string): GhApiCall[] {
+  return inspect(command).calls;
+}
+
+export function ghApiVerdict(command: string, surface = ""): GhApiVerdict {
+  const { calls, plain, malformed } = inspect(command);
+  for (const call of calls) {
+    if (call.change && DEPENDENCY_PATH.test(call.endpoint)) {
+      return {
+        decision: "deny",
+        link: call.methods.includes("DELETE") ? "unblock-issue" : "block-issue",
+      };
+    }
+  }
+  if (malformed || calls.some((call) => call.unreadable)) {
+    return { decision: "deny", reason: "unreadable" };
+  }
+  if (calls.some((call) => call.methods.includes("DELETE"))) return { decision: "deny" };
+  if (!calls.some((call) => call.change)) return { decision: "allow" };
+  if (surface === "codex" && (!plain || calls.length !== 1)) {
+    return { decision: "deny", reason: "wrapped" };
+  }
+  return { decision: "ask" };
 }
 
 export function checkGhApi(command: string): GhApiDecision {
@@ -232,7 +309,15 @@ if (import.meta.main) {
   const payload = JSON.parse(await new Response(Deno.stdin.readable).text());
   const command: unknown = payload?.tool_input?.command ?? payload?.toolCall?.args?.CommandLine;
   if (command !== undefined && typeof command !== "string") throw new Error("Invalid command");
-  const { decision, link } = ghApiVerdict(command ?? "");
+  const { decision, link, reason } = ghApiVerdict(command ?? "", Deno.env.get("WJT_SURFACE"));
+  if (reason) {
+    console.error(
+      reason === "wrapped"
+        ? "BLOCKED (gh api guard): Look up any values first. Run the change by itself as one plain gh api command so Codex asks for approval."
+        : "BLOCKED (gh api guard): Write the address and every option out in a plain gh api command.",
+    );
+    Deno.exit(2);
+  }
   if (link) {
     console.error(
       "BLOCKED (gh api guard): a raw gh api write to an issue's dependency path is refused.",

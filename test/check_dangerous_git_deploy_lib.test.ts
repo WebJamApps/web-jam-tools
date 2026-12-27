@@ -400,3 +400,30 @@ Deno.test("apostrophe: an identified operation is never reported as unreadable, 
   assertEquals(checkDangerousGitDeploy(`echo "unclosed`).reason, "unreadable");
   assertEquals(checkDangerousGitDeploy("node <<'JS'\nconsole.log(1);").reason, "unreadable");
 });
+
+Deno.test("merge checks use the actual endpoint and all method options", () => {
+  const merge = "repos/WebJamApps/web-jam-tools/pulls/5/merge";
+  const protection = "repos/WebJamApps/web-jam-tools/branches/dev/protection";
+  for (const method of ["-X PUT", "-X=PUT", "-XPUT", "-iXPUT", "--method=PUT"]) {
+    for (const target of [merge, protection]) {
+      const cmd = `gh api ${method} ${target}`;
+      assertEquals(checkDangerousGitDeploy(cmd).reason, "operation", cmd);
+    }
+  }
+  for (
+    const cmd of [
+      `gh 2>/dev/null api -XGET --silent -iXPUT ${merge} -X HEAD`,
+      `gh api -X >/dev/null PUT -- ${merge}`,
+      `gh api -iX=PATCH ${protection}`,
+      `gh api -X=DELETE ${protection}`,
+    ]
+  ) assertEquals(checkDangerousGitDeploy(cmd).reason, "operation", cmd);
+  for (
+    const cmd of [
+      `gh api -H ${merge} -X PUT user`,
+      `gh api --jq '-X' --template PUT ${merge}`,
+      `gh api --template ${protection} -XPUT user`,
+      `gh api --header '--method=PUT' ${protection}`,
+    ]
+  ) assertEquals(checkDangerousGitDeploy(cmd).blocked, false, cmd);
+});

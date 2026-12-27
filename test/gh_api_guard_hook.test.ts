@@ -1,5 +1,5 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
-import { checkGhApi, ghApiVerdict } from "../hooks/lib/check_gh_api.ts";
+import { checkGhApi, ghApiVerdict, readGhApiCalls } from "../hooks/lib/check_gh_api.ts";
 
 const HOOK_PATH = new URL("../hooks/gh-api-guard.sh", import.meta.url).pathname;
 
@@ -119,7 +119,7 @@ const WRAPPERS = [
   (cmd: string) => `bash -c '${cmd}'`,
   (cmd: string) => `FLAG=1 timeout 5s ${cmd}`,
   (cmd: string) => `gh api repos/o/r && ${cmd}`,
-  // Unresolved wrappers reach the text fallback, which refuses the same way.
+  // Even an unresolved wrapper can carry a visible call.
   (cmd: string) => `unknown-wrapper '${cmd}'`,
   (cmd: string) => `bash -lc '${cmd}'`,
 ];
@@ -307,23 +307,199 @@ Deno.test("gh api DELETE resolves env, xargs and bash -c through the shell entry
   }
 });
 
-Deno.test("wrapped writes ask on Claude and agy and defer to Codex consent", async () => {
+// Literal rows from "Telling a GitHub lookup from a change". These are hook payloads only.
+const cases = {
+  "lookup": [
+    "gh api repos/WebJamApps/web-jam-tools/issues/5 -iq .title",
+    "gh api --method=GET repos/WebJamApps/web-jam-tools/issues/5",
+    "gh api -X=GET repos/WebJamApps/web-jam-tools/issues/5",
+    "gh api user --include=false",
+    "gh api user --jq '--method=DELETE'",
+    "gh api user --cache 1h",
+    "gh api --help",
+    "gh api -X HEAD repos/WebJamApps/web-jam-tools/issues/5/dependencies/blocked_by",
+    "for n in 1 2; do gh api repos/WebJamApps/web-jam-tools/issues/$n; done",
+    'gh api "repos/WebJamApps/web-jam-tools/commits/$(git rev-parse HEAD)"',
+    'ID="$(gh api repos/WebJamApps/web-jam-tools/issues/5 --jq .id)"',
+    "printf '5\\n' | xargs -I{} gh api repos/WebJamApps/web-jam-tools/issues/{}",
+  ],
+  "change": [
+    "gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api -X=PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api -iXPUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api -iX=PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api repos/WebJamApps/web-jam-tools/issues/5/lock --silent -XPUT",
+    "gh api -X GET -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api -X PUT -X GET repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api -X GET -X HEAD -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api repos/WebJamApps/web-jam-tools/issues/5/comments -if body=test",
+    "gh api repos/WebJamApps/web-jam-tools/issues/5/comments --input /tmp/x.json",
+    "gh api -X GET search/issues -f q=lint",
+    "gh api repos/WebJamApps/web-jam-tools/issues/5 --made-up-option",
+    "env gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+  ],
+  "deletion": [
+    "gh api -X=DELETE repos/WebJamApps/web-jam-tools/issues/5/labels/x",
+    "gh api -iXDELETE repos/WebJamApps/web-jam-tools/issues/5/labels/x",
+    "gh api -X DELETE -X GET repos/WebJamApps/web-jam-tools/issues/5/labels/x",
+  ],
+  "dependency": [
+    "gh api -X=POST repos/WebJamApps/web-jam-tools/issues/5/dependencies/blocked_by -F issue_id=123",
+  ],
+  "wrapped": [
+    "env -- gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    'bash -c "gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock"',
+    "gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock > /tmp/out.json",
+    "gh 2>/dev/null api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "2>/dev/null gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api 2>/dev/null -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock | jq .",
+    "gh api -X PUT repos/WebJamApps/web-jam-tools/issues/5/lock && npm test",
+    "gh api -X PUT repos/WebJamApps/web-jam-tools/issues/*/lock",
+    'gh api -X=PUT "repos/WebJamApps/web-jam-tools/issues/$(printf 5)/lock"',
+    'gh api repos/WebJamApps/web-jam-tools/issues/5/comments -f body="$(cat /tmp/x.md)"',
+    "gh api graphql -f query='query{viewer{login}}' > /tmp/x.json",
+  ],
+  "unreadable": [
+    "printf '%s\\n' -XPUT | xargs gh api repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "printf '%s\\n' -XPUT | xargs -I{} gh api {} repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api $ARGS repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api $(cat /tmp/args) repos/WebJamApps/web-jam-tools/issues/5/lock",
+    "gh api user --method",
+    "gh api 'repos/WebJamApps/web-jam-tools/issues/5",
+  ],
+} as const;
+
+for (const surface of ["", "agy", "codex"]) {
+  for (const [kind, commands] of Object.entries(cases)) {
+    Deno.test(`gh api on ${surface || "Claude Code"}: ${kind}`, async () => {
+      for (const cmd of commands) {
+        const payload = surface === "agy"
+          ? JSON.stringify({ toolCall: { args: { CommandLine: cmd } } })
+          : undefined;
+        const res = await runHook(cmd, { WJT_SURFACE: surface }, payload);
+        const plain = kind === "unreadable" || (kind === "wrapped" && surface === "codex");
+        const refused = plain || kind === "dependency" || kind === "deletion";
+        const asks = surface !== "codex" && (kind === "wrapped" || kind === "change");
+        assertEquals(res.code, refused ? 2 : 0, cmd);
+        if (asks) {
+          assertEquals(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, "ask", cmd);
+        } else assertEquals(res.stdout, "", cmd);
+        if (plain) assertStringIncludes(res.stderr, "plain", cmd);
+        else if (kind === "deletion") assertStringIncludes(res.stderr, "DELETE", cmd);
+        else if (kind === "dependency") {
+          assertStringIncludes(res.stderr, "deno task block-issue", cmd);
+        } else assertEquals(res.stderr, "", cmd);
+      }
+    });
+  }
+}
+
+Deno.test("gh api permits only plain Codex changes, including GraphQL queries", async () => {
+  for (const prefix of ["gh", "env gh", "command gh", "/usr/bin/gh"]) {
+    const cmd = `${prefix} api graphql -f query='query($id: ID!) { node(id: $id) { id } }'`;
+    assertEquals(
+      await runHook(cmd, { WJT_SURFACE: "codex" }),
+      { code: 0, stdout: "", stderr: "" },
+      cmd,
+    );
+  }
   for (
     const cmd of [
-      "env gh api --method POST repos/o/r/issues",
-      "xargs -I{} gh api --method PUT {}",
-      'bash -c "gh api --method PATCH repos/o/r/issues/1"',
-      "env gh api repos/o/r/issues --field title=test",
+      "bash -c 'gh api -XPATCH user'",
+      "env X=1 gh api -XPUT user",
+      "gh api -XPUT user/$n",
+      "gh api -XPUT user; echo done",
+      "gh api graphql >out",
+      "gh api user -f body=test &",
+      "gh api user -f body=test>>out",
+      "gh api -X PUT repos/o/r/issues/{1,2}",
+      "gh api -X PUT repos/o/r/issues/?/lock",
+      "gh api -X PUT repos/o/r/issues/[12]/lock",
     ]
   ) {
-    for (const surface of ["", "agy", "codex"]) {
-      const res = await runHook(cmd, { WJT_SURFACE: surface });
-      assertEquals(res.code, 0, cmd);
-      assertEquals(res.stderr, "", cmd);
-      if (surface === "codex") assertEquals(res.stdout, "", cmd);
-      else assertEquals(JSON.parse(res.stdout).hookSpecificOutput.permissionDecision, "ask", cmd);
-    }
+    const res = await runHook(cmd, { WJT_SURFACE: "codex" });
+    assertEquals(res.code, 2, cmd);
+    assertStringIncludes(res.stderr, "plain", cmd);
   }
+});
+
+Deno.test("gh api reports dynamic arguments and redirects while retaining a visible lookup", () => {
+  for (
+    const cmd of [
+      'gh api "repos/o/r/$n"',
+      "gh api repos/o/r/$(printf 5)",
+      'gh api user --jq "$filter"',
+      "gh api user -q$(printf .name)",
+      "printf 5 | xargs -I{} gh api repos/o/r/{}",
+      "xargs -I'{}' gh api repos/o/r/{}",
+    ]
+  ) {
+    assertEquals(checkGhApi(cmd), "allow", cmd);
+    assertEquals(readGhApiCalls(cmd)[0].dynamic.length > 0, true, cmd);
+  }
+  assertEquals(readGhApiCalls("gh 2>/dev/null api user")[0].redirected, true);
+  assertEquals(readGhApiCalls("gh api user --jq '$thing > 2'")[0].dynamic, []);
+});
+
+Deno.test("gh api option arity, clusters, case and end of options", () => {
+  for (
+    const flag of [
+      "--jq",
+      "--template",
+      "--header",
+      "--preview",
+      "--hostname",
+      "--cache",
+      "-q",
+      "-t",
+      "-H",
+      "-p",
+    ]
+  ) {
+    for (const separator of flag.startsWith("--") ? [" ", "="] : [" ", "=", ""]) {
+      assertEquals(checkGhApi(`gh api ${flag}${separator}--method=DELETE user`), "allow", flag);
+    }
+    assertEquals(checkGhApi(`gh api user ${flag}`), "deny", flag);
+  }
+  for (
+    const flag of [
+      "--include",
+      "--paginate",
+      "--slurp",
+      "--silent",
+      "--verbose",
+      "--help",
+      "-h",
+      "-i",
+    ]
+  ) {
+    assertEquals(checkGhApi(`gh api ${flag} -XDELETE user`), "deny", flag);
+  }
+  for (
+    const cmd of [
+      "gh api user -xGET",
+      "gh api user -Q",
+      "gh api user -ihFname=x",
+      "gh api user --method=TRACE",
+    ]
+  ) {
+    assertEquals(checkGhApi(cmd), "ask", cmd);
+  }
+  for (
+    const cmd of [
+      "gh api user extra",
+      "gh api -XGET",
+      "gh api user ${ARGS}",
+      "gh api user -iX",
+      "gh api user -X $method",
+      "xargs gh api user --jq",
+    ]
+  ) {
+    assertEquals(checkGhApi(cmd), "deny", cmd);
+  }
+  assertEquals(checkGhApi("gh api -- --method=DELETE"), "allow");
+  assertEquals(checkGhApi("gh api user -X GET -X HEAD"), "allow");
 });
 
 Deno.test("unresolved wrappers preserve the DELETE refusal and write ask fallback", async () => {
@@ -386,7 +562,7 @@ Deno.test("gh api handles compound commands, interpreter heredocs and nested wra
   assertEquals(checkGhApi("gh api repos/o/r && env gh api -XPATCH repos/o/r"), "ask");
 });
 
-Deno.test("gh api conservatively falls back on substitutions, malformed syntax and wrapper limits", () => {
+Deno.test("gh api checks substitutions, malformed syntax and wrapper limits", () => {
   for (
     const cmd of [
       'echo "$(gh api --method DELETE repos/o/r)"',
@@ -410,14 +586,14 @@ Deno.test("gh api conservatively falls back on substitutions, malformed syntax a
     ghApiVerdict("gh api repos/{owner}/{repo}/issues/9/dependencies/blocked_by -F issue_id=1"),
     { decision: "deny", link: "block-issue" },
   );
-  // Other unquoted braces inside a word (brace expansion) still take the text fallback.
+  // Brace expansions still retain the visible dependency path.
   assertEquals(
     ghApiVerdict("gh api -X POST repos/o/r/issues/{1,2}/dependencies/blocked_by -F issue_id=1"),
     { decision: "deny", link: "block-issue" },
   );
 });
 
-Deno.test("quoted JSON examples are data and never send a command to the text fallback", () => {
+Deno.test("quoted JSON examples are data even beside brace expansions", () => {
   for (
     const cmd of [
       `printf '%s\\n' '{"note":"gh api --method DELETE repos/o/r/issues/1"}'`,
