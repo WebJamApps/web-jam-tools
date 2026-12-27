@@ -1046,6 +1046,27 @@ keep: {}
   });
 });
 
+Deno.test("loadSchema rejects a label marked both personnel and retiring", async () => {
+  const personnelAndRetiring = `repoClasses:
+  frontend: [JaMmusic]
+  other: [web-jam-tools]
+labels:
+  - name: "Maria"
+    hex: "6E56CF"
+    description: "Owned by Maria"
+    repos: all
+    personnel: true
+    retiring: true
+`;
+  await withTempSchema(personnelAndRetiring, async (schemaPath) => {
+    await assertRejects(
+      () => loadSchema(schemaPath),
+      Error,
+      "personnel: true and retiring: true",
+    );
+  });
+});
+
 Deno.test("personnel labels: all 8 active repos, one absent label, clean second pass, and order independence", async () => {
   const schema = await loadSchema(LABELS_YAML_PATH);
   const repos = allRepos(schema);
@@ -1078,12 +1099,24 @@ Deno.test("personnel labels: all 8 active repos, one absent label, clean second 
   // Case 3: clean second pass after Maria is added.
   assertEquals(classifyRepoDrift(schema, "JaMmusic", fullActual("JaMmusic")), []);
 
-  // Order independence across reversed schema.labels.
+  // Order independence across reversed schema.labels with 2+ missing labels.
+  const withoutMariaAndTim = fullActual("JaMmusic").filter(
+    (l) => l.name !== "Maria" && l.name !== "Tim",
+  );
+  const multiMissing = classifyRepoDrift(schema, "JaMmusic", withoutMariaAndTim);
+  assertEquals(multiMissing.map((d) => ({ kind: d.kind, action: d.action, name: d.name })), [
+    { kind: "missing", action: "create", name: "Maria" },
+    { kind: "missing", action: "create", name: "Tim" },
+  ]);
   const reversed: Schema = { ...schema, labels: [...schema.labels].reverse() };
   assertEquals(computeModelLabels(reversed), computeModelLabels(schema));
   assertEquals(computePersonnelLabels(reversed), computePersonnelLabels(schema));
   assertEquals(
     classifyRepoDrift(reversed, "JaMmusic", withoutMaria),
     missingDrift,
+  );
+  assertEquals(
+    classifyRepoDrift(reversed, "JaMmusic", withoutMariaAndTim),
+    multiMissing,
   );
 });
