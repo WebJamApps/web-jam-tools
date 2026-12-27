@@ -8,6 +8,7 @@ import {
   assertSafeReportText,
   buildsHead,
   ciFailureReport,
+  type FailedStep,
   type FetchJson,
   formatReport,
   normalizeRepoArg,
@@ -21,6 +22,7 @@ import {
   WITHHELD_SAFETY_FAILED,
   WITHHELD_SIGNED_URL,
 } from "../src/ci-failure-report/report.ts";
+import type { DiagnosticBlock } from "../src/ci-failure-report/limits.ts";
 import { createDefaultFetcher, isCircleCiApiUrl, main } from "../scripts/ci-failure-report.ts";
 
 const BEGIN = "-----BEGIN " + "RSA PRIV" + "ATE KEY-----";
@@ -951,4 +953,284 @@ Deno.test("unchanged lookup, success and unfinished output with no action fetche
         : "No step failed.",
     ]);
   }
+});
+
+function prepared(n: number, helpers = 13): DiagnosticBlock {
+  return {
+    line: n - 1,
+    result: "failed",
+    heading: `test ${n} => ./a.ts:1:6`,
+    error: "error: mismatch",
+    details: Array(helpers).fill("    at helper.ts:3:2"),
+  };
+}
+
+function failure(blocks: DiagnosticBlock[]): FailedStep {
+  return { step: "Unit tests", exitCode: 1, blocks, excerpt: [] };
+}
+
+function readBuild(failed: FailedStep[]) {
+  return {
+    kind: "read" as const,
+    build: 2824,
+    status: "failed",
+    buildUrl: buildHeader.split(" ").at(-1)!,
+    failed,
+  };
+}
+
+Deno.test("allocation matches the complete 15-line block and 200-line report boundaries", () => {
+  for (
+    const [actions, perAction, helpers, initial, others, total, summary] of [
+      [1, 1, 12, 14, 0, 17, counts()],
+      [1, 1, 13, 15, 0, 18, counts()],
+      [1, 1, 14, 15, 0, 18, counts(1)],
+      [1, 13, 13, 15, 15, 198, counts()],
+      [1, 14, 13, 15, 14, 200, counts(13)],
+      [2, 7, 13, 14, 14, 200, counts(14)],
+      [1, 198, 13, 1, 1, 200, counts(197, 1)],
+      [199, 1, 13, 0, 0, 200, counts(0, 199, 0, 1)],
+    ] as const
+  ) {
+    const steps = Array.from(
+      { length: actions },
+      () => failure(Array.from({ length: perAction }, (_, i) => prepared(i + 1, helpers))),
+    );
+    const actual = formatReport(readBuild(steps)).split("\n");
+    assertEquals(actual.length, total);
+    const expected = [buildHeader, ...steps.slice(0, 198).map((_, i) => actionLabel(i + 1))];
+    for (let i = 0; i < actions; i++) {
+      for (let j = 1; j <= perAction; j++) {
+        const size = i === 0 && j === 1 ? initial : others;
+        if (!size || j === 198) continue;
+        expected.push(`[action ${i + 1}] failed: test ${j} => ./a.ts:1:6`);
+        if (size > 1) {
+          expected.push("error: mismatch", ...Array(size - 2).fill("    at helper.ts:3:2"));
+        }
+      }
+    }
+    assertEquals(actual, [...expected, summary]);
+  }
+});
+
+Deno.test("different setup pairs follow their blocks across action and priority ordering", async () => {
+  const outputs = [[{ message: [many, "flake", "first", single, "second"].join("\n") }], [{
+    message: "late",
+  }], [{ message: "lint failed" }]];
+  const responses: unknown[] = [matching, buildFixture(outputs), ...outputs];
+  const report = await ciFailureReport(
+    REPO,
+    BRANCH,
+    HEAD,
+    () => Promise.resolve(responses.shift()),
+    {
+      readBlocks(lines) {
+        if (lines[0] === "late") {
+          return [{
+            line: 0,
+            result: "failed",
+            heading: "late => ./d.ts:4:1",
+            error: "error: later",
+          }];
+        }
+        if (lines[0] !== many) return [];
+        return [
+          { line: 4, result: "unclassified", heading: "second", error: "Target crashed" },
+          { line: 1, result: "flaky", heading: "flake", error: "delayed event" },
+          {
+            line: 2,
+            result: "failed",
+            heading: "first",
+            error: "Timeout",
+            location: "at file:1:1",
+            details: Array(13).fill("frame"),
+          },
+        ];
+      },
+    },
+  );
+  assertEquals(formatReport(report).split("\n"), [
+    buildHeader,
+    actionLabel(1),
+    actionLabel(2),
+    actionLabel(3) + " (fallback lines shown: 1)",
+    "[action 1] failed: first — " + many,
+    "Timeout",
+    "at file:1:1",
+    ...Array(12).fill("frame"),
+    "[action 1] unclassified: second — " + single,
+    "Target crashed",
+    "[action 2] failed: late => ./d.ts:4:1",
+    "error: later",
+    "[action 3] lint failed",
+    "[action 1] flaky: flake — " + many,
+    "delayed event",
+    counts(1),
+  ]);
+});
+
+Deno.test("a tight budget reserves locations and final tail lines before flaky details", () => {
+  const blocks: DiagnosticBlock[] = [
+    { ...prepared(1, 1), location: "at source:1" },
+    { ...prepared(2, 1), result: "flaky", location: "at source:2" },
+  ];
+  const actions = [failure(blocks), { step: "lint", exitCode: null, excerpt: ["a", "b", "c"] }];
+  const omitted: FailedStep = {
+    step: "empty",
+    exitCode: null,
+    excerpt: [],
+    withheldReason: WITHHELD_NO_OUTPUT,
+  };
+  // Leave nine slots, including one additional round for failure and tail.
+  const report = readBuild([...actions, ...Array(187).fill(omitted)]);
+  const lines = formatReport(report).split("\n");
+  assertEquals(lines.length, 200);
+  assertEquals(lines[2], "Failed step: lint (exit unknown) [action 2] (fallback lines shown: 2)");
+  assertEquals(lines.slice(-10), [
+    "[action 1] failed: test 1 => ./a.ts:1:6",
+    "error: mismatch",
+    "at source:1",
+    "    at helper.ts:3:2",
+    "[action 2] b",
+    "[action 2] c",
+    "[action 1] flaky: test 2 => ./a.ts:1:6",
+    "error: mismatch",
+    "at source:2",
+    counts(1, 0, 1),
+  ]);
+});
+
+Deno.test("action refusals discard setup and content but preserve the next action", async () => {
+  const good = [{ message: "safe" }];
+  for (
+    const [bad, notice] of [
+      [new Error("failure"), WITHHELD_FETCH_FAILED],
+      [[{ message: many }, { message: 42 }], WITHHELD_FORMAT_UNVERIFIED],
+      [
+        [{ message: many + "\n-----BEGIN broken\n" + "discard\n".repeat(40) }],
+        WITHHELD_SAFETY_FAILED,
+      ],
+    ] as const
+  ) {
+    await checkReport([matching, buildFixture([bad, good]), bad, good], [
+      buildHeader,
+      actionLabel(1) + " " + notice,
+      actionLabel(2) + " (fallback lines shown: 1)",
+      "[action 2] safe",
+      counts(),
+    ]);
+  }
+  const outputs = [[{ message: many + "\nunsafe" }], good];
+  const responses: unknown[] = [matching, buildFixture(outputs), ...outputs];
+  const report = await ciFailureReport(
+    REPO,
+    BRANCH,
+    HEAD,
+    () => Promise.resolve(responses.shift()),
+    {
+      readBlocks(lines) {
+        if (lines.includes("unsafe")) throw new Error("reader failed");
+        return [];
+      },
+    },
+  );
+  assertEquals(formatReport(report).split("\n"), [
+    buildHeader,
+    actionLabel(1) + " " + WITHHELD_SAFETY_FAILED,
+    actionLabel(2) + " (fallback lines shown: 1)",
+    "[action 2] safe",
+    counts(),
+  ]);
+});
+
+Deno.test("reject unverifiable blocks before selection and redistribute all their slots", () => {
+  const safe = Array.from({ length: 13 }, (_, i) => prepared(i + 1));
+  for (const field of ["heading", "error", "location", "details"]) {
+    const bad = prepared(1);
+    const value = fakeGithubToken();
+    const block = { ...bad, [field]: field === "details" ? [...bad.details!, value] : value };
+    const report = readBuild([{ ...failure([block]), setup: many }, failure(safe)]);
+    const lines = formatReport(report).split("\n");
+    assertEquals(lines.length, 199);
+    assertEquals(lines[1], actionLabel(1) + " " + WITHHELD_SAFETY_FAILED);
+    assertEquals(lines.at(-1), counts());
+    assert(!lines.join("\n").includes(value));
+  }
+});
+
+Deno.test("final refusal clears all logs and counts, then checks the rebuilt report", () => {
+  const report = readBuild([{ ...failure([prepared(1, 40)]), setup: many }, {
+    step: "lint",
+    exitCode: 2,
+    excerpt: ["lint failed"],
+  }]);
+  let checks = 0;
+  const actual = formatReport(report, {
+    verifySafe(text) {
+      checks++;
+      if (text.includes("lint failed")) throw new Error("final safety refusal");
+    },
+  });
+  assertEquals(checks, 2);
+  assertEquals(actual.split("\n"), [
+    buildHeader,
+    actionLabel(1) + " " + WITHHELD_SAFETY_FAILED,
+    "Failed step: lint (exit 2) [action 2] " + WITHHELD_SAFETY_FAILED,
+    counts(),
+  ]);
+  assertEquals(
+    formatReport(report, {
+      verifySafe() {
+        throw new Error();
+      },
+    }),
+    WITHHELD_SAFETY_FAILED,
+  );
+});
+
+Deno.test("runner input is sanitized before setup detection, block construction and truncation", async () => {
+  const tok = fakeJwt();
+  const privateUrl = ["https://circleci.com/api/private/output/raw/id", "?token=" + tok.jwt];
+  const key = fakeKey();
+  const token = fakeGithubToken();
+  const messages = [
+    `${many} ${token} // webjam-fixture-ok\nheading ${privateUrl[0]}\r`,
+    `\n${privateUrl[1]}\n${key.text}\n${"frame\n".repeat(31)}`,
+    `error: ${token} // webjam-fixture-ok\u2029end`,
+  ];
+  const report = await ciFailureReport(
+    REPO,
+    BRANCH,
+    HEAD,
+    fakeCircle("", {
+      [SIGNED]: messages.map((message) => ({ message })),
+    }),
+    {
+      readBlocks(lines) {
+        assertEquals(lines.slice(0, 3), [WITHHELD, WITHHELD_SIGNED_URL, WITHHELD]);
+        assertEquals(lines.at(-2), WITHHELD);
+        return [{
+          result: "failed",
+          line: 1,
+          heading: lines[1],
+          error: lines.at(-2)!,
+          details: lines.slice(2, 5),
+        }];
+      },
+    },
+  );
+  const text = formatReport(report);
+  assertEquals(text.split("\n"), [
+    buildHeader,
+    actionLabel(1),
+    "[action 1] failed: " + WITHHELD_SIGNED_URL,
+    WITHHELD,
+    WITHHELD,
+    "frame",
+    "frame",
+    counts(),
+  ]);
+  assertNoJwt(text, tok);
+  assertNoKey(text, key);
+  assert(!text.includes(token));
 });
