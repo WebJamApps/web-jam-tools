@@ -29,7 +29,7 @@ interface DriverResult {
   key?: string;
 }
 
-function driver(fx: DirectorFixture, input: Omit<DriverInput, "stateDir" | "codexHome">) {
+function driver(fx: DirectorFixture, input: Omit<DriverInput, "stateDir" | "codexHome" | "home">) {
   return new Deno.Command(Deno.execPath(), {
     args: [
       "run",
@@ -39,7 +39,12 @@ function driver(fx: DirectorFixture, input: Omit<DriverInput, "stateDir" | "code
       "--allow-env",
       `--config=${ROOT}deno.json`,
       DRIVER,
-      JSON.stringify({ ...input, stateDir: fx.stateDir, codexHome: fx.codexHome }),
+      JSON.stringify({
+        ...input,
+        home: fx.env(input.threadId).HOME,
+        stateDir: fx.stateDir,
+        codexHome: fx.codexHome,
+      }),
     ],
     cwd: ROOT,
     stdin: "null",
@@ -50,7 +55,7 @@ function driver(fx: DirectorFixture, input: Omit<DriverInput, "stateDir" | "code
 
 async function run(
   fx: DirectorFixture,
-  input: Omit<DriverInput, "stateDir" | "codexHome">,
+  input: Omit<DriverInput, "stateDir" | "codexHome" | "home">,
 ): Promise<DriverResult> {
   const output = await driver(fx, input).output();
   const stdout = new TextDecoder().decode(output.stdout).trim();
