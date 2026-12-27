@@ -126,15 +126,23 @@ interface Conflict {
   minOverMax: number;
   aboveMax: number;
   belowMin: number;
+  parentGaps: Map<string, number>;
 }
 
-function isWorse(prev: Conflict | undefined, next: Conflict): boolean {
-  if (!prev) return true;
-  return (
+function worsenedConflict(prev: Conflict | undefined, next: Conflict): string | undefined {
+  if (
+    !prev ||
     next.minOverMax > prev.minOverMax ||
     next.aboveMax > prev.aboveMax ||
     next.belowMin > prev.belowMin
-  );
+  ) return next.message;
+  // A pre-existing ceiling (e.g. Blocked) can hide a new violation of an
+  // individual ancestor's priority. Rival names are not separate constraints.
+  for (const [parent, gap] of next.parentGaps) {
+    if (gap > (prev.parentGaps.get(parent) ?? 0)) {
+      return `${next.message}. The priority gap with parent Epic ${parent} increases`;
+    }
+  }
 }
 
 function conflicts(graph: Graph, limits: Map<string, Limit>) {
@@ -153,9 +161,40 @@ function conflicts(graph: Graph, limits: Map<string, Limit>) {
     } else if (belowMin > 0) {
       message = `${id} must be at least ${minimum} for waiting issue ${requiredBy}`;
     }
-    if (message) errors.set(id, { message, minOverMax, aboveMax, belowMin });
+    if (!message) continue;
+    const parentGaps = new Map<string, number>();
+    for (let ancestor = get(graph, id).parent; ancestor;) {
+      const parent = get(graph, ancestor);
+      if (parent.type === "Epic") {
+        const gap = rank(priority) - rank(parent.priority);
+        if (gap > 0) parentGaps.set(parent.id, gap);
+      }
+      ancestor = parent.parent;
+    }
+    errors.set(id, { message, minOverMax, aboveMax, belowMin, parentGaps });
   }
   return errors;
+}
+
+/** Read incoming demand on exactly the chain eligible for automatic raises. */
+function affectedChain(before: Graph, proposed: Graph, changes: PriorityChange[]) {
+  const reachable = new Set<string>();
+  for (const change of changes) {
+    const previous = get(before, change.id);
+    if (
+      change.priority !== undefined ||
+      change.blockers?.some((id) => !previous.blockers.map(key).includes(key(id)))
+    ) {
+      reachable.add(key(change.id));
+    }
+  }
+  // Set iteration visits newly added prerequisites once, even on shared paths.
+  for (const id of reachable) {
+    const issue = get(proposed, id);
+    if (!issue.open) continue;
+    for (const blocker of issue.blockers) reachable.add(key(blocker));
+  }
+  return reachable;
 }
 
 /** Pure projection. Automatic raises are restricted to prerequisites of standalone
@@ -169,21 +208,7 @@ export function checkPriorityChain(
   const proposed = project(before, changes);
   const { limits, order } = inspect(proposed);
   const selected = new Set(changes.map((c) => key(c.id)));
-  const reachable = new Set<string>();
-  for (const change of changes) {
-    const previous = get(before, change.id);
-    if (
-      change.priority !== undefined ||
-      change.blockers?.some((id) => !previous.blockers.map(key).includes(key(id)))
-    ) {
-      reachable.add(key(change.id));
-    }
-  }
-  for (const issue of order.toReversed()) {
-    if (reachable.has(key(issue.id))) {
-      for (const blocker of issue.blockers) reachable.add(key(blocker));
-    }
-  }
+  const reachable = affectedChain(before, proposed, changes);
   const raises: Array<{ id: string; priority: string; requiredBy: string }> = [];
   for (const issue of order) {
     const limit = limits.get(issue.id)!;
@@ -200,9 +225,9 @@ export function checkPriorityChain(
   const final = inspect(proposed);
   const errors: string[] = [];
   for (const [id, error] of conflicts(proposed, final.limits)) {
-    if (selected.has(key(id)) || reachable.has(key(id)) || isWorse(previous.get(id), error)) {
-      errors.push(error.message);
-    }
+    const worse = worsenedConflict(previous.get(id), error);
+    if (worse) errors.push(worse);
+    else if (selected.has(key(id)) || reachable.has(key(id))) errors.push(error.message);
   }
   const steps: PriorityChange[] = [];
   if (!errors.length) {
@@ -223,7 +248,7 @@ export function checkPriorityChain(
       const index = pending.findIndex((step) => {
         const interim = project(current, [step]);
         const interimErrors = conflicts(interim, inspect(interim).limits);
-        if ([...interimErrors].some(([id, error]) => isWorse(previous.get(id), error))) {
+        if ([...interimErrors].some(([id, error]) => worsenedConflict(previous.get(id), error))) {
           return false;
         }
         current = interim;
@@ -378,18 +403,23 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
       if (!Array.isArray(pages) || !pages.length || !pages.every(Array.isArray)) {
         throw new Error("invalid GitHub pages");
       }
-      const ids = new Set<string>();
+      const seen = new Set<string>();
+      const open: string[] = [];
       for (const row of pages.flat()) {
-        if (row?.pull_request || row?.state === "closed") continue;
-        if (row?.state !== "open") throw new Error("invalid issue state");
+        if (row?.pull_request) continue;
+        if (row?.state !== "open" && row?.state !== "closed") {
+          throw new Error("invalid issue state");
+        }
         const id = issueId(row);
-        if (ids.has(id)) throw new Error(`Duplicate issue ${id} in paginated results`);
-        ids.add(id);
+        if (seen.has(key(id))) throw new Error(`Duplicate issue ${id} in paginated results`);
+        seen.add(key(id));
+        if (row.state === "closed") continue;
+        open.push(id);
         if (row.issue_field_values && row.labels && "type" in row && !records.has(key(id))) {
           records.set(key(id), { parent_issue_url: null, ...row });
         }
       }
-      return [...ids];
+      return { open, total: seen.size };
     });
   }
   async function load(id: string, expand: Expand): Promise<PriorityIssue> {
@@ -414,11 +444,12 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
     const row = records.get(key(id))!;
     const links = async (suffix: string, summary: unknown, field: string) => {
       const count = (summary as Record<string, unknown> | null)?.[field];
-      const ids = count === 0 ? [] : await list(path + "/" + suffix);
-      if (field !== "total" && count !== undefined && count !== ids.length) {
+      if (count === 0) return [];
+      const { open, total } = await list(path + "/" + suffix);
+      if (count !== undefined && count !== (field === "total" ? total : open.length)) {
         throw new Error(`Inconsistent ${suffix} count for ${id}`);
       }
-      return ids;
+      return open;
     };
     const needBlockerList = expand.checkBlockers || expand.blockers ||
       (expand.urgentBlockerCheck && issue.priority === "Urgent" && !labeled(issue, "blocked"));
@@ -489,8 +520,12 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
       }
     }
   }
+  for (const id of affectedChain(graph, project(graph, changes), changes)) {
+    await load(get(graph, id).id, { waiters: true });
+  }
   for (const name of scans) {
-    for (const epic of await list(`repos/${name}/issues?state=open&type=Epic`)) {
+    const { open } = await list(`repos/${name}/issues?state=open&type=Epic`);
+    for (const epic of open) {
       await load(epic, {});
     }
   }

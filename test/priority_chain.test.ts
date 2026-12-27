@@ -170,7 +170,11 @@ function wire(i: PriorityIssue) {
 }
 
 /** In-memory GitHub, with separate write and native read-back receipts. */
-function github(issues: PriorityIssue[]) {
+function github(
+  issues: PriorityIssue[],
+  summaries: (i: PriorityIssue) => Record<string, unknown> = () => ({}),
+) {
+  const record = (i: PriorityIssue) => ({ ...wire(i), ...summaries(i) });
   const log: string[] = [];
   const reads: string[] = [];
   const settings = { failPath: "", failWrite: "", stale: "", beforeRead: (_path: string) => {} };
@@ -229,7 +233,7 @@ function github(issues: PriorityIssue[]) {
         : path.includes("/blocking")
         ? issues.filter((i) => i.blockers.includes(target.id))
         : issues.filter((i) => i.parent === target.id);
-      return reply([[{ pull_request: {}, state: "open" }], rows.map(wire)]);
+      return reply([[{ pull_request: {}, state: "open" }], rows.map(record)]);
     }
     assert(target, path);
     switch (cmd.at(-1)) {
@@ -245,7 +249,7 @@ function github(issues: PriorityIssue[]) {
       case ".parent_issue_url | tojson":
         return reply(wire(target).parent_issue_url);
       default:
-        return reply(wire(target));
+        return reply(record(target));
     }
   };
   async function edit(...args: string[]) {
@@ -282,6 +286,46 @@ Deno.test("Priority: paginated links include cross-repo ancestors, skip closed n
   assertEquals(new Set(g.reads).size, g.reads.length);
   assert(!g.reads.includes(`repos/${repo}/issues/20`));
   assertEquals(g.log, []);
+});
+
+Deno.test("edit-issue: shared demand raises and verifies direct and deeper prerequisites first", async () => {
+  for (const shared of [20, 30]) {
+    const g = github([
+      issue(10, "Low", { blockers: [id(20)] }),
+      issue(20, "Low", { blockers: shared === 30 ? [id(30)] : [] }),
+      issue(30, "Low"),
+      issue(5, "High", { blockers: [id(shared)] }),
+      issue(6, "Medium", { parent: id(5) }),
+    ], (i) => i.id === id(shared) ? { issue_dependencies_summary: { blocking: 2 } } : {});
+    const result = await g.edit("--priority", "Medium");
+    assertEquals(result.code, 0, result.text);
+    assertEquals(g.log, [
+      `set ${id(shared)} High`,
+      `verify ${id(shared)}`,
+      ...(shared === 30 ? [`set ${id(20)} Medium`, `verify ${id(20)}`] : []),
+      `set ${id(10)} Medium`,
+      `verify ${id(10)}`,
+    ]);
+    assert(!g.reads.some((path) => path.includes("/sub_issues")));
+  }
+});
+
+Deno.test("Priority: new links read shared waiters once without following unrelated branches", async () => {
+  const g = github([
+    issue(10, "Medium"),
+    issue(20, "Low"),
+    issue(5, "Low", { blockers: [id(20), id(40)] }),
+    issue(4, "High", { blockers: [id(5)] }),
+    issue(40, "High"),
+  ]);
+  const changes = [{ id: id(10), blockers: [id(20)] }];
+  const facts = await readPriorityFacts(g.runCmd, changes);
+  assertEquals(checkPriorityChain(facts, changes, true).steps, [
+    { id: id(20), priority: "High" },
+    ...changes,
+  ]);
+  assertEquals(new Set(g.reads).size, g.reads.length);
+  assert(!g.reads.some((path) => path.includes("/issues/40/")));
 });
 
 Deno.test("edit-issue: preview the chain, verify deepest first across repositories and skip confirmed writes", async () => {
@@ -471,6 +515,48 @@ Deno.test("edit-issue: refresh catches a new rival and unreadable parent before 
   assertEquals(missing.code, 1, missing.text);
   assertStringIncludes(missing.text, "issues/2");
   assertEquals(g.log, []);
+});
+
+Deno.test("edit-issue: Blocked cannot hide a new parent violation, even between approved writes", async () => {
+  const parent = issue(10, "Urgent", { type: "Epic" });
+  const child = issue(11, "Urgent", { parent: parent.id, labels: ["Blocked"] });
+  const g = github([parent, child]);
+  const denied = await g.edit("--priority", "High");
+  assertEquals(denied.code, 1, denied.text);
+  assertStringIncludes(denied.text, child.id);
+  assertStringIncludes(denied.text, `parent Epic ${parent.id}`);
+  assertEquals(g.log, []);
+
+  const lowerParent = { id: parent.id, priority: "High" };
+  const lowerChild = { id: child.id, priority: "High" };
+  const plan = checkPriorityChain([parent, child], [lowerParent, lowerChild]);
+  assertEquals(plan.conflicts, []);
+  assertEquals(plan.steps, [lowerChild, lowerParent]);
+});
+
+Deno.test("edit-issue: child totals require distinct issues including closed children before any write", async () => {
+  const parent = issue(10, "High", { type: "Epic" });
+  const closed = issue(11, "High", { parent: parent.id, open: false });
+  const open = issue(12, "Medium", { parent: parent.id });
+  const withTotal = (total: number, ...children: PriorityIssue[]) =>
+    github(
+      [parent, ...children],
+      (i) =>
+        i === parent
+          ? { sub_issues_summary: { total, completed: children.filter((i) => !i.open).length } }
+          : {},
+    );
+  for (const g of [withTotal(1), withTotal(2, closed, closed)]) {
+    const denied = await g.edit("--priority", "Medium");
+    assertEquals(denied.code, 1, denied.text);
+    assertStringIncludes(denied.text, "sub_issues");
+    assertEquals(g.log, []);
+  }
+  const complete = withTotal(2, closed, open);
+  const result = await complete.edit("--priority", "Medium");
+  assertEquals(result.code, 0, result.text);
+  assertEquals(complete.log, [`set ${parent.id} Medium`, `verify ${parent.id}`]);
+  assert(!complete.reads.some((path) => path.includes("/issues/11")));
 });
 
 Deno.test("Priority: trust an explicit zero summary and reject malformed, failed or incomplete reads", async () => {
