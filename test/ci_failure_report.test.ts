@@ -801,3 +801,154 @@ Deno.test("CLI missing --repo prints updated usage naming <Repo|WebJamApps/Repo>
   assertEquals(fetchCalls, 0);
   assertStringIncludes(errors.join("\n"), "--repo <Repo|WebJamApps/Repo>");
 });
+
+// Case list 4. Use the same request script twice, through the library and the CLI.
+const buildHeader = "Build 2824 (failed): https://circleci.com/gh/WebJamApps/web-jam-tools/2824";
+const actionLabel = (n: number) => `Failed step: Unit tests (exit 1) [action ${n}]`;
+function counts(shortened = 0, omitted = 0, skipped = 0, actions = 0) {
+  return `Actions omitted: ${actions}, blocks shortened: ${shortened}, blocks omitted: ${omitted}, fallback lines omitted: ${skipped}`;
+}
+
+function buildFixture(outputs: unknown[], metadata = {}) {
+  return {
+    build_url: "https://circleci.com/gh/WebJamApps/web-jam-tools/2824",
+    status: "failed",
+    steps: [{
+      name: "Unit tests",
+      actions: outputs.map((_, i) => ({ failed: true, exit_code: 1, output_url: `output-${i}` })),
+    }],
+    ...metadata,
+  };
+}
+
+async function checkReport(responses: unknown[], expected: string[]) {
+  for (const cli of [false, true]) {
+    const requests: string[] = [];
+    const fetcher: FetchJson = (url) => {
+      const value = responses[requests.length];
+      requests.push(url);
+      return value instanceof Error ? Promise.reject(value) : Promise.resolve(value);
+    };
+    const printed: string[] = [];
+    if (cli) {
+      const log = console.log;
+      console.log = (text) => printed.push(text);
+      try {
+        assertEquals(await main(["--repo", REPO, "--branch", BRANCH, "--head", HEAD], fetcher), 0);
+      } finally {
+        console.log = log;
+      }
+    } else {
+      printed.push(formatReport(await ciFailureReport(REPO, BRANCH, HEAD, fetcher)));
+    }
+    assertEquals(printed, [expected.join("\n")]);
+    assertEquals(
+      requests,
+      [
+        `${BASE}/tree/${encodeURIComponent(BRANCH)}?limit=1&shallow=true`,
+        `${BASE}/2824`,
+        ...responses.slice(2).map((_, i) => `output-${i}`),
+      ].slice(0, responses.length),
+    );
+  }
+}
+
+const matching = [{ build_num: 2824, vcs_revision: HEAD }];
+const single = "Running 1 test using 1 worker";
+const many = "Running 184 tests using 18 workers";
+
+Deno.test("setup from existing detail and joined messages, numbered actions and physical lines", async () => {
+  const outputs = [
+    [{ message: "Running 184 te" }, {
+      message: "sts using 18 workers\r\n\x1b[31m2 failed\x1b[0m\rnext\u2028last\n\n",
+    }],
+    [{ message: `  ${single}  \nRunning 12 tests using 3 workers` }],
+  ];
+  const detail = buildFixture(outputs, {
+    picard: { resource_class: { class: "medium", cpu: 2, ram: 4096, name: "ignored" } },
+  });
+  await checkReport([matching, detail, ...outputs], [
+    buildHeader + " — Machine: medium, 2 vCPUs, 4096 MiB",
+    actionLabel(1) + " " + many + " (fallback lines shown: 4)",
+    actionLabel(2) + " Running 12 tests using 3 workers (fallback lines shown: 2)",
+    "[action 1] " + many,
+    "[action 1] 2 failed",
+    "[action 1] next",
+    "[action 1] last",
+    "[action 2]   " + single + "  ",
+    "[action 2] Running 12 tests using 3 workers",
+    counts(),
+  ]);
+});
+
+Deno.test("setup accepts individual valid fields and only exact positive worker counts", async () => {
+  const invalid = [
+    "note: " + single,
+    "Running 4 tests using 0 workers",
+    "Running 2 tests using 1 worker extra",
+    "Running 2 tests using 9007199254740992 workers",
+    "Running 0 tests using 1 worker",
+  ];
+  const outputs = [[{ message: invalid.join("\n") }]];
+  for (
+    const [picard, suffix] of [
+      [null, ""],
+      [{}, ""],
+      [{ resource_class: { class: "medium\nextra", cpu: "2", ram: -1 } }, ""],
+      [{ resource_class: { class: "large", cpu: 4, ram: null } }, " — Machine: large, 4 vCPUs"],
+      [{ resource_class: { class: "A", cpu: Infinity, ram: 2048 } }, " — Machine: 2048 MiB"],
+      [{ resource_class: { class: "x".repeat(33), cpu: 0.5, ram: 1.2 } }, " — Machine: 0.5 vCPUs"],
+    ] as const
+  ) {
+    await checkReport([matching, buildFixture(outputs, { picard }), ...outputs], [
+      buildHeader + suffix,
+      actionLabel(1) + " (fallback lines shown: 5)",
+      ...invalid.map((s) => "[action 1] " + s),
+      counts(),
+    ]);
+  }
+});
+
+Deno.test("fallback keeps the final 30 sanitized lines and never guesses test results", async () => {
+  const lines = Array.from({ length: 31 }, (_, i) => "line " + String(i + 1).padStart(2, "0"));
+  const outputs = [
+    lines.join("\n") + "\n\n",
+    "lint: FAIL example\nERRORS in comment\n1) ordinary list\n2 failed",
+    "FAIL ./empty.test.js",
+    "ERRORS\nFAILURES",
+    "1) [chromium] › a.ts:1 › title",
+  ];
+  const tails = outputs.map((s) => s.trimEnd().split("\n").slice(-30));
+  await checkReport([matching, buildFixture(outputs), ...outputs.map((message) => [{ message }])], [
+    buildHeader,
+    ...tails.map((t, i) => actionLabel(i + 1) + ` (fallback lines shown: ${t.length})`),
+    ...tails.flatMap((t, i) => t.map((l) => `[action ${i + 1}] ${l}`)),
+    counts(),
+  ]);
+});
+
+Deno.test("unchanged lookup, success and unfinished output with no action fetches", async () => {
+  const unknown = (why: string) => `CI unknown: ${why}. Do not treat this as a passing build.`;
+  await checkReport([[]], [unknown("CircleCI lists no build on " + BRANCH)]);
+  await checkReport([[{ build_num: 2824, vcs_revision: "e".repeat(40) }]], [
+    unknown(
+      `the newest build on ${BRANCH} (2824) is for eeeeeeee, not the head commit ${
+        HEAD.slice(0, 8)
+      }`,
+    ),
+  ]);
+  await checkReport([matching, null], [
+    unknown("build 2824 could not be read: network or parse error"),
+  ]);
+  for (const status of ["success", "fixed", "running"]) {
+    await checkReport([
+      matching,
+      buildFixture([], { status, picard: { resource_class: { cpu: 2 } } }),
+    ], [
+      buildHeader.replace("failed", status),
+      status === "running"
+        ? "No step has failed so far, but the build is running: do not treat it as passing."
+        : "No step failed.",
+    ]);
+  }
+});
