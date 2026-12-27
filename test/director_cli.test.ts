@@ -4,11 +4,14 @@ import { directorCommand } from "../scripts/director.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   addHandoffIntent,
+  beginContinuation,
   NOTICE_SCHEMA,
+  observeContinuation,
   type OperationalBlocker,
   operationalBlockersFor,
   RECORD_SCHEMA,
   recordHandoffOutcome,
+  recordLaunchRefusal,
   type RunRecord,
   type WorkerRef,
 } from "../src/director/record.ts";
@@ -1285,8 +1288,9 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
     const resumed = await resumeRun(run.runId, codexOpts);
     assertEquals(resumed.kind, "resumed");
 
+    const successorArgs = [...agyMinimalArgs, TOOL_REPO, "18"];
     const recheckAgyChallenge = await directorCommand(
-      ["challenge-operational-blocker", ...agyMinimalArgs],
+      ["challenge-operational-blocker", ...successorArgs],
       { director: codexOpts, ...sharedSources },
     ) as OperationalBlockerChallenge;
     assertEquals(recheckAgyChallenge.coordinatorTool, "codex");
@@ -1297,7 +1301,7 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
     await assertRejects(
       () =>
         directorCommand(
-          ["attest-operational-blocker", ...agyMinimalArgs, TOOL_REPO, "18"],
+          ["attest-operational-blocker", ...successorArgs],
           {
             director: codexOpts,
             ...sharedSources,
@@ -1309,6 +1313,7 @@ Deno.test("operational blocker shared evidence check works across Claude Code an
           },
         ),
       DirectorRefusal,
+      `already recorded for ${recheckAgyChallenge.issue} (repair) observation ${challenge.observation.ref}`,
     );
     assertEquals(await snapshot(fx.stateDir), beforeContradict);
 
@@ -1478,7 +1483,12 @@ Deno.test("operational blocker default source enforces evidence, current attempt
       return next;
     };
 
-    const addRepair = (rec: RunRecord, handoffId: string, withOutcome = true): RunRecord => {
+    const addRepair = (
+      rec: RunRecord,
+      handoffId: string,
+      withOutcome = true,
+      worker: WorkerRef = { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    ): RunRecord => {
       let next = addHandoffIntent(
         rec,
         {
@@ -1486,7 +1496,7 @@ Deno.test("operational blocker default source enforces evidence, current attempt
           number: 41,
           targetKind: "pr",
           skill: "fix-pr",
-          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          worker,
           pullRequest: { number: 41 },
           prAction: {
             linkedIssues: [`${AFFECTED_REPO.toLowerCase()}#11`],
@@ -1510,7 +1520,7 @@ Deno.test("operational blocker default source enforces evidence, current attempt
           `pr:${AFFECTED_REPO}#41`,
           handoffId,
           {
-            reportedModel: "gpt-6.1-terra",
+            reportedModel: worker.model,
             sessionRef: "worker-41",
             observedEffort: "high",
             turnStatus: "finished",
@@ -1523,6 +1533,178 @@ Deno.test("operational blocker default source enforces evidence, current attempt
 
     const history41 = makeHistory([{ number: 41, body: "Closes #11" }]);
     const repairArgs = [run.runId, AFFECTED_REPO, "11", "repair", TOOL_REPO, "17"];
+
+    const sources = {
+      director: directorA,
+      discoverySource: makeDiscovery(),
+      pullRequests: basePullRequests,
+      issueHistory: history41,
+      prWorktreeSource,
+    };
+    const unchangedBase = {
+      ...sources,
+      pullRequests: { ...basePullRequests, baseTip: () => Promise.resolve(OLD_BASE) },
+    };
+    const argsFor = (step: string) => [run.runId, AFFECTED_REPO, "11", step, TOOL_REPO, "17"];
+    const challengeFor = async (step: string, options = sources) =>
+      await directorCommand(
+        ["challenge-operational-blocker", ...argsFor(step)],
+        options,
+      ) as OperationalBlockerChallenge;
+    const attest = async (step: string, digest: string, options = sources) =>
+      await directorCommand(["attest-operational-blocker", ...argsFor(step)], {
+        ...options,
+        assessmentInput: {
+          digest,
+          matches: [{ repo: TOOL_REPO, number: 17 }],
+          reason: "Verified stale base tip prevents this checkout from progressing",
+        },
+      }) as OperationalBlocker;
+    const expectUnchanged = async (attempt: () => Promise<unknown>, reason: string) => {
+      const before = await snapshot(fx.stateDir);
+      await assertRejects(attempt, DirectorRefusal, reason);
+      assertEquals(await snapshot(fx.stateDir), before);
+    };
+
+    // Each read is internally stable. A different checkout between commands
+    // still requires a fresh judgment, even when the PR has not moved.
+    const stopped = await seedRun((rec) => addRepair(rec, "h-stopped"));
+    const repair = await challengeFor("repair");
+    for (
+      const change of [
+        { head: () => Promise.resolve(NEW_HEAD) },
+        { verify: () => Promise.resolve("3".repeat(64)) },
+      ]
+    ) {
+      await expectUnchanged(() =>
+        attest("repair", repair.digest, {
+          ...sources,
+          prWorktreeSource: { ...prWorktreeSource, ...change },
+        }), "evidence changed");
+    }
+    stopped.repairCheckouts![0].id = crypto.randomUUID();
+    await saveRecord(stopped, directorA);
+    await expectUnchanged(() => attest("repair", repair.digest), "evidence changed");
+
+    const key = `pr:${AFFECTED_REPO}#41`;
+    for (const failure of ["busy", "unstarted", "identity"]) {
+      await seedRun((rec) => {
+        const pending = addRepair(rec, "h-launch", false, {
+          tool: "claude-code",
+          model: "claude-opus-5-6",
+          effort: "high",
+          ultracode: false,
+        });
+        if (failure === "busy") {
+          return recordLaunchRefusal(pending, key, "h-launch", {
+            tool: "claude-code",
+            coordinatorGeneration: 1,
+            recordedAt: NOW,
+            reason: "The Claude Code reviewer tool is busy before launch",
+          });
+        }
+        return recordHandoffOutcome(
+          pending,
+          key,
+          "h-launch",
+          failure === "identity"
+            ? { reportedModel: "different", sessionRef: "other" }
+            : { notStarted: true },
+          NOW,
+        );
+      });
+      await expectUnchanged(() => challengeFor("repair", unchangedBase), "observation is missing");
+      await expectUnchanged(
+        () => attest("repair", repair.digest, unchangedBase),
+        "observation is missing",
+      );
+    }
+
+    // The continuation supersedes the original finished handoff. A generic
+    // turn failure alone still cannot establish the base-tip refusal.
+    const pending = await seedRun((rec) =>
+      beginContinuation(addRepair(rec, "h-first"), key, "turn-2", NOW)
+    );
+    const uncertain = observeContinuation(pending, key, "turn-2", {}, false, undefined, NOW);
+    for (const record of [pending, uncertain]) {
+      await saveRecord(record, directorA);
+      for (const step of ["repair", "continuation"]) {
+        await expectUnchanged(() => challengeFor(step), "does not match current attempt");
+      }
+    }
+    const skipped = observeContinuation(
+      pending,
+      key,
+      "turn-2",
+      { notStarted: true },
+      true,
+      undefined,
+      NOW,
+    );
+    await saveRecord(skipped, directorA);
+    assertEquals(
+      (await challengeFor("repair")).observation.ref,
+      "handoff:h-first:pr_worktree_progress.baseTip",
+    );
+    const failed = observeContinuation(
+      pending,
+      key,
+      "turn-2",
+      {
+        sessionRef: "worker-41",
+        reportedModel: "gpt-6.1-terra",
+        turnStatus: "failed",
+      },
+      true,
+      false,
+      NOW,
+    );
+    await saveRecord(failed, directorA);
+    await expectUnchanged(() => challengeFor("repair"), 'current attempt step "continuation"');
+    await expectUnchanged(
+      () => challengeFor("continuation", unchangedBase),
+      "observation is missing",
+    );
+    const turn = await challengeFor("continuation");
+    assertEquals(turn.observation.ref, "continuation:turn-2:pr_worktree_progress.baseTip");
+    const finished = structuredClone(failed);
+    finished.assignments[0].continuation!.outcome!.turnStatus = "finished";
+    await saveRecord(finished, directorA);
+    const latest = await challengeFor("continuation");
+    assertEquals(latest.observation.ref, turn.observation.ref);
+    assert(latest.digest !== turn.digest);
+    const changed = structuredClone(failed);
+    changed.assignments[0].continuation!.outcome!.observableChange = true;
+    await saveRecord(changed, directorA);
+    await expectUnchanged(() => attest("continuation", turn.digest), "evidence changed");
+    await saveRecord(failed, directorA);
+    assertEquals((await attest("continuation", turn.digest)).observation, turn.observation);
+
+    // A reserved path proves nothing. An intact created checkout can be
+    // checked against the live base before an assignment exists.
+    const checkout = await seedRun((rec) => {
+      const claim = rec.repairCheckouts![0];
+      claim.status = "reserved";
+      claim.draft = true;
+      delete claim.digest;
+      return rec;
+    });
+    await expectUnchanged(() => challengeFor("checkout"), "observation is missing");
+    const claim = checkout.repairCheckouts![0];
+    claim.status = "created";
+    claim.digest = "2".repeat(64);
+    await saveRecord(checkout, directorA);
+    await expectUnchanged(() => challengeFor("checkout", unchangedBase), "observation is missing");
+    const created = await challengeFor("checkout");
+    assertEquals(created.observation.ref, `checkout:${claim.id}:repair_checkout.baseTip`);
+    claim.id = crypto.randomUUID();
+    await saveRecord(checkout, directorA);
+    await expectUnchanged(() => attest("checkout", created.digest), "evidence changed");
+    const fresh = await challengeFor("checkout");
+    const saved = await attest("checkout", fresh.digest);
+    assertEquals(saved.observation.ref, fresh.observation.ref);
+    assertEquals(saved.assignment, undefined);
+    assertEquals(saved.pullRequest?.number, 41);
 
     // 1a. Intended handoff with no outcome + changed baseTip must NOT become pr_worktree_progress.baseTip.
     await seedRun((rec) => addRepair(rec, "h-intended", false));

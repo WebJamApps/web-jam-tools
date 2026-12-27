@@ -895,8 +895,12 @@ export function operationalBlockersFor(record: RunRecord): readonly OperationalB
 export function currentOperationalBlockerStep(
   assignment: Assignment,
 ): OperationalBlockerStep | undefined {
-  if (assignment.continuation && assignment.continuation.outcome?.status !== "observed") {
-    return "continuation";
+  // An unstarted turn leaves the handoff current. Never fall back to it while
+  // delivery is unresolved or once a later worker turn actually ran.
+  const continuation = assignment.continuation;
+  if (continuation) {
+    if (continuation.outcome?.status !== "observed") return undefined;
+    if (continuation.outcome.attempted) return "continuation";
   }
   if (assignment.skill === "fix-pr") {
     if (assignment.targetKind !== "pr" || assignment.prAction?.action === "review") {

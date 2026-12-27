@@ -5310,6 +5310,7 @@ export interface OperationalBlockerRequest {
 }
 
 export interface OperationalBlockerContext {
+  checkout?: RepairCheckout;
   record: RunRecord;
   issue: string;
   operation: OperationalBlockerStep;
@@ -5850,116 +5851,98 @@ export function defaultOperationalBlockerSource(deps: {
       }`;
     },
     async observe(ctx) {
+      // A refusal string, failed launch or identity hold is not evidence of
+      // a particular tooling check. Reproduce the base-tip refusal read-only.
+      if (!ctx.pullRequest) return null;
       const assignment = resolveAssignment(ctx);
-      if (!assignment) return null;
-      const handoff = assignment.handoffs.at(-1);
-      if (!handoff) return null;
-      if (ctx.handoffId && handoff.id !== ctx.handoffId) return null;
-      const livePr = ctx.pullRequest
-        ? await livePrTarget(ctx, ctx.pullRequest, assignment)
-        : undefined;
-      const target = livePr ? livePr.target : await this.liveTarget(ctx);
-
-      // Preserve permission holds and recovery holds without treating them as proof of a tooling defect.
-      let stoppedCheck: string | undefined;
-      let observedAt: string | undefined;
-      let ref: string | undefined;
-
-      if (ctx.operation === "continuation") {
+      const handoff = assignment?.handoffs.at(-1);
+      let claim: RepairCheckout;
+      let check: string;
+      let ref: string;
+      let observedAt: string;
+      if (ctx.operation === "checkout") {
+        const checkout = ctx.checkout;
         if (
-          assignment.continuation?.outcome?.status === "observed" &&
-          assignment.continuation.outcome.turnStatus === "failed"
-        ) {
-          stoppedCheck = "continuation.failed";
-          observedAt = assignment.continuation.outcome.recordedAt;
-          ref = `continuation:${assignment.continuation.id}:outcome`;
-        }
-      } else if (
-        handoff.launchRefusal &&
-        handoff.launchRefusal.tool === assignment.worker.tool &&
-        handoff.launchRefusal.reason.trim().length > 0
-      ) {
-        stoppedCheck = "launch.refusal";
-        observedAt = handoff.launchRefusal.recordedAt;
-        ref = `handoff:${handoff.id}:launch-refusal`;
-      } else if (
-        handoff.outcome &&
-        (handoff.outcome.status === "failed" || handoff.outcome.status === "identity-mismatch")
-      ) {
-        stoppedCheck = `handoff.${handoff.outcome.status}`;
-        observedAt = handoff.outcome.recordedAt;
-        ref = `handoff:${handoff.id}:outcome`;
-      } else if (
-        ctx.operation === "repair" &&
-        assignment.targetKind === "pr" &&
-        assignment.skill === "fix-pr" &&
-        assignment.status === "dispatched" &&
-        assignment.prAction &&
-        assignment.pullRequest &&
-        assignment.worker.sessionRef &&
-        assignment.worktree &&
-        assignment.worktree === assignment.prAction.worktree &&
-        handoff.outcome?.status === "dispatched" &&
-        handoff.outcome.turnStatus === "finished" &&
-        !handoff.notices?.some((notice) => notice.reason === "permission") &&
-        (!assignment.continuation || assignment.continuation.outcome?.status === "observed") &&
-        livePr &&
-        livePr.pullRequest.baseBranch === assignment.prAction.baseBranch &&
-        livePr.pullRequest.head === assignment.prAction.head &&
-        livePr.pullRequest.baseTip !== assignment.prAction.baseTip
-      ) {
-        // Safely repeat the read-only pr_worktree_progress preconditions to prove baseTip
-        // is the specific check stopping this repair operation.
+          !checkout || checkout.status !== "created" || !checkout.digest ||
+          !matchesLink(ctx.record, checkout.repository, checkout.number, checkout) ||
+          ctx.record.assignments.some((item) =>
+            isActiveForPr(item, checkout.repository, checkout.number)
+          )
+        ) return null;
+        claim = checkout;
+        check = "repair_checkout.baseTip";
+        ref = `checkout:${claim.id}:${check}`;
+        observedAt = new Date().toISOString();
+      } else {
+        if (
+          !assignment || !handoff || assignment.targetKind !== "pr" ||
+          assignment.skill !== "fix-pr" || assignment.status !== "dispatched" ||
+          !assignment.prAction || !assignment.pullRequest || !assignment.worker.sessionRef ||
+          !assignment.worktree || assignment.worktree !== assignment.prAction.worktree ||
+          handoff.launchRefusal || handoff.outcome?.status !== "dispatched" ||
+          handoff.notices?.some((notice) => notice.reason === "permission") ||
+          currentOperationalBlockerStep(assignment) !== ctx.operation
+        ) return null;
         const claims = consumedCheckouts(ctx.record, assignment, "any");
-        if (claims.length === 1) {
-          const confirmed = new ConfirmedSource(
-            assignment.prAction.headBranch,
-            handoff.verifiedTarget?.branch,
-            claims[0].headBranch,
-          );
-          if (confirmed.confirms(livePr.livePr.headBranch)) {
-            const prWorktree = deps.prWorktree ??
-              (await import("./pr_worktree_progress.ts")).localPrWorktreeSource();
-            if (await prWorktree.stopped(assignment)) {
-              const localHead = await prWorktree.head(assignment.worktree);
-              const localDigest = await prWorktree.verify(
-                assignment.repository,
-                assignment.pullRequest.number,
-                assignment.worktree,
-                localHead,
-              );
-              const recheckedHead = await prWorktree.head(assignment.worktree);
-              if (
-                OB_SHA256_RE.test(localDigest) &&
-                recheckedHead === localHead &&
-                [assignment.prAction.head, localHead].includes(livePr.livePr.head)
-              ) {
-                stoppedCheck = "pr_worktree_progress.baseTip";
-                observedAt = handoff.outcome.recordedAt;
-                ref = `handoff:${handoff.id}:pr_worktree_progress.baseTip`;
-              }
-            }
-          }
+        if (claims.length !== 1) return null;
+        claim = claims[0];
+        check = "pr_worktree_progress.baseTip";
+        if (ctx.operation === "continuation") {
+          const turn = assignment.continuation;
+          if (
+            turn?.outcome?.status !== "observed" || !turn.outcome.attempted ||
+            (turn.outcome.turnStatus !== "failed" && turn.outcome.turnStatus !== "finished")
+          ) return null;
+          observedAt = turn.outcome.recordedAt;
+          ref = `continuation:${turn.id}:${check}`;
+        } else {
+          if (handoff.outcome.turnStatus !== "finished") return null;
+          observedAt = handoff.outcome.recordedAt;
+          ref = `handoff:${handoff.id}:${check}`;
         }
       }
 
-      if (!stoppedCheck || !observedAt || !ref) return null;
-      const digest = await invocationDigest(JSON.stringify({
-        assignment: assignment.key,
-        handoffId: handoff.id,
-        operation: ctx.operation,
-        check: stoppedCheck,
-        target,
-        status: assignment.status,
-      }));
-      return {
-        ref,
-        check: stoppedCheck,
-        target,
-        observedAt,
-        digest,
-        ...(livePr ? { pullRequest: livePr.pullRequest } : {}),
+      const { target, livePr, pullRequest } = await livePrTarget(ctx, ctx.pullRequest, assignment);
+      const confirmed = new ConfirmedSource(
+        assignment?.prAction?.headBranch,
+        handoff?.verifiedTarget?.branch,
+        claim.headBranch,
+      );
+      if (
+        !confirmed.confirms(livePr.headBranch) || livePr.head !== claim.head ||
+        livePr.baseBranch !== claim.baseBranch || pullRequest.baseTip === claim.baseTip ||
+        (ctx.checkout && livePr.draft !== (claim.draft === true))
+      ) return null;
+      const source = deps.prWorktree ??
+        (await import("./pr_worktree_progress.ts")).localPrWorktreeSource();
+      const inspect = async () => {
+        if (assignment && !await source.stopped(assignment)) return null;
+        const head = await source.head(claim.path);
+        if (!OB_SHA1_RE.test(head)) return null;
+        const fingerprint = await source.verify(claim.repository, claim.number, claim.path, head);
+        if (
+          !OB_SHA256_RE.test(fingerprint) || await source.head(claim.path) !== head ||
+          (ctx.checkout && (head !== claim.head || fingerprint !== claim.digest))
+        ) return null;
+        return { head, fingerprint };
       };
+      const local = await inspect();
+      if (!local) return null;
+      const again = await inspect();
+      if (again?.head !== local.head || again.fingerprint !== local.fingerprint) return null;
+
+      const digest = await invocationDigest(JSON.stringify({
+        assignment: assignment?.key,
+        handoffId: handoff?.id,
+        continuation: assignment?.continuation,
+        operation: ctx.operation,
+        check,
+        target,
+        claimId: claim.id,
+        baseTip: claim.baseTip,
+        local,
+      }));
+      return { ref, check, target, observedAt, digest, pullRequest };
     },
   };
 }
@@ -6042,6 +6025,7 @@ async function evaluateOperationalBlockerChallenge(
     normalizedRefs.push({ repo: canonicalRepo, number: ref.number });
   }
   const context: OperationalBlockerContext = {
+    ...(resolved.kind === "checkout" ? { checkout: resolved.checkout } : {}),
     record,
     issue: canonicalIssue,
     operation: request.operation,
@@ -6190,7 +6174,11 @@ async function evaluateOperationalBlockerChallenge(
     ...(pullRequest ? { pullRequest } : {}),
     ...(resolvedAssignment !== undefined ? { assignment: resolvedAssignment } : {}),
     ...(resolvedHandoffId !== undefined ? { handoffId: resolvedHandoffId } : {}),
-    observation,
+    // A pre-handoff checkout has no timestamped worker event. Each live probe
+    // has its own read time, while the claim and check evidence must match.
+    observation: resolved.kind === "checkout"
+      ? { ...observation, observedAt: undefined, claimId: resolved.checkout.id }
+      : observation,
     liveTarget,
     toolRevision: toolRevision.toLowerCase(),
     candidates: verifiedCandidates,
