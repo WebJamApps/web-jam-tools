@@ -344,14 +344,14 @@ export async function prepareRepairCheckout(
   }
 }
 
-function matchesPrCheckpoint(
+export function matchesPrCheckpoint(
   name: string,
   claimId: string,
   repository: string,
   number: number,
 ): boolean {
   const lower = name.toLowerCase();
-  if (lower.includes(claimId.toLowerCase())) return true;
+  if (claimId && lower.includes(claimId.toLowerCase())) return true;
   const short = repository.split("/")[1]?.toLowerCase() ?? "";
   const numStr = String(number);
   const prefixes = [

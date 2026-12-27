@@ -5,7 +5,11 @@ import {
   hasRemoteActivitySinceAttempt,
   livePrRecoveryPlan,
 } from "../src/director/recovery_plan.ts";
-import { initRealRepairFixtureRepo, runRealGit } from "./support/director_repair_git.ts";
+import {
+  idleRepairCheckout,
+  initRealRepairFixtureRepo,
+  runRealGit,
+} from "./support/director_repair_git.ts";
 import { verifyRepairCheckout } from "../src/director/repair_checkout.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
@@ -2051,6 +2055,12 @@ for (const tool of ["codex", "claude-code", "agy"] as const) {
             },
           });
         },
+        Deno.realPath,
+        undefined,
+        undefined,
+        verifyRepairCheckout,
+        undefined,
+        idleRepairCheckout(repo, number, oldHead),
       );
       const installed = () =>
         directorCommand(["reconcile-held", run.runId, claim.key], {

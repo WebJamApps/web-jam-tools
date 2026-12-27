@@ -1,6 +1,10 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { initRealRepairFixtureRepo, runRealGit } from "./support/director_repair_git.ts";
+import {
+  idleRepairCheckout,
+  initRealRepairFixtureRepo,
+  runRealGit,
+} from "./support/director_repair_git.ts";
 import { directorCommand } from "../scripts/director.ts";
 import type { PrHandoffSource } from "../src/director/pr_handoff.ts";
 import type { RunRecord } from "../src/director/record.ts";
@@ -908,6 +912,8 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       claimedCheckout?: string,
       stoppedRepairCheckout?: string,
       claimedCheckoutHead?: string,
+      finishingLinked?: boolean,
+      settled?: Parameters<typeof githubQueueFacts>[10],
     ) =>
       githubQueueFacts(
         pr,
@@ -969,6 +975,8 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
         claimedCheckout,
         stoppedRepairCheckout,
         claimedCheckoutHead,
+        finishingLinked,
+        settled,
       );
 
     // 1. Interruption BEFORE save rename leaves reservation intact and releases 0 times.
@@ -1165,11 +1173,18 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
       false,
       fakeGhFacts,
+      Deno.realPath,
+      undefined,
+      undefined,
+      verifyRepairCheckout,
+      undefined,
+      idleRepairCheckout(repo, number, oldHead),
     );
     const queue = await refreshReviewQueue(run.runId, normalQueueSource, undefined, director);
     assertEquals(
       queue.items.map((item) => [item.number, item.action]),
       [[olderNumber, "review"], [number, "review"], [newerNumber, "review"]],
+      queue.items.find((item) => item.number === number)?.reason,
     );
     // Keep unused helper reference clear.
     void initialSource;

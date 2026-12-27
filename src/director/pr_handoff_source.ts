@@ -67,6 +67,7 @@ import {
   type WorkerRef,
 } from "./record.ts";
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import { signedReviewer } from "./review_decision.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import {
@@ -262,6 +263,75 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       throw new Error("Workstream ownership is unreadable");
     }
     return runs.flatMap((entry) => "record" in entry ? [entry.record] : []);
+  };
+  const terminalReview = async (assignment: Assignment, refusedAuthor?: string, posted = false) => {
+    const action = assignment.prAction;
+    if (!action || assignment.skill !== "pr-review") return false;
+    const handoff = assignment.handoffs.at(-1)!;
+    const linkedIssues = new Set(action.linkedIssues?.map((issue) => issue.toLowerCase()) ?? []);
+    const clear = (runs: RunRecord[]) => {
+      const owners = runs.flatMap((run) =>
+        run.assignments.filter((item) =>
+          ACTIVE_STATUSES.includes(item.status) &&
+          item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+          (item.pullRequest?.number === assignment.number ||
+            item.targetKind === "pr" && item.number === assignment.number)
+        ).map((item) => ({ run, item }))
+      );
+      return owners.length === 1 && owners[0].run.runId === runId &&
+        JSON.stringify(owners[0].item) === JSON.stringify(assignment) &&
+        !runs.some((run) =>
+          run.assignments.some((item) =>
+            ACTIVE_STATUSES.includes(item.status) &&
+            item.targetKind !== "pr" && linkedIssues.has(item.key.toLowerCase())
+          ) ||
+          hasPendingWriteForPr(run, assignment.repository, assignment.number, action.head) ||
+          run.repairCheckouts?.some((claim) =>
+            claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            claim.number === assignment.number &&
+            !["consumed", "cancelled"].includes(claim.status)
+          ) ||
+          run.reviewPosts?.some((post) =>
+            post.key.toLowerCase() === assignment.key.toLowerCase() &&
+            post.head === action.head &&
+            !(posted && run.runId === runId && post.handoffId === handoff.id) &&
+            (!refusedAuthor || post.status !== "posted" || post.reviewer === refusedAuthor ||
+              post.sessionId === assignment.worker.sessionRef ||
+              post.handoffId === assignment.handoffs.at(-1)?.id)
+          )
+        );
+    };
+    if (!clear(await readRuns())) return false;
+    const findings = await terminalReviewFindings(
+      assignment.repository,
+      assignment.number,
+      command,
+    );
+    if (posted) {
+      const runs = await readRuns();
+      const posts = runs.find((r) => r.runId === runId)?.reviewPosts?.filter((entry) =>
+        entry.handoffId === handoff.id
+      );
+      const post = posts?.[0];
+      if (
+        !post || posts?.length !== 1 || post.key !== assignment.key ||
+        post.sessionId !== assignment.worker.sessionRef || post.head !== action.head ||
+        post.baseTip !== action.baseTip || post.baseBranch !== action.baseBranch ||
+        post.reviewer !== refusedAuthor || post.status !== "posted" || !clear(runs)
+      ) return false;
+      const matches = findings.reviews.filter((row) =>
+        row.commit.oid === action.head && signedReviewer(row.body) === refusedAuthor &&
+        isSignedReviewBody(row.body)
+      );
+      return matches.length === 1 && await invocationDigest(matches[0].body) === post.bodyDigest;
+    }
+    // An unsigned or human review at this head is ambiguous about this worker's publication.
+    return findings.reviews.every((review) => {
+      if (review.commit.oid.toLowerCase() !== action.head.toLowerCase()) return true;
+      const author = signedReviewer(review.body);
+      return !!refusedAuthor && !!author && author !== refusedAuthor &&
+        isSignedReviewBody(review.body);
+    }) && clear(await readRuns());
   };
   const ownClaim = (repository: string, number: number) => ({
     runId,
@@ -939,48 +1009,8 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const observed = await recovery(assignment);
       return observed.worker === "stopped" && observed.worktree === "unchanged";
     },
-    async terminalReviewUnposted(assignment) {
-      const action = assignment.prAction;
-      if (!action || assignment.skill !== "pr-review") return false;
-      const linkedIssues = new Set(action.linkedIssues?.map((issue) => issue.toLowerCase()) ?? []);
-      const clear = (runs: RunRecord[]) => {
-        const owners = runs.flatMap((run) =>
-          run.assignments.filter((item) =>
-            ACTIVE_STATUSES.includes(item.status) &&
-            item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-            (item.pullRequest?.number === assignment.number ||
-              item.targetKind === "pr" && item.number === assignment.number)
-          ).map((item) => ({ run, item }))
-        );
-        return owners.length === 1 && owners[0].run.runId === runId &&
-          JSON.stringify(owners[0].item) === JSON.stringify(assignment) &&
-          !runs.some((run) =>
-            run.assignments.some((item) =>
-              ACTIVE_STATUSES.includes(item.status) &&
-              item.targetKind !== "pr" && linkedIssues.has(item.key.toLowerCase())
-            ) ||
-            hasPendingWriteForPr(run, assignment.repository, assignment.number, action.head) ||
-            run.repairCheckouts?.some((claim) =>
-              claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-              claim.number === assignment.number &&
-              !["consumed", "cancelled"].includes(claim.status)
-            ) ||
-            run.reviewPosts?.some((post) =>
-              post.key.toLowerCase() === assignment.key.toLowerCase() && post.head === action.head
-            )
-          );
-      };
-      if (!clear(await readRuns())) return false;
-      const findings = await terminalReviewFindings(
-        assignment.repository,
-        assignment.number,
-        command,
-      );
-      // An unsigned or human review at this head is ambiguous about this worker's publication.
-      return !findings.reviews.some((review) =>
-        review.commit.oid.toLowerCase() === action.head.toLowerCase()
-      ) && clear(await readRuns());
-    },
+    terminalReviewUnposted: (assignment, author) => terminalReview(assignment, author),
+    historicalPost: (assignment, author) => terminalReview(assignment, author, true),
     ...(dependencies.workerAuthor ? { workerAuthor: dependencies.workerAuthor } : {}),
     async reviewed(assignment: Assignment, item: QueueItemEvidence, author: string) {
       const action = assignment.prAction, handoff = assignment.handoffs.at(-1);
@@ -1136,5 +1166,9 @@ export function withStartCheck(
     ...dependencies,
     queue,
   });
-  return { ...queue, startCheck };
+  return {
+    ...queue,
+    startCheck,
+    stoppedHandoffs: () => githubPrHandoffSource(runId, options, dependencies),
+  };
 }

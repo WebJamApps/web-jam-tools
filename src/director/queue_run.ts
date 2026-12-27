@@ -29,6 +29,8 @@ import { hasBlockingQuestion, isActive, type RunRecord, sameCoordinator } from "
 import { workerChecks } from "./worker_notices.ts";
 
 export interface QueueSource {
+  /** Use the owning handoff's checks, never the normal queue's competing-claim exemption. */
+  stoppedHandoffs?: () => import("./pr_handoff.ts").PrHandoffSource;
   pullRequests?: PullRequestSource;
   issueHistory?: () => PrHistoryReader;
   /** Read current refs, ancestry, repository version rules, checks, signed findings and ownership. */
@@ -247,6 +249,50 @@ export async function refreshReviewQueue(
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
   const readUnder = saved.record.coordinator;
+  const obstacles = new Map<string, string>();
+  if (source.stoppedHandoffs) {
+    for (const assignment of saved.record.assignments) {
+      const handoff = assignment.handoffs.at(-1);
+      if (
+        !assignment.prAction || !handoff || assignment.status !== "dispatched" ||
+        !handoff.outcome?.turnStatus || assignment.prAction.directReview ||
+        assignment.continuation && assignment.continuation.outcome?.status !== "observed"
+      ) continue;
+      const { key } = assignment;
+      const post = saved.record.reviewPosts?.find((post) => post.handoffId === handoff.id);
+      if (
+        assignment.skill === "pr-review" && post?.status !== "posted" &&
+        (!handoff.notices?.length || post)
+      ) {
+        obstacles.set(
+          key.toLowerCase(),
+          "Verify the original review posting result or a refusal before posting",
+        );
+        continue;
+      }
+      try {
+        const { finishPrHandoff } = await import("./pr_handoff.ts");
+        await finishPrHandoff(runId, key, handoff.id, source.stoppedHandoffs(), {
+          ...options,
+          readUnder,
+        }, true);
+      } catch {
+        obstacles.set(
+          key.toLowerCase(),
+          assignment.skill === "pr-review"
+            ? "Verify the stopped reviewer, posting result, outstanding decisions and live references"
+            : "Preserve the repair checkout and verify the worker, push, comment and any pending approval",
+        );
+      }
+    }
+    saved = await readRun(runId, options);
+    if (
+      !("record" in saved) || saved.record.status !== "active" ||
+      JSON.stringify(saved.record.coordinator) !== JSON.stringify(readUnder)
+    ) {
+      throw new DirectorRefusal("conflict", "The coordinator changed during worker inspection");
+    }
+  }
   if (saved.record.scope.kind === "prs") {
     if (!source.pullRequests) {
       throw new DirectorRefusal("unreadable", "A fresh PR list is required");
@@ -420,7 +466,12 @@ export async function refreshReviewQueue(
     const key = `pr:${item.repository}#${item.number}`.toLowerCase();
     const check = checks.find((entry) => entry.key.toLowerCase() === key) ??
       checks.find((entry) => entry.pullRequest?.toLowerCase() === key);
-    if (check && item.action === "active") item.reason = check.nextCheck;
+    if (check && item.action === "active") {
+      const obstacle = obstacles.get(check.key.toLowerCase());
+      item.reason = obstacle
+        ? obstacle + ". Recheck on new evidence or the next observation."
+        : check.nextCheck;
+    }
   }
   const uncertain = evaluated.uncertain +
     unreadable.filter((item) => item.action === "blocked").length;

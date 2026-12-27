@@ -238,7 +238,7 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
   dirty = false;
   assertEquals(
     (await githubQueueFacts(pr, base, record, "/tmp/home", run, "/tmp/repo")).activeAuthor,
-    false,
+    true,
   );
   checkedBranch = "fix-pr/7";
   assertEquals((await githubQueueFacts(pr, base, record, "/tmp/home", run)).activeAuthor, true);
@@ -253,11 +253,11 @@ Deno.test("live queue facts permit an unowned PR and retain only reference-bound
     true,
   );
   checkedHead = "c".repeat(40);
-  // A verified stopped repair checkout may remain on its earlier head after a later PR update.
+  // A stopped repair checkout needs publication evidence before it can be released.
   assertEquals(
     (await githubQueueFacts(pr, base, record, "/tmp/home", run, undefined, undefined, "/tmp/repo"))
       .activeAuthor,
-    false,
+    true,
   );
   checkedOut = false;
   details.baseRefOid = "f".repeat(40);

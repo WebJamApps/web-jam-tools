@@ -11,7 +11,8 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
+import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { join } from "@std/path";
 import {
   SESSION_A,
   SESSION_B,
@@ -377,6 +378,10 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
     await saveRecord(saved.record, options);
 
     let checkoutDigestValid = true;
+    let stoppedValid = true;
+    let settled:
+      | ReadonlyArray<{ path: string; head: string; digest?: string; unused?: true }>
+      | undefined;
     const observedStoppedRepairs: Record<number, string | undefined> = {};
     const postRelease = githubQueueSource(
       run.runId,
@@ -384,8 +389,21 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
       pulls,
       () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
       false,
-      (pr, base, _record, _home, _run, _stopped, _claimed, stoppedRepair) => {
+      (
+        pr,
+        base,
+        _record,
+        _home,
+        _run,
+        _stopped,
+        _claimed,
+        stoppedRepair,
+        _head,
+        _finish,
+        proofs,
+      ) => {
         observedStoppedRepairs[pr.number] = stoppedRepair;
+        if (pr.number === 7) settled = proofs;
         return Promise.resolve({
           activeAuthor: false,
           repairInProgress: false,
@@ -418,9 +436,13 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
         checkoutDigestValid
           ? Promise.resolve(digest)
           : Promise.reject(new Error("preserved checkout modified")),
+      undefined,
+      () =>
+        stoppedValid ? Promise.resolve(oldHead) : Promise.reject(new Error("worker still active")),
     );
     const queue = await refreshReviewQueue(run.runId, postRelease, undefined, options);
     assertEquals(observedStoppedRepairs[7], "/tmp/fix-pr-7");
+    assertEquals(settled, [{ path: "/tmp/fix-pr-7", head: oldHead, digest, unused: true }]);
     assertEquals(
       queue.items.map((item) => [item.number, item.action]),
       [[6, "review"], [7, "review"], [8, "review"]],
@@ -431,6 +453,43 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
     observedStoppedRepairs[7] = "sentinel";
     await postRelease.inspect(repository, 7);
     assertEquals(observedStoppedRepairs[7], undefined);
+
+    checkoutDigestValid = true;
+    stoppedValid = false;
+    const liveWorker = await postRelease.inspect(repository, 7);
+    assertEquals(liveWorker.activeAuthor, true);
+    assertEquals(liveWorker.obstacle, "Checkout evidence is unreadable");
+    stoppedValid = true;
+    const checkpoints = join(runPaths(run.runId, options).dir, "checkpoints");
+    await Deno.mkdir(checkpoints, { recursive: true });
+    await Deno.writeTextFile(join(checkpoints, "fix-pr-70.patch"), "other PR\n");
+    assertEquals((await postRelease.inspect(repository, 7)).activeAuthor, false);
+    await Deno.writeTextFile(join(checkpoints, "fix-pr-7-copy.patch"), "this PR\n");
+    assertEquals((await postRelease.inspect(repository, 7)).activeAuthor, true);
+    await Deno.remove(join(checkpoints, "fix-pr-7-copy.patch"));
+    await Deno.writeTextFile(join(checkpoints, "unregistered.patch"), "pending\n");
+    const patchHold = await postRelease.inspect(repository, 7);
+    assertEquals(patchHold.activeAuthor, true);
+    assertEquals(patchHold.obstacle, "A separate checkpoint or patch requires reconciliation");
+    await Deno.remove(join(checkpoints, "unregistered.patch"));
+    const pending = await readRun(run.runId, options);
+    assert("record" in pending);
+    pending.record.reviewPosts = [{
+      key: `pr:${repository}#7`,
+      handoffId: "pending-review",
+      sessionId: "reviewer",
+      reviewer: "Reviewer",
+      head: newHead,
+      baseTip: newTip,
+      bodyDigest: digest,
+      status: "posting",
+    }];
+    await saveRecord(pending.record, options);
+    const writeHold = await postRelease.inspect(repository, 7);
+    assertEquals(writeHold.activeAuthor, true);
+    assertEquals(writeHold.obstacle, "A pending PR write requires reconciliation");
+    pending.record.reviewPosts = [];
+    await saveRecord(pending.record, options);
 
     // 6. A draft PR with a new head after release stays held (never auto-verifies the draft head).
     checkoutDigestValid = true;

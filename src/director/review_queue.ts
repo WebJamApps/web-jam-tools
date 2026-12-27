@@ -95,7 +95,11 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       continue;
     }
     if (item.repairInProgress || item.activeAuthor) {
-      decisions.push({ ...target, action: "active", reason: "Existing work remains underway" });
+      decisions.push({
+        ...target,
+        action: "active",
+        reason: item.obstacle ?? "Existing work remains underway",
+      });
       continue;
     }
     if (!item.currentBaseTip || !/^[0-9a-f]{40}$/i.test(item.currentBaseTip)) {
