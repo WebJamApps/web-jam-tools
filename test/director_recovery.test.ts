@@ -3516,7 +3516,7 @@ Deno.test("older attempt stays on hold when the provider ran once and the post-d
     assertEquals(after.record.assignments[0].continuation?.recovery?.decision, "indeterminate");
   }));
 
-Deno.test("saved PR recovery requires a unique OPEN PR with expected head and live remote branch on both finished and refusal paths", () =>
+Deno.test("saved PR recovery requires a unique OPEN PR with expected head, target branch, target tip, and live remote branch on both finished and refusal paths", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
     const options = fx.options(SESSION_A, {
@@ -3533,6 +3533,8 @@ Deno.test("saved PR recovery requires a unique OPEN PR with expected head and li
     const afterDigest = "e".repeat(64);
     const sha = "a".repeat(40);
     const otherSha = "b".repeat(40);
+    const baseSha = "c".repeat(40);
+    const movedBaseSha = "f".repeat(40);
     await Deno.writeTextFile(
       hookPath,
       JSON.stringify({
@@ -3549,17 +3551,35 @@ Deno.test("saved PR recovery requires a unique OPEN PR with expected head and li
     const savedPath = Deno.env.get("PATH")!;
     const writeStub = (name: string, body: string) =>
       Deno.writeTextFile(join(bin, name), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
-    const setRemote = (remoteLine: string) =>
-      writeStub(
+    const setRemote = (
+      remoteLine: string,
+      targets: { dev?: string | "FAIL"; main?: string | "FAIL" } = {
+        dev: `${baseSha}\trefs/heads/dev`,
+        main: `${baseSha}\trefs/heads/main`,
+      },
+    ) => {
+      const targetBranchAction = (val: string | "FAIL" | undefined) => {
+        if (val === "FAIL") return "exit 1";
+        return val ? `printf '%s\\n' '${val}'` : ":";
+      };
+      return writeStub(
         "git",
         `case "$1" in
  branch) echo feature ;;
  rev-parse) echo ${sha} ;;
- ls-remote) ${remoteLine ? `printf '%s\\n' '${remoteLine}'` : ":"} ;;
+ ls-remote)
+   case "$3" in
+     refs/heads/feature) ${remoteLine ? `printf '%s\\n' '${remoteLine}'` : ":"} ;;
+     refs/heads/dev) ${targetBranchAction(targets.dev)} ;;
+     refs/heads/main) ${targetBranchAction(targets.main)} ;;
+     *) : ;;
+   esac
+   ;;
  --no-replace-objects) exit 0 ;;
  *) exit 2 ;;
 esac`,
       );
+    };
 
     try {
       Deno.env.set("PATH", bin + ":" + savedPath);
@@ -3618,7 +3638,15 @@ esac`,
         assert("record" in saved);
         const contId = crypto.randomUUID();
         const promptDigest = await invocationDigest(prompt);
-        saved.record.assignments[0].pullRequest = { number: 42, verifiedHead: sha };
+        const savedPullRequest = {
+          number: 42,
+          verifiedHead: sha,
+          baseBranch: "dev",
+          reportedBase: baseSha,
+          baseTip: baseSha,
+        };
+        saved.record.recoveryHolds = [claim.key.toLowerCase()];
+        saved.record.assignments[0].pullRequest = { ...savedPullRequest };
         saved.record.assignments[0].continuation = {
           id: contId,
           intendedAt: "2026-12-27T01:00:00.000Z",
@@ -3673,49 +3701,99 @@ esac`,
           verifySession: () => Promise.resolve(true),
           realPath: (p: string) => Promise.resolve(p),
         };
+        const indeterminateOpts = pathKind === "refusal"
+          ? {
+            ...recoveryOpts,
+            retryPrompt: "Retry after refusal",
+            checkPlan: () => Promise.resolve(true),
+          }
+          : recoveryOpts;
+        const assertIndeterminateHeld = async () => {
+          const res = await recoverIssueContinuation(
+            run.runId,
+            claim.key,
+            contId,
+            indeterminateOpts,
+          );
+          assertEquals(res.kind, "indeterminate");
+          const held = await readRun(run.runId, options);
+          assert("record" in held);
+          assertEquals(held.record.recoveryHolds, [claim.key.toLowerCase()]);
+          const cont = held.record.assignments[0].continuation;
+          assertEquals(cont?.id, contId);
+          assertEquals(cont?.outcome?.status, "uncertain");
+          assertEquals(cont?.recovery?.decision, "indeterminate");
+          assertEquals(cont?.recovery?.successorContinuationId, undefined);
+        };
+        const validPr = {
+          number: 42,
+          state: "OPEN",
+          headRefOid: sha,
+          headRefName: "feature",
+          baseRefName: "dev",
+          baseRefOid: baseSha,
+        };
 
         // Deleted remote branch must stay indeterminate even if gh lists the saved PR.
         await setRemote("");
-        await writeStub(
-          "gh",
-          `printf '%s\\n' '${
-            JSON.stringify([{ number: 42, state: "OPEN", headRefOid: sha, headRefName: "feature" }])
-          }'`,
-        );
-        assertEquals(
-          (await recoverIssueContinuation(run.runId, claim.key, contId, recoveryOpts)).kind,
-          "indeterminate",
-        );
+        await writeStub("gh", `printf '%s\\n' '${JSON.stringify([validPr])}'`);
+        await assertIndeterminateHeld();
 
-        // Live remote branch, but missing, closed, merged, wrong-head, wrong-branch, or non-unique PRs stay indeterminate.
+        // Live remote branch, but missing, closed, merged, wrong-head, wrong-branch, non-unique,
+        // same-SHA retargeted, wrong-base-oid, or unreadable-target PRs stay indeterminate.
         await setRemote(`${sha}\trefs/heads/feature`);
         for (
           const badPrs of [
             [],
-            [{ number: 42, state: "CLOSED", headRefOid: sha, headRefName: "feature" }],
-            [{ number: 42, state: "MERGED", headRefOid: sha, headRefName: "feature" }],
-            [{ number: 42, state: "OPEN", headRefOid: otherSha, headRefName: "feature" }],
-            [{ number: 42, state: "OPEN", headRefOid: sha, headRefName: "other" }],
+            [{ ...validPr, state: "CLOSED" }],
+            [{ ...validPr, state: "MERGED" }],
+            [{ ...validPr, headRefOid: otherSha }],
+            [{ ...validPr, headRefName: "other" }],
+            // Same-SHA retarget: live PR moved from dev to main at the exact same base commit.
+            [{ ...validPr, baseRefName: "main", baseRefOid: baseSha }],
+            // Reported PR base SHA moved even if target branch name still matches.
+            [{ ...validPr, baseRefOid: movedBaseSha }],
+            // Unreadable live target metadata.
+            [{ number: 42, state: "OPEN", headRefOid: sha, headRefName: "feature" }],
             [
-              { number: 42, state: "OPEN", headRefOid: sha, headRefName: "feature" },
-              { number: 43, state: "OPEN", headRefOid: sha, headRefName: "feature" },
+              validPr,
+              { ...validPr, number: 43 },
             ],
           ]
         ) {
           await writeStub("gh", `printf '%s\\n' '${JSON.stringify(badPrs)}'`);
-          assertEquals(
-            (await recoverIssueContinuation(run.runId, claim.key, contId, recoveryOpts)).kind,
-            "indeterminate",
-          );
+          await assertIndeterminateHeld();
         }
 
-        // Exact unique OPEN PR with matching head and live remote branch succeeds.
-        await writeStub(
-          "gh",
-          `printf '%s\\n' '${
-            JSON.stringify([{ number: 42, state: "OPEN", headRefOid: sha, headRefName: "feature" }])
-          }'`,
-        );
+        // Moved live target branch tip (even while PR metadata baseRefOid still lags at baseSha)
+        // and unreadable/missing live target branch tip stay indeterminate with original hold and no successor.
+        await writeStub("gh", `printf '%s\\n' '${JSON.stringify([validPr])}'`);
+        for (
+          const badTarget of [
+            { dev: `${movedBaseSha}\trefs/heads/dev` },
+            { dev: "" },
+            { dev: "FAIL" as const },
+          ]
+        ) {
+          await setRemote(`${sha}\trefs/heads/feature`, badTarget);
+          await assertIndeterminateHeld();
+        }
+
+        // Missing saved target evidence fails closed until reassessed.
+        await setRemote(`${sha}\trefs/heads/feature`);
+        const missingTarget = await readRun(run.runId, options);
+        assert("record" in missingTarget);
+        missingTarget.record.assignments[0].pullRequest = { number: 42, verifiedHead: sha };
+        await saveRecord(missingTarget.record, options);
+        await assertIndeterminateHeld();
+
+        // Restore saved target evidence: exact unique OPEN PR with matching head, target branch,
+        // target tip, and live remote branch succeeds and clears the hold.
+        const restored = await readRun(run.runId, options);
+        assert("record" in restored);
+        restored.record.assignments[0].pullRequest = { ...savedPullRequest };
+        await saveRecord(restored.record, options);
+        await writeStub("gh", `printf '%s\\n' '${JSON.stringify([validPr])}'`);
         const ok = await recoverIssueContinuation(run.runId, claim.key, contId, recoveryOpts);
         assertEquals(
           ok.kind,
@@ -3723,6 +3801,7 @@ esac`,
         );
         const done = await readRun(run.runId, options);
         assert("record" in done);
+        assertEquals(done.record.recoveryHolds, []);
         done.record.status = "complete";
         done.record.assignments[0].status = "completed";
         await saveRecord(done.record, options);

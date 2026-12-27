@@ -948,7 +948,7 @@ async function defaultCheckRemoteWork(
         "--head",
         branch,
         "--json",
-        "number,state,headRefOid,headRefName",
+        "number,state,headRefOid,headRefName,baseRefName,baseRefOid",
       ],
       cwd: assignment.worktree,
       stdin: "null",
@@ -961,6 +961,8 @@ async function defaultCheckRemoteWork(
       state?: string;
       headRefOid?: string;
       headRefName?: string;
+      baseRefName?: string;
+      baseRefOid?: string;
     }>;
     if (!Array.isArray(prs)) return "unknown";
     if (!savedPr) {
@@ -972,15 +974,44 @@ async function defaultCheckRemoteWork(
         typeof pr?.number !== "number" ||
         typeof pr.state !== "string" ||
         !/^[0-9a-f]{40}$/i.test(pr.headRefOid ?? "") ||
-        typeof pr.headRefName !== "string"
+        typeof pr.headRefName !== "string" ||
+        typeof pr.baseRefName !== "string" ||
+        !pr.baseRefName ||
+        !/^[0-9a-f]{40}$/i.test(pr.baseRefOid ?? "") ||
+        typeof savedPr.baseBranch !== "string" ||
+        !savedPr.baseBranch ||
+        !/^[0-9a-f]{40}$/i.test(savedPr.baseTip ?? "") ||
+        (savedPr.reportedBase !== undefined && !/^[0-9a-f]{40}$/i.test(savedPr.reportedBase))
       ) return "unknown";
       if (
         pr.number !== savedPr.number ||
         pr.state !== "OPEN" ||
         pr.headRefName !== branch ||
         pr.headRefOid !== remoteHead ||
-        (savedPr.verifiedHead !== undefined && pr.headRefOid !== savedPr.verifiedHead)
+        (savedPr.verifiedHead !== undefined && pr.headRefOid !== savedPr.verifiedHead) ||
+        pr.baseRefName !== savedPr.baseBranch ||
+        (savedPr.reportedBase !== undefined && pr.baseRefOid !== savedPr.reportedBase)
       ) {
+        return "changed";
+      }
+      const targetOut = await new Deno.Command("git", {
+        args: ["ls-remote", "origin", `refs/heads/${pr.baseRefName}`],
+        cwd: assignment.worktree,
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (!targetOut.success) return "unknown";
+      const targetText = new TextDecoder().decode(targetOut.stdout).trim();
+      const targetTip = targetText.split("\t")[0];
+      if (
+        !targetText ||
+        !/^[0-9a-f]{40}$/i.test(targetTip) ||
+        targetText !== targetTip + "\trefs/heads/" + pr.baseRefName
+      ) {
+        return "unknown";
+      }
+      if (targetTip !== savedPr.baseTip) {
         return "changed";
       }
     }

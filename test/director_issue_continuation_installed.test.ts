@@ -194,14 +194,40 @@ if [ "$sub" = "push" ]; then
   printf '%s\\n' "$*" >> '${gitPushesLog}'
   rewritten=()
   replaced=0
+  after_dd=0
   for ((i=0; i<\${#args[@]}; i++)); do
-    if [ "$i" -gt "$idx" ] && [ "$replaced" -eq 0 ] && [ "\${args[$i]}" = "origin" ]; then
-      rewritten+=('${bare}')
-      replaced=1
-    else
-      rewritten+=("\${args[$i]}")
+    arg="\${args[$i]}"
+    if [ "$i" -gt "$idx" ]; then
+      if [ "$after_dd" -eq 0 ] && { [ "$arg" = "--repo" ] || [[ "$arg" == --repo=* ]]; }; then
+        echo "Refused --repo git push in installed test stub: $*" >&2
+        exit 97
+      fi
+      if [ "$after_dd" -eq 0 ] && [ "$arg" = "--" ]; then
+        after_dd=1
+        rewritten+=("$arg")
+        continue
+      fi
+      if [ "$replaced" -eq 0 ] && { [ "$after_dd" -eq 1 ] || [[ "$arg" != -* ]]; }; then
+        if [ "$arg" = "origin" ]; then
+          rewritten+=('${bare}')
+          replaced=1
+          continue
+        elif [ "$arg" = '${bare}' ]; then
+          rewritten+=("$arg")
+          replaced=1
+          continue
+        else
+          echo "Refused unredirected git push in installed test stub: $*" >&2
+          exit 97
+        fi
+      fi
     fi
+    rewritten+=("$arg")
   done
+  if [ "$replaced" -ne 1 ]; then
+    echo "Refused unredirected git push in installed test stub: $*" >&2
+    exit 97
+  fi
   exec '${realGit}' "\${rewritten[@]}"
 fi
 exec '${realGit}' "$@"
@@ -943,6 +969,23 @@ exec '${Deno.execPath()}' "$@"
       // Zero GitHub issue edits, zero git push attempts, and exact ref+OID preservation across the entire trial!
       assertEquals((await Deno.readTextFile(ghWritesLog)).trim(), "");
       assertEquals((await Deno.readTextFile(gitPushesLog)).trim(), "");
+      assertEquals(await readBareRefSnapshot(), initialBareRefs);
+
+      // Verify the git push stub logs and refuses unredirected default-remote and explicit-URL pushes.
+      for (const badPush of [["push"], ["push", `https://github.com/${REPO}.git`, "HEAD"]]) {
+        const res = await new Deno.Command(join(bin, "git"), {
+          args: badPush,
+          cwd: worktree,
+          stdin: "null",
+          stdout: "piped",
+          stderr: "piped",
+        }).output();
+        assertEquals(res.code, 97);
+      }
+      assertEquals(
+        (await Deno.readTextFile(gitPushesLog)).trim().split("\n"),
+        ["push", `push https://github.com/${REPO}.git HEAD`],
+      );
       assertEquals(await readBareRefSnapshot(), initialBareRefs);
     } finally {
       if (unrelatedProc) {
