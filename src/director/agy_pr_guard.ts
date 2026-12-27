@@ -301,8 +301,10 @@ async function installedGuard(
       if (!("record" in saved)) return undefined;
       const item = activeAssignment(saved.record, key);
       const handoff = item?.handoffs.at(-1), route = handoff?.agyPrRoute;
+      // Director rechecks this caller after saving launchConsumed. The guard checks
+      // for replay before launch and requirePendingPr checks again under the lock.
       if (
-        !route || handoff.id !== handoffId || !item?.prAction || item.prAction.launchConsumed ||
+        !route || handoff.id !== handoffId || !item?.prAction ||
         handoff.launchRefusal || handoff.started || handoff.outcome ||
         handoff.coordinatorGeneration !== saved.record.coordinator.generation ||
         route.challengeDigest !== digest || Deno.ppid !== wrapper
