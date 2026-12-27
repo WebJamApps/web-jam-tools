@@ -13,6 +13,7 @@ import {
   activeAssignment,
   assignmentAllowances,
   hasBlockingQuestion,
+  reservationReleased,
   sameCoordinator,
 } from "./record.ts";
 import { type DirectorOptions, transitionContinuationLaunch } from "./run.ts";
@@ -135,6 +136,7 @@ export async function verifyAgyResume(
     !assignment.worktree || !continuation ||
     continuation.id !== continuationId ||
     continuation.outcome !== undefined ||
+    reservationReleased(continuation.allowanceReservation) ||
     (continuation.coordinatorGeneration !== undefined &&
       continuation.coordinatorGeneration !== saved.record.coordinator.generation)
   ) return false;

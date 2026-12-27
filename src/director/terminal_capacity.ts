@@ -4,23 +4,28 @@
  * ("Counting live work in a terminal", "When another Director owns the work", and
  * "Two Directors using Neon" in `astra-epic-urgent-issues-design.md`).
  */
-import { CLAUDE_WINDOWS_REQUIRED } from "./claude_capacity.ts";
+import { CLAUDE_WINDOWS_REQUIRED, readClaudeCapacity } from "./claude_capacity.ts";
+import { readCodexBalances } from "./codex_capacity.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { isAgySession } from "../shared/codex_running_model.ts";
 import {
+  activeAssignment,
   type AllowanceReservation,
   type Assignment,
   assignmentAllowances,
+  attemptReservation,
   isActive,
+  reservationReleased,
+  reservationRoles,
   type RunRecord,
   sameCoordinator,
   type TerminalOrigin,
   type WorkerRef,
   type WorkerTool,
 } from "./record.ts";
-import type { Capacity } from "./quota.ts";
+import { type Capacity, readAgyBalances } from "./quota.ts";
 import type { DirectorOptions } from "./run.ts";
 
 /** Maximum simultaneous live background jobs Director may run in one terminal. */
@@ -1643,6 +1648,128 @@ export interface CountTerminalJobsInput {
 export async function countTerminalLiveJobs(
   input: CountTerminalJobsInput,
 ): Promise<TerminalCapacityReport> {
+  return (await surveyTerminalJobs(input)).report;
+}
+
+/**
+ * Attempts seen running, by `runId\0key`. An attempt is {@link ORIGINAL_ATTEMPT}, a continuation's
+ * id, or {@link UNATTRIBUTED} for activity that belongs to the assignment without naming one.
+ */
+export type ObservedAttempts = Map<string, Set<string>>;
+const ORIGINAL_ATTEMPT = "original turn";
+const UNATTRIBUTED = "unattributed activity";
+const activityKey = (run: RunRecord, assignment: Assignment) =>
+  `${run.runId}\0${assignment.key.toLowerCase()}`;
+
+export interface ReservationExclusion {
+  runId: string;
+  key: string;
+  handoffId?: string;
+  continuationId?: string;
+  onlyIntended?: boolean;
+}
+
+/** Everything one reading of the reservations and current activity depends on. */
+export interface ReservationReading {
+  coordinatorSessionId: string;
+  runs: RunRecord[];
+  nativeListing: NativeListing;
+  externalJobs: ExternalLocalJob[];
+  exclude?: ReservationExclusion;
+}
+
+export interface ReservedAllowances {
+  /** Outstanding commitments per allowance. */
+  counts: Record<DirectorAllowance, number>;
+  /** Sum of their known amounts. */
+  minimums: Record<DirectorAllowance, number>;
+  /** Commitments whose amount is unknown, so the total cannot be established. */
+  unsized: Record<DirectorAllowance, number>;
+}
+
+function excludedReservation(
+  run: RunRecord,
+  assignment: Assignment,
+  exclude: ReservationExclusion | undefined,
+): boolean {
+  return !!exclude && run.runId === exclude.runId &&
+    assignment.key.toLowerCase() === exclude.key.toLowerCase() &&
+    (!exclude.handoffId || assignment.handoffs.at(-1)?.id === exclude.handoffId) &&
+    (!exclude.continuationId || assignment.continuation?.id === exclude.continuationId) &&
+    (!exclude.onlyIntended || assignment.status === "intended");
+}
+
+/**
+ * Refuse to exclude or re-launch a pending handoff if unfiltered native or external activity
+ * already shows that exact handoff running. Holds the existing reservation and issues no launch.
+ */
+export async function verifyPendingClaimNotRunning(input: {
+  runs: RunRecord[];
+  exclude: ReservationExclusion;
+  coordinatorSessionId: string;
+  nativeListing: NativeListing;
+  externalJobs: ExternalLocalJob[];
+}): Promise<void> {
+  if (!input.exclude.onlyIntended) return;
+  const run = input.runs.find((item) => item.runId === input.exclude.runId);
+  if (!run) return;
+  const assignment = activeAssignment(run, input.exclude.key);
+  const handoff = assignment?.handoffs.at(-1);
+  if (
+    !assignment || !handoff || assignment.status !== "intended" ||
+    (input.exclude.handoffId && handoff.id !== input.exclude.handoffId)
+  ) return;
+
+  let task: string | undefined;
+  if (assignment.worker.tool === "codex") {
+    const targetNumber = assignment.skill === "fix-pr"
+      ? (assignment.pullRequest?.number ?? assignment.number)
+      : assignment.number;
+    task = await nativeTaskName(
+      handoff.id,
+      assignment.repository,
+      targetNumber,
+      assignment.skill,
+      assignment.worker.model,
+      assignment.worker.effort,
+      assignment.prAction?.promptDigest,
+    );
+    const matchesNative = Object.entries(input.nativeListing).some(([path, status]) =>
+      path !== "/root" && path.split("/").at(-1) === task &&
+      (status === "running" || status === "idle")
+    );
+    if (matchesNative) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pending handoff ${handoff.id} on ${assignment.key} is already running as a native worker; holding the existing reservation`,
+      );
+    }
+  }
+
+  const checkout = assignment.worktree ?? handoff.started?.worktree ??
+    assignment.prAction?.worktree;
+  const canonicalCheckout = checkout ? await canonicalPath(checkout) : undefined;
+  for (const ext of input.externalJobs) {
+    const matchesHandoff = !!ext.handoffId && ext.handoffId === handoff.id;
+    const matchesNativePath = !!task && !!ext.nativePath &&
+      ext.nativePath.split("/").at(-1) === task;
+    const matchesCheckout = !!canonicalCheckout && !!ext.worktree &&
+      ext.tool === assignment.worker.tool &&
+      sameTerminalOrigin(assignmentOrigin(assignment), ext.terminalOrigin) !== false &&
+      await canonicalPath(ext.worktree) === canonicalCheckout;
+    if (matchesHandoff || matchesNativePath || matchesCheckout) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pending handoff ${handoff.id} on ${assignment.key} already has live external worker activity; holding the existing reservation`,
+      );
+    }
+  }
+}
+
+async function surveyTerminalJobs(
+  input: CountTerminalJobsInput,
+): Promise<{ report: TerminalCapacityReport; observed: ObservedAttempts }> {
+  const observed: ObservedAttempts = new Map();
   const limit = Math.max(
     0,
     Math.min(DIRECTOR_TERMINAL_LIMIT, input.budget ?? DIRECTOR_TERMINAL_LIMIT),
@@ -1687,17 +1814,11 @@ export async function countTerminalLiveJobs(
       const handoff = assignment.handoffs.at(-1);
       if (!handoff) continue;
 
-      if (
-        input.exclude &&
-        run.runId === input.exclude.runId &&
-        assignment.key.toLowerCase() === input.exclude.key.toLowerCase() &&
-        (!input.exclude.handoffId || handoff.id === input.exclude.handoffId) &&
-        (!input.exclude.continuationId ||
-          assignment.continuation?.id === input.exclude.continuationId) &&
-        (!input.exclude.onlyIntended || assignment.status === "intended")
-      ) {
-        // Still mark its native path as represented if present so it isn't double-counted as an orphan.
+      if (excludedReservation(run, assignment, input.exclude)) {
+        // Only suppress a non-intended excluded handoff's already-known native path; a pending
+        // intended handoff with a running native worker is never hidden as represented.
         if (
+          !input.exclude?.onlyIntended &&
           assignment.worker.tool === "codex" &&
           run.coordinator.sessionId === input.coordinatorSessionId
         ) {
@@ -1767,11 +1888,18 @@ export async function countTerminalLiveJobs(
           handoff.outcome?.sessionRef,
         ].filter((s): s is string => typeof s === "string" && s.length > 0),
       );
+      const continuations = new Set(
+        [assignment.continuation, ...(assignment.settledContinuations ?? [])]
+          .flatMap((item) => item ? [item.id] : []),
+      );
+      const checkout = assignment.worktree ?? handoff.started?.worktree ??
+        assignment.prAction?.worktree;
+      const seen = new Set<string>(nativeStatus === "running" ? [UNATTRIBUTED] : []);
       let externalMatchesRunning = false;
       for (let i = 0; i < externalJobs.length; i++) {
         const ext = externalJobs[i];
         const matches = (!!ext.handoffId && ext.handoffId === handoff.id) ||
-          (!!ext.continuationId && ext.continuationId === assignment.continuation?.id) ||
+          (!!ext.continuationId && continuations.has(ext.continuationId)) ||
           (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
           (!!ext.sessionRef && ext.tool === assignment.worker.tool &&
             sessions.has(ext.sessionRef) &&
@@ -1782,8 +1910,24 @@ export async function countTerminalLiveJobs(
         if (matches) {
           matchedExternalIndices.add(i);
           externalMatchesRunning = true;
+          seen.add(
+            ext.continuationId && continuations.has(ext.continuationId)
+              ? ext.continuationId
+              : !ext.continuationId && ext.handoffId === handoff.id
+              ? ORIGINAL_ATTEMPT
+              : UNATTRIBUTED,
+          );
+        } else if (
+          ext.tool === assignment.worker.tool && !ext.handoffId && !ext.continuationId &&
+          (ext.sessionRef ? sessions.has(ext.sessionRef) : !!ext.worktree && !!checkout &&
+            sameTerminalOrigin(assignmentOrigin(assignment), ext.terminalOrigin) !== false &&
+            await canonicalPath(ext.worktree) === await canonicalPath(checkout))
+        ) {
+          // Too ambiguous to stand for this one job, but it could still be spending the allowance.
+          seen.add(UNATTRIBUTED);
         }
       }
+      if (seen.size) observed.set(activityKey(run, assignment), seen);
 
       // Determine whether this assignment's worker turn is verified finished vs still live/uncertain.
       const verifiedTurn = latestVerifiedTurnStatus(assignment);
@@ -1886,7 +2030,7 @@ export async function countTerminalLiveJobs(
   const remaining = Math.max(0, limit - occupied);
   const originFailure = !input.currentTerminal ? input.terminalOriginFailure : undefined;
   const waitReason = remaining === 0 ? summarizeWaitReason(jobs, originFailure) : undefined;
-  return {
+  const report = {
     limit,
     ...(input.currentTerminal ? { origin: input.currentTerminal } : {}),
     ...(originFailure ? { originFailure } : {}),
@@ -1897,87 +2041,252 @@ export async function countTerminalLiveJobs(
     finishedClaimCount,
     ...(waitReason ? { waitReason } : {}),
   };
+  return { report, observed };
+}
+
+interface Commitment {
+  allowance: DirectorAllowance;
+  amount?: number;
+  reviewerOnly: boolean;
+}
+
+/** One turn that reserved an allowance, with what its record says about whether it can still run. */
+interface Attempt {
+  id: string;
+  reservation: AllowanceReservation;
+  /** A verified end: nothing of the worker's share can still be spent. */
+  ended: boolean;
+  /** When an unresolved result was recorded; after a release it shows the worker may have started. */
+  unresolvedAt?: string;
+}
+
+function assignmentAttempts(assignment: Assignment): Attempt[] {
+  const handoff = assignment.handoffs.at(-1);
+  if (!handoff) return [];
+  const originalEnded = assignment.status === "dispatched" &&
+    handoff.outcome?.turnStatus !== undefined;
+  const attempts: Attempt[] = [{
+    id: ORIGINAL_ATTEMPT,
+    reservation: attemptReservation(assignment, "original"),
+    ended: originalEnded,
+    ...(originalEnded ? {} : { unresolvedAt: handoff.outcome?.recordedAt }),
+  }];
+  for (const item of assignment.settledContinuations ?? []) {
+    attempts.push({ id: item.id, reservation: item.allowanceReservation, ended: true });
+  }
+  if (assignment.continuation) {
+    const outcome = assignment.continuation.outcome;
+    const ended = outcome?.status === "observed" && (!outcome.attempted || !!outcome.turnStatus);
+    attempts.push({
+      id: assignment.continuation.id,
+      reservation: attemptReservation(assignment, "continuation"),
+      ended,
+      ...(!ended && outcome?.attempted ? { unresolvedAt: outcome.recordedAt } : {}),
+    });
+  }
+  return attempts;
 }
 
 /**
- * Sum live (unreleased) allowance reservations across all runs.
- * Verified finished turns no longer reserve worker execution allowance.
+ * What one attempt can still spend. A released share contributes nothing unless the attempt is seen
+ * running or a later unresolved result shows it may have started. A verified end settles the
+ * worker's own share; a reviewer share that a separate release decision left reserved stays until
+ * that is settled too.
+ */
+function attemptCommitments(
+  run: RunRecord,
+  assignment: Assignment,
+  attempt: Attempt,
+  running: boolean,
+): Commitment[] {
+  const handoffId = assignment.handoffs.at(-1)!.id;
+  const { reservation, ended, unresolvedAt } = attempt;
+  const contradicts = (releasedAt: string) =>
+    running ||
+    (unresolvedAt !== undefined && Date.parse(unresolvedAt) > Date.parse(releasedAt));
+  const result: Commitment[] = [];
+  for (const allowance of new Set(reservation.allowances)) {
+    const release = reservation.releases?.find((item) => item.allowance === allowance);
+    // The decision saved whose cost it covered; a reviewer chosen later does not change that.
+    const roles = release?.roles ??
+      reservationRoles(run, assignment, handoffId, reservation, allowance);
+    let outstanding: boolean;
+    if (reservation.releasedAt !== undefined) outstanding = contradicts(reservation.releasedAt);
+    else if (release) outstanding = roles.includes("worker") && contradicts(release.releasedAt);
+    else if (ended && !running) {
+      outstanding = reservationReleased(reservation) && roles.includes("reviewer");
+    } else outstanding = true;
+    if (!outstanding) continue;
+    const amount = reservation.minimums?.[allowance];
+    result.push({
+      allowance,
+      ...(typeof amount === "number" && Number.isFinite(amount) && amount > 0 ? { amount } : {}),
+      reviewerOnly: !roles.includes("worker"),
+    });
+  }
+  return result;
+}
+
+/** One commitment per allowance: the largest amount, or an unknown one if any is unknown. */
+function largestPerAllowance(items: Commitment[]): Commitment[] {
+  const result = new Map<DirectorAllowance, Commitment>();
+  for (const item of items) {
+    const held = result.get(item.allowance);
+    if (
+      !held || (held.amount !== undefined &&
+        (item.amount === undefined || item.amount > held.amount))
+    ) result.set(item.allowance, item);
+  }
+  return [...result.values()];
+}
+
+/** Each attempt's outstanding commitments, before the shared review is counted once. */
+function attemptsCommitments(
+  run: RunRecord,
+  assignment: Assignment,
+  observed: ReadonlySet<string> = new Set(),
+): Commitment[] {
+  const attempts = assignmentAttempts(assignment);
+  const all = attempts.flatMap((attempt) =>
+    attemptCommitments(run, assignment, attempt, observed.has(attempt.id))
+  );
+  // Activity that names no attempt belongs to one that still holds its worker's amount. When none
+  // does, it keeps the largest amount it could be spending.
+  if (observed.has(UNATTRIBUTED) && all.every((item) => item.reviewerOnly)) {
+    all.push(...largestPerAllowance(
+      attempts.flatMap((attempt) => attemptCommitments(run, assignment, attempt, true)),
+    ));
+  }
+  return all;
+}
+
+/** One review follows every turn, so its share is counted once and never shrinks. */
+const withOneReview = (items: Commitment[]): Commitment[] => [
+  ...items.filter((item) => !item.reviewerOnly),
+  ...largestPerAllowance(items.filter((item) => item.reviewerOnly)),
+];
+
+/**
+ * What a continuation needs from each allowance it reserves: its own estimate together with
+ * anything the assignment already holds there, such as a review that is still pending or an earlier
+ * attempt that is seen running. `unknown` means that held part has no established total.
+ */
+export async function continuationNeeds(
+  input: ReservationReading,
+  run: RunRecord,
+  assignment: Assignment,
+  reservation: AllowanceReservation,
+): Promise<Map<DirectorAllowance, number | "unknown" | undefined>> {
+  const { observed } = await surveyTerminalJobs({ ...input, exclude: undefined });
+  const held = attemptsCommitments(run, assignment, observed.get(activityKey(run, assignment)));
+  const next = withOneReview([
+    ...held,
+    ...attemptCommitments(
+      run,
+      assignment,
+      { id: "proposed continuation", reservation, ended: false },
+      false,
+    ),
+  ]);
+  return new Map(reservation.allowances.map((allowance) => {
+    const amounts = next.filter((item) => item.allowance === allowance).map((item) => item.amount);
+    const total = amounts.reduce<number | undefined>(
+      (sum, amount) => sum === undefined || amount === undefined ? undefined : sum + amount,
+      0,
+    );
+    return [
+      allowance,
+      total ?? (held.some((item) => item.allowance === allowance) ? "unknown" : undefined),
+    ];
+  }));
+}
+
+const allowanceTotals = (): Record<DirectorAllowance, number> => ({
+  codex: 0,
+  "claude-code": 0,
+  "agy-gemini": 0,
+  "agy-claude-gpt": 0,
+});
+
+function normalizeObserved(
+  observed: ObservedAttempts | ReadonlySet<string>,
+): ObservedAttempts {
+  if (observed instanceof Map) return observed;
+  const map: ObservedAttempts = new Map();
+  for (const key of observed) {
+    map.set(key, new Set([UNATTRIBUTED]));
+  }
+  return map;
+}
+
+/**
+ * Sum the outstanding allowance commitments across all runs. `observed` holds the attempts seen
+ * running now; {@link readReservedAllowances} supplies it.
  */
 export function activeAllowanceReservations(
   runs: RunRecord[],
-  exclude?: {
-    runId: string;
-    key: string;
-    handoffId?: string;
-    continuationId?: string;
-    onlyIntended?: boolean;
-  },
-  observedLive = new Set<string>(),
-): {
-  counts: Record<DirectorAllowance, number>;
-  minimums: Record<DirectorAllowance, number>;
-  unsized: Record<DirectorAllowance, number>;
-} {
-  const counts: Record<DirectorAllowance, number> = {
-    codex: 0,
-    "claude-code": 0,
-    "agy-gemini": 0,
-    "agy-claude-gpt": 0,
-  };
-  const minimums: Record<DirectorAllowance, number> = {
-    codex: 0,
-    "claude-code": 0,
-    "agy-gemini": 0,
-    "agy-claude-gpt": 0,
-  };
-  const unsized = { ...minimums };
+  exclude?: ReservationExclusion,
+  observed: ObservedAttempts | ReadonlySet<string> = new Map(),
+): ReservedAllowances {
+  const seenMap = normalizeObserved(observed);
+  const counts = allowanceTotals(), minimums = allowanceTotals(), unsized = allowanceTotals();
   for (const run of runs) {
     for (const assignment of run.assignments.filter(isActive)) {
-      const handoff = assignment.handoffs.at(-1);
-      if (!handoff) continue;
-      if (
-        exclude &&
-        run.runId === exclude.runId &&
-        assignment.key.toLowerCase() === exclude.key.toLowerCase() &&
-        (!exclude.handoffId || handoff.id === exclude.handoffId) &&
-        (!exclude.continuationId || assignment.continuation?.id === exclude.continuationId) &&
-        (!exclude.onlyIntended || assignment.status === "intended")
+      if (excludedReservation(run, assignment, exclude)) continue;
+      const seen = seenMap.get(activityKey(run, assignment));
+      for (
+        const { allowance, amount } of withOneReview(attemptsCommitments(run, assignment, seen))
       ) {
-        continue;
-      }
-      const verifiedTurn = latestVerifiedTurnStatus(assignment);
-      const pendingCont = assignment.continuation && !assignment.continuation.outcome;
-      const uncertainCont = assignment.continuation?.outcome?.status === "uncertain";
-      // Finished turns release their execution reservation; only live/pending/uncertain work reserves.
-      if (
-        assignment.status === "dispatched" && verifiedTurn !== undefined && !pendingCont &&
-        !uncertainCont && !observedLive.has(`${run.runId}\0${assignment.key.toLowerCase()}`)
-      ) {
-        continue;
-      }
-      const reservation = pendingCont || uncertainCont
-        ? (assignment.continuation?.allowanceReservation ?? handoff.allowanceReservation)
-        : handoff.allowanceReservation;
-      if (reservation && !reservation.releasedAt) {
-        for (const allowance of reservation.allowances) {
-          counts[allowance]++;
-          const amount = reservation.minimums?.[allowance];
-          if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
-            minimums[allowance] += amount;
-          } else {
-            unsized[allowance]++;
-          }
-        }
-        continue;
-      }
-      // Fallback for older records without an explicit allowanceReservation.
-      for (const allowance of assignmentAllowances(assignment) ?? ["codex" as const]) {
         counts[allowance]++;
-        unsized[allowance]++;
+        if (amount === undefined) unsized[allowance]++;
+        else minimums[allowance] += amount;
       }
     }
   }
   return { counts, minimums, unsized };
+}
+
+/**
+ * The one reservation reading used by planning, review selection, fallback, continuation and the
+ * final locked launch check. Activity in any terminal can keep a released amount in use. `total`
+ * sums the outstanding commitments; a launch check passes one that honors operator consent.
+ */
+export async function readReservedAllowances(
+  input: ReservationReading,
+  total: (
+    ...args: Parameters<typeof activeAllowanceReservations>
+  ) => ReservedAllowances | Promise<ReservedAllowances> = activeAllowanceReservations,
+): Promise<ReservedAllowances> {
+  const { observed } = await surveyTerminalJobs(input);
+  return await total(input.runs, input.exclude, observed);
+}
+
+/** Read current remaining balance fractions for `allowances`, using injected overrides when present. */
+export async function readLaunchBalances(
+  allowances: readonly DirectorAllowance[],
+  options: DirectorOptions = {},
+): Promise<Partial<Record<DirectorAllowance, number[]>>> {
+  if (options.readAllowanceBalances) return await options.readAllowanceBalances();
+  const [claude, codex, agy] = await Promise.all([
+    allowances.includes("claude-code") ? readClaudeCapacity(options) : undefined,
+    allowances.includes("codex")
+      ? readCodexBalances({ ...options, codexCapacityCache: undefined })
+      : undefined,
+    allowances.some((name) => name === "agy-gemini" || name === "agy-claude-gpt")
+      ? readAgyBalances(options.now?.(), options.env)
+      : undefined,
+  ]);
+  const windows = (value: { status: string; weekly?: number; fiveHour?: number }) =>
+    value.status === "exhausted"
+      ? [0]
+      : value.weekly === undefined || value.fiveHour === undefined
+      ? []
+      : [value.weekly, value.fiveHour];
+  return {
+    ...(claude ? { "claude-code": claude.remaining } : {}),
+    ...(codex ? { codex: codex.status === "exhausted" ? [0] : codex.remaining } : {}),
+    ...(agy ? { "agy-gemini": windows(agy.gemini), "agy-claude-gpt": windows(agy.claude) } : {}),
+  };
 }
 
 /** Check whether a proposed allowance usage fits within remaining balance after existing reservations. */
@@ -2000,6 +2309,8 @@ export interface PendingReservationRef {
   worker?: WorkerRef;
   reviewer?: string;
   routeId?: string;
+  /** True only while `reconcile-held` checks a held pre-launch claim against a fresh plan. */
+  reconcilingHold?: true;
 }
 
 export interface VerifiedReservationExclusion {
@@ -2118,6 +2429,19 @@ export function verifyPendingReservation(input: {
       "The pending handoff was replaced and no longer matches the saved reservation",
     );
   }
+  const holdingRecovery = claim.reconcilingHold === true &&
+    (run.recoveryHolds?.some((item) => item.toLowerCase() === keyLower) ?? false) &&
+    handoff.coordinatorGeneration !== undefined &&
+    run.previousCoordinators.some((prev) => prev.generation === handoff.coordinatorGeneration);
+  if (
+    handoff.coordinatorGeneration === undefined ||
+    (handoff.coordinatorGeneration !== run.coordinator.generation && !holdingRecovery)
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The pending reservation belongs to an earlier or unverified coordinator generation",
+    );
+  }
   if (
     handoff.outcome || handoff.started || handoff.launchRefusal || assignment.worker.sessionRef
   ) {
@@ -2166,10 +2490,10 @@ export function verifyPendingReservation(input: {
     }
   }
   const reservation = handoff.allowanceReservation;
-  if (!reservation) {
+  if (!reservation || reservation.inferred) {
     throw new DirectorRefusal("conflict", "The pending handoff has no saved allowance reservation");
   }
-  if (reservation.releasedAt) {
+  if (reservationReleased(reservation)) {
     throw new DirectorRefusal("conflict", "The saved allowance reservation was already released");
   }
   const expectedAllowances = assignmentAllowances(assignment, claim.reviewer);
