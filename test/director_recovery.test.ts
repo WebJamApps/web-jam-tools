@@ -25,6 +25,7 @@ import { githubQueueSource } from "../src/director/queue_source.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { resumeAgy, resumeClaude } from "../src/director/dispatch.ts";
 import { prepareExternalReceipt, verifyExternalReceipt } from "../src/director/external_receipt.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import {
   advanceRepairCheckout,
   associateVerifiedIssuePr,
@@ -2864,6 +2865,20 @@ esac`,
             retryPrompt: "Must not resend",
           });
           assertEquals(otherBusy.kind, "indeterminate");
+          // A missing working directory for EITHER matching or different conversation ID stays indeterminate.
+          for (const conv of [session, "other-conv"]) {
+            const missingCwd = await recoverIssueContinuation(runId, key, contId, {
+              ...baseRecoveryOpts(),
+              isIdle: undefined,
+              director: fx.options(SESSION_A, {
+                readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+                allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+                readAgyProcesses: () => Promise.resolve([{ pid: 9997, conversationId: conv }]),
+              }),
+              retryPrompt: "Must not resend",
+            });
+            assertEquals(missingCwd.kind, "indeterminate");
+          }
           // The verified original conversation running in the checkout reports message-arrived-active.
           const selfRunning = await recoverIssueContinuation(runId, key, contId, {
             ...baseRecoveryOpts(),
@@ -3083,6 +3098,23 @@ esac`,
           checkRemoteWork: () => Promise.resolve("changed"),
         });
         assertEquals(remoteConflict.kind, "indeterminate");
+
+        // Unreadable worker location (missing cwd) for another conversation must NOT look idle or permit retry!
+        if (tool === "agy") {
+          for (const conv of [session, "other-conv"]) {
+            const missingCwd = await recoverIssueContinuation(runId, key, contId, {
+              ...baseRecoveryOpts(),
+              isIdle: undefined,
+              director: fx.options(SESSION_A, {
+                readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+                allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+                readAgyProcesses: () => Promise.resolve([{ pid: 9996, conversationId: conv }]),
+              }),
+              retryPrompt: "Must not retry into unreadable checkout",
+            });
+            assertEquals(missingCwd.kind, "indeterminate");
+          }
+        }
 
         // Race two recoveries with --retry concurrently!
         const retryOpts = {
@@ -3482,4 +3514,220 @@ Deno.test("older attempt stays on hold when the provider ran once and the post-d
     assert("record" in after);
     assertEquals(after.record.assignments[0].continuation?.outcome?.status, "uncertain");
     assertEquals(after.record.assignments[0].continuation?.recovery?.decision, "indeterminate");
+  }));
+
+Deno.test("saved PR recovery requires a unique OPEN PR with expected head and live remote branch on both finished and refusal paths", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+    });
+    const worktree = join(fx.root, "wt-saved-pr");
+    await Deno.mkdir(worktree, { recursive: true });
+    const transcript = join(fx.root, "saved-pr-transcript.jsonl");
+    const hookPath = join(fx.root, "saved-pr-hooks.jsonl");
+    const model = "gemini-4-neon-high";
+    const session = "conv-saved-pr";
+    const beforeDigest = "d".repeat(64);
+    const afterDigest = "e".repeat(64);
+    const sha = "a".repeat(40);
+    const otherSha = "b".repeat(40);
+    await Deno.writeTextFile(
+      hookPath,
+      JSON.stringify({
+        conversationId: session,
+        modelName: model,
+        transcriptPath: transcript,
+        cwd: worktree,
+      }) + "\n",
+    );
+    fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = hookPath;
+
+    const bin = join(fx.root, "saved-pr-bin");
+    await Deno.mkdir(bin, { recursive: true });
+    const savedPath = Deno.env.get("PATH")!;
+    const writeStub = (name: string, body: string) =>
+      Deno.writeTextFile(join(bin, name), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
+    const setRemote = (remoteLine: string) =>
+      writeStub(
+        "git",
+        `case "$1" in
+ branch) echo feature ;;
+ rev-parse) echo ${sha} ;;
+ ls-remote) ${remoteLine ? `printf '%s\\n' '${remoteLine}'` : ":"} ;;
+ --no-replace-objects) exit 0 ;;
+ *) exit 2 ;;
+esac`,
+      );
+
+    try {
+      Deno.env.set("PATH", bin + ":" + savedPath);
+      for (const pathKind of ["finished", "refusal"] as const) {
+        await fx.invocation(SESSION_A, "epic 2352");
+        const run = await startRun(EPIC_SCOPE, options);
+        const claim = await claimAssignment(run.runId, {
+          repository: repo,
+          number: 2438,
+          skill: "work-issue",
+          worker: { tool: "agy", model, effort: "high" },
+        }, options);
+        await recordOutcome(run.runId, claim.key, claim.handoffId, {
+          reportedModel: model,
+          sessionRef: session,
+          observedEffort: "high",
+          turnStatus: "finished",
+        }, options);
+        await recordAssignmentProgress(run.runId, claim.key, claim.handoffId, {
+          worktree,
+          worktreeDigest: beforeDigest,
+        }, options);
+
+        const priorLine = JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          source: "MODEL",
+          status: "DONE",
+          step_index: 2,
+          content: "Prior pause",
+        }) + "\n";
+        const prompt = "Continue saved PR work";
+        await Deno.writeTextFile(transcript, priorLine);
+        const prefixDigest = await invocationDigest(priorLine);
+        if (pathKind === "finished") {
+          await Deno.writeTextFile(
+            transcript,
+            priorLine +
+              JSON.stringify({
+                type: "USER_INPUT",
+                source: "USER_EXPLICIT",
+                status: "DONE",
+                step_index: 3,
+                content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+              }) + "\n" +
+              JSON.stringify({
+                type: "PLANNER_RESPONSE",
+                source: "MODEL",
+                status: "DONE",
+                step_index: 4,
+                content: "Done locally",
+              }) + "\n",
+          );
+        }
+
+        const saved = await readRun(run.runId, options);
+        assert("record" in saved);
+        const contId = crypto.randomUUID();
+        const promptDigest = await invocationDigest(prompt);
+        saved.record.assignments[0].pullRequest = { number: 42, verifiedHead: sha };
+        saved.record.assignments[0].continuation = {
+          id: contId,
+          intendedAt: "2026-12-27T01:00:00.000Z",
+          coordinatorGeneration: 1,
+          priorTurnStatus: "finished",
+          priorPrompted: false,
+          askObstacle: false,
+          external: {
+            coordinatorSessionId: SESSION_A,
+            sessionId: session,
+            transcriptPath: transcript,
+            priorTurn: "2",
+            prefixLength: priorLine.length,
+            prefixDigest,
+            promptDigest,
+          },
+          launch: pathKind === "finished"
+            ? {
+              tool: "agy",
+              state: "delivering",
+              worktree,
+              worktreeDigest: beforeDigest,
+              promptDigest,
+              updatedAt: "2026-12-27T01:00:01.000Z",
+            }
+            : {
+              tool: "agy",
+              state: "refused",
+              refusalCode: "wrapper-refused",
+              refusalReason: "Refused before provider",
+              worktree,
+              worktreeDigest: beforeDigest,
+              promptDigest,
+              updatedAt: "2026-12-27T01:00:01.000Z",
+            },
+          outcome: {
+            status: "uncertain",
+            recordedAt: "2026-12-27T01:00:02.000Z",
+            reason: "Interrupted",
+            attempted: true,
+            observedEffort: "unknown",
+            observedUltracode: "unknown",
+          },
+        };
+        await saveRecord(saved.record, options);
+
+        const recoveryOpts = {
+          director: options,
+          verifyWorktree: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(pathKind === "finished" ? afterDigest : beforeDigest),
+          isIdle: () => Promise.resolve(true),
+          verifySession: () => Promise.resolve(true),
+          realPath: (p: string) => Promise.resolve(p),
+        };
+
+        // Deleted remote branch must stay indeterminate even if gh lists the saved PR.
+        await setRemote("");
+        await writeStub(
+          "gh",
+          `printf '%s\\n' '${
+            JSON.stringify([{ number: 42, state: "OPEN", headRefOid: sha, headRefName: "feature" }])
+          }'`,
+        );
+        assertEquals(
+          (await recoverIssueContinuation(run.runId, claim.key, contId, recoveryOpts)).kind,
+          "indeterminate",
+        );
+
+        // Live remote branch, but missing, closed, merged, wrong-head, wrong-branch, or non-unique PRs stay indeterminate.
+        await setRemote(`${sha}\trefs/heads/feature`);
+        for (
+          const badPrs of [
+            [],
+            [{ number: 42, state: "CLOSED", headRefOid: sha, headRefName: "feature" }],
+            [{ number: 42, state: "MERGED", headRefOid: sha, headRefName: "feature" }],
+            [{ number: 42, state: "OPEN", headRefOid: otherSha, headRefName: "feature" }],
+            [{ number: 42, state: "OPEN", headRefOid: sha, headRefName: "other" }],
+            [
+              { number: 42, state: "OPEN", headRefOid: sha, headRefName: "feature" },
+              { number: 43, state: "OPEN", headRefOid: sha, headRefName: "feature" },
+            ],
+          ]
+        ) {
+          await writeStub("gh", `printf '%s\\n' '${JSON.stringify(badPrs)}'`);
+          assertEquals(
+            (await recoverIssueContinuation(run.runId, claim.key, contId, recoveryOpts)).kind,
+            "indeterminate",
+          );
+        }
+
+        // Exact unique OPEN PR with matching head and live remote branch succeeds.
+        await writeStub(
+          "gh",
+          `printf '%s\\n' '${
+            JSON.stringify([{ number: 42, state: "OPEN", headRefOid: sha, headRefName: "feature" }])
+          }'`,
+        );
+        const ok = await recoverIssueContinuation(run.runId, claim.key, contId, recoveryOpts);
+        assertEquals(
+          ok.kind,
+          pathKind === "finished" ? "message-arrived-finished" : "refused-before-delivery",
+        );
+        const done = await readRun(run.runId, options);
+        assert("record" in done);
+        done.record.status = "complete";
+        done.record.assignments[0].status = "completed";
+        await saveRecord(done.record, options);
+      }
+    } finally {
+      Deno.env.set("PATH", savedPath);
+    }
   }));

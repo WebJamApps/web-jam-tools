@@ -1,6 +1,8 @@
 /** The shell wrapper may resume only an already reserved, owned Director continuation. */
 import { fromFileUrl } from "@std/path";
 import {
+  DirectorRefusal,
+  type NestedProcessChain,
   type NestedProcessInfo,
   type NestedRouteExpectation,
   verifyCoordinator,
@@ -29,7 +31,7 @@ export interface AgyResumeGuardOptions extends DirectorOptions {
   /** Durably record "refused" (with short reasonCode) or "delivering" before returning. */
   recordLaunchState?: boolean;
   /** Optional fixture seam returning the structured process chain (nearest first). */
-  readProcessChain?: () => Promise<NestedProcessInfo[]>;
+  readProcessChain?: () => Promise<NestedProcessInfo[] | NestedProcessChain>;
   realPath?: (path: string) => Promise<string>;
   fingerprint?: (path: string) => Promise<string>;
   verifySession?: (
@@ -247,7 +249,23 @@ export async function verifyAgyResume(
         },
         guardOptions,
       );
-    } catch {
+    } catch (error) {
+      if (
+        error instanceof DirectorRefusal &&
+        error.message === "A pending question blocks continuation"
+      ) {
+        return await refuse("blocking-question", "A pending question blocks continuation");
+      }
+      return false;
+    }
+  } else {
+    const latest = await readRun(runId, guardOptions);
+    if (!("record" in latest)) return false;
+    const latestAssignment = activeAssignment(latest.record, key);
+    if (
+      !latestAssignment ||
+      hasBlockingQuestion(latest.record, key, assignmentAllowances(latestAssignment))
+    ) {
       return false;
     }
   }

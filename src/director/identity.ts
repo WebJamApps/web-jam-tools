@@ -122,6 +122,11 @@ export interface NestedProcessInfo {
   directorSubcommand?: string;
 }
 
+export interface NestedProcessChain {
+  chain: NestedProcessInfo[];
+  verifiedPair?: string;
+}
+
 export interface NestedRouteExpectation {
   kind: "agy-resume";
   wrapperScript: string;
@@ -133,7 +138,7 @@ export interface NestedRouteExpectation {
   key: string;
   continuationId: string;
   /** Optional fixture seam returning the structured process chain (nearest first). */
-  readProcessChain?: () => Promise<NestedProcessInfo[]>;
+  readProcessChain?: () => Promise<NestedProcessInfo[] | NestedProcessChain>;
 }
 
 export interface CoordinatorCheckOptions extends RunningModelOptions {
@@ -192,9 +197,39 @@ export async function readSelfProcessIdentity(): Promise<{ pid: number; startTim
   throw new Error("Current process identity cannot be read");
 }
 
+const READ_STATUS_SH = `read_status() {
+  local snapshot
+  name=; parent=
+  snapshot=$(<"/proc/$1/status") || return 1
+  while IFS= read -r line; do
+    case "$line" in Name:*) name=\${line#Name:};; PPid:*) parent=\${line#PPid:};; esac
+  done <<< "$snapshot"
+  name=\${name#"\${name%%[![:space:]]*}"}
+  name=\${name%"\${name##*[![:space:]]}"}
+  parent=\${parent#"\${parent%%[![:space:]]*}"}
+  parent=\${parent%"\${parent##*[![:space:]]}"}
+  [[ -n "$name" && "$parent" =~ ^[0-9]+$ ]] || return 1
+}`;
+
+const CODEX_PAIR_CHECK_SH = `if (( codex_count == 2 )); then
+  near=\${codex_pids[1]}; far=\${codex_pids[2]}
+  server="$HOME/.codex/packages/app-server-daemon/current/bin/codex"
+  client="$HOME/.codex/packages/standalone/current/bin/codex"
+  check_pair() {
+    local name= parent= line
+    [[ \${codex_parents[1]} == "$far" ]] || return 1
+    read_status "$near" && [[ "$name" == codex && $((parent)) == "$far" ]] || return 1
+    read_status "$far" && [[ "$name" == codex && $((parent)) == \${codex_parents[2]} ]] || return 1
+    [[ -e "$server" && -e "$client" && ! "$server" -ef "$client" &&
+       "/proc/$near/exe" -ef "$server" && "/proc/$far/exe" -ef "$client" ]]
+  }
+  if check_pair && check_pair; then printf 'VERIFIED_PAIR:%s:%s\\n' "$near" "$far"; fi
+fi`;
+
 /** Read structured ancestor program metadata for the nested route without emitting prompts or env. */
-export async function readNestedProcessChain(): Promise<NestedProcessInfo[]> {
-  const script = `resolve_for_pid() {
+export async function readNestedProcessChain(): Promise<NestedProcessChain> {
+  const script = `${READ_STATUS_SH}
+resolve_for_pid() {
   local target="$1" p="$2"
   [ -n "$target" ] || return 1
   if [[ "$target" != /* ]]; then
@@ -209,22 +244,17 @@ clean_field() {
   local v="$1"
   [[ "$v" != *$'\\t'* && "$v" != *$'\\n'* && "$v" != *$'\\r'* ]] && printf '%s' "$v"
 }
-pid=$PPID; skip=1; count=0
+pid=$PPID; skip=1; count=0; codex_count=0
 while (( pid > 1 )); do
   (( count += 1 )); (( count <= 65 )) || exit 1
-  name=; parent=
-  while IFS= read -r line; do
-    case "$line" in Name:*) name=\${line#Name:};; PPid:*) parent=\${line#PPid:};; esac
-  done < "/proc/$pid/status" || exit 1
-  name=\${name#"\${name%%[![:space:]]*}"}
-  name=\${name%"\${name##*[![:space:]]}"}
-  parent=\${parent#"\${parent%%[![:space:]]*}"}
-  parent=\${parent%"\${parent##*[![:space:]]}"}
-  [[ -n "$name" && "$parent" =~ ^[0-9]+$ ]] || exit 1
+  read_status "$pid" || exit 1
   if (( skip )); then
     skip=0
     pid=$((parent))
     continue
+  fi
+  if [[ "$name" == codex ]]; then
+    (( codex_count += 1 )); codex_pids[$codex_count]=$pid; codex_parents[$codex_count]=$((parent))
   fi
   stat_line=$(< "/proc/$pid/stat") || exit 1
   after=\${stat_line##*') '}
@@ -319,7 +349,8 @@ while (( pid > 1 )); do
     "$deno_cmd" "$(clean_field "$task_cfg")" "$task_name" "$wrap_mode" "$wrap_run" "$wrap_key" \
     "$wrap_cont" "$dir_sub"
   pid=$((parent))
-done`;
+done
+${CODEX_PAIR_CHECK_SH}`;
   for (let attempt = 0; attempt < 3; attempt++) {
     const result = await new Deno.Command("/bin/bash", {
       args: ["-c", script],
@@ -329,7 +360,12 @@ done`;
     }).output();
     if (result.success) {
       const lines = new TextDecoder().decode(result.stdout).split("\n").filter(Boolean);
-      return lines.map((line) => {
+      let verifiedPair: string | undefined;
+      const last = lines.at(-1);
+      if (last && /^VERIFIED_PAIR:(\d+):(\d+)$/.test(last)) {
+        verifiedPair = lines.pop();
+      }
+      const chain: NestedProcessInfo[] = lines.map((line) => {
         const [
           pidText,
           parentText,
@@ -368,6 +404,7 @@ done`;
           ...(dirSub ? { directorSubcommand: dirSub } : {}),
         };
       });
+      return { chain, ...(verifiedPair ? { verifiedPair } : {}) };
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
@@ -378,8 +415,9 @@ done`;
 export function verifyNestedRouteChain(
   chain: NestedProcessInfo[],
   route: NestedRouteExpectation,
-): void {
-  const reject = () => {
+  verifiedPair?: string,
+): string | undefined {
+  const reject = (): never => {
     throw new DirectorRefusal(
       "ineligible",
       "The nested Director launch route could not be verified",
@@ -387,7 +425,22 @@ export function verifyNestedRouteChain(
   };
   if (chain.length < 3) reject();
   const codexIndices = chain.flatMap((entry, index) => entry.name === "codex" ? [index] : []);
-  if (codexIndices.length !== 1) reject();
+  let paired = false;
+  if (codexIndices.length === 1) {
+    if (verifiedPair !== undefined) reject();
+  } else if (codexIndices.length === 2) {
+    const match = verifiedPair ? /^VERIFIED_PAIR:(\d+):(\d+)$/.exec(verifiedPair) : null;
+    if (!match || codexIndices[1] !== codexIndices[0] + 1) reject();
+    const near = chain[codexIndices[0]];
+    const far = chain[codexIndices[1]];
+    if (
+      near.pid !== Number(match![1]) || far.pid !== Number(match![2]) ||
+      near.parent !== far.pid
+    ) reject();
+    paired = true;
+  } else {
+    reject();
+  }
   const codexIndex = codexIndices[0];
   if (codexIndex < 2) reject();
   for (let i = 0; i < codexIndex; i++) {
@@ -439,6 +492,7 @@ export function verifyNestedRouteChain(
     ) ||
     shells.some((entry, i) => i > 0 && entry.name === shells[i - 1].name)
   ) reject();
+  return paired ? verifiedPair : undefined;
 }
 
 /** Verify the wrapper, launcher and possible Codex pair in the same ancestry walk. */
@@ -448,16 +502,7 @@ async function callerAncestry(
   // Deno prohibits reading procfs without --allow-all, even with --allow-read=/proc. This
   // fixed script reads Name/PPid and compares file identities using Bash builtins; it never
   // reads process arguments or environments.
-  const script = `read_status() {
-  local snapshot
-  name=; parent=
-  snapshot=$(<"/proc/$1/status") || return 1
-  while IFS= read -r line; do
-    case "$line" in Name:*) name=\${line#Name:};; PPid:*) parent=\${line#PPid:};; esac
-  done <<< "$snapshot"
-  [[ -n "$name" && "$parent" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || return 1
-  name=\${name#"\${name%%[![:space:]]*}"}
-}
+  const script = `${READ_STATUS_SH}
 pid=$PPID; skip=1; count=0; codex_count=0
 while (( pid > 1 )); do
   (( count += 1 )); (( count <= 65 )) || exit 1
@@ -482,20 +527,7 @@ while (( pid > 1 )); do
   pid=$((parent))
 done
 (( $# == 0 || count >= 4 )) || exit 1
-if (( codex_count == 2 )); then
-  near=\${codex_pids[1]}; far=\${codex_pids[2]}
-  server="$HOME/.codex/packages/app-server-daemon/current/bin/codex"
-  client="$HOME/.codex/packages/standalone/current/bin/codex"
-  check_pair() {
-    local name= parent= line
-    [[ \${codex_parents[1]} == "$far" ]] || return 1
-    read_status "$near" && [[ "$name" == codex && $((parent)) == "$far" ]] || return 1
-    read_status "$far" && [[ "$name" == codex && $((parent)) == \${codex_parents[2]} ]] || return 1
-    [[ -e "$server" && -e "$client" && ! "$server" -ef "$client" &&
-       "/proc/$near/exe" -ef "$server" && "/proc/$far/exe" -ef "$client" ]]
-  }
-  if check_pair && check_pair; then printf 'VERIFIED_PAIR:%s:%s\\n' "$near" "$far"; fi
-fi`;
+${CODEX_PAIR_CHECK_SH}`;
   // A vanished process is a refusal, never a retry that could accept a different chain.
   const result = await new Deno.Command("/bin/bash", {
     args: [
@@ -537,13 +569,19 @@ async function verifyCaller(
 ): Promise<string | undefined> {
   if (options.nestedRoute) {
     let chain: NestedProcessInfo[];
+    let verifiedPair: string | undefined;
     try {
-      chain = await (options.nestedRoute.readProcessChain ?? readNestedProcessChain)();
+      const read = await (options.nestedRoute.readProcessChain ?? readNestedProcessChain)();
+      if (Array.isArray(read)) {
+        chain = read;
+      } else {
+        chain = read.chain;
+        verifiedPair = read.verifiedPair;
+      }
     } catch {
       throw new DirectorRefusal("missing", "The nested calling process ancestry cannot be read");
     }
-    verifyNestedRouteChain(chain, options.nestedRoute);
-    return undefined;
+    return verifyNestedRouteChain(chain, options.nestedRoute, verifiedPair);
   }
   let names: string[];
   let verifiedPair: string | undefined;

@@ -1468,6 +1468,9 @@ export async function agyWorkerRunningState(
   let selfRunning = false;
   let otherBusy = false;
   for (const proc of processes) {
+    if (expectedCwd && !proc.cwd) {
+      throw new Error("Antigravity process ownership is ambiguous");
+    }
     if (proc.conversationId === session) {
       if (expectedCwd && proc.cwd && await canonicalPath(proc.cwd) !== expectedCwd) {
         otherBusy = true;
@@ -1519,14 +1522,11 @@ export async function agyCheckoutIdle(
   if (processes.length === 0) return true;
   const expectedCwd = await canonicalPath(worktree);
   for (const proc of processes) {
-    if (session && proc.conversationId === session) return false;
-    if (proc.cwd) {
-      if (await canonicalPath(proc.cwd) === expectedCwd) return false;
-      continue;
-    }
-    if (!proc.conversationId) {
+    if (!proc.cwd) {
       throw new Error("Antigravity process ownership is ambiguous");
     }
+    if (session && proc.conversationId === session) return false;
+    if (await canonicalPath(proc.cwd) === expectedCwd) return false;
   }
   return true;
 }

@@ -3,12 +3,14 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
   DirectorRefusal,
+  type NestedProcessChain,
   type NestedProcessInfo,
   type NestedRouteExpectation,
   parseCallerStatus,
   parseProcStatStartTime,
   PERMITTED_COORDINATORS,
   type RefusalKind,
+  sameCallerPair,
   verifyCodexWorker,
   verifyCoordinator,
 } from "../src/director/identity.ts";
@@ -734,6 +736,63 @@ Deno.test("nested route verification authorizes only the expected installed prog
         () =>
           verifyCoordinator(fx.options(SESSION_A, {
             nestedRoute: { ...route, readProcessChain: () => Promise.resolve(chain) },
+          })),
+        "ineligible",
+        "nested Director launch route",
+      );
+    }
+
+    // Verified Codex app-server + standalone client pair passes nestedRoute and preserves pair identity.
+    const pairedChain: NestedProcessChain = {
+      chain: [
+        ...validChain("resume-agy", true).slice(0, 4),
+        {
+          pid: 100,
+          parent: 90,
+          name: "codex",
+          exe: "/home/joshua/.codex/packages/app-server-daemon/current/bin/codex",
+        },
+        {
+          pid: 90,
+          parent: 1,
+          name: "codex",
+          exe: "/home/joshua/.codex/packages/standalone/current/bin/codex",
+        },
+      ],
+      verifiedPair: "VERIFIED_PAIR:100:90",
+    };
+    const pairedA = await verifyCoordinator(fx.options(SESSION_A, {
+      nestedRoute: { ...route, readProcessChain: () => Promise.resolve(pairedChain) },
+    }));
+    const pairedB = await verifyCoordinator(fx.options(SESSION_A, {
+      nestedRoute: { ...route, readProcessChain: () => Promise.resolve(pairedChain) },
+    }));
+    const single = await verifyCoordinator(fx.options(SESSION_A, {
+      nestedRoute: { ...route, readProcessChain: () => Promise.resolve(validChain()) },
+    }));
+    assertEquals(sameCallerPair(pairedA, pairedB), true);
+    assertEquals(sameCallerPair(pairedA, single), false);
+
+    // Unverified, mismatched, non-consecutive, or spurious pairs are rejected.
+    const badPairChains: Array<NestedProcessInfo[] | NestedProcessChain> = [
+      { chain: pairedChain.chain },
+      { chain: pairedChain.chain, verifiedPair: "VERIFIED_PAIR:100:91" },
+      { chain: validChain("resume-agy", true), verifiedPair: "VERIFIED_PAIR:100:90" },
+      {
+        chain: [
+          ...validChain("resume-agy", true).slice(0, 4),
+          { pid: 100, parent: 95, name: "codex" },
+          { pid: 95, parent: 90, name: "bash" },
+          { pid: 90, parent: 1, name: "codex" },
+        ],
+        verifiedPair: "VERIFIED_PAIR:100:90",
+      },
+    ];
+    for (const bad of badPairChains) {
+      await refusedAs(
+        () =>
+          verifyCoordinator(fx.options(SESSION_A, {
+            nestedRoute: { ...route, readProcessChain: () => Promise.resolve(bad) },
           })),
         "ineligible",
         "nested Director launch route",

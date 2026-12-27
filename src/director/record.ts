@@ -3074,6 +3074,20 @@ export function observeContinuation(
   return next;
 }
 
+/** Return the recorded final recovery decision for an issue continuation, if one exists. */
+export function findFinalContinuationRecovery(
+  record: Pick<RunRecord, "continuationRecoveryDecisions">,
+  key: string,
+  continuationId: string,
+): ContinuationRecoveryDecision | undefined {
+  return record.continuationRecoveryDecisions?.find((item) =>
+    item.continuationId === continuationId &&
+    item.key.toLowerCase() === key.toLowerCase() &&
+    (item.decision === "refused-before-delivery" ||
+      item.decision === "message-arrived-finished")
+  );
+}
+
 /** Record a guarded recovery finding for an unresolved issue continuation without losing the attempt. */
 export function recordContinuationRecovery(
   record: RunRecord,
@@ -3112,10 +3126,7 @@ export function recordContinuationRecovery(
     );
   }
   if (!input.reason.trim()) throw new RecordRuleError("A recovery decision needs a reason");
-  const priorFinal = next.continuationRecoveryDecisions?.find((item) =>
-    item.continuationId === input.continuationId &&
-    (item.decision === "refused-before-delivery" || item.decision === "message-arrived-finished")
-  );
+  const priorFinal = findFinalContinuationRecovery(next, input.key, input.continuationId);
   if (priorFinal) {
     throw new RecordRuleError(`Continuation ${input.continuationId} was already recovered`);
   }

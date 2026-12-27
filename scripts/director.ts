@@ -11,7 +11,11 @@ import {
 } from "../src/director/dispatch.ts";
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import { activeAssignment, type RunScope } from "../src/director/record.ts";
+import {
+  activeAssignment,
+  findFinalContinuationRecovery,
+  type RunScope,
+} from "../src/director/record.ts";
 import {
   createPrHistoryReader,
   openPrHistory,
@@ -1422,15 +1426,9 @@ export async function directorCommand(
         }
         const alreadyRecovered = async () => {
           const current = await readRun(targetRunId, dir);
-          const existing = "record" in current
-            ? activeAssignment(current.record, targetKey)
-            : undefined;
           return Boolean(
-            existing?.previousContinuations?.some((item) =>
-              item.id === targetContinuationId && item.recovery !== undefined
-            ) ||
-              (existing?.continuation?.id === targetContinuationId &&
-                existing.continuation.recovery !== undefined),
+            "record" in current &&
+              findFinalContinuationRecovery(current.record, targetKey, targetContinuationId),
           );
         };
         let queue: Awaited<ReturnType<typeof refreshReviewQueue>> | undefined;

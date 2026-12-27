@@ -915,12 +915,15 @@ async function defaultCheckRemoteWork(
       stderr: "null",
     }).output();
     if (!remoteOut.success) return "unknown";
+    const savedPr = assignment.pullRequest;
     const remoteText = new TextDecoder().decode(remoteOut.stdout).trim();
+    let remoteHead: string | undefined;
     if (remoteText) {
-      const remoteHead = remoteText.split("\t")[0];
+      const parsedHead = remoteText.split("\t")[0];
       if (
-        !/^[0-9a-f]{40}$/i.test(remoteHead) || remoteText !== remoteHead + "\trefs/heads/" + branch
+        !/^[0-9a-f]{40}$/i.test(parsedHead) || remoteText !== parsedHead + "\trefs/heads/" + branch
       ) return "unknown";
+      remoteHead = parsedHead;
       if (remoteHead !== localHead) {
         const ancestor = await new Deno.Command("git", {
           args: ["--no-replace-objects", "merge-base", "--is-ancestor", remoteHead, localHead],
@@ -931,6 +934,8 @@ async function defaultCheckRemoteWork(
         }).output();
         if (!ancestor.success) return ancestor.code === 1 ? "changed" : "unknown";
       }
+    } else if (savedPr) {
+      return "changed";
     }
     const prOut = await new Deno.Command("gh", {
       args: [
@@ -943,7 +948,7 @@ async function defaultCheckRemoteWork(
         "--head",
         branch,
         "--json",
-        "number,state,headRefOid",
+        "number,state,headRefOid,headRefName",
       ],
       cwd: assignment.worktree,
       stdin: "null",
@@ -955,17 +960,29 @@ async function defaultCheckRemoteWork(
       number?: number;
       state?: string;
       headRefOid?: string;
+      headRefName?: string;
     }>;
     if (!Array.isArray(prs)) return "unknown";
-    const savedPr = assignment.pullRequest;
     if (!savedPr) {
       if (prs.length > 0) return "changed";
     } else {
-      const unexpected = prs.some((pr) =>
+      if (prs.length !== 1) return "changed";
+      const [pr] = prs;
+      if (
+        typeof pr?.number !== "number" ||
+        typeof pr.state !== "string" ||
+        !/^[0-9a-f]{40}$/i.test(pr.headRefOid ?? "") ||
+        typeof pr.headRefName !== "string"
+      ) return "unknown";
+      if (
         pr.number !== savedPr.number ||
-        (savedPr.verifiedHead && pr.headRefOid !== savedPr.verifiedHead)
-      );
-      if (unexpected) return "changed";
+        pr.state !== "OPEN" ||
+        pr.headRefName !== branch ||
+        pr.headRefOid !== remoteHead ||
+        (savedPr.verifiedHead !== undefined && pr.headRefOid !== savedPr.verifiedHead)
+      ) {
+        return "changed";
+      }
     }
     return "none";
   } catch {

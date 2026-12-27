@@ -584,7 +584,7 @@ Deno.test("agy resume guard enforces nested route, single-use token, refusal rec
       false,
     );
 
-    // 7. Blocking question triggers durable refusal ("blocking-question") on a fresh run.
+    // 7. Blocking question recorded on run2.
     await recordQuestion(
       run2.runId,
       {
@@ -597,3 +597,179 @@ Deno.test("agy resume guard enforces nested route, single-use token, refusal rec
       fx.options(SESSION_B),
     );
   }));
+
+for (const kind of ["assignment", "allowance"] as const) {
+  Deno.test(`agy resume guard rechecks ${kind} blocking question under lock during verifySession with zero provider calls`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const director = fx.options(SESSION_A, {
+        readAllowanceBalances: () =>
+          Promise.resolve({ "agy-gemini": [0.9, 0.9], codex: [0.9, 0.9] }),
+        allowanceMinimums: { "agy-gemini": 0.1, codex: 0.1 },
+      });
+      const model = "gemini-4-neon-high";
+      const worktree = join(fx.root, `wt-q-${kind}`);
+      await Deno.mkdir(worktree, { recursive: true });
+      const digest = "a".repeat(64);
+      const transcript = join(fx.root, `transcript-q-${kind}.jsonl`);
+      await Deno.writeTextFile(
+        transcript,
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          source: "MODEL",
+          status: "DONE",
+          step_index: 2,
+          content: "Paused",
+        }) + "\n",
+      );
+      const records = join(fx.root, `hook-q-${kind}.jsonl`);
+      await Deno.writeTextFile(
+        records,
+        JSON.stringify({
+          conversationId: "conv-neon-q",
+          modelName: model,
+          transcriptPath: transcript,
+          cwd: worktree,
+        }) + "\n",
+      );
+      fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = records;
+
+      const [wrapperScript, directorScript, denoConfig] = await Promise.all([
+        Deno.realPath(fromFileUrl(new URL("../scripts/handle-agy-tasks.sh", import.meta.url))),
+        Deno.realPath(fromFileUrl(new URL("../scripts/director.ts", import.meta.url))),
+        Deno.realPath(fromFileUrl(new URL("../deno.json", import.meta.url))),
+      ]);
+      const qRun = await startRun(EPIC_SCOPE, director);
+      const qClaim = await claimAssignment(
+        qRun.runId,
+        {
+          repository: "WebJamApps/web-jam-tools",
+          number: 2360,
+          skill: "work-issue",
+          worker: { tool: "agy", model, effort: "high" },
+        },
+        director,
+      );
+      await recordOutcome(
+        qRun.runId,
+        qClaim.key,
+        qClaim.handoffId,
+        {
+          reportedModel: model,
+          sessionRef: "conv-neon-q",
+          observedEffort: "high",
+          turnStatus: "finished",
+        },
+        director,
+      );
+      await recordAssignmentProgress(
+        qRun.runId,
+        qClaim.key,
+        qClaim.handoffId,
+        { worktree, worktreeDigest: digest },
+        director,
+      );
+
+      let providerCalls = 0;
+      let verifySessionCalled = false;
+      const resumed = await resumeAgy(qRun.runId, qClaim.key, "Continue working on tests", {
+        director,
+        requireReceipt: true,
+        capacity: () => Promise.resolve("available"),
+        verifyWorktree: () => Promise.resolve(true),
+        verifySession: () => Promise.resolve(true),
+        isIdle: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(digest),
+        realPath: (p) => Promise.resolve(String(p)),
+        launch: async (input) => {
+          const reservedRun = await readRun(qRun.runId, director);
+          assert("record" in reservedRun);
+          const reservedLaunch = reservedRun.record.assignments[0].continuation!.launch!;
+          const qChain = [
+            {
+              pid: 300,
+              parent: reservedLaunch.launcherPid!,
+              name: "bash",
+              exe: "/usr/bin/bash",
+              scriptPath: wrapperScript,
+              wrapperMode: "--director-resume",
+              wrapperBinding: {
+                runId: qRun.runId,
+                key: qClaim.key,
+                continuationId: input.continuationId,
+              },
+            },
+            {
+              pid: reservedLaunch.launcherPid!,
+              parent: 150,
+              name: "deno",
+              startTime: reservedLaunch.launcherStartTime!,
+              exe: "/usr/bin/deno",
+              denoCommand: "run" as const,
+              scriptPath: directorScript,
+              directorSubcommand: "resume-agy",
+            },
+            {
+              pid: 150,
+              parent: 120,
+              name: "deno",
+              exe: "/usr/bin/deno",
+              denoCommand: "task" as const,
+              denoTaskConfig: denoConfig,
+              denoTaskName: "director",
+            },
+            { pid: 120, parent: 100, name: "bash", exe: "/usr/bin/bash" },
+            { pid: 100, parent: 1, name: "codex", exe: "/usr/bin/codex" },
+          ];
+          const allowed = await verifyAgyResume(
+            qRun.runId,
+            qClaim.key,
+            input.continuationId,
+            "conv-neon-q",
+            model,
+            worktree,
+            {
+              ...director,
+              prompt: input.prompt,
+              launchToken: input.launchToken,
+              enforceNestedRoute: true,
+              recordLaunchState: true,
+              readProcessChain: () => Promise.resolve(qChain),
+              isIdle: () => Promise.resolve(true),
+              fingerprint: () => Promise.resolve(digest),
+              verifySession: async () => {
+                verifySessionCalled = true;
+                await recordQuestion(
+                  qRun.runId,
+                  {
+                    id: crypto.randomUUID(),
+                    text: `Blocking ${kind} question arrived during verifySession`,
+                    from: "coordinator",
+                    ...(kind === "assignment"
+                      ? { assignment: qClaim.key }
+                      : { allowance: "agy-gemini" as const }),
+                    askedAt: new Date().toISOString(),
+                  },
+                  director,
+                );
+                return true;
+              },
+            },
+          );
+          assertEquals(allowed, false);
+          if (allowed) providerCalls++;
+          return { evidence: { exitCode: 1 }, turn: "unknown" as const };
+        },
+      });
+      assertEquals(verifySessionCalled, true);
+      assertEquals(resumed.turn, "unknown");
+      assertEquals(providerCalls, 0);
+      const qSaved = await readRun(qRun.runId, director);
+      assert("record" in qSaved);
+      assertEquals(qSaved.record.assignments[0].continuation?.launch?.state, "refused");
+      assertEquals(
+        qSaved.record.assignments[0].continuation?.launch?.refusalCode,
+        "blocking-question",
+      );
+    }));
+}

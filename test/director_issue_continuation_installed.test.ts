@@ -93,7 +93,7 @@ function rolloutWithLiveListingAndCapacity(
   }).join("\n") + "\n";
 }
 
-Deno.test("installed Director task traces nested resume-agy through wrapper and recovers interrupted & older attempts", () =>
+const runInstalledContinuationTrial = (launchMode: "single" | "pair") =>
   withDirectorFixture(async (fx) => {
     const repoRoot = await Deno.realPath(fromFileUrl(new URL("..", import.meta.url)));
     const home = join(fx.root, "home");
@@ -153,22 +153,67 @@ Deno.test("installed Director task traces nested resume-agy through wrapper and 
       assert((await git(bare, ["update-ref", branchRef, "refs/heads/dev"])).success);
       assert((await git(worktree, ["commit", "--allow-empty", "-m", "Unpublished work"])).success);
 
-      // Route `git ls-remote origin ...` offline to the local bare repo while keeping `git remote get-url origin` intact.
+      // Route `git ls-remote origin ...` and `git push ...` offline to the local bare repo while keeping `git remote get-url origin` intact.
       const realGit = new TextDecoder().decode(
         (await new Deno.Command("which", { args: ["git"], stdout: "piped" }).output()).stdout,
       ).trim();
+      const gitPushesLog = join(fx.root, "git-pushes.log");
+      const remoteFailFile = join(fx.root, "git-ls-remote-fail");
+      await Deno.writeTextFile(gitPushesLog, "");
       await Deno.writeTextFile(
         join(bin, "git"),
         `#!/usr/bin/env bash
 set -eu
-if [ "\${1:-}" = "ls-remote" ] && [ "\${2:-}" = "origin" ]; then
-  shift 2
-  exec '${realGit}' ls-remote '${bare}' "$@"
+args=("$@")
+idx=0
+while [ "$idx" -lt "\${#args[@]}" ]; do
+  case "\${args[$idx]}" in
+    -C|-c|--git-dir|--work-tree|--namespace|--config-env) idx=$((idx + 2)) ;;
+    -*) idx=$((idx + 1)) ;;
+    *) break ;;
+  esac
+done
+sub="\${args[$idx]:-}"
+if [ "$sub" = "ls-remote" ]; then
+  if [ -f '${remoteFailFile}' ]; then
+    exit 1
+  fi
+  rewritten=()
+  replaced=0
+  for ((i=0; i<\${#args[@]}; i++)); do
+    if [ "$i" -gt "$idx" ] && [ "$replaced" -eq 0 ] && [ "\${args[$i]}" = "origin" ]; then
+      rewritten+=('${bare}')
+      replaced=1
+    else
+      rewritten+=("\${args[$i]}")
+    fi
+  done
+  exec '${realGit}' "\${rewritten[@]}"
+fi
+if [ "$sub" = "push" ]; then
+  printf '%s\\n' "$*" >> '${gitPushesLog}'
+  rewritten=()
+  replaced=0
+  for ((i=0; i<\${#args[@]}; i++)); do
+    if [ "$i" -gt "$idx" ] && [ "$replaced" -eq 0 ] && [ "\${args[$i]}" = "origin" ]; then
+      rewritten+=('${bare}')
+      replaced=1
+    else
+      rewritten+=("\${args[$i]}")
+    fi
+  done
+  exec '${realGit}' "\${rewritten[@]}"
 fi
 exec '${realGit}' "$@"
 `,
         { mode: 0o755 },
       );
+      const readBareRefSnapshot = async () =>
+        new TextDecoder().decode(
+          (await git(bare, ["for-each-ref", "--format=%(refname) %(objectname)"])).stdout,
+        ).trim().split("\n").filter(Boolean);
+      const initialBareRefs = await readBareRefSnapshot();
+      assertEquals(initialBareRefs.length, 2);
 
       const transcript = join(home, ".gemini", "transcript-2438.jsonl");
       const hookRecord = join(fx.root, "agy-hook-invocations.jsonl");
@@ -305,9 +350,19 @@ exit 1
         stderr: "null",
       }).spawn();
 
-      // Symlink `codex` -> real Deno binary for test/support/director_entry_parent.ts.
+      // Symlink `codex` -> real Deno binary for single-client mode, and install the standalone/app-server pair for pair mode.
       const fakeCodex = join(bin, "codex");
       await Deno.symlink(await Deno.realPath(Deno.execPath()), fakeCodex);
+      const clientCodex = join(home, ".codex/packages/standalone/current/bin/codex");
+      const serverCodex = join(home, ".codex/packages/app-server-daemon/current/bin/codex");
+      for (const executable of [clientCodex, serverCodex]) {
+        await Deno.mkdir(join(executable, ".."), { recursive: true });
+        await Deno.copyFile(Deno.execPath(), executable);
+        await Deno.chmod(executable, 0o755);
+      }
+      const pairLauncher = `const [server, ...args] = Deno.args;
+        const child = await new Deno.Command(server, { args: ["run", "-A", ...args], stdin: "null", stdout: "null", stderr: "null" }).output();
+        Deno.exit(child.code);`;
       const parentScript = fromFileUrl(
         new URL("./support/director_entry_parent.ts", import.meta.url),
       );
@@ -328,6 +383,7 @@ exit 1
         DIRECTOR_FAKE_SECRET: "must-never-reach-agy",
         PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
         DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+        DIRECTOR_TEST_DENO: Deno.execPath(),
         TTY: "/dev/pts/42",
         ...extra,
       });
@@ -337,6 +393,7 @@ exit 1
         args: string[],
         sessionId = SESSION_A,
         extraEnv: Record<string, string> = {},
+        customPair?: [string, string],
       ) => {
         // Refresh native listing timestamp in rollout before each command so it stays < 60s old.
         const current = await Deno.readTextFile(sessionPath(sessionId));
@@ -370,8 +427,22 @@ exit 1
             }) + "\n",
         );
         const resultPath = join(fx.root, `installed-result-${execCounter++}.json`);
+        const pairExec = customPair ??
+          (launchMode === "pair" ? [clientCodex, serverCodex] : undefined);
         const started = await new Deno.Command("setsid", {
-          args: ["-f", fakeCodex, "run", "-A", parentScript, repoRoot, resultPath, ...args],
+          args: pairExec
+            ? [
+              "-f",
+              pairExec[0],
+              "eval",
+              pairLauncher,
+              pairExec[1],
+              parentScript,
+              repoRoot,
+              resultPath,
+              ...args,
+            ]
+            : ["-f", fakeCodex, "run", "-A", parentScript, repoRoot, resultPath, ...args],
           cwd: repoRoot,
           clearEnv: true,
           env: { ...baseEnv(sessionId, extraEnv), DIRECTOR_TEST_DETACHED: "1" },
@@ -550,8 +621,23 @@ exec '${Deno.execPath()}' "$@"
       const first = refused.record.assignments[0].continuation!;
       assertEquals(first.launch?.state, "refused");
       assertEquals(first.launch?.refusalCode, "wrapper-refused");
+
+      // Transient remote failure during recovery records an inconclusive observation;
+      // once the remote recovers, the installed `--retry` race MUST still refresh and reserve ONE successor!
+      await Deno.writeTextFile(remoteFailFile, "1");
+      const transient = await runInstalled([
+        "recover-issue-continuation",
+        run.runId,
+        claim.key,
+        first.id,
+      ]);
+      assertEquals(transient.code, 0, transient.stderr);
+      assertEquals(JSON.parse(transient.stdout).kind, "indeterminate");
+      assertEquals(await providerCallCount(), 0);
+      await Deno.remove(remoteFailFile);
+
       await attestCurrentPlan();
-      // Race two installed `--retry` commands concurrently on the same verified refusal.
+      // Race two installed `--retry` commands concurrently on the same verified refusal after the inconclusive observation.
       const [retryA, retryB] = await Promise.all([
         runInstalled([
           "recover-issue-continuation",
@@ -586,16 +672,46 @@ exec '${Deno.execPath()}' "$@"
       );
       assertEquals(recordedCalls, [`${NEON}\tconv-neon-installed\t${firstPrompt}`]);
       assertEquals((await Deno.readTextFile(ghWritesLog)).trim(), "");
-      const raceBareRefs = new TextDecoder().decode(
-        (await git(bare, ["for-each-ref", "--format=%(refname)"])).stdout,
-      ).trim().split("\n").filter(Boolean);
-      assertEquals(raceBareRefs, [branchRef, "refs/heads/dev"]);
+      assertEquals((await Deno.readTextFile(gitPushesLog)).trim(), "");
+      assertEquals(await readBareRefSnapshot(), initialBareRefs);
       let state = await readRun(run.runId, localOpts);
       assert("record" in state);
       assertEquals(state.record.assignments[0].continuation?.id, parsedA.successorContinuationId);
       assertEquals(state.record.assignments[0].continuation?.predecessorId, first.id);
       assertEquals(state.record.assignments[0].continuation?.outcome?.status, "observed");
       assertEquals(state.record.assignments[0].continuation?.launch?.state, "delivering");
+
+      if (launchMode === "pair") {
+        // Unverified Codex pairs are rejected before reaching the provider.
+        const otherCodex = join(home, "other/codex");
+        await Deno.mkdir(join(home, "other"), { recursive: true });
+        await Deno.copyFile(serverCodex, otherCodex);
+        await Deno.chmod(otherCodex, 0o755);
+        for (
+          const badPair of [
+            [clientCodex, clientCodex],
+            [serverCodex, clientCodex],
+            [clientCodex, otherCodex],
+          ] as Array<[string, string]>
+        ) {
+          const refusedPair = await runInstalled(
+            [
+              "resume-agy",
+              run.runId,
+              claim.key,
+              "Must reject unverified pair",
+              "--minimums",
+              '{"agy-gemini":0.1,"codex":0.1}',
+            ],
+            SESSION_A,
+            {},
+            badPair,
+          );
+          assertEquals(refusedPair.code, 1);
+          assertStringIncludes(refusedPair.stderr, "not a direct Codex invocation");
+        }
+        assertEquals(await providerCallCount(), 1);
+      }
 
       // 2. Inherited worker identity (`AGY_CONVERSATION_ID` set) is REFUSED by the installed command (0 provider calls).
       const inherited = await runInstalled(
@@ -824,12 +940,10 @@ exec '${Deno.execPath()}' "$@"
       assertEquals(heldRetry.code, 1);
       assertEquals(await providerCallCount(), 3);
 
-      // Zero GitHub issue edits and zero pushes occurred across the entire trial!
+      // Zero GitHub issue edits, zero git push attempts, and exact ref+OID preservation across the entire trial!
       assertEquals((await Deno.readTextFile(ghWritesLog)).trim(), "");
-      const bareRefs = new TextDecoder().decode(
-        (await git(bare, ["for-each-ref", "--format=%(refname)"])).stdout,
-      ).trim().split("\n").filter(Boolean);
-      assertEquals(bareRefs, [branchRef, "refs/heads/dev"]);
+      assertEquals((await Deno.readTextFile(gitPushesLog)).trim(), "");
+      assertEquals(await readBareRefSnapshot(), initialBareRefs);
     } finally {
       if (unrelatedProc) {
         try {
@@ -840,4 +954,11 @@ exec '${Deno.execPath()}' "$@"
       await git(mainRepo, ["worktree", "remove", "--force", worktree]).catch(() => {});
       await Deno.remove(worktree, { recursive: true }).catch(() => {});
     }
-  }));
+  });
+
+for (const mode of ["single", "pair"] as const) {
+  Deno.test(
+    `installed Director task traces nested resume-agy through wrapper and recovers interrupted & older attempts (${mode})`,
+    () => runInstalledContinuationTrial(mode),
+  );
+}

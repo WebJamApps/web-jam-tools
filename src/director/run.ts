@@ -58,6 +58,7 @@ import {
   type ContinuationRecoveryKind,
   type CoordinatorRecord,
   endAssignment,
+  findFinalContinuationRecovery,
   type HandoffEvidence,
   type HandoffRequest,
   hasBlockingQuestion,
@@ -3551,6 +3552,9 @@ export function transitionContinuationLaunch(
             updatedAt: now,
           };
         } else {
+          if (hasBlockingQuestion(record, key, assignmentAllowances(assignment))) {
+            throw new DirectorRefusal("conflict", "A pending question blocks continuation");
+          }
           continuation.launch = {
             ...launch,
             state: "delivering",
@@ -3642,12 +3646,7 @@ export function resolveIssueContinuation(
             "The run must finish restart reconciliation before recovering a continuation",
           );
         }
-        const existingFinal = record.continuationRecoveryDecisions?.find((item) =>
-          item.continuationId === continuationId &&
-          item.key.toLowerCase() === key.toLowerCase() &&
-          (item.decision === "refused-before-delivery" ||
-            item.decision === "message-arrived-finished")
-        );
+        const existingFinal = findFinalContinuationRecovery(record, key, continuationId);
         if (existingFinal) {
           return {
             alreadyRecovered: true,
