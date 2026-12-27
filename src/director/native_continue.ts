@@ -530,6 +530,8 @@ export async function inspectNativeIssueTurn(assignment: Assignment, options: Di
   ) {
     throw new Error("The issue assignment and worker do not match");
   }
+  // A terminal turn proves activity only. observeNativeContinuation checks the original
+  // owner's model against both delivery events before recording a receipt.
   const { observed } = await preparedTurn(assignment, options);
   const expected = native.read?.turnId ?? native.delivery?.turnId;
   if (expected && observed.turnId !== expected) throw new Error("The issue worker turn changed");

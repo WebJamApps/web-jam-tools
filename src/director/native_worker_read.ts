@@ -350,6 +350,10 @@ function deliveryTurnModel(events: NativeEvent[], at: number): string {
   return model;
 }
 
+function isOpaqueMessage(message: string): boolean {
+  return message.length % 4 === 0 && /^gAAAAA[A-Za-z0-9_-]{92,}={0,2}$/.test(message);
+}
+
 /** Replay the original preparation and notification for both the worker and its observer. */
 export async function verifyParentHistory(
   assignment: Assignment,
@@ -551,7 +555,7 @@ export async function verifyParentHistory(
       if (
         !validReferenceId(callId) || event.payload.status !== "completed" ||
         results.length !== 1 || results[0].payload.output !== "" ||
-        input.message === notice || input.message === prompt ||
+        isOpaqueMessage(input.message) || input.message === notice || input.message === prompt ||
         input.message.includes(continuationId) ||
         /Director continuation(?: notice)?:|read-codex-continuation/.test(input.message)
       ) throw new DirectorRefusal("ambiguous", "An issue update conflicts with the instruction");
@@ -592,8 +596,7 @@ export async function verifyParentHistory(
     throw new DirectorRefusal("conflict", "The follow-up call output is missing or unsuccessful");
   }
   const followupMessageDigest = await invocationDigest(followup.message);
-  const opaque = followup.message.length % 4 === 0 &&
-    /^gAAAAA[A-Za-z0-9_-]{92,}={0,2}$/.test(followup.message);
+  const opaque = isOpaqueMessage(followup.message);
   // A legacy opaque pair may identify an issue turn. It cannot establish delivery.
   if (legacy && followup.message !== prompt && !(issue && opaque)) {
     throw new DirectorRefusal("conflict", "The legacy instruction lacks independent proof");

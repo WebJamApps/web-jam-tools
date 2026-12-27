@@ -55,6 +55,8 @@ for (
     "duplicate",
     "earlier-edit",
     "conflict",
+    "opaque-update",
+    "wrong-delivery-model",
     "unmatched-update",
     "changed-parent",
     "wrong-worker",
@@ -300,7 +302,11 @@ for (
         if (mode !== "lost-result") await append(SESSION_B, [execution]);
         if (mode === "duplicate") await append(SESSION_B, [execution]);
       }
-      await notify("update-2", "Status update two", mode === "conflict");
+      // A distinct opaque update can match both histories without proving it was progress.
+      const update = mode === "opaque-update"
+        ? "gAAAAABr" + "c".repeat(90) + "=="
+        : "Status update two";
+      await notify("update-2", update, mode === "conflict");
       if (mode === "outstanding") {
         await append(SESSION_B, [
           operation("item_started", { type: "CommandExecution", id: "save" }),
@@ -330,6 +336,7 @@ for (
         await Deno.writeTextFile(filename, text.replace(from, to));
       };
       if (mode === "changed-parent") await replace(SESSION_B, SESSION_A, SESSION_C);
+      if (mode === "wrong-delivery-model") await replace(SESSION_A, ASTRA_MODEL, worker.model);
       if (mode === "failed-prior") await replace(SESSION_B, "task_complete", "turn_aborted");
       if (mode === "wrong-worker") await replace(SESSION_B, SESSION_B, SESSION_C);
       if (mode === "unmatched-update") {
@@ -402,7 +409,15 @@ for (
           ["resumed", "legacy-literal"].includes(mode) ? "verified" : "unknown",
         );
         if (
-          ["opaque", "legacy-opaque", "resumed", "lost-result", "earlier-edit", "wrong-output"]
+          [
+            "opaque",
+            "legacy-opaque",
+            "resumed",
+            "lost-result",
+            "earlier-edit",
+            "wrong-output",
+            "wrong-delivery-model",
+          ]
             .includes(mode)
         ) {
           assertEquals(status.worker, "stopped");
@@ -418,6 +433,7 @@ for (
             "wrong-worker",
             "missing-history",
             "conflict",
+            "opaque-update",
             "unmatched-update",
             "other-worker",
             "stale-listing",
