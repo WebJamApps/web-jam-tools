@@ -669,3 +669,34 @@ Deno.test("edit-issue: refresh ignores unrelated concurrent edits to non-target 
   assertEquals(target.priority, "High");
   assertEquals(g.log, [`set ${id(10)} High`, `verify ${id(10)}`]);
 });
+
+Deno.test("edit-issue: an Urgent child under a counted Epic reads the competing Epics, other edits do not", async () => {
+  const child = issue(10, "High", { parent: id(1) });
+  const g = github([
+    child,
+    issue(1, "Urgent", { type: "Epic" }),
+    issue(2, "Urgent", { type: "Epic" }),
+  ]);
+  g.reads.length = 0;
+  assertEquals((await g.edit("--priority", "Medium", "--dry-run")).code, 0);
+  assert(!g.reads.some((p) => p.includes("?state=open")));
+  g.reads.length = 0;
+  const refused = await g.edit("--priority", "Urgent");
+  assertEquals(refused.code, 1, refused.text);
+  assert(g.reads.some((p) => p.includes("?state=open")));
+  assertStringIncludes(refused.text, id(2));
+  assertEquals(g.log, []);
+  assertEquals(child.priority, "High");
+});
+
+Deno.test("Priority: reparenting an Urgent issue under a counted Epic reads that repository's Epics", async () => {
+  const child = issue(10, "Urgent");
+  const facts = [
+    child,
+    issue(1, "Urgent", { type: "Epic", id: id(1, other) }),
+    issue(2, "Urgent", { type: "Epic", id: id(2, other) }),
+  ];
+  const g = github(facts);
+  const read = await readPriorityFacts(g.runCmd, [{ id: child.id, parent: id(1, other) }]);
+  assertEquals(read.map((i) => i.id).sort(), [child.id, id(1, other), id(2, other)].sort());
+});

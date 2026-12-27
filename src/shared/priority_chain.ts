@@ -471,11 +471,22 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
     });
     if (change.parent) await load(change.parent, {});
     for (const blocker of change.blockers ?? []) await load(blocker, { blockers: true });
-    if (
-      issue.open && (issue.type === "Epic" || change.type === "Epic") &&
-      (issue.priority === "Urgent" || change.priority === "Urgent")
-    ) {
+    const urgent = issue.priority === "Urgent" || change.priority === "Urgent";
+    if (issue.open && (issue.type === "Epic" || change.type === "Epic") && urgent) {
       scans.add(repo(issue.id));
+    }
+    // An Urgent issue under a counted Urgent Epic can also be capped by a competing Urgent Epic
+    // in that Epic's repository, so read those Epics too. Other edits add no reads.
+    if (issue.open && urgent) {
+      const seen = new Set<string>();
+      for (let id = change.parent === undefined ? issue.parent : change.parent; id;) {
+        if (seen.has(key(id))) break;
+        seen.add(key(id));
+        const parent = graph.get(key(id));
+        if (!parent) break;
+        if (counted(parent)) scans.add(repo(parent.id));
+        id = parent.parent;
+      }
     }
   }
   for (const name of scans) {
