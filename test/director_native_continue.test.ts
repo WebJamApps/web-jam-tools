@@ -69,6 +69,8 @@ for (
     "changed-generation",
     "other-worker",
     "lost-reservation",
+    "released-share-before-read",
+    "released-share-before-recovery",
     "missing-reservation",
     "changed-preparation",
     "wrong-output",
@@ -283,6 +285,28 @@ for (
       await notify("update-1", "Status update one");
       const read = () =>
         command(["read-codex-continuation", runId, key, id], fx.options(SESSION_B, fixtures));
+      const releaseCodexShare = (record: RunRecord) => {
+        const reservation = record.assignments[0].continuation!.allowanceReservation!;
+        reservation.releases = [{
+          allowance: "codex",
+          roles: ["worker"],
+          amount: reservation.minimums?.codex,
+          releasedAt: new Date().toISOString(),
+          basis: "operator-accepted",
+          reason: "The operator released the worker share",
+          evidence: "preview:fixture",
+          authorization: "approval:fixture",
+          decidedBy: { sessionId: SESSION_A, coordinatorGeneration: record.coordinator.generation },
+        }];
+      };
+      if (mode === "released-share-before-read") {
+        const record = await state();
+        releaseCodexShare(record);
+        await saveRecord(record, options);
+        await assertRejects(read, Error, "The continuation reservation is no longer active");
+        assertEquals((await state()).assignments[0].continuation?.native?.read, undefined);
+        return;
+      }
       if (!legacy && mode !== "opaque" && mode !== "raw-instruction") {
         const result = await read();
         await assertRejects(read);
@@ -363,6 +387,7 @@ for (
         pending.allowanceReservation!.releasedAt = pending.intendedAt;
       }
       if (mode === "missing-reservation") delete pending.allowanceReservation;
+      if (mode === "released-share-before-recovery") releaseCodexShare(before);
       await saveRecord(before, options);
       digest = "b".repeat(64);
       if (mode === "finished" || mode === "failed") {
