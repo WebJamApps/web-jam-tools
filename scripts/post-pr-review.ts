@@ -122,7 +122,17 @@ export async function run(args: string[], deps: Deps): Promise<number> {
     return 1;
   }
 
-  const already = await isAlreadyReviewedAtHeadSha(opts.repo, opts.pr, deps.runCmd, opts.headSha);
+  let evaluatedHead = opts.headSha;
+  const already = await isAlreadyReviewedAtHeadSha(opts.repo, opts.pr, async (cmd) => {
+    const result = await deps.runCmd(cmd);
+    try {
+      const parsed = JSON.parse(result.stdout);
+      if (result.code === 0 && typeof parsed.head_sha === "string") {
+        evaluatedHead = parsed.head_sha;
+      }
+    } catch { /* The existing guard treats an unreadable pre-check as inconclusive. */ }
+    return result;
+  }, opts.headSha);
   if (already.skip && !opts.directorRun) {
     console.log(`skipping post: ${already.reason} — not double-posting`);
     return 0;
@@ -189,8 +199,37 @@ export async function run(args: string[], deps: Deps): Promise<number> {
       return 1;
     }
   }
-  console.log(`posted review comment to ${opts.repo}#${opts.pr}`);
-  return 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await (deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(5000);
+    try {
+      const read = await deps.runCmd([
+        "gh",
+        "pr",
+        "view",
+        String(opts.pr),
+        "--repo",
+        opts.repo,
+        "--json",
+        "reviews",
+      ]);
+      const parsed = JSON.parse(read.stdout);
+      if (
+        read.code === 0 && evaluatedHead && Array.isArray(parsed.reviews) &&
+        parsed.reviews.some((review: { body?: unknown; commit?: { oid?: unknown } }) =>
+          review.body === body && review.commit?.oid === evaluatedHead
+        )
+      ) {
+        console.log(
+          `posted review comment to ${opts.repo}#${opts.pr}; reviewed commit ${evaluatedHead}`,
+        );
+        return 0;
+      }
+    } catch { /* Retry unreadable responses as well as reviews not yet visible. */ }
+  }
+  console.error(
+    "GitHub accepted the review post, but it could not be confirmed; do not post it again.",
+  );
+  return 1;
 }
 
 async function realRunCmd(cmd: string[]) {

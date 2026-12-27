@@ -95,13 +95,43 @@ function approvedReview(reviewer: string, { eol = "\n", note = "" } = {}): strin
 }
 
 function fakeDeps(overrides: Partial<Deps> = {}): Deps {
-  return {
+  const deps: Deps = {
     signing: { env: () => undefined },
     readFileText: () => Promise.resolve(approvedReview(REVIEWER_LINE)),
     runCmd: () => Promise.resolve({ code: 0, stdout: "{}", stderr: "" }),
     sleep: () => Promise.resolve(),
     ...overrides,
   };
+  const original = deps.runCmd;
+  let head = "abc";
+  let postedBody = "";
+  deps.runCmd = async (cmd) => {
+    if (cmd.includes("--json") && cmd.includes("reviews") && !cmd.includes("--jq")) {
+      return {
+        code: 0,
+        stdout: JSON.stringify({ reviews: [{ body: postedBody, commit: { oid: head } }] }),
+        stderr: "",
+      };
+    }
+    const result = await original(cmd);
+    if (cmd.includes("--jq") && result.code === 0) {
+      try {
+        const data = JSON.parse(result.stdout);
+        if (typeof data.head_sha === "string") head = data.head_sha;
+        else if (Object.keys(data).length === 0) {
+          return { ...result, stdout: JSON.stringify({ head_sha: head }) };
+        }
+      } catch { /* Preserve deliberately invalid replies. */ }
+    }
+    if (cmd[2] === "review" && result.code === 0) {
+      const index = cmd.indexOf("--body");
+      postedBody = index >= 0
+        ? cmd[index + 1]
+        : await deps.readFileText(cmd[cmd.indexOf("--body-file") + 1]);
+    }
+    return result;
+  };
+  return deps;
 }
 
 const ARGS = [
@@ -112,6 +142,90 @@ const ARGS = [
   "--body-file",
   "/tmp/example-review.md",
 ];
+
+Deno.test("confirmation reads the exact signed body and evaluated commit, retrying without reposting", async () => {
+  for (const foundAt of [1, 3, 0]) {
+    const body = approvedReview(REVIEWER_LINE);
+    const events: string[] = [];
+    const deps = fakeDeps();
+    let reads = 0;
+    deps.sleep = (ms) => {
+      events.push(`sleep:${ms}`);
+      return Promise.resolve();
+    };
+    deps.runCmd = (cmd) => {
+      if (cmd.includes("--check-author")) {
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      }
+      if (cmd[2] === "review") {
+        events.push("post");
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      }
+      if (cmd.includes("--jq")) {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({ head_sha: "abc" }),
+          stderr: "",
+        });
+      }
+      events.push("read");
+      reads++;
+      const reviews = reads === foundAt
+        ? [{ body, commit: { oid: "abc" } }]
+        : [{ body: body + "changed", commit: { oid: "abc" } }, { body, commit: { oid: "wrong" } }];
+      return Promise.resolve({ code: 0, stdout: JSON.stringify({ reviews }), stderr: "" });
+    };
+    assertEquals(await run([...ARGS, "--head-sha", "abc"], deps), foundAt ? 0 : 1);
+    assertEquals(events.filter((e) => e === "post").length, 1);
+    assertEquals(reads, foundAt || 3);
+    assertEquals(
+      events.filter((e) => e.startsWith("sleep:")),
+      Array((foundAt || 3) - 1).fill("sleep:5000"),
+    );
+  }
+});
+
+Deno.test("Director saves a posted review before failed confirmation and refuses a second post", async () => {
+  const events: string[] = [];
+  let saved = false;
+  const deps = fakeDeps();
+  deps.directorPost = {
+    capture: () => {
+      events.push("capture");
+      if (saved) return Promise.reject(new Error("already posted"));
+      return Promise.resolve({} as import("../src/director/review_post.ts").ReviewPostCapture);
+    },
+    save: () => {
+      events.push("save");
+      saved = true;
+      return Promise.resolve();
+    },
+  };
+  deps.runCmd = (cmd) => {
+    if (cmd.includes("--check-author")) return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    if (cmd[2] === "review") {
+      events.push("post");
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    }
+    if (cmd.includes("--jq")) {
+      return Promise.resolve({ code: 0, stdout: JSON.stringify({ head_sha: "abc" }), stderr: "" });
+    }
+    events.push("read");
+    return Promise.resolve({ code: 1, stdout: "", stderr: "unavailable" });
+  };
+  const args = [
+    ...ARGS,
+    "--head-sha",
+    "abc",
+    "--director-run",
+    "run",
+    "--director-handoff",
+    "handoff",
+  ];
+  assertEquals(await run(args, deps), 1);
+  assertEquals(await run(args, deps), 1);
+  assertEquals(events, ["capture", "post", "save", "read", "read", "read", "capture"]);
+});
 
 Deno.test("signing review u: only the closing reviewer line becomes Luna before posting", () =>
   withSigningFixture(async (signing) => {
