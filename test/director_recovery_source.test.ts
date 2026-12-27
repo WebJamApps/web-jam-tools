@@ -1,3 +1,6 @@
+import { completedAgy } from "./support/completed_agy.ts";
+import { withDirectorFixture } from "./support/director_fixture.ts";
+import { runPaths, saveRecord } from "../src/director/store.ts";
 import { assertEquals } from "@std/assert";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { type Assignment, prestartRefusalReason } from "../src/director/record.ts";
@@ -264,3 +267,164 @@ Deno.test("restart inspection verifies refused pre-start PR launches for agy and
     await claudeWorker.status;
   }
 });
+
+Deno.test("a completed publication survives hook rotation without recreating identity", () =>
+  withDirectorFixture(async (fx) => {
+    const { inspect, a, author, log, hook, env, options, path, steps, write, record, h } =
+      await completedAgy(fx);
+    const check = async (expected: string | undefined) =>
+      assertEquals((await inspect(a)).publication?.author, expected);
+    await check(author);
+    assertEquals(await Deno.stat(log).catch(() => null), null);
+    options.readAgyProcesses = () =>
+      Promise.resolve([{ pid: 77, cwd: fx.root, conversationId: "other" }]);
+    for (
+      const [data, expected] of [
+        ['{"conversationId":"other"}', author],
+        ['{"event":"PreToolUse"}', author],
+        [hook, author],
+        [
+          "{bad",
+          undefined,
+        ],
+        [
+          '{"conversationId":"worker-a","modelName":"different","transcriptPath":"other"}',
+          undefined,
+        ],
+      ] as const
+    ) {
+      await Deno.writeTextFile(log, data);
+      await check(expected);
+      assertEquals(await Deno.readTextFile(log), data);
+    }
+    await Deno.writeTextFile(log, hook);
+    env.AGY_HOOK_RECORD_PATH = fx.root;
+    await check(undefined);
+    env.AGY_HOOK_RECORD_PATH = "off";
+    await check(undefined);
+    env.AGY_HOOK_RECORD_PATH = log;
+    options.readAgyProcesses = () => Promise.resolve([{ pid: 77, conversationId: "worker-a" }]);
+    assertEquals((await inspect(a)).worker, "running");
+    options.readAgyProcesses = () => Promise.resolve([]);
+    const good = await Deno.readTextFile(path);
+    for (
+      const change of [
+        good.slice(0, -1),
+        good.replace("finished with result", "still running"),
+        good.replace('"step_index":1', '"step_index":3'),
+        good.replace(a.worker.model, "another-model"),
+        good.replace("tools#23", "tools#24"),
+        good +
+        JSON.stringify({
+          ...steps[4],
+          created_at: h.intendedAt,
+          source: "MODEL",
+          step_index: 5,
+          status: "DONE",
+        }) + "\n",
+        good +
+        JSON.stringify({ ...steps[0], created_at: h.intendedAt, step_index: 5, status: "DONE" }) +
+        "\n",
+      ]
+    ) {
+      await Deno.writeTextFile(path, change);
+      await check(undefined);
+    }
+    await Deno.rename(path, path + ".other");
+    await check(undefined);
+    await Deno.symlink(path + ".other", path);
+    await check(undefined);
+    await Deno.remove(path);
+    await write();
+    for (
+      const mutate of [
+        () => h.started!.worktree = fx.root,
+        () => h.started!.sessionRef = "other",
+        () => h.outcome!.reportedModel = "another-model",
+        () => h.outcome!.observedEffort = "low",
+        () => a.worktreeObservedTurn = "handoff:deadbeef",
+        () => delete a.pullRequest!.verifiedHead,
+        () => delete h.terminalOrigin,
+        () => h.coordinatorGeneration = 999,
+      ]
+    ) {
+      const original = structuredClone(a);
+      mutate();
+      await Deno.writeTextFile(runPaths(record.runId, options).state, JSON.stringify(record));
+      await check(undefined);
+      Object.assign(a, original);
+      Object.assign(h, a.handoffs[0]);
+      a.handoffs[0] = h;
+    }
+    await saveRecord(record, options);
+    await check(author);
+    await Deno.writeTextFile(a.worktree + "/unpublished", "local change");
+    assertEquals((await inspect(a)).worktree, "changed");
+    await check(undefined);
+  }));
+
+Deno.test("a finished continuation survives coordinator transfer but an uncertain turn holds", () =>
+  withDirectorFixture(async (fx) => {
+    const { inspect, a, h, record, options, steps, write, author } = await completedAgy(fx);
+    const at = h.outcome!.recordedAt;
+    const second = new Date(Date.parse(at) + 1000).toISOString();
+    record.previousCoordinators.push({ ...record.coordinator, endedAt: at });
+    record.coordinator = {
+      ...record.coordinator,
+      sessionId: "successor",
+      generation: 2,
+      since: at,
+    };
+    a.continuation = {
+      id: "beef",
+      intendedAt: second,
+      terminalOrigin: h.terminalOrigin,
+      coordinatorGeneration: 2,
+      priorPrompted: false,
+      priorTurnStatus: "finished",
+      askObstacle: false,
+      outcome: {
+        status: "observed",
+        recordedAt: second,
+        reason: "verified",
+        attempted: true,
+        turnStatus: "finished",
+        observedEffort: "high",
+      },
+    };
+    a.worktreeObservedTurn = "continuation:beef";
+    steps.push({ ...steps[0], created_at: second, content: "Continue" }, {
+      ...steps[4],
+      created_at: second,
+    });
+    await write();
+    await saveRecord(record, options);
+    assertEquals((await inspect(a)).publication?.author, author);
+    a.continuation.outcome!.status = "uncertain";
+    await saveRecord(record, options);
+    assertEquals((await inspect(a)).worker, "unknown");
+  }));
+
+Deno.test("completed evidence never substitutes for a live caller or an unpublished turn", () =>
+  withDirectorFixture(async (fx) => {
+    const { a, options } = await completedAgy(fx);
+    let calls = 0;
+    const inspect = localRecoverySource(options, {
+      author: () => {
+        calls++;
+        throw new Error("No live identity");
+      },
+      idle: () => Promise.resolve(true),
+    });
+    for (
+      const changed of [
+        { ...a, status: "dispatched" as const },
+        { ...a, status: "failed" as const, skill: "fix-pr" as const },
+        { ...a, skill: "pr-review" as const },
+        { ...a, status: "intended" as const },
+      ]
+    ) assertEquals((await inspect(changed)).worker, "unknown");
+    assertEquals(calls, 4);
+    const busy = localRecoverySource(options, { checkoutIdle: () => Promise.resolve(false) });
+    assertEquals((await busy(a)).worker, "running");
+  }));

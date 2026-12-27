@@ -1,3 +1,4 @@
+import { publicationQueue } from "./support/completed_agy.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import {
@@ -8,7 +9,11 @@ import {
 import { directorCommand } from "../scripts/director.ts";
 import type { PrHandoffSource } from "../src/director/pr_handoff.ts";
 import type { RunRecord } from "../src/director/record.ts";
-import { liveUnusedRepairRelease } from "../src/director/repair_checkout.ts";
+import {
+  liveUnusedRepairRelease,
+  prepareRepairCheckout,
+  reconcileRepairCheckout,
+} from "../src/director/repair_checkout.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueFacts } from "../src/director/queue_github.ts";
@@ -1504,3 +1509,55 @@ for (
       assertEquals(stateAfter, stateBefore);
     }));
 }
+
+Deno.test("two restarts reuse the created repair checkout after hook rotation", () =>
+  withDirectorFixture(async (fx) => {
+    const { reserve, queue, runId, id, options, digest, log, pr } = await publicationQueue(fx);
+    await reserve();
+    const reconcile = () =>
+      reconcileRepairCheckout(runId, id, queue(), options, {
+        verify: () => Promise.resolve(digest),
+        git: (_cwd, args) =>
+          Promise.resolve({ code: 0, stdout: args[0] === "symbolic-ref" ? "fix-pr/7" : fx.root }),
+      });
+    for (let i = 0; i < 2; i++) {
+      assertEquals((await reconcile()).status, "created");
+      assertEquals((await queue().inspect(pr.repository, 7)).branch?.state, "behind");
+      assertEquals(await Deno.readTextFile(log), '{"conversationId":"other"}');
+    }
+    await Deno.writeTextFile(log, "{bad");
+    await assertRejects(reconcile);
+    assert((await queue(false).inspect(pr.repository, 7)).obstacle?.includes("Antigravity"));
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    assertEquals(saved.record.repairCheckouts?.map((c) => [c.id, c.status]), [[id, "created"]]);
+    assertEquals(saved.record.assignments, []);
+    assertEquals(saved.record.approvals, []);
+  }));
+
+Deno.test("a changed publication cannot reserve a repair even if both inspections find a finished turn", () =>
+  withDirectorFixture(async (fx) => {
+    const { queue, options, runId, pr, steps, write } = await publicationQueue(fx);
+    const source = queue();
+    let reads = 0;
+    await assertRejects(
+      () =>
+        prepareRepairCheckout(runId, pr.repository, 7, {
+          ...source,
+          inspect: async (...args) => {
+            const item = await source.inspect(...args);
+            if (++reads === 1) {
+              steps[4].content = "Replaced response";
+              await write();
+            }
+            return item;
+          },
+        }, options),
+      Error,
+      "before reserving",
+    );
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    assertEquals(saved.record.repairCheckouts ?? [], []);
+    assertEquals(reads, 2);
+  }));
