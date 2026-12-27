@@ -1,4 +1,10 @@
-import { approval, hookTestHome, row } from "./fixtures/agent_messages.ts";
+import {
+  approval,
+  historyFixture,
+  hookTestHome,
+  linkDelivery,
+  row,
+} from "./fixtures/agent_messages.ts";
 // test/agy_skill_run_hook.test.ts — web-jam-tools#1319
 //
 // Comprehensive unit and end-to-end integration tests for:
@@ -336,6 +342,17 @@ Deno.test("Helper agent: holds nothing Josh typed, message folder names starting
 
     const res = isSkillRunOpen(helperTranscript, helperId, MOCK_PLUGIN_SKILLS, MOCK_USER_SKILLS);
     assertEquals(res.outcome, "open");
+    using history = historyFixture("agy");
+    const link = linkDelivery("agy", parentId, parentTranscript, "/work-issue web-jam-tools#1304");
+    history.save([link]);
+    const verifyParent = () =>
+      check(helperTranscript, helperId, MOCK_PLUGIN_SKILLS, MOCK_USER_SKILLS, history.home);
+    assertEquals(verifyParent().outcome, "not_open");
+    history.save([{ ...link, link: undefined, outcome: "pending" }]);
+    const uncertain = verifyParent();
+    assert(
+      uncertain.outcome === "cannot_tell" && uncertain.reason?.includes("Cannot tell who sent"),
+    );
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }

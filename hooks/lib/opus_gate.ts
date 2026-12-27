@@ -58,6 +58,7 @@ import {
   isHumanPrompt,
   isUserTurnBoundary,
   parseTranscriptJsonl,
+  queuedClaudePrompt,
   type TranscriptEntry,
 } from "./select_transcript_entry.ts";
 import { slashCommandFromInvocationWrapper } from "./check_token_write_authorization.ts";
@@ -680,7 +681,9 @@ function findSpawningContext(
   files: SessionFiles,
   agentId: string,
   read: ReadText,
-): { entries: TranscriptEntry[]; preceding: TranscriptEntry[]; prompt: TranscriptEntry } | null {
+):
+  | { entries: TranscriptEntry[]; preceding: TranscriptEntry[]; prompt: TranscriptEntry | null }
+  | null {
   let meta = readSubagentMeta(files, agentId, read);
   for (let hops = 0; typeof meta?.parentAgentId === "string" && meta.parentAgentId !== ""; hops++) {
     if (hops >= MAX_SPAWN_DEPTH) return null;
@@ -698,6 +701,21 @@ function findSpawningContext(
   for (let i = spawnIndex - 1; i >= 0; i--) {
     if (isHumanPrompt(entries[i])) {
       return { entries, preceding: entries.slice(0, spawnIndex), prompt: entries[i] };
+    }
+  }
+  // If the only prompt was delivered by another agent, the record is complete.
+  // It contains no human grant and must not take the missing-evidence default.
+  if (spawnIndex >= 0) {
+    const before = parseTranscriptJsonl(raw, true);
+    const originalSpawn = before.findIndex((entry) =>
+      entry.isSidechain !== true && toolUseIds(entry).includes(toolUseId)
+    );
+    if (
+      before.slice(0, originalSpawn).some((entry) =>
+        isHumanPrompt(entry) || queuedClaudePrompt(entry)
+      )
+    ) {
+      return { entries, preceding: entries.slice(0, spawnIndex), prompt: null };
     }
   }
   return null;
@@ -1230,6 +1248,9 @@ export function decideSubagentEdit(
       "subagent",
       "The message Josh typed that spawned this Fable subagent could not be found.",
     );
+  }
+  if (!context.prompt) {
+    return deny("subagent", "Only an attributed human request can approve this helper.");
   }
   const spawningCall = newestTypedSkillCall(context.preceding);
   if (spawningCall?.command === "fix-pr") {

@@ -76,6 +76,24 @@ export function row(tool: Tool, text: string, time: number, n = 1) {
   };
 }
 
+/** Link the last original input in a native test session at its recorded time. */
+export function linkDelivery(tool: Tool, session: string, path: string, body: string): Delivery {
+  const recipient = { ...to, tool, session };
+  const history = transcript(recipient, Deno.readTextFileSync(path));
+  const turn = history.turns.at(-1)!;
+  return {
+    id: crypto.randomUUID(),
+    from: sender,
+    to: recipient,
+    typing: turn.time - 21000,
+    enter: turn.time - 20000,
+    text: labelled(sender, body),
+    outcome: "sent",
+    link: { ref: turn.ref, time: turn.time },
+    boundary: boundary(history, turn.index),
+  };
+}
+
 /** For stateless hook suites. The module owns one private, read-only, empty fixture. */
 export function hookTestHome() {
   const home = Deno.makeTempDirSync();

@@ -50,7 +50,7 @@
  *     --title "Title 3"
  */
 
-import {authorizationEntries,UncertainAuthorship} from "../hooks/lib/agent_messages.ts";
+import { UncertainAuthorship } from "../hooks/lib/agent_messages.ts";
 import { dirname } from "@std/path";
 import { parseArgs } from "@std/cli/parse-args";
 import { readCodexTypedSession } from "../hooks/lib/codex_session_reader.ts";
@@ -65,7 +65,8 @@ import {
 import {
   conversationIdFromTranscriptPath,
   loadTranscript,
-  parseTranscriptJsonl, tagAntigravityEntries,
+  parseTranscriptJsonl,
+  tagAntigravityEntries,
   type TranscriptEntry,
 } from "../hooks/lib/select_transcript_entry.ts";
 import {
@@ -370,7 +371,7 @@ export function writeApprovalTokenSync(
  * whose conversation counts as "own", and whether this call is itself a subagent's turn.
  */
 export interface ResolvedWriteContext {
-  source?: {raw:string;tool:"claude"|"agy"};
+  source?: { raw: string; tool: "claude" | "agy" };
   entries: TranscriptEntry[];
   ownConversationId: string | null;
   isSubagentInvocation: boolean;
@@ -414,11 +415,12 @@ export async function resolveClaudeCodeWriteContext(
     return null;
   }
   if (!matchPath) return null;
-  const raw=await Deno.readTextFile(matchPath);
-  const entries=parseTranscriptJsonl(raw,strict);
+  const raw = await Deno.readTextFile(matchPath);
+  const entries = parseTranscriptJsonl(raw, strict);
   return {
-    entries,source:{tool:"claude",raw},
-    ownConversationId:sessionId,
+    entries,
+    source: { tool: "claude", raw },
+    ownConversationId: sessionId,
     isSubagentInvocation: tailIsCurrentlySidechain(entries),
   };
 }
@@ -503,16 +505,19 @@ export async function resolveAntigravityWriteContext(
       return null;
     }
     let entries: TranscriptEntry[];
-    let raw:string;
+    let raw: string;
     try {
-      raw=await Deno.readTextFile(targetTranscriptPath);
-      entries=tagAntigravityEntries(parseTranscriptJsonl(raw,true),{conversationId:conversationIdFromTranscriptPath(targetTranscriptPath)});
+      raw = await Deno.readTextFile(targetTranscriptPath);
+      entries = tagAntigravityEntries(parseTranscriptJsonl(raw, true), {
+        conversationId: conversationIdFromTranscriptPath(targetTranscriptPath),
+      });
     } catch {
       return null;
     }
     return {
       entries,
-      source:{tool:"agy",raw},ownConversationId: targetConversationId,
+      source: { tool: "agy", raw },
+      ownConversationId: targetConversationId,
       isSubagentInvocation: await antigravityTranscriptIsSubagent(
         targetTranscriptPath,
         targetConversationId,
@@ -621,10 +626,12 @@ export async function resolveWriteContext(
 ): Promise<ResolvedWriteContext> {
   if (options.transcriptPath) {
     let entries: TranscriptEntry[];
-    let raw:string|undefined;
+    let raw: string | undefined;
     try {
-      raw=await Deno.readTextFile(options.transcriptPath);
-      entries=tagAntigravityEntries(parseTranscriptJsonl(raw,true),{conversationId:conversationIdFromTranscriptPath(options.transcriptPath)});
+      raw = await Deno.readTextFile(options.transcriptPath);
+      entries = tagAntigravityEntries(parseTranscriptJsonl(raw, true), {
+        conversationId: conversationIdFromTranscriptPath(options.transcriptPath),
+      });
     } catch {
       entries = [];
     }
@@ -632,7 +639,8 @@ export async function resolveWriteContext(
     const isAntigravityTranscript = antigravityBrainRoot(options.transcriptPath) !== null;
     return {
       entries,
-      ownConversationId, source:raw?{raw, tool:isAntigravityTranscript?"agy":"claude"}:undefined,
+      ownConversationId,
+      source: raw ? { raw, tool: isAntigravityTranscript ? "agy" : "claude" } : undefined,
       isSubagentInvocation: tailIsCurrentlySidechain(entries) ||
         (isAntigravityTranscript &&
           await antigravityTranscriptIsSubagent(options.transcriptPath, ownConversationId || "")),
@@ -648,14 +656,19 @@ export async function resolveWriteContext(
     return {
       // Only a real typed skill is adapted; plain prose never becomes a filing invocation.
       entries: call
-        ? [{ type: "user", message: { role: "user", content: `/${call.name} ${call.arguments}` } }]
+        ? [{
+          type: "user",
+          timestamp: call.timestamp,
+          origin: { kind: "human" },
+          message: { role: "user", content: `/${call.name} ${call.arguments}` },
+        }]
         : [],
       ownConversationId: session.threadId,
       isSubagentInvocation: false,
     };
   }
 
-  const claudeCode = await resolveClaudeCodeWriteContext(options.sessionId,true);
+  const claudeCode = await resolveClaudeCodeWriteContext(options.sessionId, true);
   if (claudeCode) return claudeCode;
 
   // The conversation the skill-run hook handed this command, read in strict mode: never the newest
@@ -670,13 +683,6 @@ export async function resolveWriteContext(
   return { entries: [], ownConversationId: null, isSubagentInvocation: false };
 }
 
-/** Serve token and fix-pr checks from the same original transcript snapshot. */
-export function attributedContext(context:ResolvedWriteContext,home?:string) {
-  const {source,ownConversationId:session}=context;
-  if (!source||!session||context.isSubagentInvocation) return context;
-  return {...context,entries:authorizationEntries({tool:source.tool,session},source.raw,context.entries,home)};
-}
-
 /** Runs the decision 21 authorization check for one CLI invocation. Exported for testing. */
 export async function authorizeWrite(
   options: {
@@ -684,14 +690,14 @@ export async function authorizeWrite(
     transcriptPath?: string;
     conversationId?: string;
     titles?: readonly string[];
-    home?:string;
+    home?: string;
   },
 ): Promise<TokenWriteAuthorizationResult> {
-  try{
-    const context = attributedContext(await resolveWriteContext(options),options.home);
-    return checkTokenWriteAuthorization({ ...context, titles: options.titles });
-  }catch(error){
-    if(error instanceof UncertainAuthorship)return {ok:false,reason:error.message};
+  try {
+    const context = await resolveWriteContext(options);
+    return checkTokenWriteAuthorization({ ...context, titles: options.titles }, options.home);
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) return { ok: false, reason: error.message };
     throw error;
   }
 }

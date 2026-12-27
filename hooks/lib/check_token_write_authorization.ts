@@ -18,6 +18,7 @@
  * script's `import.meta.main` block is the only place that does real file I/O.
  */
 
+import { authorizationEntries, UncertainAuthorship } from "./agent_messages.ts";
 import {
   entryConversationId,
   extractEntryText,
@@ -234,6 +235,8 @@ export function filingSkillInvoked(text: string): FilingSkill | null {
 }
 
 export interface TokenWriteAuthorizationContext {
+  /** Required for native records. The Codex adapter already verifies and selects its typed call. */
+  source?: { raw: string; tool: "claude" | "agy" };
   /** The transcript entries to scan — the invoking session's own transcript. */
   entries: readonly TranscriptEntry[];
   /** Claude Code: the session id. Antigravity: the conversationId. Empty/null means undetermined
@@ -453,6 +456,7 @@ function checkChatApproval(
  */
 export function checkTokenWriteAuthorization(
   ctx: TokenWriteAuthorizationContext,
+  home?: string,
 ): TokenWriteAuthorizationResult {
   if (ctx.isSubagentInvocation) {
     return {
@@ -470,10 +474,25 @@ export function checkTokenWriteAuthorization(
     };
   }
 
-  const bySkill = checkFilingSkillInvocation(ctx, ctx.ownConversationId);
+  const session = ctx.ownConversationId;
+  if (ctx.source) {
+    try {
+      const entries = authorizationEntries(
+        { tool: ctx.source.tool, session },
+        ctx.source.raw,
+        ctx.entries,
+        home,
+      );
+      ctx = { ...ctx, entries };
+    } catch (error) {
+      if (error instanceof UncertainAuthorship) return { ok: false, reason: error.message };
+      throw error;
+    }
+  }
+  const bySkill = checkFilingSkillInvocation(ctx, session);
   if (bySkill.ok || !ctx.titles) return bySkill;
 
-  const byChat = checkChatApproval(ctx, ctx.ownConversationId);
+  const byChat = checkChatApproval(ctx, session);
   if (byChat.ok) return { ok: true, via: "chat-approval" };
   return {
     ok: false,

@@ -1,4 +1,5 @@
-import { emptyHistory } from "./fixtures/agent_messages.ts";
+import { FIXTURES } from "./gate1_reply_fixtures.ts";
+import { emptyHistory, historyFixture, linkDelivery, offer } from "./fixtures/agent_messages.ts";
 /**
  * test/fix_run.test.ts
  *
@@ -1369,3 +1370,41 @@ Deno.test("fixPrInstructions leaves what Josh asked once the target's mentions a
   ];
   for (const [args, expected] of cases) assertEquals(fixPrInstructions(args), expected, args);
 });
+
+for (const surface of FIXTURES) {
+  Deno.test(
+    surface.name + " a delivered fix-pr cannot retarget a push and doubtful input blocks it",
+    async () => {
+      const tool = surface.name === "Codex" ? "codex" : surface.name === "agy" ? "agy" : "claude";
+      using state = historyFixture(tool);
+      const original = "/fix-pr web-jam-tools#2345";
+      const text = "/fix-pr web-jam-tools#6789";
+      const session = await surface.build(state.home, [
+        { kind: "josh", text: original, at: new Date(offer - 90000) },
+        { kind: "josh", text, at: new Date(offer) },
+      ]);
+      const readSkillCall = () =>
+        readTypedSkillCall((name) =>
+          name === "CLAUDE_CODE_SESSION_ID" && tool === "claude"
+            ? session.sessionId
+            : session.env(name)
+        );
+      const link = linkDelivery(tool, session.sessionId, session.transcriptPath, text);
+      state.save([link]);
+      assertEquals((await readSkillCall())?.arguments, "web-jam-tools#2345");
+      state.save([{ ...link, link: undefined, outcome: "pending" }]);
+      let pushes = 0;
+      assertEquals(
+        await runPush([], state.home, {
+          branch: "feature",
+          readSkillCall,
+          spawnPush: () => Promise.resolve(++pushes),
+        }),
+        1,
+      );
+      assertEquals(pushes, 0);
+      const resolved = await resolveTargetCli(["--from-session"], { readSkillCall });
+      assertStringIncludes(JSON.stringify(resolved), "Cannot tell who sent");
+    },
+  );
+}

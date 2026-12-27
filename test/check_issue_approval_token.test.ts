@@ -5,6 +5,9 @@
 // session's own subagent transcript, `<project>/<session_id>/subagents/agent-<agent_id>.jsonl`. The
 // token's session matches then; every other mismatch still refuses.
 
+import { FIXTURES } from "./gate1_reply_fixtures.ts";
+import { historyFixture, linkDelivery, offer } from "./fixtures/agent_messages.ts";
+import { authorizeWrite } from "../scripts/write_issue_approval_token.ts";
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   approvingSessionId,
@@ -333,3 +336,28 @@ Deno.test("create-issue without a title exits with usage before reading the body
   assertEquals(output.code, 1);
   assertStringIncludes(new TextDecoder().decode(output.stderr), "Usage: deno task create-issue");
 });
+
+for (const surface of FIXTURES) {
+  if (surface.name === "Codex") continue;
+  Deno.test(
+    surface.name + " issue token cannot use an agent filing command or numbered chat reply",
+    async () => {
+      const tool = surface.name === "agy" ? "agy" : "claude";
+      using state = historyFixture(tool);
+      for (const text of ["/file-issue web-jam-tools create the new ticket", "1"]) {
+        const session = await surface.build(state.home, [
+          { kind: "agent", text: TITLE, at: new Date(offer - 1000) },
+          { kind: "josh", text, at: new Date(offer) },
+        ]);
+        const read = () => authorizeWrite({ ...session, home: state.home, titles: [TITLE] });
+        assertEquals((await read()).ok, true);
+        state.save([linkDelivery(tool, session.sessionId, session.transcriptPath, text)]);
+        const result = await read();
+        assertEquals(result.ok, false);
+        if (text === "1") assertStringIncludes(result.reason!, "Cannot tell who sent");
+        Deno.removeSync(state.path);
+        assertStringIncludes((await read()).reason!, state.path);
+      }
+    },
+  );
+}

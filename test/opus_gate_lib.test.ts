@@ -715,7 +715,7 @@ Deno.test("fix-pr: only a named PR in a typed skill call approves, including wra
   for (const [calls, expected] of [[approves, "allow"], [refuses, "deny"]] as const) {
     for (const call of calls) {
       // A bare number names the repository of the folder Josh typed the call in.
-      const typed = { ...human(call), promptSource: "typed", cwd: "/work/web-jam-tools" };
+      const typed = { ...human(call), cwd: "/work/web-jam-tools" };
       const read = reader({ [MAIN]: jsonl([typed, assistant("claude-fable-5-2")]) });
       assertEquals(
         decideMainThreadEdit(MAIN, read, labels, [TOOLS_FILE], twoRepos).decision,

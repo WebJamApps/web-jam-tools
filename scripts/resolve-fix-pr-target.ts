@@ -474,7 +474,12 @@ async function resolveFromSession(
   if (fromSession !== 1) return refuse("--from-session was given more than once");
   const env = deps.env ?? ((name: string) => Deno.env.get(name));
   let call;
-  try {call = await (deps.readSkillCall ?? (() => readTypedSkillCall(env)))();} catch(error){if(error instanceof UncertainAuthorship)return refuse(error.message);throw error;}
+  try {
+    call = await (deps.readSkillCall ?? (() => readTypedSkillCall(env)))();
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) return refuse(error.message);
+    throw error;
+  }
   if (!call) return refuse(noTypedCallReason(env));
   if (!isFixPrSkill(call.name)) {
     return refuse(`the newest skill call typed in this session is '${call.name}', not fix-pr`);

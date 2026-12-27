@@ -1,4 +1,5 @@
 /** Attribute original input turns. A delivery is evidence about one turn, never a new clock. */
+import { currentBranch } from "../../src/agent-message/prompts.ts";
 import {
   isUserTurnBoundary,
   queuedClaudePrompt,
@@ -203,7 +204,8 @@ export function readAgentMessages(
 /** Preserve the reason all the way to a refusal. Never turn a failed read into an empty list. */
 export class UncertainAuthorship extends Error {
   constructor(evidence: Evidence) {
-    super(`Cannot tell who sent the instruction. ${evidence.reason} (${evidence.path})`);
+    const path = evidence.reason.includes(evidence.path) ? "" : ` (${evidence.path})`;
+    super(`Cannot tell who sent the instruction. ${evidence.reason}${path}`);
     this.name = "UncertainAuthorship";
   }
 }
@@ -230,12 +232,16 @@ export function humanTurns(
 export function authorizationEntries(
   owner: Recipient,
   raw: string,
-  entries: TranscriptEntry[],
+  entries: readonly TranscriptEntry[],
   home?: string,
 ) {
   const turns = humanTurns(readAgentMessages(owner, raw, home));
   const byIndex = new Map(turns.map((turn) => [turn.index, turn]));
+  const branch = owner.tool === "claude"
+    ? new Set(currentBranch(entries.filter((r) => r.isSidechain !== true)))
+    : undefined;
   return entries.flatMap((entry, i): TranscriptEntry[] => {
+    if (branch && entry.type === "assistant" && !branch.has(entry)) return [];
     const turn = byIndex.get(i);
     if (!turn) {
       return isUserTurnBoundary(entry) || entry.type === "USER_INPUT" || queuedClaudePrompt(entry)

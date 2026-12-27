@@ -38,7 +38,7 @@ import {
   resolveSigningAuthor,
   type RunningModelOptions,
 } from "../src/shared/codex_running_model.ts";
-import {UncertainAuthorship} from "../hooks/lib/agent_messages.ts";
+import { UncertainAuthorship } from "../hooks/lib/agent_messages.ts";
 import type { CodexSkillCall } from "../hooks/lib/codex_session_reader.ts";
 import { type DirectorPushDeps, runDirectorRepairPush } from "../src/director/repair_execute.ts";
 
@@ -320,7 +320,7 @@ export async function resolveFixRun(
       : null;
     return checkFixRun(call, repo, branch, pr, resolution);
   } catch (error) {
-    if(error instanceof UncertainAuthorship)return {kind:"refused",reason:error.message};
+    if (error instanceof UncertainAuthorship) return { kind: "refused", reason: error.message };
     return { kind: "none" };
   }
 }
@@ -426,12 +426,12 @@ export async function runPush(
     ? options.branch
     : await getCurrentBranch(cwd, options?.runGit);
 
-  let call:CodexSkillCall|null=null;
-  try{
-    call=await (options?.readSkillCall ?? readTypedSkillCall)();
-  }catch(error){
-    if(error instanceof UncertainAuthorship){
-      console.error("Refused (push target): "+error.message);
+  let call: CodexSkillCall | null = null;
+  try {
+    call = await (options?.readSkillCall ?? readTypedSkillCall)();
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) {
+      console.error("Refused (push target): " + error.message);
       return 1;
     }
   }

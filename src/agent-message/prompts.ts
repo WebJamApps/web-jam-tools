@@ -99,7 +99,16 @@ export function claudeHumanText(
     return { text, command: false };
   }
   const command = CLAUDE_COMMAND.exec(text);
-  if (!command || command[1] !== command[2]) throw new Error("The human request cannot be read");
+  if (!command) {
+    // Older filing and delegation transcripts stored a single wrapper. Attribute
+    // their typed text without treating them as Claude Code Director commands.
+    const legacy =
+      /^<command-(name|message)>\/?([\w:-]+)<\/command-\1>(?:\s*<command-args>([\s\S]*)<\/command-args>)?\s*$/
+        .exec(text);
+    if (legacy) return { text: `/${legacy[2]} ${legacy[3] ?? ""}`.trim(), command: false };
+    throw new Error("The human request cannot be read");
+  }
+  if (command[1] !== command[2]) throw new Error("The human request cannot be read");
   return { text: `/${command[2]} ${command[3] ?? ""}`.trim(), command: true };
 }
 
