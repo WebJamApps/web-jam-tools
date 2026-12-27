@@ -8,7 +8,11 @@
  * Everything here is pure: reading and writing the files is `store.ts`, ownership across runs is
  * `run.ts`. A record that fails validation is unreadable, and an unreadable record decides nothing.
  */
-import { safePatchPath, validInventory, type WorkInventory } from "./inventory_record.ts";
+import {
+  validInventory,
+  validPendingPatchPathSyntax,
+  type WorkInventory,
+} from "./inventory_record.ts";
 import { decideContinuation } from "./continuation.ts";
 import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
@@ -144,6 +148,11 @@ export interface VerifiedRepairTarget {
 export interface Handoff {
   /** Worker-reported paths only. Registration grants no permission to copy. */
   registeredPatches?: string[];
+  /** Coordinator-recorded patch retirements after a patch was applied or discarded. */
+  retiredPatches?: Array<{
+    path: string;
+    disposition: "applied" | "discarded";
+  }>;
   id: string;
   /** Kept on the attempt even when a later continuation replaces the current turn. */
   notices?: WorkerNotice[];
@@ -1526,15 +1535,27 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     })
   );
   for (const h of handoffs) {
-    if (h.registeredPatches === undefined) continue;
-    const paths = h.registeredPatches;
-    const root = typeof value.worktree === "string" ? value.worktree : "";
-    if (
-      skill === "pr-review" || !Array.isArray(paths) || paths.length > 4096 ||
-      new Set(paths).size !== paths.length || !paths.every((p) =>
-        typeof p === "string" && safePatchPath(p, root)
-      )
-    ) fail(where, "invalid handoff patch paths");
+    if (h.registeredPatches !== undefined) {
+      const paths = h.registeredPatches;
+      if (
+        skill === "pr-review" || !Array.isArray(paths) || paths.length > 4096 ||
+        new Set(paths).size !== paths.length || !paths.every((p) =>
+          typeof p === "string" && validPendingPatchPathSyntax(p)
+        )
+      ) fail(where, "invalid handoff patch paths");
+    }
+    if (h.retiredPatches !== undefined) {
+      const retired = h.retiredPatches;
+      if (
+        skill === "pr-review" || !Array.isArray(retired) || retired.length > 4096 ||
+        !retired.every((item) =>
+          isObj(item) && Object.keys(item).sort().join(" ") === "disposition path" &&
+          typeof item.path === "string" && validPendingPatchPathSyntax(item.path) &&
+          (item.disposition === "applied" || item.disposition === "discarded")
+        ) ||
+        new Set(retired.map((item) => (item as { path: string }).path)).size !== retired.length
+      ) fail(where, "invalid retired patch records");
+    }
   }
   if (value.continuation !== undefined) {
     checkContinuation(value.continuation, `${where}.continuation`, {

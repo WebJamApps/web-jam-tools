@@ -11,6 +11,7 @@
  * run holds it, or a record cannot be read, the claim is refused.
  */
 import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
+import { validPatchPathSyntax, validPendingPatchPathSyntax } from "./inventory_record.ts";
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { reassignedRepairHead } from "./reassigned_repair_target.ts";
@@ -4385,6 +4386,7 @@ export async function recordWorkInventory(
   key: string,
   inventory:
     | { handoffId: string; register: string }
+    | { handoffId: string; retire: string; disposition: "applied" | "discarded" }
     | NonNullable<RunRecord["assignments"][number]["inventory"]>,
   options: DirectorOptions = {},
 ) {
@@ -4395,20 +4397,57 @@ export async function recordWorkInventory(
       (r) => {
         requireRecovered(r, key);
         const a = activeAssignment(r, key);
+        const isPatchOp = "register" in inventory || "retire" in inventory;
+        const validStatus = isPatchOp
+          ? (a?.status === "intended" || a?.status === "dispatched")
+          : a?.status === "dispatched";
         if (
-          !a || a.status !== "dispatched" ||
+          !a || !validStatus ||
           JSON.stringify(r.coordinator) !== JSON.stringify(expected.coordinator) ||
           JSON.stringify(a) !== JSON.stringify(prior) ||
           JSON.stringify(r.repairCheckouts) !== JSON.stringify(expected.repairCheckouts) ||
           a.handoffs.at(-1)?.id !== inventory.handoffId ||
-          (!("register" in inventory) &&
+          (!isPatchOp &&
             (verifiedWorktreeTurn(a) !== inventory.turn ||
               a.worktreeObservedTurn !== inventory.turn))
         ) throw new DirectorRefusal("conflict", "Worker changed during inventory");
         if ("register" in inventory) {
+          const valid = a.worktree
+            ? validPatchPathSyntax(inventory.register, a.worktree)
+            : validPendingPatchPathSyntax(inventory.register);
+          if (!valid) throw new DirectorRefusal("conflict", "Invalid patch path");
           const handoff = a.handoffs.at(-1)!;
           const paths = handoff.registeredPatches ??= [];
           if (!paths.includes(inventory.register)) paths.push(inventory.register);
+          if (handoff.retiredPatches) {
+            handoff.retiredPatches = handoff.retiredPatches.filter((item) =>
+              item.path !== inventory.register
+            );
+            if (!handoff.retiredPatches.length) delete handoff.retiredPatches;
+          }
+        } else if ("retire" in inventory) {
+          if (
+            inventory.disposition !== "applied" && inventory.disposition !== "discarded"
+          ) throw new DirectorRefusal("conflict", "Invalid patch retirement disposition");
+          const known = a.handoffs.some((h) => h.registeredPatches?.includes(inventory.retire)) ||
+            a.inventory?.entries.some((e) => e.layer === "patch" && e.path === inventory.retire) ||
+            a.inventory?.omitted.some((o) => o.layer === "patch" && o.path === inventory.retire);
+          if (!known) {
+            throw new DirectorRefusal("conflict", "Cannot retire an unregistered patch path");
+          }
+          const handoff = a.handoffs.at(-1)!;
+          const retired = handoff.retiredPatches ??= [];
+          const existing = retired.find((item) => item.path === inventory.retire);
+          if (existing) {
+            if (existing.disposition !== inventory.disposition) {
+              throw new DirectorRefusal(
+                "conflict",
+                "Patch was already retired with a different disposition",
+              );
+            }
+          } else {
+            retired.push({ path: inventory.retire, disposition: inventory.disposition });
+          }
         } else a.inventory = inventory;
         return r;
       },

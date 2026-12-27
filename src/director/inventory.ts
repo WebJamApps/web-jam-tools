@@ -1,5 +1,9 @@
 import { requireOwnedRun } from "./authority.ts";
-import { type WorkDestination, type WorkInventory } from "./inventory_record.ts";
+import {
+  validPatchPathSyntax,
+  type WorkDestination,
+  type WorkInventory,
+} from "./inventory_record.ts";
 import { issueDestination } from "./issue_worktree.ts";
 import { localPrWorktreeSource, repairDestination } from "./pr_worktree_progress.ts";
 import { activeAssignment, type Assignment, verifiedWorktreeTurn } from "./record.ts";
@@ -17,8 +21,8 @@ export interface InventorySource {
   destination(a: Assignment): Promise<WorkDestination>;
 }
 
-/** Record paths as the worker reports them, even before a stopped turn
- * is available. No file is opened during registration. */
+/** Record paths as the worker reports them, even while the worker is running
+ * or before its checkout/session has been observed. No file is opened. */
 export async function registerPatch(
   runId: string,
   key: string,
@@ -29,6 +33,21 @@ export async function registerPatch(
   const { record } = await requireOwnedRun(runId, options);
   await recordWorkInventory(record, key, { handoffId, register: path }, options);
   return { registered: true };
+}
+
+/** Record that a previously registered patch has been applied or discarded so
+ * future inventories stop expecting the file on disk. */
+export async function retirePatch(
+  runId: string,
+  key: string,
+  handoffId: string,
+  path: string,
+  disposition: "applied" | "discarded",
+  options: DirectorOptions = {},
+) {
+  const { record } = await requireOwnedRun(runId, options);
+  await recordWorkInventory(record, key, { handoffId, retire: path, disposition }, options);
+  return { retired: true, disposition };
 }
 
 /** Only a verified coordinator can register a worker's report. No worker
@@ -54,17 +73,36 @@ export async function inventoryWork(
   const cwd = a.worktree, turn = a.worktreeObservedTurn;
   await checkInventoryOwnership(record, key, options);
   const report = parseWorkReport(input, cwd);
+  const retired = new Set<string>();
+  for (const h of a.handoffs) {
+    for (const item of h.retiredPatches ?? []) retired.add(item.path);
+  }
   for (const h of a.handoffs) {
     for (const path of h.registeredPatches ?? []) {
+      if (retired.has(path)) continue;
+      if (!validPatchPathSyntax(path, cwd)) {
+        throw new Error("Registered patch path is outside the observed checkout");
+      }
       if (!report.patches.includes(path)) report.patches.push(path);
     }
   }
   // An incomplete subsequent report must not silently retire earlier patches.
   for (const entry of a.inventory?.entries ?? []) {
-    if (entry.layer === "patch" && !report.patches.includes(entry.path)) {
+    if (
+      entry.layer === "patch" && !retired.has(entry.path) && !report.patches.includes(entry.path)
+    ) {
       report.patches.push(entry.path);
     }
   }
+  for (const omitted of a.inventory?.omitted ?? []) {
+    if (
+      omitted.layer === "patch" && !retired.has(omitted.path) &&
+      !report.patches.includes(omitted.path)
+    ) {
+      report.patches.push(omitted.path);
+    }
+  }
+  report.patches.sort();
   const recovery = localRecoverySource(options);
   const evidence: InventorySource = source ?? {
     stopped: async (item) => {

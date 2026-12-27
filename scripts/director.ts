@@ -125,7 +125,12 @@ import {
   reconcileRepairCheckout,
   type RepairCheckoutDependencies,
 } from "../src/director/repair_checkout.ts";
-import { type InventorySource, inventoryWork, registerPatch } from "../src/director/inventory.ts";
+import {
+  type InventorySource,
+  inventoryWork,
+  registerPatch,
+  retirePatch,
+} from "../src/director/inventory.ts";
 import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
@@ -1541,6 +1546,12 @@ export async function directorCommand(
   if (command === "register-patch" && rest.length === 4) {
     return await registerPatch(rest[0], rest[1], rest[2], rest[3], options.director);
   }
+  if (
+    command === "retire-patch" && rest.length === 5 &&
+    (rest[4] === "applied" || rest[4] === "discarded")
+  ) {
+    return await retirePatch(rest[0], rest[1], rest[2], rest[3], rest[4], options.director);
+  }
   if (command === "inventory-work" && rest.length === 3) {
     return await inventoryWork(
       rest[0],
@@ -2172,6 +2183,7 @@ export async function directorCommand(
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
     "register-patch <run-id> <assignment> <handoff-id> <patch-path>",
+    "retire-patch <run-id> <assignment> <handoff-id> <patch-path> <applied|discarded>",
     'inventory-work <run-id> <assignment> <handoff-id> (stdin: {"files":["src/example.ts"],"patches":["review.patch"]})',
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions> [--minimums JSON]",
     "launch-pr|recheck-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",

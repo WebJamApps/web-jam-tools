@@ -74,16 +74,17 @@ export async function repairDestination(
     verified !== a.worktreeDigest || pr.number !== a.number || pr.state !== "open" ||
     pr.repository.toLowerCase() !== a.repository.toLowerCase() ||
     pr.headRepository?.toLowerCase() !== a.repository.toLowerCase() || pr.headBranch !== branch ||
-    ![action.head, head].includes(pr.head) || pr.baseBranch !== action.baseBranch ||
-    tip !== action.baseTip
+    ![action.head, head].includes(pr.head) || pr.baseBranch !== action.baseBranch
   ) {
     throw new Error("Repair destination changed");
   }
+  const targetMoved = tip !== action.baseTip;
   return {
     repository: a.repository,
     branch,
     target: action.baseBranch,
     targetTip: tip,
+    ...(targetMoved ? { recordedTargetTip: action.baseTip, targetMoved: true } : {}),
     remote: pr.head,
     pr: a.number,
   };
