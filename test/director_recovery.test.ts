@@ -2501,8 +2501,6 @@ for (const tool of ["agy", "claude-code"] as const) {
       let currentDigest = beforeDigest;
       let workerIdle = true;
       let providerCalls = 0;
-      const issueEdits = 0;
-      const pushes = 0;
 
       const writePriorTranscript = async () => {
         const prior = tool === "agy"
@@ -2636,6 +2634,13 @@ for (const tool of ["agy", "claude-code"] as const) {
             fingerprint: () => Promise.resolve(currentDigest),
             realPath: (p) => Promise.resolve(String(p)),
             launch: async (input) => {
+              await transitionContinuationLaunch(
+                runId,
+                key,
+                input.continuationId,
+                { state: "delivering" },
+                options,
+              );
               await appendDelivered(input.prompt, true);
               throw new Error("simulated crash after completion");
             },
@@ -2660,6 +2665,75 @@ for (const tool of ["agy", "claude-code"] as const) {
         assert("record" in beforeRec);
         const contId = beforeRec.record.assignments[0].continuation!.id;
         assertEquals(beforeRec.record.assignments[0].continuation?.outcome?.status, "uncertain");
+        // Remote divergence or unreadable remote holds finished recovery without finalizing or resending.
+        for (const badRemote of ["changed", "unknown"] as const) {
+          const heldRemote = await recoverIssueContinuation(runId, key, contId, {
+            ...baseRecoveryOpts(),
+            checkRemoteWork: () => Promise.resolve(badRemote),
+            retryPrompt: "Must not resend",
+          });
+          assertEquals(heldRemote.kind, "indeterminate");
+          const stillHeld = await readRun(runId, options);
+          assert("record" in stillHeld);
+          assertEquals(
+            stillHeld.record.assignments[0].continuation?.outcome?.status,
+            "uncertain",
+          );
+          assert(stillHeld.record.recoveryHolds?.includes(key.toLowerCase()));
+        }
+        // Also exercise the real defaultCheckRemoteWork probe (diverged remote branch + unreadable remote).
+        if (tool === "agy") {
+          const probeBin = join(fx.root, "finished-remote-bin");
+          await Deno.mkdir(probeBin, { recursive: true });
+          const origPath = Deno.env.get("PATH")!;
+          const sha = "a".repeat(40);
+          const setCmd = (name: string, body: string) =>
+            Deno.writeTextFile(join(probeBin, name), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
+          try {
+            Deno.env.set("PATH", probeBin + ":" + origPath);
+            await setCmd("gh", "echo '[]'");
+            // Diverged remote branch (remote head is not an ancestor of local head).
+            await setCmd(
+              "git",
+              `case "$1" in
+ branch) echo feature ;;
+ rev-parse) echo ${sha} ;;
+ ls-remote) printf '%s\\trefs/heads/feature\\n' '${"b".repeat(40)}' ;;
+ --no-replace-objects) exit 1 ;;
+ *) exit 2 ;;
+esac`,
+            );
+            const divergedFinished = await recoverIssueContinuation(runId, key, contId, {
+              ...baseRecoveryOpts(),
+              checkRemoteWork: undefined,
+              retryPrompt: "Must not resend",
+            });
+            assertEquals(divergedFinished.kind, "indeterminate");
+            assert(
+              divergedFinished.decision.reason.includes("Unexpected remote branch") ||
+                divergedFinished.decision.reason.includes("unexpected remote branch"),
+            );
+            // Unreadable remote (ls-remote fails).
+            await setCmd(
+              "git",
+              `case "$1" in
+ branch) echo feature ;;
+ rev-parse) echo ${sha} ;;
+ ls-remote) exit 1 ;;
+ *) exit 2 ;;
+esac`,
+            );
+            const unreadableFinished = await recoverIssueContinuation(runId, key, contId, {
+              ...baseRecoveryOpts(),
+              checkRemoteWork: undefined,
+              retryPrompt: "Must not resend",
+            });
+            assertEquals(unreadableFinished.kind, "indeterminate");
+            assert(unreadableFinished.decision.reason.includes("could not be verified"));
+          } finally {
+            Deno.env.set("PATH", origPath);
+          }
+        }
         const recovered = await recoverIssueContinuation(runId, key, contId, {
           ...baseRecoveryOpts(),
           retryPrompt: "Must not resend",
@@ -2671,6 +2745,47 @@ for (const tool of ["agy", "claude-code"] as const) {
         assertEquals(afterRec.record.assignments[0].worktreeDigest, afterDigest);
         assertEquals(providerCalls, 0);
         // Clean up active run by completing it before next scenario.
+        afterRec.record.status = "complete";
+        afterRec.record.assignments[0].status = "completed";
+        await saveRecord(afterRec.record, options);
+      }
+
+      // Scenario 1b (agy): Reserved attempt (never transitioned to "delivering") must NOT be credited
+      // with a separate matching turn in the same conversation.
+      if (tool === "agy") {
+        const { runId, key } = await seedRun();
+        const prompt = "Continue";
+        await resumeAgy(runId, key, prompt, {
+          director: options,
+          requireReceipt: true,
+          capacity: () => Promise.resolve("available"),
+          verifyWorktree: () => Promise.resolve(true),
+          verifySession: () => Promise.resolve(true),
+          isIdle: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(currentDigest),
+          realPath: (p) => Promise.resolve(String(p)),
+          launch: async (input) => {
+            // Simulate Director stopping while launch.state stays "reserved", and a separate
+            // manual turn sending the same short prompt in the conversation.
+            await appendDelivered(input.prompt, true);
+            throw new Error("interrupted while reserved");
+          },
+        });
+        const beforeRec = await readRun(runId, options);
+        assert("record" in beforeRec);
+        const contId = beforeRec.record.assignments[0].continuation!.id;
+        assertEquals(beforeRec.record.assignments[0].continuation?.launch?.state, "reserved");
+        const held = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          retryPrompt: "Must not resend",
+        });
+        assertEquals(held.kind, "indeterminate");
+        assert(held.decision.reason.includes("did not record delivery"));
+        const afterRec = await readRun(runId, options);
+        assert("record" in afterRec);
+        assertEquals(afterRec.record.assignments[0].continuation?.outcome?.status, "uncertain");
+        assert(afterRec.record.recoveryHolds?.includes(key.toLowerCase()));
+        assertEquals(providerCalls, 0);
         afterRec.record.status = "complete";
         afterRec.record.assignments[0].status = "completed";
         await saveRecord(afterRec.record, options);
@@ -2691,6 +2806,13 @@ for (const tool of ["agy", "claude-code"] as const) {
             fingerprint: () => Promise.resolve(currentDigest),
             realPath: (p) => Promise.resolve(String(p)),
             launch: async (input) => {
+              await transitionContinuationLaunch(
+                runId,
+                key,
+                input.continuationId,
+                { state: "delivering" },
+                options,
+              );
               await appendDelivered(input.prompt, false);
               throw new Error("lost connection while worker running");
             },
@@ -2714,6 +2836,48 @@ for (const tool of ["agy", "claude-code"] as const) {
         const saved = await readRun(runId, options);
         assert("record" in saved);
         const contId = saved.record.assignments[0].continuation!.id;
+        // Failed session or checkout verification must stay indeterminate (never message-arrived-active).
+        workerIdle = false;
+        const badSession = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          verifySession: () => Promise.resolve(false),
+          retryPrompt: "Must not resend",
+        });
+        assertEquals(badSession.kind, "indeterminate");
+        const badWorktree = await recoverIssueContinuation(runId, key, contId, {
+          ...baseRecoveryOpts(),
+          verifyWorktree: () => Promise.resolve(false),
+          retryPrompt: "Must not resend",
+        });
+        assertEquals(badWorktree.kind, "indeterminate");
+        if (tool === "agy") {
+          // A different agy conversation using the same worktree must NOT report message-arrived-active.
+          const otherBusy = await recoverIssueContinuation(runId, key, contId, {
+            ...baseRecoveryOpts(),
+            isIdle: undefined,
+            director: fx.options(SESSION_A, {
+              readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+              allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+              readAgyProcesses: () =>
+                Promise.resolve([{ pid: 9999, cwd: worktree, conversationId: "other-conv" }]),
+            }),
+            retryPrompt: "Must not resend",
+          });
+          assertEquals(otherBusy.kind, "indeterminate");
+          // The verified original conversation running in the checkout reports message-arrived-active.
+          const selfRunning = await recoverIssueContinuation(runId, key, contId, {
+            ...baseRecoveryOpts(),
+            isIdle: undefined,
+            director: fx.options(SESSION_A, {
+              readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+              allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+              readAgyProcesses: () =>
+                Promise.resolve([{ pid: 9998, cwd: worktree, conversationId: session }]),
+            }),
+            retryPrompt: "Must not resend",
+          });
+          assertEquals(selfRunning.kind, "message-arrived-active");
+        }
         // Worker still running -> message-arrived-active.
         workerIdle = false;
         const activeRes = await recoverIssueContinuation(runId, key, contId, {
@@ -2950,8 +3114,6 @@ esac`,
         const kinds = [first.kind, second.kind].sort();
         assertEquals(kinds, ["already-recovered", "retried"]);
         assertEquals(providerCalls, 1);
-        assertEquals(issueEdits, 0);
-        assertEquals(pushes, 0);
         const winner = first.kind === "retried" ? first : second;
         const loser = first.kind === "already-recovered" ? first : second;
         assert(winner.kind === "retried" && loser.kind === "already-recovered");

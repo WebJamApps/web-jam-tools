@@ -11,7 +11,7 @@ import {
 } from "../src/director/dispatch.ts";
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import type { RunScope } from "../src/director/record.ts";
+import { activeAssignment, type RunScope } from "../src/director/record.ts";
 import {
   createPrHistoryReader,
   openPrHistory,
@@ -31,6 +31,7 @@ import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { pullRequestScopeFor } from "../src/director/pull_request_invocation.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
+import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   attestCodexOverride,
   completeIssueRun,
@@ -1419,41 +1420,73 @@ export async function directorCommand(
         if (!discovery || !readPlan || !queueSource) {
           throw new Error("Retrying a refused continuation requires fresh plan and queue evidence");
         }
-        const queue = await refreshReviewQueue(targetRunId, queueSource, undefined, dir);
+        const alreadyRecovered = async () => {
+          const current = await readRun(targetRunId, dir);
+          const existing = "record" in current
+            ? activeAssignment(current.record, targetKey)
+            : undefined;
+          return Boolean(
+            existing?.previousContinuations?.some((item) =>
+              item.id === targetContinuationId && item.recovery !== undefined
+            ) ||
+              (existing?.continuation?.id === targetContinuationId &&
+                existing.continuation.recovery !== undefined),
+          );
+        };
+        let queue: Awaited<ReturnType<typeof refreshReviewQueue>> | undefined;
+        for (let attempt = 0; attempt < 2 && !await alreadyRecovered(); attempt += 1) {
+          try {
+            queue = await refreshReviewQueue(targetRunId, queueSource, undefined, dir);
+            break;
+          } catch (error) {
+            if (
+              !(error instanceof DirectorRefusal) ||
+              error.message !== "Tracked PRs or queue state changed during refresh"
+            ) throw error;
+            if (await alreadyRecovered()) break;
+            if (attempt === 1) throw error;
+          }
+        }
         const home = dir.env?.("HOME") ?? Deno.env.get("HOME");
         const pickup = options.pickup ??
           (home
             ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
             : undefined);
-        checkPlan = liveRecoveryPlan(
-          targetRunId,
-          discovery,
-          readPlan,
-          queue,
-          liveCapacity,
-          dir,
-          pickup
-            ? async (assignment) => {
-              const decision = await assessedStaleSource(targetRunId, pickup, dir).assess(
-                assignment.repository,
-                assignment.number,
-              );
-              return JSON.stringify(decision.request.worker) === JSON.stringify(assignment.worker);
-            }
-            : undefined,
-          async (assignment) => {
-            const source = options.discoverySource ?? githubDiscovery();
-            const ref = { repo: assignment.repository, number: assignment.number };
-            const [issue, blockers] = await Promise.all([source.issue(ref), source.blockers(ref)]);
-            const states = await Promise.all(blockers.map((blocker) => source.issue(blocker)));
-            return {
-              issue,
-              clear: states.every((blocker, idx) =>
-                issueKey(blocker.ref) === issueKey(blockers[idx]) && blocker.state === "closed"
-              ),
-            };
-          },
-        );
+        checkPlan = queue
+          ? liveRecoveryPlan(
+            targetRunId,
+            discovery,
+            readPlan,
+            queue,
+            liveCapacity,
+            dir,
+            pickup
+              ? async (assignment) => {
+                const decision = await assessedStaleSource(targetRunId, pickup, dir).assess(
+                  assignment.repository,
+                  assignment.number,
+                );
+                return JSON.stringify(decision.request.worker) ===
+                  JSON.stringify(assignment.worker);
+              }
+              : undefined,
+            async (assignment) => {
+              const source = options.discoverySource ?? githubDiscovery();
+              const ref = { repo: assignment.repository, number: assignment.number };
+              const [issue, blockers] = await Promise.all([
+                source.issue(ref),
+                source.blockers(ref),
+              ]);
+              const states = await Promise.all(blockers.map((blocker) => source.issue(blocker)));
+              return {
+                issue,
+                clear: states.every((blocker, idx) =>
+                  issueKey(blocker.ref) === issueKey(blockers[idx]) && blocker.state === "closed"
+                ),
+              };
+            },
+          )
+          : () => Promise.resolve(false);
       }
       return await recoverIssueContinuation(targetRunId, targetKey, targetContinuationId, {
         ...options.continuationRecovery,

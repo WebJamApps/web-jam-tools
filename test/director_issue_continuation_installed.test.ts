@@ -551,19 +551,49 @@ exec '${Deno.execPath()}' "$@"
       assertEquals(first.launch?.state, "refused");
       assertEquals(first.launch?.refusalCode, "wrapper-refused");
       await attestCurrentPlan();
-      const ok1 = await runInstalled([
-        "recover-issue-continuation",
-        run.runId,
-        claim.key,
-        first.id,
-        "--retry",
-        firstPrompt,
+      // Race two installed `--retry` commands concurrently on the same verified refusal.
+      const [retryA, retryB] = await Promise.all([
+        runInstalled([
+          "recover-issue-continuation",
+          run.runId,
+          claim.key,
+          first.id,
+          "--retry",
+          firstPrompt,
+        ]),
+        runInstalled([
+          "recover-issue-continuation",
+          run.runId,
+          claim.key,
+          first.id,
+          "--retry",
+          firstPrompt,
+        ]),
       ]);
-      assertEquals(ok1.code, 0, ok1.stderr);
-      assertEquals(JSON.parse(ok1.stdout).kind, "retried", ok1.stdout);
+      assertEquals(retryA.code, 0, retryA.stderr);
+      assertEquals(retryB.code, 0, retryB.stderr);
+      const parsedA = JSON.parse(retryA.stdout);
+      const parsedB = JSON.parse(retryB.stdout);
+      assertEquals([parsedA.kind, parsedB.kind].sort(), ["already-recovered", "retried"]);
+      assertEquals(parsedA.successorContinuationId, parsedB.successorContinuationId);
+      assert(
+        typeof parsedA.successorContinuationId === "string" &&
+          parsedA.successorContinuationId.length > 0,
+      );
       assertEquals(await providerCallCount(), 1);
+      const recordedCalls = (await Deno.readTextFile(agyCallsLog)).trim().split("\n").filter(
+        Boolean,
+      );
+      assertEquals(recordedCalls, [`${NEON}\tconv-neon-installed\t${firstPrompt}`]);
+      assertEquals((await Deno.readTextFile(ghWritesLog)).trim(), "");
+      const raceBareRefs = new TextDecoder().decode(
+        (await git(bare, ["for-each-ref", "--format=%(refname)"])).stdout,
+      ).trim().split("\n").filter(Boolean);
+      assertEquals(raceBareRefs, [branchRef, "refs/heads/dev"]);
       let state = await readRun(run.runId, localOpts);
       assert("record" in state);
+      assertEquals(state.record.assignments[0].continuation?.id, parsedA.successorContinuationId);
+      assertEquals(state.record.assignments[0].continuation?.predecessorId, first.id);
       assertEquals(state.record.assignments[0].continuation?.outcome?.status, "observed");
       assertEquals(state.record.assignments[0].continuation?.launch?.state, "delivering");
 
@@ -680,7 +710,7 @@ exec '${Deno.execPath()}' "$@"
       assertEquals(JSON.parse(recMid.stdout).kind, "message-arrived-incomplete");
       assertEquals(await providerCallCount(), 3);
 
-      // 6. Older saved record without receipt: indeterminate without trace, restored with conclusive --trace!
+      // 6. Older saved record without receipt stays held both without and with a legacy --trace.
       await writePriorTranscript();
       const cleanDigest = await worktreeFingerprint(worktree);
       state = await readRun(run.runId, localOpts);

@@ -52,7 +52,7 @@ import {
 } from "./run.ts";
 import { readRun } from "./store.ts";
 import { workerChecks } from "./worker_notices.ts";
-import { agyWorkerIdle } from "./terminal_capacity.ts";
+import { agyWorkerRunningState } from "./terminal_capacity.ts";
 
 function unresolvedIntent(
   record: import("./record.ts").RunRecord,
@@ -572,7 +572,7 @@ export async function verifyTrustedLaunchTrace(
     continuation: ContinuationRecord;
     realPath?: (path: string) => Promise<string>;
   },
-): Promise<{ ok: true; reason: string; priorTurn?: string } | { ok: false; reason: string }> {
+): Promise<{ ok: false; reason: string }> {
   if (!trace || typeof trace !== "object" || Array.isArray(trace)) {
     return { ok: false, reason: "Launch trace is missing or malformed" };
   }
@@ -1063,18 +1063,26 @@ export async function recoverIssueContinuation(
         );
       const clearHold = !hasOtherIntents;
 
-      let workerIdle = false;
-      let idleKnown = false;
+      let workerState: "idle" | "running-self" | "other-busy" | "unknown" = "unknown";
       try {
-        workerIdle = options.isIdle
-          ? await options.isIdle(structuredClone(assignment))
-          : tool === "agy"
-          ? await agyWorkerIdle(assignment.worker.sessionRef, assignment.worktree, dir)
-          : await claudeWorkerIdle(assignment.worker.sessionRef);
-        idleKnown = true;
+        if (options.isIdle) {
+          workerState = await options.isIdle(structuredClone(assignment)) ? "idle" : "running-self";
+        } else if (tool === "agy") {
+          workerState = await agyWorkerRunningState(
+            assignment.worker.sessionRef,
+            assignment.worktree,
+            dir,
+          );
+        } else {
+          workerState = await claudeWorkerIdle(assignment.worker.sessionRef)
+            ? "idle"
+            : "running-self";
+        }
       } catch {
-        idleKnown = false;
+        workerState = "unknown";
       }
+      const idleKnown = workerState !== "unknown";
+      const workerIdle = workerState === "idle";
 
       let sessionOk = false;
       try {
@@ -1123,15 +1131,23 @@ export async function recoverIssueContinuation(
       const expectedBeforeDigest = continuation.launch?.worktreeDigest ??
         continuation.external?.worktreeDigest ??
         assignment.worktreeDigest;
+      const launch = continuation.launch;
+      const launchAllowsDelivery = launch !== undefined &&
+        launch.state === "delivering" &&
+        launch.tool === tool &&
+        launch.worktree === assignment.worktree &&
+        (continuation.external === undefined ||
+          launch.promptDigest === continuation.external.promptDigest);
 
       // 1. Message arrived and finished in transcript.
       if (transcript.kind === "arrived-finished") {
-        if (continuation.launch?.state === "refused") {
+        if (!launchAllowsDelivery) {
           return {
             decision: "indeterminate" as const,
             evidenceSource: "insufficient" as const,
-            reason:
-              "Conflicting evidence: launcher recorded refusal yet the continuation prompt arrived in the transcript",
+            reason: launch?.state === "refused"
+              ? "Conflicting evidence: launcher recorded refusal yet the continuation prompt arrived in the transcript"
+              : "Conflicting evidence: launcher did not record delivery for this attempt, yet a matching prompt arrived in the transcript",
           };
         }
         if (
@@ -1174,6 +1190,16 @@ export async function recoverIssueContinuation(
             };
           }
         }
+        const remoteState = await (options.checkRemoteWork ?? defaultCheckRemoteWork)(assignment);
+        if (remoteState !== "none") {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason: remoteState === "changed"
+              ? "Delivered turn finished locally, but unexpected remote branch or pull request activity conflicts with the saved checkout"
+              : "Delivered turn finished locally, but remote repository state could not be verified",
+          };
+        }
         return {
           decision: "message-arrived-finished" as const,
           evidenceSource: "transcript" as const,
@@ -1194,15 +1220,24 @@ export async function recoverIssueContinuation(
 
       // 2. Message arrived in transcript, turn not yet terminal -> NEVER resend.
       if (transcript.kind === "arrived-not-finished") {
-        if (continuation.launch?.state === "refused") {
+        if (!launchAllowsDelivery) {
+          return {
+            decision: "indeterminate" as const,
+            evidenceSource: "insufficient" as const,
+            reason: launch?.state === "refused"
+              ? "Conflicting evidence: launcher recorded refusal yet the continuation prompt arrived in the transcript"
+              : "Conflicting evidence: launcher did not record delivery for this attempt, yet a matching prompt arrived in the transcript",
+          };
+        }
+        if (!sessionOk || !worktreeOk) {
           return {
             decision: "indeterminate" as const,
             evidenceSource: "insufficient" as const,
             reason:
-              "Conflicting evidence: launcher recorded refusal yet the continuation prompt arrived in the transcript",
+              "Continuation prompt arrived in transcript, but worker session identity or checkout could not be verified; preserve hold without resending",
           };
         }
-        if (idleKnown && !workerIdle) {
+        if (workerState === "running-self") {
           return {
             decision: "message-arrived-active" as const,
             evidenceSource: "transcript" as const,
@@ -1210,20 +1245,27 @@ export async function recoverIssueContinuation(
               "Continuation prompt arrived in the verified conversation and the worker turn is still running; reconnect without resending",
           };
         }
+        if (workerState === "idle") {
+          return {
+            decision: "message-arrived-incomplete" as const,
+            evidenceSource: "transcript" as const,
+            reason:
+              "Continuation prompt arrived in the verified conversation without a terminal turn; preserve checkout and never resend",
+          };
+        }
         return {
-          decision: "message-arrived-incomplete" as const,
-          evidenceSource: "transcript" as const,
+          decision: "indeterminate" as const,
+          evidenceSource: "insufficient" as const,
           reason:
-            "Continuation prompt arrived in the verified conversation without a terminal turn; preserve checkout and never resend",
+            "Continuation prompt arrived in transcript, but worker or checkout ownership is ambiguous; preserve hold without resending",
         };
       }
 
       // 3. Check for proven refusal before delivery was possible.
       let refusalProof:
         | {
-          source: "launcher-receipt" | "trusted-launch-trace";
+          source: "launcher-receipt";
           reason: string;
-          priorTurn?: string;
         }
         | undefined;
       let missingReason: string | undefined;
@@ -1252,15 +1294,7 @@ export async function recoverIssueContinuation(
             continuation,
             realPath: options.realPath,
           });
-          if (checked.ok) {
-            refusalProof = {
-              source: "trusted-launch-trace",
-              reason: checked.reason,
-              priorTurn: checked.priorTurn,
-            };
-          } else {
-            missingReason = `Supplied launch trace is not conclusive: ${checked.reason}`;
-          }
+          missingReason = `Supplied launch trace is not conclusive: ${checked.reason}`;
         }
       } else {
         missingReason =
@@ -1271,9 +1305,7 @@ export async function recoverIssueContinuation(
         const remoteState = await (options.checkRemoteWork ?? defaultCheckRemoteWork)(assignment);
         const transcriptClean = continuation.external
           ? transcript.kind === "unchanged"
-          : transcript.kind === "older-terminal" &&
-            (refusalProof.priorTurn === undefined ||
-              transcript.lastTurn === refusalProof.priorTurn);
+          : transcript.kind === "older-terminal";
         if (!transcriptClean) {
           return {
             decision: "indeterminate" as const,

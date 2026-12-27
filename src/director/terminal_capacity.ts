@@ -1446,6 +1446,53 @@ export async function readAgyProcesses(
   return await (options.readAgyProcesses ?? defaultReadAgyProcesses)();
 }
 
+export type AgyWorkerRunningState = "idle" | "running-self" | "other-busy";
+
+/**
+ * Classify live Antigravity processes for one saved worker (conversation ID + isolated checkout).
+ * Returns "running-self" only when the exact saved conversation is running without conflicting
+ * checkout activity, "other-busy" when another process or mismatched checkout owns the worktree,
+ * and "idle" when neither the worker nor its checkout is busy. Fails closed on ambiguous processes.
+ */
+export async function agyWorkerRunningState(
+  session: string,
+  worktree: string | undefined,
+  options: DirectorOptions = {},
+): Promise<AgyWorkerRunningState> {
+  if (!SESSION_ID_RE.test(session)) {
+    throw new Error("Invalid Antigravity conversation id");
+  }
+  const processes = await readAgyProcesses(options);
+  if (processes.length === 0) return "idle";
+  const expectedCwd = worktree ? await canonicalPath(worktree) : undefined;
+  let selfRunning = false;
+  let otherBusy = false;
+  for (const proc of processes) {
+    if (proc.conversationId === session) {
+      if (expectedCwd && proc.cwd && await canonicalPath(proc.cwd) !== expectedCwd) {
+        otherBusy = true;
+      } else {
+        selfRunning = true;
+      }
+      continue;
+    }
+    if (expectedCwd && proc.cwd) {
+      if (await canonicalPath(proc.cwd) === expectedCwd) {
+        otherBusy = true;
+      }
+      continue;
+    }
+    if (!proc.cwd && !proc.conversationId) {
+      throw new Error("Antigravity process ownership is ambiguous");
+    }
+    if (!expectedCwd && !proc.conversationId) {
+      throw new Error("Antigravity process could belong to this worker without a saved checkout");
+    }
+  }
+  if (otherBusy) return "other-busy";
+  return selfRunning ? "running-self" : "idle";
+}
+
 /**
  * Verify that one specific Antigravity worker (by conversation ID and isolated checkout) is idle.
  * Another Neon conversation or an unrelated idle `agy` process in a different checkout never
@@ -1456,26 +1503,7 @@ export async function agyWorkerIdle(
   worktree: string | undefined,
   options: DirectorOptions = {},
 ): Promise<boolean> {
-  if (!SESSION_ID_RE.test(session)) {
-    throw new Error("Invalid Antigravity conversation id");
-  }
-  const processes = await readAgyProcesses(options);
-  if (processes.length === 0) return true;
-  const expectedCwd = worktree ? await canonicalPath(worktree) : undefined;
-  for (const proc of processes) {
-    if (proc.conversationId === session) return false;
-    if (expectedCwd && proc.cwd) {
-      if (await canonicalPath(proc.cwd) === expectedCwd) return false;
-      continue;
-    }
-    if (!proc.cwd && !proc.conversationId) {
-      throw new Error("Antigravity process ownership is ambiguous");
-    }
-    if (!expectedCwd && !proc.conversationId) {
-      throw new Error("Antigravity process could belong to this worker without a saved checkout");
-    }
-  }
-  return true;
+  return (await agyWorkerRunningState(session, worktree, options)) === "idle";
 }
 
 /**
