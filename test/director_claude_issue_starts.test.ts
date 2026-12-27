@@ -790,6 +790,8 @@ set -eu
 if [ "\${1:-}" = "ls-remote" ]; then
   exit 0
 fi
+# Keep the fixture's origin literal even if the build host rewrites GitHub URLs.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 exec "${realGit}" "$@"
 `;
     await Deno.writeTextFile(`${binDir}/git`, gitScript);
