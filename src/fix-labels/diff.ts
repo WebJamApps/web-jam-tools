@@ -40,6 +40,12 @@ export interface CanonicalLabel {
    */
   modelTier?: boolean;
   /**
+   * Machine-readable marker: this label assigns human ownership separately
+   * from AI model labels (`modelTier: true`). Selected into
+   * skills/fix-labels/personnel-labels.json by `computePersonnelLabels`.
+   */
+  personnel?: boolean;
+  /**
    * Transition marker: this label is being retired via `fix-labels:migrate`
    * after open issues move to its replacement. While `retiring: true`, generic
    * `fix-labels:diff` neither recreates it when absent nor proposes deleting,
@@ -226,6 +232,11 @@ export function classifyRepoDrift(
     drift.push({ kind: "non-canonical", action: "delete", name: actualLabel.name });
   }
 
+  const cmp = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0);
+  // Stable sort by name keeps each label's miscolored entry ahead of its description-drift entry
+  // while making output independent of schema.labels / actual ordering.
+  drift.sort((a, b) => cmp(a.name, b.name));
+
   return drift;
 }
 
@@ -244,6 +255,17 @@ export function classifyRepoDrift(
 export function computeModelLabels(schema: Schema): string[] {
   return schema.labels
     .filter((entry) => entry.modelTier === true)
+    .map((entry) => entry.name)
+    .sort();
+}
+
+/**
+ * Personnel-label names: schema entries carrying `personnel: true`, sorted
+ * for a deterministic order and kept strictly separate from `modelTier: true`.
+ */
+export function computePersonnelLabels(schema: Schema): string[] {
+  return schema.labels
+    .filter((entry) => entry.personnel === true)
     .map((entry) => entry.name)
     .sort();
 }
@@ -282,6 +304,16 @@ export async function loadSchema(path: string): Promise<Schema> {
     if (label.modelTier && label.retiring) {
       throw new Error(
         `${path}: label "${label.name}" cannot set both modelTier: true and retiring: true`,
+      );
+    }
+    if (label.modelTier && label.personnel) {
+      throw new Error(
+        `${path}: label "${label.name}" cannot set both modelTier: true and personnel: true`,
+      );
+    }
+    if (label.personnel && label.retiring) {
+      throw new Error(
+        `${path}: label "${label.name}" cannot set both personnel: true and retiring: true`,
       );
     }
     for (const alias of label.aliases ?? []) {
