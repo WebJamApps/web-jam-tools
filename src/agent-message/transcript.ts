@@ -43,15 +43,21 @@ export function transcript(owner: Recipient, raw: string): Transcript {
       (r.sessionId !== undefined && r.sessionId !== sessionId) ||
       (r.conversationId !== undefined && r.conversationId !== sessionId) ||
       r.forkedFrom !== undefined ||
-      r.isSidechain === true
+      (r.isSidechain === true && owner.tool !== "claude")
     )
+  ) throw new Error("Foreign transcript");
+  // Keep every raw row in the boundary but only follow the main Claude conversation.
+  const main = owner.tool === "claude" ? rows.filter((r) => r.isSidechain !== true) : rows;
+  if (
+    main.length !== rows.length &&
+    !main.some((r) => r.type === "user" || r.type === "assistant" || queuedClaudePrompt(r))
   ) throw new Error("Foreign transcript");
   if (owner.tool === "codex" && !hasValidHumanSessionMeta(raw, sessionId)) {
     throw new Error("Unverified Codex session");
   }
   // Branch selection follows UUIDs. A damaged prompt must not disappear before selection.
   if (
-    owner.tool === "claude" && rows.some((row) => {
+    owner.tool === "claude" && main.some((row) => {
       const origin = queuedClaudePrompt(row)?.origin as { kind?: unknown } | undefined;
       return (isHumanPrompt(row) || (row.isMeta !== true && origin?.kind === "human")) &&
         (row.sessionId !== sessionId || typeof row.uuid !== "string" || !row.uuid.trim());
@@ -60,7 +66,7 @@ export function transcript(owner: Recipient, raw: string): Transcript {
   const messages = owner.tool === "codex"
     ? humanMessages(raw)
     : owner.tool === "claude"
-    ? claudeHumanMessages({ sessionId, rows, path: "" })
+    ? claudeHumanMessages({ sessionId, rows: main, path: "" })
     : rows.filter((row) => row.type === "USER_INPUT" && row.source === "USER_EXPLICIT").map(
       agyInput,
     );
@@ -68,6 +74,7 @@ export function transcript(owner: Recipient, raw: string): Transcript {
   let completed: number | undefined;
   let active = false;
   rows.forEach((row, index) => {
+    if (row.isSidechain === true) return;
     const p = row.payload as Record<string, unknown> | undefined;
     const ref = owner.tool === "codex"
       ? (p?.role === "user" ? p.id : undefined)

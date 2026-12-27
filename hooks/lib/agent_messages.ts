@@ -26,6 +26,7 @@ export type AttributedMessage = Turn & Evidence & { kind: "human" | "agent" | "u
 export type MessageHistory = Uncertain | { kind: "read"; turns: AttributedMessage[] };
 
 const word = /[\p{L}\p{M}\p{N}_]/u;
+const minimumCut = 20;
 
 function wholePhrase(text: string, phrase: string) {
   if (!phrase) return false;
@@ -39,17 +40,30 @@ function wholePhrase(text: string, phrase: string) {
   return false;
 }
 
+/** Look for a cut anywhere in a longer turn. A label and its space alone prove nothing. */
+function containsCut(value: string, typed: string, first: string, last: string) {
+  if (value.length < minimumCut) return false;
+  // Labels are ASCII. Count the body in code points, just as for a standalone cut.
+  const chars = [...typed];
+  const start = first.length - minimumCut + 1;
+  const end = chars.length - last.length;
+  for (let i = start; i < end; i++) {
+    if (value.includes(chars.slice(i, i + minimumCut).join(""))) return true;
+  }
+  return false;
+}
+
 type Match = "agent" | "mixed" | "possible" | "none";
 function compare(d: Delivery, value: string): Match {
   const typed = comparable(d.text);
   if (typed.includes(value)) {
     // Either complete label is longer than the minimum for an unlabelled cut.
-    if ([...value].length >= 20) return "agent";
+    if ([...value].length >= minimumCut) return "agent";
     return wholePhrase(typed, value) ? "possible" : "none";
   }
   const [first, last] = labels(d.from);
   const body = typed.slice(first.length, -last.length);
-  if (value.includes(typed) || wholePhrase(value, body)) return "mixed";
+  if (wholePhrase(value, body) || containsCut(value, typed, first, last)) return "mixed";
   return "none";
 }
 
@@ -61,6 +75,14 @@ interface Attempt {
 
 /** Only a verified original consumes a delivery. An absent or damaged link proves nothing. */
 async function inspect(d: Delivery, t: Transcript, refs: Map<string, Turn>): Promise<Attempt> {
+  if (
+    d.outcome === "typed, not entered" && d.released === "cleared" &&
+    d.boundary.count <= t.lines.length &&
+    (await boundary(t, d.boundary.count)).digest === d.boundary.digest
+  ) {
+    // Recovery verified an empty input box with no new turn since this boundary.
+    return { delivery: d, releasedAt: d.boundary.count - 1 };
+  }
   if (typeof d.released === "object") {
     const fresh = refs.get(d.released.ref);
     if (fresh && fresh.time === d.released.time) return { delivery: d, releasedAt: fresh.index };

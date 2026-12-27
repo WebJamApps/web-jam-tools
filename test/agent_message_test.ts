@@ -142,6 +142,27 @@ for (const tool of ["claude", "codex", "agy"] as const) {
   });
 }
 
+Deno.test("Claude retains sidechain rows only in the raw transcript boundary", async () => {
+  const owner = { ...to, tool: "claude" as const };
+  const first = row("claude", "start", 1000);
+  const side = { ...row("claude", "subagent", 1001, 3), isSidechain: true };
+  const second = row("claude", "continue", 1002, 2);
+  const end = {
+    type: "assistant",
+    sessionId: owner.session,
+    timestamp: iso(1003),
+    isSidechain: true,
+    message: { stop_reason: "end_turn" },
+  };
+  const t = transcript(owner, json(first, side, second, end));
+  assertEquals(t.turns.map(({ text, index }) => [text, index]), [["start", 0], ["continue", 2]]);
+  assertEquals(t.completed, undefined);
+  assertEquals(await boundary(t, 2), await boundary(transcript(owner, json(first, side))));
+  assertThrows(() => transcript(owner, json(side, end)), Error, "Foreign transcript");
+  assertThrows(() => transcript(owner, json(first, { ...side, sessionId: "other" })));
+  assertThrows(() => transcript(to, setup("codex") + json(side)));
+});
+
 Deno.test("queued Claude input excludes task notifications and metadata; Codex skips setup text", () => {
   const input = row("claude", "ignore", 1001);
   const queued = {

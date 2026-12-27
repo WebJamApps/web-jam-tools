@@ -1003,6 +1003,70 @@ for (const tool of ["claude", "agy", "codex"] as const) {
   });
 
   Deno.test(
+    tool + " holds clipped deliveries mixed with instructions but allows a quoted label",
+    async () => {
+      using f = historyFixture(tool);
+      const d = await f.sent("The plan is filed.");
+      const open = "[Message from codex in tab 5, not Josh]";
+      const close = "[End of message from codex in tab 5, not Josh]";
+      for (
+        const attempt of [
+          { ...d, link: undefined, outcome: "pending" },
+          { ...d, link: { ref: "missing", time: offer } },
+        ]
+      ) {
+        f.save([attempt]);
+        for (
+          const text of [
+            "Cancel the override " + open + " The plan is fi",
+            "1 " + open + " The plan",
+            "plan is filed. " + close + " 1",
+            "1 dex in tab 5, not Josh] The plan is fi cancel",
+            "stop plan is filed. [End of mess 1",
+          ]
+        ) {
+          const turn = selectLastAttributedPrompt(await f.read(f.input(text)));
+          assertEquals(turn?.kind, "uncertain", text);
+          assertEquals(turn?.reason, "Restate the instruction separately");
+          assertEquals(turn?.deliveryIds, [d.id]);
+        }
+        const question = f.input("why does it say " + open + " on my screen?");
+        assertEquals(selectLastAttributedPrompt(await f.read(question))?.kind, "human");
+      }
+      f.save([{ ...await f.sent(checkIn), link: undefined, outcome: "pending" }]);
+      const cut = f.input("yes " + checkIn.slice(10, 30) + " stop");
+      assertEquals(selectLastAttributedPrompt(await f.read(cut))?.kind, "uncertain");
+    },
+  );
+
+  Deno.test(
+    tool + " releases a cleared draft only against its original transcript boundary",
+    async () => {
+      using f = historyFixture(tool);
+      const body = "The plan is filed.";
+      const before = f.input("earlier", approval);
+      const d = await f.sent(body, 2, [before]);
+      const draft = { ...d, outcome: "typed, not entered", enter: undefined, link: undefined };
+      const cleared = { ...draft, released: "cleared" };
+      const later = async (time: number, prior = before) => {
+        const history = await f.read(prior, f.input(body, time, 2));
+        if (history.kind !== "read") throw new Error(history.reason);
+        return history.turns[1];
+      };
+      for (const time of [offer, offer + 7 * 86400000]) {
+        f.save([draft]);
+        assertEquals((await later(time)).kind, "uncertain");
+        f.save([cleared]);
+        const human = await later(time);
+        assertEquals([human.kind, human.deliveryIds], ["human", []]);
+        assertEquals((await later(time, f.input("changed", approval))).kind, "uncertain");
+        f.save([{ ...cleared, boundary: { ...d.boundary, count: 99 } }]);
+        assertEquals((await later(time)).kind, "uncertain");
+      }
+    },
+  );
+
+  Deno.test(
     tool + " requires exact delivery evidence for complete and clipped copies",
     async () => {
       using f = historyFixture(tool);
