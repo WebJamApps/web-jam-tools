@@ -2741,14 +2741,21 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
   ],
   ["default continuation", "Continue by default without asking again."],
   ["saved commit preservation", "Keep every commit and skip item 6."],
-  ["remote commit check", "git log --oneline fix-pr/<number>..origin/<branch>"],
+  [
+    "remote commit check",
+    'git log --reverse --no-merges --cherry-pick --right-only --oneline "fix-pr/<number>...origin/<branch>" "^origin/dev"',
+  ],
   [
     "unreadable remote history",
     "If this command fails or its output cannot be read, stop and report the error.",
   ],
   [
     "remote commit preservation",
-    "If it lists commits, replay the saved work on top of them first with `git rebase --onto origin/<branch> origin/dev`.",
+    "If it lists commits, cherry-pick each listed commit onto the saved branch in order, resolving conflicts without dropping another session's changes.",
+  ],
+  [
+    "remote merge commit check",
+    "git log --merges --oneline fix-pr/<number>..origin/<branch>",
   ],
   [
     "explicit discard",
@@ -2900,8 +2907,8 @@ for (
     ["explicit discard", "only if Josh explicitly asks to start fresh", "by default"],
     [
       "remote commit check",
+      'git log --reverse --no-merges --cherry-pick --right-only --oneline "fix-pr/<number>...origin/<branch>" "^origin/dev"',
       "git log --oneline fix-pr/<number>..origin/<branch>",
-      "git log --oneline origin/<branch>..fix-pr/<number>",
     ],
     [
       "unreadable remote history",
@@ -2910,8 +2917,13 @@ for (
     ],
     [
       "remote commit preservation",
-      "git rebase --onto origin/<branch> origin/dev",
-      "git rebase origin/dev",
+      "cherry-pick each listed commit onto the saved branch in order",
+      "rebase onto origin/dev",
+    ],
+    [
+      "remote merge commit check",
+      "git log --merges --oneline fix-pr/<number>..origin/<branch>",
+      "skip merge commits",
     ],
   ]
 ) {
