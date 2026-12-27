@@ -275,9 +275,10 @@ Deno.test("Priority: paginated links include cross-repo ancestors, skip closed n
     issue(40, "Medium", { open: false, blockers: [id(30)] }),
     issue(30, "Low"),
     issue(5, "Medium", { blockers: [id(20)] }),
+    issue(6, "Medium", { blockers: [id(10)] }),
   ]);
   const facts = await readPriorityFacts(g.runCmd, [{ id: id(10) }]);
-  assertEquals(facts.map((i) => i.id), [id(10), id(20), id(20, other), id(5)]);
+  assertEquals(facts.map((i) => i.id), [id(10), id(20), id(20, other), id(6)]);
   assertEquals(new Set(g.reads).size, g.reads.length);
   assert(!g.reads.includes(`repos/${repo}/issues/20`));
   assertEquals(g.log, []);
@@ -523,4 +524,148 @@ Deno.test("edit-issue: a late parent change cannot replace a different parent", 
   assertEquals(result.code, 1, result.text);
   assertStringIncludes(result.text, "parent changed");
   assertEquals(g.log, []);
+});
+
+Deno.test("Priority: a capped waiting issue passes down its permitted level, not its raw level", () => {
+  // Case 1: 10 (Medium) waits on 20 (Medium), and stale Urgent 7 also waits on 20.
+  // Raising 10 to High must raise 20 to High, never Urgent.
+  const case1 = checkPriorityChain(
+    [
+      issue(10, "Medium", { blockers: [id(20)] }),
+      issue(20, "Medium"),
+      issue(7, "Urgent", { blockers: [id(20)] }),
+    ],
+    [{ id: id(10), priority: "High" }],
+    true,
+  );
+  assertEquals(case1.conflicts, []);
+  assertEquals(case1.raises.map((r) => [r.id, r.priority]), [[id(20), "High"]]);
+  assertEquals(case1.steps, [
+    { id: id(20), priority: "High" },
+    { id: id(10), priority: "High" },
+  ]);
+
+  // Case 2: stale Urgent 5 waits on Medium 10. Raising 10 to High is enough.
+  const case2 = checkPriorityChain(
+    [
+      issue(5, "Urgent", { blockers: [id(10)] }),
+      issue(10, "Medium"),
+    ],
+    [{ id: id(10), priority: "High" }],
+    true,
+  );
+  assertEquals(case2.conflicts, []);
+  assertEquals(case2.steps, [{ id: id(10), priority: "High" }]);
+});
+
+Deno.test("Priority: existing conflicts compare kind and magnitude, not rival wording", () => {
+  // Edited Epic listed first among three Urgent Epics.
+  const epics = [
+    issue(1, "Urgent", { type: "Epic" }),
+    issue(2, "Urgent", { type: "Epic" }),
+    issue(3, "Urgent", { type: "Epic" }),
+  ];
+  const lowerOne = checkPriorityChain(epics, [{ id: id(1), priority: "High" }]);
+  assertEquals(lowerOne.conflicts, []);
+  assertEquals(lowerOne.steps, [{ id: id(1), priority: "High" }]);
+
+  const lowerTwo = checkPriorityChain(epics, [
+    { id: id(1), priority: "High" },
+    { id: id(2), priority: "High" },
+  ]);
+  assertEquals(lowerTwo.conflicts, []);
+  assertEquals(lowerTwo.steps.length, 2);
+
+  // Raising a Medium Epic to High narrows the gap above an already-Urgent child.
+  const narrow = checkPriorityChain([
+    issue(10, "Medium", { type: "Epic" }),
+    issue(11, "Urgent", { parent: id(10) }),
+  ], [{ id: id(10), priority: "High" }]);
+  assertEquals(narrow.conflicts, []);
+  assertEquals(narrow.steps, [{ id: id(10), priority: "High" }]);
+
+  // Making an existing gap worse (lowering Epic from High to Medium over Urgent child) still fails.
+  const worse = checkPriorityChain([
+    issue(10, "High", { type: "Epic" }),
+    issue(11, "Urgent", { parent: id(10) }),
+  ], [{ id: id(10), priority: "Medium" }]);
+  assertEquals(worse.conflicts.length, 1);
+  assertStringIncludes(worse.conflicts[0], id(11));
+});
+
+Deno.test("Priority: wide graph bounds reads and skips unrelated Epics and child chains", async () => {
+  const shared = issue(500, "Medium");
+  const e1 = issue(1, "Urgent", { type: "Epic" });
+  const e2 = issue(2, "High", { type: "Epic" });
+  const e1Children = Array.from(
+    { length: 15 },
+    (_, i) => issue(100 + i, "Medium", { parent: e1.id, blockers: i === 0 ? [shared.id] : [] }),
+  );
+  const e2Children = Array.from(
+    { length: 15 },
+    (_, i) => issue(200 + i, "Medium", { parent: e2.id, blockers: i === 0 ? [shared.id] : [] }),
+  );
+  const all = [e1, e2, shared, ...e1Children, ...e2Children];
+  const byId = new Map(all.map((i) => [i.id, i]));
+  const wireWithSummary = (i: PriorityIssue) => ({
+    ...wire(i),
+    issue_dependencies_summary: {
+      blocked_by: i.blockers.length,
+      blocking: all.filter((other) => other.blockers.includes(i.id)).length,
+    },
+    sub_issues_summary: {
+      total: all.filter((other) => other.parent === i.id).length,
+    },
+  });
+  const reads: string[] = [];
+  const call = (cmd: string[]) => {
+    const path = cmd[2];
+    reads.push(path);
+    const [, owner, name, , number] = path.split("/");
+    const project = `${owner}/${name}`;
+    const target = byId.get(id(Number(number), project));
+    if (cmd.includes("--slurp")) {
+      const rows = path.includes("?state=open")
+        ? all.filter((i) => i.type === "Epic")
+        : path.includes("/blocked_by")
+        ? target!.blockers.map((b) => byId.get(b)!)
+        : path.includes("/blocking")
+        ? all.filter((i) => i.blockers.includes(target!.id))
+        : all.filter((i) => i.parent === target!.id);
+      return Promise.resolve({ code: 0, stdout: JSON.stringify([rows.map(wireWithSummary)]) });
+    }
+    return Promise.resolve({ code: 0, stdout: JSON.stringify(wireWithSummary(target!)) });
+  };
+
+  // Lowering Urgent Epic E1 reads E1's children and open Epics, not E2's children or child blockers.
+  const facts = await readPriorityFacts(call, [{ id: e1.id, priority: "High" }]);
+  assert(!reads.some((p) => p.includes("/issues/2/sub_issues")));
+  assert(!reads.some((p) => p.includes("/issues/100/dependencies/")));
+  assert(!reads.some((p) => p.includes("/issues/500")));
+  assert(reads.length <= 4, `expected bounded reads, got ${reads.length}: ${reads.join(", ")}`);
+  assert(!facts.some((i) => i.id.startsWith(`${repo}#20`)));
+
+  // Raising Medium Epic E2 skips even E2's own children.
+  reads.length = 0;
+  await readPriorityFacts(call, [{ id: e2.id, priority: "High" }]);
+  assert(!reads.some((p) => p.includes("/sub_issues")));
+  assertEquals(reads.length, 1);
+});
+
+Deno.test("edit-issue: refresh ignores unrelated concurrent edits to non-target issues", async () => {
+  const target = issue(10, "Urgent", { type: "Epic" });
+  const unrelated = issue(2, "Urgent", { type: "Epic" });
+  const other = issue(3, "Medium", { type: "Epic" });
+  const g = github([target, unrelated, other]);
+  let epicScans = 0;
+  g.settings.beforeRead = (path) => {
+    // After the write lands, another session lowers unrelated Epic #3.
+    if (path.includes("?state=open") && ++epicScans === 3) {
+      other.priority = "Low";
+    }
+  };
+  const result = await g.edit("--priority", "High");
+  assertEquals(result.code, 0, result.text);
+  assertEquals(target.priority, "High");
+  assertEquals(g.log, [`set ${id(10)} High`, `verify ${id(10)}`]);
 });

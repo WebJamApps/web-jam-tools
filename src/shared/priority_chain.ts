@@ -108,7 +108,8 @@ function inspect(graph: Graph) {
   for (const issue of order.toReversed()) {
     const demand = limits.get(issue.id)!;
     const inherited = rank(demand.minimum) > rank(issue.priority);
-    const level = inherited ? demand.minimum : issue.priority;
+    const raw = inherited ? demand.minimum : issue.priority;
+    const level = rank(raw) > rank(demand.maximum) ? demand.maximum : raw;
     for (const id of issue.blockers) {
       const target = limits.get(get(graph, id).id);
       if (target && rank(level) > rank(target.minimum)) {
@@ -120,18 +121,39 @@ function inspect(graph: Graph) {
   return { limits, order };
 }
 
+interface Conflict {
+  message: string;
+  minOverMax: number;
+  aboveMax: number;
+  belowMin: number;
+}
+
+function isWorse(prev: Conflict | undefined, next: Conflict): boolean {
+  if (!prev) return true;
+  return (
+    next.minOverMax > prev.minOverMax ||
+    next.aboveMax > prev.aboveMax ||
+    next.belowMin > prev.belowMin
+  );
+}
+
 function conflicts(graph: Graph, limits: Map<string, Limit>) {
-  const errors = new Map<string, string>();
+  const errors = new Map<string, Conflict>();
   for (const { id, minimum, maximum, requiredBy, limitedBy } of limits.values()) {
     const { priority } = get(graph, id);
+    const minOverMax = Math.max(0, rank(minimum) - rank(maximum));
+    const aboveMax = Math.max(0, rank(priority) - rank(maximum));
+    const belowMin = Math.max(0, rank(minimum) - rank(priority));
     const ceiling = `highest permitted is ${maximum ?? "unset"} because of ${limitedBy}`;
-    if (rank(minimum) > rank(maximum)) {
-      errors.set(id, `${id} needs ${minimum} for ${requiredBy}, but ${ceiling}`);
-    } else if (rank(priority) > rank(maximum)) {
-      errors.set(id, `${id} cannot be ${priority}, ${ceiling}`);
-    } else if (rank(priority) < rank(minimum)) {
-      errors.set(id, `${id} must be at least ${minimum} for waiting issue ${requiredBy}`);
+    let message: string | undefined;
+    if (minOverMax > 0) {
+      message = `${id} needs ${minimum} for ${requiredBy}, but ${ceiling}`;
+    } else if (aboveMax > 0) {
+      message = `${id} cannot be ${priority}, ${ceiling}`;
+    } else if (belowMin > 0) {
+      message = `${id} must be at least ${minimum} for waiting issue ${requiredBy}`;
     }
+    if (message) errors.set(id, { message, minOverMax, aboveMax, belowMin });
   }
   return errors;
 }
@@ -178,8 +200,8 @@ export function checkPriorityChain(
   const final = inspect(proposed);
   const errors: string[] = [];
   for (const [id, error] of conflicts(proposed, final.limits)) {
-    if (selected.has(key(id)) || reachable.has(key(id)) || previous.get(id) !== error) {
-      errors.push(error);
+    if (selected.has(key(id)) || reachable.has(key(id)) || isWorse(previous.get(id), error)) {
+      errors.push(error.message);
     }
   }
   const steps: PriorityChange[] = [];
@@ -201,7 +223,9 @@ export function checkPriorityChain(
       const index = pending.findIndex((step) => {
         const interim = project(current, [step]);
         const interimErrors = conflicts(interim, inspect(interim).limits);
-        if ([...interimErrors].some(([id, error]) => previous.get(id) !== error)) return false;
+        if ([...interimErrors].some(([id, error]) => isWorse(previous.get(id), error))) {
+          return false;
+        }
         current = interim;
         previous = interimErrors;
         return true;
@@ -305,11 +329,36 @@ function parseIssue(row: Record<string, unknown>): PriorityIssue {
   };
 }
 
-/** Collect a fresh snapshot per check. Ancestors and competing Epics constrain
- * the selection without bringing all their unrelated children into it. */
+interface Expand {
+  checkBlockers?: boolean;
+  blockers?: boolean;
+  waiters?: boolean;
+  children?: boolean;
+  urgentBlockerCheck?: boolean;
+}
+
+function shouldExpandChildren(issue: PriorityIssue, change: PriorityChange): boolean {
+  const priorityLowered = change.priority !== undefined &&
+    rank(change.priority) < rank(issue.priority);
+  const typeChanged = change.type !== undefined && change.type !== issue.type;
+  const parentChanged = change.parent !== undefined &&
+    (change.parent === null
+      ? issue.parent !== null
+      : key(change.parent) !== key(issue.parent ?? ""));
+  const needsDesignRemoved = change.labels !== undefined && labeled(issue, "needs design") &&
+    !change.labels.some((l) => key(l) === "needs design");
+  return priorityLowered || typeChanged || parentChanged ||
+    (issue.type === "Epic" && issue.priority === "Urgent" && needsDesignRemoved);
+}
+
+/** Collect a fresh snapshot per check. Expand only the relations needed for the
+ * requested edits so unrelated Epics and sibling chains are not crawled. */
 export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
   const graph: Graph = new Map();
-  const expanded = new Set<string>();
+  const checkedBlockers = new Set<string>();
+  const expandedBlockers = new Set<string>();
+  const expandedWaiters = new Set<string>();
+  const expandedChildren = new Set<string>();
   const scans = new Set<string>();
   // Reuse full issue records from paginated responses within this snapshot.
   // A list of 100 competing Epics should not need 100 more issue requests.
@@ -343,7 +392,7 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
       return [...ids];
     });
   }
-  async function load(id: string, expand: boolean): Promise<PriorityIssue> {
+  async function load(id: string, expand: Expand): Promise<PriorityIssue> {
     if (!/^[\w.-]+\/[\w.-]+#[1-9]\d*$/.test(id)) throw new Error(`Invalid issue ${id}`);
     const path = `repos/${id.replace("#", "/issues/")}`;
     if (!graph.has(key(id))) {
@@ -358,11 +407,10 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
       if (key(issue.id) !== key(id)) throw new Error(`Wrong issue returned for ${id}`);
       records.set(key(id), row);
       graph.set(key(id), issue);
-      if (issue.parent) await load(issue.parent, false);
+      if (issue.parent) await load(issue.parent, {});
     }
     const issue = get(graph, id);
-    if (!expand || !issue.open || expanded.has(key(id))) return issue;
-    expanded.add(key(id));
+    if (!issue.open) return issue;
     const row = records.get(key(id))!;
     const links = async (suffix: string, summary: unknown, field: string) => {
       const count = (summary as Record<string, unknown> | null)?.[field];
@@ -372,36 +420,57 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
       }
       return ids;
     };
-    issue.blockers = await links(
-      "dependencies/blocked_by",
-      row.issue_dependencies_summary,
-      "blocked_by",
-    );
-    for (const blocker of issue.blockers) await load(blocker, true);
-    for (
-      const waiter of await links(
-        "dependencies/blocking",
+    const needBlockerList = expand.checkBlockers || expand.blockers ||
+      (expand.urgentBlockerCheck && issue.priority === "Urgent" && !labeled(issue, "blocked"));
+    if (needBlockerList && !checkedBlockers.has(key(id))) {
+      checkedBlockers.add(key(id));
+      issue.blockers = await links(
+        "dependencies/blocked_by",
         row.issue_dependencies_summary,
-        "blocking",
-      )
-    ) {
-      const waiting = await load(waiter, true);
-      if (!waiting.blockers.some((i) => key(i) === key(id))) {
-        throw new Error(`Inconsistent dependency between ${id} and ${waiter}`);
+        "blocked_by",
+      );
+    }
+    if (expand.blockers && !expandedBlockers.has(key(id))) {
+      expandedBlockers.add(key(id));
+      for (const blocker of issue.blockers) await load(blocker, { blockers: true });
+    } else if (needBlockerList) {
+      for (const blocker of issue.blockers) await load(blocker, {});
+    }
+    if (expand.waiters && !expandedWaiters.has(key(id))) {
+      expandedWaiters.add(key(id));
+      for (
+        const waiter of await links(
+          "dependencies/blocking",
+          row.issue_dependencies_summary,
+          "blocking",
+        )
+      ) {
+        const waiting = await load(waiter, { checkBlockers: true, waiters: true });
+        if (!waiting.blockers.some((i) => key(i) === key(id))) {
+          throw new Error(`Inconsistent dependency between ${id} and ${waiter}`);
+        }
       }
     }
-    for (const child of await links("sub_issues", row.sub_issues_summary, "total")) {
-      const descendant = await load(child, true);
-      if (key(descendant.parent ?? "") !== key(id)) {
-        throw new Error(`Inconsistent parent between ${id} and ${child}`);
+    if (expand.children && !expandedChildren.has(key(id))) {
+      expandedChildren.add(key(id));
+      for (const child of await links("sub_issues", row.sub_issues_summary, "total")) {
+        const descendant = await load(child, { children: true, urgentBlockerCheck: true });
+        if (key(descendant.parent ?? "") !== key(id)) {
+          throw new Error(`Inconsistent parent between ${id} and ${child}`);
+        }
       }
     }
     return issue;
   }
   for (const change of changes) {
-    const issue = await load(change.id, true);
-    if (change.parent) await load(change.parent, false);
-    for (const blocker of change.blockers ?? []) await load(blocker, true);
+    const issue = await load(change.id, {});
+    await load(change.id, {
+      blockers: true,
+      waiters: true,
+      children: shouldExpandChildren(issue, change),
+    });
+    if (change.parent) await load(change.parent, {});
+    for (const blocker of change.blockers ?? []) await load(blocker, { blockers: true });
     if (
       issue.open && (issue.type === "Epic" || change.type === "Epic") &&
       (issue.priority === "Urgent" || change.priority === "Urgent")
@@ -411,7 +480,7 @@ export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
   }
   for (const name of scans) {
     for (const epic of await list(`repos/${name}/issues?state=open&type=Epic`)) {
-      await load(epic, false);
+      await load(epic, {});
     }
   }
   return [...graph.values()];

@@ -1009,12 +1009,19 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         : "requested values already set";
       console.log(`${id}: ${reason}, no change`);
     }
-    // A fresh plan must still authorize exactly the remaining writes. This also
-    // verifies label edits and the relationships after the last native read-back.
-    const refresh = async () => {
+    // A fresh plan must still authorize exactly the remaining writes. Limit the
+    // staleness check to the target, the just-written issue, and remaining steps
+    // so an unrelated concurrent edit elsewhere in the graph cannot abort the run.
+    const refresh = async (justChangedId?: string) => {
       if (!plan || opts.dryRun) return;
       const fresh = await readPlan();
+      const relevant = new Set<string>([
+        plan.facts[0].id,
+        ...plan.pending.map((p) => p.id),
+        ...(justChangedId ? [justChangedId] : []),
+      ]);
       for (const actual of fresh.facts) {
+        if (!relevant.has(actual.id)) continue;
         const expected = plan.facts.find((i) => i.id === actual.id);
         if (
           expected && (actual.priority !== expected.priority || actual.open !== expected.open ||
@@ -1039,7 +1046,7 @@ export async function run(args: string[], deps: Deps): Promise<number> {
         Object.assign(expected, step.change);
         plan.pending.shift();
       }
-      if (step.change || steps[1]?.change) await refresh();
+      if (step.change || steps[1]?.change) await refresh(step.change?.id);
       if (step.change?.labels && !opts.dryRun) {
         console.log(`edited labels for ${id}, read-back verified`);
       }
