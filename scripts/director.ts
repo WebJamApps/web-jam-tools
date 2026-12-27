@@ -1176,7 +1176,9 @@ export async function directorCommand(
     );
     return await withPlanningPass(() =>
       reconcileHeldAssignment(rest[0], rest[1], {
-        inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+        nativeReceipt,
+        inspect: options.recoveryInspect ??
+          localRecoverySource(options.director, { fingerprint: options.fingerprint }),
         checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
           const transfer = record.transferIntents?.find((item) =>
             item.assignment.toLowerCase() === key.toLowerCase() &&
@@ -1321,7 +1323,8 @@ export async function directorCommand(
             ...githubQueueSource(id, options.director, options.pullRequests),
             issueHistory: () => activePass?.history ?? openPrHistory(),
           }),
-          inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+          inspect: options.recoveryInspect ??
+            localRecoverySource(options.director, { fingerprint: options.fingerprint }),
         };
       }, options.director)
     );
