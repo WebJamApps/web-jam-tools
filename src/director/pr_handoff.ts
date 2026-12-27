@@ -754,7 +754,11 @@ export async function preparePrHandoff(
     ...(target.directReview ? { directReview: true as const } : {}),
   };
   // Selecting took time: what holds an older pull request back must still be true now.
-  const latest = await live?.reread(target.repository, target.number);
+  const latest = live
+    ? await live.reread(target.repository, target.number)
+    : initial.item.publicationDigests
+    ? await source.inspect(target.repository, target.number)
+    : undefined;
   if (latest && !sameInspection(initial.item, latest)) {
     throw new DirectorRefusal(
       "conflict",

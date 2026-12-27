@@ -4,6 +4,8 @@ import { decideReview, type ReviewDecision, type ReviewEvidence } from "./review
 import { issueKey } from "./discovery.ts";
 
 export interface QueueItemEvidence {
+  /** Bind repeated observations to the same completed turns, even when the PR refs don't move. */
+  publicationDigests?: string[];
   ownerRuns?: string[];
   pullRequest: PullRequest;
   draftAuthor?: import("./draft_author.ts").DraftAuthorProof;
