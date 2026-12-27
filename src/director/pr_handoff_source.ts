@@ -1,4 +1,5 @@
 /** Production evidence for a guarded, independent PR review handoff. */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { launchReservations } from "./codex_reservation_override.ts";
 import {
   isoTimestampMs,
@@ -672,6 +673,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         given,
       );
     } catch (error) {
+      if (error instanceof UncertainAuthorship) throw error;
       return error instanceof DirectorRefusal
         ? error
         : new DirectorRefusal("unreadable", "The capacity to start it is unreadable");

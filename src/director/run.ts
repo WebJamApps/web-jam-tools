@@ -10,6 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { reassignedRepairHead } from "./reassigned_repair_target.ts";
@@ -198,6 +199,9 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   allowanceMinimums?: Partial<Record<DirectorAllowance, number>>;
 }
 
+/** No worker started when the launcher could not verify consent or fit the reservation. */
+export class LaunchEvidenceRefusal extends DirectorRefusal {}
+
 async function invocation(
   identity: CoordinatorIdentity,
   options: DirectorOptions,
@@ -205,7 +209,8 @@ async function invocation(
   try {
     return await (options.readInvocation ?? readDirectorInvocation)(identity, options);
   } catch (error) {
-    throw new DirectorRefusal(
+    const Failure = error instanceof UncertainAuthorship ? LaunchEvidenceRefusal : DirectorRefusal;
+    throw new Failure(
       "missing",
       `The Director invocation cannot be verified: ${
         error instanceof Error ? error.message : String(error)
@@ -630,7 +635,12 @@ async function reserveTerminalAndAllowance(input: {
               `Cannot size overlapping ${allowance} reservations against a current balance`,
           );
         }
-        throw new DirectorRefusal(
+        // A temporary shortage ordinarily allows retry. An elapsed overlap exception
+        // needs a durable pre-start refusal so its exact claim can be recovered.
+        const Failure = allowance === "codex" && input.record.codexReservationOverride
+          ? LaunchEvidenceRefusal
+          : DirectorRefusal;
+        throw new Failure(
           "conflict",
           fit.detail ??
             `Remaining ${allowance} allowance cannot fit this launch alongside active reservations`,
@@ -638,6 +648,22 @@ async function reserveTerminalAndAllowance(input: {
       }
     }
     if (unsized.length) throw new UnsizedLaunch(unsized);
+  }
+  // Provider reads can take time. A stop or new invocation during that wait must
+  // also hold when this worker needs no measured allowance or the balance is ample.
+  const owner = input.record.coordinator;
+  const final = await invocation(input.identity, input.options);
+  if (
+    owner.invocation &&
+    !sameInvocation(final, {
+      ...owner.invocation,
+      sessionId: owner.sessionId,
+    })
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The Director invocation changed during the capacity check",
+    );
   }
   return {
     ...(currentTerminal ? { terminalOrigin: currentTerminal } : {}),
@@ -2833,9 +2859,16 @@ export function recordPrLaunchRefusal(
     ];
     return next;
   };
+  // Scope this exception to saving the refusal. Launch and recovery always use the strict reader.
+  const refusalOptions = {
+    ...options,
+    readInvocation: options.readInvocation ??
+      ((identity: CoordinatorIdentity) =>
+        readDirectorInvocation(identity, options, "record-refusal")),
+  };
   return bound
-    ? changePrReservation(bound, activeAssignment(bound, key)!, change, options)
-    : changeRun(runId, change, true, options);
+    ? changePrReservation(bound, activeAssignment(bound, key)!, change, refusalOptions)
+    : changeRun(runId, change, true, refusalOptions);
 }
 
 /**

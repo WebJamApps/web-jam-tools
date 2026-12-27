@@ -1,5 +1,4 @@
 /** A human can accept overlap with earlier Codex estimates for one Director invocation. */
-import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { latestHumanSkillCall } from "./human_messages.ts";
 import { invocationDigest } from "./invocation.ts";
@@ -11,6 +10,10 @@ import { activeAllowanceReservations } from "./terminal_capacity.ts";
 const HOUR = 60 * 60_000;
 const APPROVAL_WINDOW = 5 * 60_000;
 
+/** A genuine but superseded order falls back to ordinary balances. An unreadable
+ * record is a hold and must retain its original error. */
+class InactiveOverride extends Error {}
+
 async function evidence(record: RunRecord, options: DirectorOptions, maxAge: number) {
   const { sessionId, generation, invocation } = record.coordinator;
   const messages = await readCoordinatorMessages(sessionId, options);
@@ -21,7 +24,7 @@ async function evidence(record: RunRecord, options: DirectorOptions, maxAge: num
     original.timestamp !== invocation.timestamp ||
     await invocationDigest(original.text) !== invocation.digest
   ) {
-    throw new Error("The original Director invocation cannot be verified");
+    throw new InactiveOverride("The original Director invocation cannot be verified");
   }
   const now = (options.now?.() ?? new Date()).getTime();
   const at = Date.parse(message?.timestamp ?? "");
@@ -31,7 +34,7 @@ async function evidence(record: RunRecord, options: DirectorOptions, maxAge: num
     messages.filter((m) => m.messageId === message.messageId).length !== 1 ||
     !messages.slice(0, -1).some((m) => m.messageId === invocation.messageId)
   ) {
-    throw new Error(
+    throw new InactiveOverride(
       "A recent direct instruction after the current Director invocation is required",
     );
   }
@@ -75,8 +78,7 @@ export async function codexOverride(record: RunRecord, options: DirectorOptions)
     const current = await evidence(record, options, HOUR);
     if (current.digest === saved.digest && current.messageId === saved.messageId) return current;
   } catch (error) {
-    if (error instanceof UncertainAuthorship) throw error;
-    // An unreadable or superseded instruction grants no exception.
+    if (!(error instanceof InactiveOverride)) throw error;
   }
 }
 

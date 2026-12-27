@@ -15,7 +15,7 @@ import {
 } from "./support/director_fixture.ts";
 
 import { earlierIssue as issue, replay } from "./support/director_delivery_fixture.ts";
-import { approval, checkIn, iso, json, offer } from "./fixtures/agent_messages.ts";
+import { approval, checkIn, iso, json, linkDelivery, offer } from "./fixtures/agent_messages.ts";
 const repository = "WebJamApps/web-jam-tools";
 
 async function setup(fx: DirectorFixture) {
@@ -145,53 +145,59 @@ Deno.test("approval is scoped to the current human message, invocation, run and 
     );
   }));
 
+function buildPlan(
+  { director, run }: Pick<Awaited<ReturnType<typeof setup>>, "director" | "run">,
+  weekly: number,
+) {
+  const opts = {
+    director,
+    discover: discoverWithLabels(["Opus"]),
+    planSource: {
+      nativeWorkers: () => Promise.resolve([]),
+      inspect: () => Promise.resolve("clean" as const),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [weekly] },
+          "claude-code": { status: "available" as const, remaining: [0.62, 0.9] },
+          "agy-gemini": { status: "unknown" as const, remaining: [] },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+    },
+    reviewRanks: () => Promise.resolve({ opus: 5, astra: 6 }),
+    toolCapacity: () => Promise.resolve("available" as const),
+  };
+  return async () => {
+    const { digest } = await directorCommand(["challenge-plan", run.runId], opts) as {
+      digest: string;
+    };
+    await directorCommand(["attest-plan", run.runId], {
+      ...opts,
+      assessmentInput: {
+        digest,
+        places: 3,
+        minimums: director.allowanceMinimums,
+        choices: [{
+          key: repository.toLowerCase() + "#2355",
+          worker: "claude-opus-5-6",
+          tool: "claude-code",
+          effort: "high",
+          reviewer: "Astra",
+          minutes: 45,
+          uncertain: true,
+          fitsCapacity: true,
+        }],
+      },
+    });
+    return (await directorCommand(["plan", run.runId], opts) as {
+      status: string;
+      reason: string;
+    }[])[0];
+  };
+}
 Deno.test("planning admits an Opus worker and Astra reviewer at 25% only after consent", () =>
   withDirectorFixture(async (fx) => {
     const { director, run, authorize } = await setup(fx);
-    const opts = {
-      director,
-      discover: discoverWithLabels(["Opus"]),
-      planSource: {
-        nativeWorkers: () => Promise.resolve([]),
-        inspect: () => Promise.resolve("clean" as const),
-        capacities: () =>
-          Promise.resolve({
-            codex: { status: "available" as const, remaining: [0.25] },
-            "claude-code": { status: "available" as const, remaining: [0.62, 0.9] },
-            "agy-gemini": { status: "unknown" as const, remaining: [] },
-            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
-          }),
-      },
-      reviewRanks: () => Promise.resolve({ opus: 5, astra: 6 }),
-      toolCapacity: () => Promise.resolve("available" as const),
-    };
-    const plan = async () => {
-      const { digest } = await directorCommand(["challenge-plan", run.runId], opts) as {
-        digest: string;
-      };
-      await directorCommand(["attest-plan", run.runId], {
-        ...opts,
-        assessmentInput: {
-          digest,
-          places: 3,
-          minimums: director.allowanceMinimums,
-          choices: [{
-            key: repository.toLowerCase() + "#2355",
-            worker: "claude-opus-5-6",
-            tool: "claude-code",
-            effort: "high",
-            reviewer: "Astra",
-            minutes: 45,
-            uncertain: true,
-            fitsCapacity: true,
-          }],
-        },
-      });
-      return (await directorCommand(["plan", run.runId], opts) as {
-        status: string;
-        reason: string;
-      }[])[0];
-    };
+    const plan = buildPlan({ director, run }, 0.25);
     assertEquals((await plan()).reason, "Waiting for sufficient codex review capacity");
     await authorize();
     assertEquals((await plan()).status, "candidate");
@@ -296,6 +302,9 @@ for (const tool of ["codex", "claude"] as const) {
             await f.deliver(checkIn);
             await f.deliver("1");
           }
+          const plan = buildPlan(f, 0.37);
+          assertEquals((await plan()).status, "candidate");
+          await f.deliver(checkIn);
           let starts = 0;
           const launch = async () => {
             await claimAssignment(f.run.runId, issue(2355), f.director);
@@ -322,6 +331,34 @@ for (const tool of ["codex", "claude"] as const) {
     );
   }
 
+  Deno.test(
+    tool + " changed attribution before planning refuses even when the balance fits",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const f = await replay(fx, tool);
+        const saved = await f.authorize();
+        await f.deliver("1", "1");
+        await assertRejects(buildPlan(f, 0.90), Error, "Cannot tell who sent");
+        const active = await f.read();
+        assertEquals(active.codexReservationOverride, saved);
+        assertEquals(active.assignments, []);
+      }),
+  );
+  Deno.test(
+    tool + " a changed delivery record for the very same reply invalidates outstanding proof",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const f = await replay(fx, tool);
+        await f.say("1", approval);
+        const proof = await f.challenge();
+        const sent = linkDelivery(tool, SESSION_A, f.path, "1");
+        Deno.writeTextFileSync(f.history, json(sent), { append: true });
+        await assertRejects(() => f.attest(proof.digest), Error, "Cannot tell who sent");
+        const current = await f.read();
+        assertEquals(current.codexReservationOverride, undefined);
+        assertEquals(current.assignments, []);
+      }),
+  );
   Deno.test(
     tool + " peer choice neither grants permission nor survives a change before saving",
     () =>

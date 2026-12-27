@@ -1,3 +1,6 @@
+import { checkIn, emptyHistory, json, linkDelivery, offer } from "./fixtures/agent_messages.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { replay } from "./support/director_delivery_fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { claimAssignment, resumeRun, startRun, updateRun } from "../src/director/run.ts";
 import {
@@ -145,3 +148,36 @@ Deno.test("each human invocation owns one immutable run and a later call cannot 
     await fx.invocation(SESSION_A, `resume ${epic.runId}`);
     assertEquals((await resumeRun(epic.runId, fx.options(SESSION_A))).kind, "resumed");
   }));
+
+for (const tool of ["codex", "claude"] as const) {
+  Deno.test(
+    tool + " a linked invocation is never human and a later answer cannot supply it",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const claude = tool === "claude" ? new ClaudeSession(fx, SESSION_A) : null;
+        if (claude) await claude.start();
+        else await fx.session(SESSION_A);
+        const options = claude?.options() ?? fx.options(SESSION_A);
+        const path = claude?.path ?? fx.sessionPath(SESSION_A);
+        const text = (claude ? "/" : "$") + "director work on the Director epic";
+        const link = linkDelivery(tool, SESSION_A, path, text);
+        const history = emptyHistory(fx.root + "/home");
+        Deno.writeTextFileSync(history, json(link), { append: true });
+        if (claude) await claude.sayMidTurn("1");
+        else await fx.human(SESSION_A, "1");
+        await assertRejects(() => startRun(EPIC_SCOPE, options), Error, "invocation is missing");
+      }),
+  );
+  Deno.test(
+    tool + " another answer cannot dismiss a possible stop mixed with a check-in",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const f = await replay(fx, tool);
+        await f.authorize();
+        await f.deliver(checkIn, "Cancel the override " + checkIn);
+        f.at(offer + 61000);
+        await f.say("1", offer + 61000);
+        await assertRejects(f.challenge, Error, "Restate the instruction separately");
+      }),
+  );
+}

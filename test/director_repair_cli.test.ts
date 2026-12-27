@@ -1,3 +1,4 @@
+import { emptyHistory } from "./fixtures/agent_messages.ts";
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { invocationDigest } from "../src/director/invocation.ts";
@@ -72,6 +73,7 @@ Deno.test("the production repair resolver permissions admit a verified checkout 
       home = join(root, "home"),
       codex = join(root, "codex-home"),
       bin = join(root, "bin");
+    emptyHistory(home);
     const stateDir = join(home, ".local/state/web-jam-tools/director"),
       sessions = join(codex, "sessions/2026/12/18");
     await Promise.all([sessions, bin].map((path) => Deno.mkdir(path, { recursive: true })));
@@ -252,7 +254,7 @@ Deno.test("director:resolve-repair enforces observation, live refs, TOCTOU, cros
       stateDir = join(root, "state"),
       sessions = join(codex, "sessions/2026/12/20");
     await Deno.mkdir(sessions, { recursive: true });
-    await Deno.mkdir(home, { recursive: true });
+    emptyHistory(home);
     const { origin, checkout, baseSha, headSha } = await createDisposableRepairRepo(
       root,
       "WebJamApps/web-jam-tools",

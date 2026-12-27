@@ -1,5 +1,6 @@
 /** Record a current human report without saving the human message itself. */
 
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
@@ -1162,7 +1163,8 @@ export async function inspectOperatorCapacity(
       sessionId: report.sessionId,
       messageId: report.messageId,
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) throw error;
     return { status: "unknown", invalid: true };
   }
 }

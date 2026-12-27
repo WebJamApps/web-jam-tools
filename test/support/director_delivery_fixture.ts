@@ -1,4 +1,7 @@
 /** Disposable December 24 replay with a real run store, two coordinators and no worker processes. */
+import { verifyAndConsumeAgyPr } from "../../src/director/agy_pr_guard.ts";
+import { launchPrHandoff, preparePrHandoff } from "../../src/director/pr_handoff.ts";
+import { orderedQueueSource, reviewTarget } from "./ordered_queue_fixture.ts";
 import { directorCommand } from "../../scripts/director.ts";
 import { type Delivery, labelled } from "../../src/agent-message/record.ts";
 import { boundary, transcript } from "../../src/agent-message/transcript.ts";
@@ -48,7 +51,7 @@ export async function replay(fx: DirectorFixture, tool: "codex" | "claude", prs 
     } else await fx.invocation(SESSION_A, args, iso(at));
   };
   if (!session) await fx.session(SESSION_A, { at: new Date(clock - 3000) });
-  await invoke(request, clock - 2000);
+  if (prs || session) await invoke(request, clock - 2000);
   await fx.session(SESSION_B, { at: new Date(clock - 3000) });
   await fx.invocation(SESSION_B, "urgent issues web-jam-back", iso(clock - 2000));
   const director = {
@@ -134,8 +137,77 @@ export async function replay(fx: DirectorFixture, tool: "codex" | "claude", prs 
     authorize,
     deliver,
     history,
+    path,
     say,
     invoke,
     at: (time: number) => clock = time,
   };
+}
+
+/** Reserve one repair with a Codex review. Both simulated providers count starts only after consumption. */
+export async function replayRepair(
+  fx: DirectorFixture,
+  owner: "claude" | "codex",
+  provider: "agy" | "claude-code",
+) {
+  const f = await replay(fx, owner, true);
+  const saved = await f.authorize();
+  const { source, selection, behind, row } = orderedQueueSource();
+  const worker = provider === "agy"
+    ? { tool: provider, model: "gemini-4-neon-high", effort: "high" }
+    : { tool: provider, model: "claude-sonnet-5-6", effort: "high", ultracode: false };
+  behind.add(1);
+  selection.set(1, {
+    model: worker.model,
+    skill: "fix-pr",
+    action: "repair-base",
+    reviewer: "Astra",
+    reviewerTool: "codex",
+  });
+  const target = { ...reviewTarget(1), worker, skill: "fix-pr" as const };
+  const { key, handoffId, prompt } = await preparePrHandoff(
+    f.run.runId,
+    target,
+    source,
+    f.director,
+  );
+  let starts = 0;
+  const launch = (before?: () => Promise<void>) =>
+    launchPrHandoff(f.run.runId, key, handoffId, prompt, source, {
+      director: f.director,
+      claudeBusy: async () => {
+        await before?.();
+        return false;
+      },
+      launchClaude: () => {
+        starts++;
+        return Promise.resolve({ turn: "unknown", evidence: {} });
+      },
+      launchAgy: async () => {
+        await before?.();
+        const ok = await verifyAndConsumeAgyPr(
+          f.run.runId,
+          key,
+          handoffId,
+          worker.model,
+          prompt,
+          target.worktree,
+          {
+            ...f.director,
+            source: source.pullRequests,
+            recordRefusal: true,
+            realPath: (p: string) => Promise.resolve(p),
+            fingerprint: source.checkout,
+            clean: () => Promise.resolve(true),
+            isolated: () => Promise.resolve(true),
+            origin: () => Promise.resolve("https://github.com/WebJamApps/web-jam-tools.git"),
+            head: () => Promise.resolve(row(1).head),
+            readAgyProcesses: () => Promise.resolve([]),
+          },
+        );
+        if (ok) starts++;
+        return { turn: "unknown", evidence: { exitCode: ok ? 0 : 1 } };
+      },
+    });
+  return { ...f, key, launch, starts: () => starts, saved };
 }

@@ -152,7 +152,12 @@ function claudeConversation(record: ClaudeRecord, call?: ListedCall): Conversati
  */
 export async function readConversation(
   session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
-  options: { env?: (name: string) => string | undefined; acting?: boolean } = {},
+  options: {
+    env?: (name: string) => string | undefined;
+    acting?: boolean;
+    readCodex?: typeof readCodexSession;
+    recordingRefusal?: boolean;
+  } = {},
 ): Promise<ConversationMessage[]> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const { sessionId } = session;
@@ -164,10 +169,10 @@ export async function readConversation(
     raw = record.raw;
     messages = claudeConversation(record, session.call);
   } else {
-    const { text } = await readCodexSession({
+    const { text, threadId } = await (options.readCodex ?? readCodexSession)({
       env: (name) => name === "CODEX_THREAD_ID" ? sessionId : env(name),
     });
-    if (!hasValidHumanSessionMeta(text, sessionId)) {
+    if (threadId !== sessionId || !hasValidHumanSessionMeta(text, sessionId)) {
       throw new Error("The Codex session's own record cannot be verified");
     }
     raw = text;
@@ -176,6 +181,9 @@ export async function readConversation(
   const byId = new Map(sentByJosh(messages).map((m) => [m.messageId, m]));
   const history = readAgentMessages({ tool, session: sessionId }, raw, env("HOME") ?? "");
   const verified = humanTurns(history, (turn, later) => {
+    // Recording that no worker started grants nothing. A bare number cannot be an
+    // invocation or stop. All other uncertainties still prevent even this write.
+    if (options.recordingRefusal && turn.text.trim() === "1") return true;
     // Only an independent invocation can replace a possible command or stop. A second
     // answer may resolve a bare numbered reply, never an uncertain invocation.
     return later.some(({ ref }) => {
@@ -194,7 +202,11 @@ export async function readConversation(
 /** Read only what Josh sent to one coordinator session. */
 export async function readHumanMessages(
   session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
-  options: { env?: (name: string) => string | undefined } = {},
+  options: {
+    env?: (name: string) => string | undefined;
+    recordingRefusal?: boolean;
+    readCodex?: typeof readCodexSession;
+  } = {},
 ): Promise<HumanMessage[]> {
   return sentByJosh(await readConversation(session, options));
 }

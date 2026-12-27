@@ -1,3 +1,6 @@
+import { replayRepair } from "./support/director_delivery_fixture.ts";
+import { offer } from "./fixtures/agent_messages.ts";
+import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { reconcileHeldAssignment, resumeAndReconcile } from "../src/director/recovery.ts";
@@ -2425,3 +2428,43 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
     assert("record" in after);
     assertEquals(after.record, pending);
   }));
+
+for (const owner of ["claude", "codex"] as const) {
+  for (const provider of ["agy", "claude-code"] as const) {
+    Deno.test(
+      owner + " coordinator, " + provider +
+        " uncertain choice between claim and start preserves refusal on recovery",
+      () =>
+        withDirectorFixture(async (fx) => {
+          const f = await replayRepair(fx, owner, provider);
+          const launch = f.launch(async () => {
+            await f.deliver("1", "1");
+          });
+          if (provider === "agy") await launch;
+          else await assertRejects(() => launch, Error, "Cannot tell who sent");
+          assertEquals(f.starts(), 0);
+          const active = await f.read();
+          const reason = active.assignments[0].handoffs[0].launchRefusal?.reason;
+          assert(reason?.includes("Cannot tell who sent"), reason);
+          assertEquals(activeAllowanceReservations([f.priorRecord, active]).minimums.codex, 0.64);
+          const recover = () =>
+            reconcileHeldAssignment(f.run.runId, f.key, {
+              inspect: () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+              checkPlan: () => Promise.resolve(true),
+            }, f.director);
+          await assertRejects(recover, Error, "Cannot tell who sent");
+          assertEquals(await f.read(), active);
+          f.at(offer + 61000);
+          await f.say("1", offer + 61000);
+          await recover();
+          await assertRejects(recover);
+          await assertRejects(recover);
+          const after = await f.read();
+          assertEquals(after.assignments[0].handoffs[0].launchRefusal?.reason, reason);
+          assertEquals(activeAllowanceReservations([f.priorRecord, after]).minimums.codex, 0.54);
+          assertEquals(await f.read(f.priorRecord.runId), f.priorRecord);
+          assertEquals(f.starts(), 0);
+        }),
+    );
+  }
+}
