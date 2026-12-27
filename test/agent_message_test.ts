@@ -6,77 +6,8 @@ import { type Endpoint, labelled, Records, type Tool } from "../src/agent-messag
 import { fits, inspect, sameFooter, type Screen } from "../src/agent-message/screen.ts";
 import { boundary, reconcile, transcript } from "../src/agent-message/transcript.ts";
 
-const from: Endpoint = {
-  tool: "claude",
-  session: "source",
-  tab: 4,
-  pane: 0,
-  pid: 123,
-  start: "44",
-  tty: "/dev/pts/4",
-  server: 8,
-};
-const to: Endpoint = {
-  ...from,
-  tool: "codex",
-  session: "dest",
-  tab: 2,
-  pane: 1,
-  pid: 234,
-  tty: "/dev/pts/5",
-};
+import { from, iso, json, row, setup, to } from "./fixtures/agent_messages.ts";
 const mark = { claude: "❯", codex: "›", agy: ">" };
-const json = (...rows: unknown[]) => rows.map((row) => JSON.stringify(row) + "\n").join("");
-const iso = (time: number) => new Date(time).toISOString();
-
-function setup(tool: Tool) {
-  if (tool === "codex") {
-    return json({
-      type: "session_meta",
-      payload: { id: "dest", source: "cli", originator: "codex-tui" },
-    });
-  }
-  return "";
-}
-
-function row(tool: Tool, text: string, time: number, n = 1) {
-  const id = "ref" + n;
-  const timestamp = iso(time);
-  if (tool === "agy") {
-    return {
-      type: "USER_INPUT",
-      source: "USER_EXPLICIT",
-      created_at: timestamp,
-      status: "DONE",
-      step_index: n,
-      content: "<USER_REQUEST>\n" + text + "\n</USER_REQUEST>",
-    };
-  }
-  if (tool === "claude") {
-    return {
-      type: "user",
-      message: { role: "user", content: text },
-      entrypoint: "cli",
-      origin: { kind: "human" },
-      sessionId: "dest",
-      timestamp,
-      uuid: id,
-      parentUuid: n > 1 ? "ref" + (n - 1) : null,
-    };
-  }
-  return {
-    type: "response_item",
-    timestamp,
-    payload: {
-      type: "message",
-      role: "user",
-      id,
-      internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
-      content: [{ type: "input_text", text }],
-    },
-  };
-}
-
 function view(tool: Tool, text = "", width = 110): Screen {
   const value = mark[tool] + " " + text;
   const lines = [];
@@ -210,6 +141,27 @@ for (const tool of ["claude", "codex", "agy"] as const) {
     );
   });
 }
+
+Deno.test("Claude retains sidechain rows only in the raw transcript boundary", async () => {
+  const owner = { ...to, tool: "claude" as const };
+  const first = row("claude", "start", 1000);
+  const side = { ...row("claude", "subagent", 1001, 3), isSidechain: true };
+  const second = row("claude", "continue", 1002, 2);
+  const end = {
+    type: "assistant",
+    sessionId: owner.session,
+    timestamp: iso(1003),
+    isSidechain: true,
+    message: { stop_reason: "end_turn" },
+  };
+  const t = transcript(owner, json(first, side, second, end));
+  assertEquals(t.turns.map(({ text, index }) => [text, index]), [["start", 0], ["continue", 2]]);
+  assertEquals(t.completed, undefined);
+  assertEquals(await boundary(t, 2), await boundary(transcript(owner, json(first, side))));
+  assertThrows(() => transcript(owner, json(side, end)), Error, "Foreign transcript");
+  assertThrows(() => transcript(owner, json(first, { ...side, sessionId: "other" })));
+  assertThrows(() => transcript(to, setup("codex") + json(side)));
+});
 
 Deno.test("queued Claude input excludes task notifications and metadata; Codex skips setup text", () => {
   const input = row("claude", "ignore", 1001);
