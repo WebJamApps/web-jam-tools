@@ -1,3 +1,6 @@
+import { publicationQueue } from "./support/completed_agy.ts";
+import { localRecoverySource } from "../src/director/recovery_source.ts";
+import { reviewQueue } from "../src/director/review_queue.ts";
 import { assert, assertEquals } from "@std/assert";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { directorCommand } from "../scripts/director.ts";
@@ -500,4 +503,172 @@ Deno.test("queue source scopes stale-head checkout inspection to reconciliation 
       draftAfterRelease.obstacle,
       "The draft stays with its author: its contributors have not been judged",
     );
+  }));
+
+Deno.test("rotated log recovery checks the signed draft, remote branch and ownership again", () =>
+  withDirectorFixture(async (fx) => {
+    const { queue, pr, live, log, options, record } = await publicationQueue(fx);
+    const read = () => queue().inspect(pr.repository, pr.number);
+    assertEquals((await read()).branch?.state, "behind");
+    const original = { ...live };
+    for (
+      const body of [
+        "Closes #23",
+        "Closes #24\n\n🤖 Work by agy — Gemini Neon",
+        live.body.replace("Neon", "Hydrogen"),
+      ]
+    ) {
+      live.body = body;
+      assertEquals((await read()).repairAccess, "unknown");
+    }
+    Object.assign(live, original);
+    live.remote = "e".repeat(40);
+    assert((await read()).activeAuthor !== false);
+    Object.assign(live, original);
+    pr.headBranch = "different";
+    assert((await read()).activeAuthor !== false);
+    pr.headBranch = "feature";
+    pr.head = "e".repeat(40);
+    assertEquals((await read()).activeAuthor, null);
+    pr.head = live.remote;
+    live.onRead = () => Deno.writeTextFile(log, "{bad");
+    assertEquals((await read()).repairAccess, "unknown");
+    await Deno.remove(log);
+    live.onRead = async () => {
+      record.repairCheckouts = [{
+        id: crypto.randomUUID(),
+        repository: pr.repository,
+        number: 7,
+        head: pr.head,
+        headBranch: "feature",
+        baseBranch: "dev",
+        baseTip: pr.base,
+        path: "/tmp/fix-pr-7",
+        status: "reserved",
+        draft: true,
+      }];
+      await saveRecord(record, options);
+    };
+    assertEquals((await read()).activeAuthor, true);
+    assertEquals((await read()).activeAuthor, true);
+  }));
+
+Deno.test("a signed repair publication can go to independent review only at its own head", () =>
+  withDirectorFixture(async (fx) => {
+    const {
+      queue,
+      record,
+      a,
+      h,
+      steps,
+      write,
+      path,
+      options,
+      pr,
+      live,
+      author,
+      digest,
+      pathToRepair: worktree,
+    } = await publicationQueue(fx);
+    const { repository, number, head, headBranch, baseBranch, base: baseTip } = pr;
+    const key = "pr:" + repository + "#7", updated = "f".repeat(40);
+    record.assignments.push(structuredClone(a));
+    h.id = crypto.randomUUID();
+    a.worktreeObservedTurn = "handoff:" + h.id;
+    a.worker.sessionRef = h.outcome!.sessionRef = h.started!.sessionRef = "worker-b";
+    const firstText = await Deno.readTextFile(path);
+    record.repairCheckouts = [{
+      id: crypto.randomUUID(),
+      repository,
+      number,
+      head,
+      headBranch,
+      baseBranch,
+      baseTip,
+      path: worktree,
+      status: "consumed",
+      draft: true,
+      digest,
+    }];
+    Object.assign(a, {
+      key,
+      number,
+      skill: "fix-pr",
+      targetKind: "pr",
+      worktree,
+      endedReason: "Verified PR action result",
+    });
+    a.pullRequest!.verifiedHead = updated;
+    a.prAction = {
+      head,
+      headBranch,
+      baseBranch,
+      baseTip,
+      worktree,
+      worktreeDigest: digest,
+      promptDigest: digest,
+      action: "repair-base",
+      reviewer: "Astra",
+      launchConsumed: true,
+    };
+    h.started!.worktree = worktree;
+    h.verifiedTarget = {
+      runId: record.runId,
+      assignment: key,
+      handoffId: h.id,
+      coordinatorSessionId: record.coordinator.sessionId,
+      coordinatorGeneration: 1,
+      workerTool: "agy",
+      workerAuthor: author,
+      workerModel: a.worker.model,
+      workerSession: a.worker.sessionRef!,
+      repository,
+      number,
+      head,
+      baseBranch,
+      baseTip,
+      branch: headBranch,
+      worktree,
+      checkoutBranch: "fix-pr/7",
+      localHead: head,
+      reportedBase: baseTip,
+      verifiedAt: h.intendedAt,
+    };
+    steps[0].content =
+      `/fix-pr ${repository}#7\n\nDirector run ${record.runId}, assignment ${key}, handoff ${h.id}, PR ${repository}#7`;
+    await write();
+    const nextPath = path.replace("worker-a", "worker-b");
+    await Deno.mkdir(join(nextPath, ".."), { recursive: true });
+    await Deno.writeTextFile(
+      nextPath,
+      (await Deno.readTextFile(path)).replaceAll("worker-a", "worker-b"),
+    );
+    await Deno.writeTextFile(path, firstText);
+    await saveRecord(record, options);
+    pr.head = live.remote = updated;
+    live.behind = false;
+    live.comments = [{ body: updated + "\n\n🤖 Fixed by " + author }];
+    const inspect = localRecoverySource(
+      { ...options, readAgyProcesses: () => Promise.resolve([]) },
+      {
+        checkoutIdle: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(a.worktreeDigest!),
+      },
+    );
+    const decision = async () =>
+      reviewQueue([await queue(true, inspect).inspect(repository, 7)]).items[0].action;
+    assertEquals(await decision(), "review");
+    live.comments[0].body = head + "\n\n🤖 Fixed by " + author;
+    assertEquals(await decision(), "blocked");
+    live.comments[0].body = updated + "\n\n🤖 Fixed by " + author;
+    record.approvals.push({
+      id: crypto.randomUUID(),
+      sessionId: record.coordinator.sessionId,
+      action: "force-push",
+      scope: "force-push",
+      recordedAt: h.intendedAt,
+      target: repository + "#7",
+    });
+    await saveRecord(record, options);
+    assertEquals(await decision(), "blocked");
   }));

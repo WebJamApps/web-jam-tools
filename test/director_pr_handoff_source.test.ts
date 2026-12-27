@@ -1,3 +1,4 @@
+import { publicationQueue } from "./support/completed_agy.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { challengeCodexOverride } from "../src/director/codex_reservation_override.ts";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
@@ -1155,3 +1156,58 @@ Deno.test("Helium can bring a branch up to date and a coding worker outside that
       assertEquals([selection.action, selection.eligible], ["repair-base", eligible], worker.model);
     }
   }));
+
+Deno.test("expired hook allows a single repair handoff and refuses a conflict before delivery", async () => {
+  for (const conflict of [false, true]) {
+    await withDirectorFixture(async (fx) => {
+      const { reserve, queue, runId, options, pr, pulls, pathToRepair, digest, log } =
+        await publicationQueue(fx);
+      await reserve();
+      const target = {
+        repository: pr.repository,
+        number: 7,
+        skill: "fix-pr" as const,
+        worktree: pathToRepair,
+        worker: { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" as const },
+        instructions: "Update the branch",
+      };
+      const source = () => {
+        const handoff = githubPrHandoffSource(runId, options, {
+          queue: queue(),
+          pullRequests: pulls,
+        });
+        handoff.select = () =>
+          Promise.resolve({
+            eligible: true,
+            workerSettingsVerified: true,
+            contributors: ["Neon", "Terra"],
+            model: target.worker.model,
+            skill: target.skill,
+            action: "repair-base",
+            reviewer: "Astra",
+            reason: "Independent review",
+          });
+        handoff.checkout = async () => {
+          if (conflict) await Deno.writeTextFile(log, "{bad");
+          return digest;
+        };
+        return handoff;
+      };
+      const deliver = () => preparePrHandoff(runId, target, source(), options);
+      if (conflict) await assertRejects(deliver);
+      else {
+        assertEquals((await deliver()).key, "pr:" + pr.repository + "#7");
+        await assertRejects(deliver);
+      }
+      const saved = await readRun(runId, options);
+      if (!("record" in saved)) throw new Error("unreadable");
+      assertEquals(
+        saved.record.assignments.filter((a) => a.status === "intended").length,
+        conflict ? 0 : 1,
+      );
+      assertEquals(saved.record.repairCheckouts?.length, 1);
+      assertEquals(saved.record.repairCheckouts?.[0].status, conflict ? "created" : "consumed");
+      assertEquals(saved.record.approvals, []);
+    });
+  }
+});

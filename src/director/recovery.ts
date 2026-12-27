@@ -68,6 +68,7 @@ export interface RecoverySources {
   inspect?: (assignment: Assignment) => Promise<{
     worker: "running" | "stopped" | "unknown";
     worktree: "unchanged" | "changed" | "unknown" | "none";
+    publication?: { author: string; digest: string };
   }>;
 }
 

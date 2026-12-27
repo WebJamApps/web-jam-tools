@@ -247,6 +247,11 @@ export async function prepareRepairCheckout(
   };
   const link = savedLink(record, repository, number);
   const expected = reservedInspection(initial, link ? runId : undefined);
+  if (
+    initial.publicationDigests && !sameInspection(initial, await source.inspect(repository, number))
+  ) {
+    throw new Error("The completed worker evidence changed before reserving the checkout");
+  }
   const reserved = await reserveRepairCheckout(
     runId,
     claim,

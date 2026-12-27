@@ -17,7 +17,10 @@ import {
 } from "./pr_reading.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
-import type { RunRecord } from "./record.ts";
+import type { Assignment, RunRecord } from "./record.ts";
+import { signature } from "./pr_attribution.ts";
+import { referencesIssue } from "./pr_history.ts";
+import { remoteCommit } from "./git_output.ts";
 import { checkoutPublicationHold } from "./checkout_publication.ts";
 
 export type QueueRead = (
@@ -25,6 +28,38 @@ export type QueueRead = (
   args: string[],
   cwd?: string,
 ) => Promise<{ code: number; stdout: string }>;
+
+type Publications = ReadonlyMap<Assignment, { author: string }>;
+
+function signedPublication(
+  a: Assignment,
+  author: string,
+  details: Record<string, unknown>,
+  pr: PullRequest,
+) {
+  if (a.skill === "work-issue") {
+    return typeof details.body === "string" && signature(details.body, "Work") === author &&
+      referencesIssue(
+        details.body,
+        pr.repository,
+        { repo: a.repository, number: a.number },
+        true,
+      ) &&
+      a.pullRequest?.baseBranch === pr.baseBranch;
+  }
+  const commit = a.pullRequest!.verifiedHead!;
+  if (
+    a.prAction?.headBranch !== pr.headBranch || a.prAction?.baseBranch !== pr.baseBranch ||
+    !Array.isArray(details.comments)
+  ) return false;
+  const matching = details.comments.filter((c) =>
+    typeof c?.body === "string" && signature(c.body, "Fixed") &&
+    [...c.body.matchAll(/(?<![\w-])[0-9a-f]{7,40}(?![\w-])/gi)].some(([oid]) =>
+      commit.startsWith(oid.toLowerCase())
+    )
+  );
+  return matching.length === 1 && signature(matching[0].body, "Fixed") === author;
+}
 
 const runRead: QueueRead = async (command, args, cwd) => {
   const child = new Deno.Command(command, {
@@ -137,6 +172,7 @@ async function localOwnership(
   finishingLinked = false,
   settledCheckouts?: ReadonlyArray<{ path: string; head: string; unused?: true }>,
   repairDirectory?: string,
+  publications?: Publications,
 ): Promise<boolean | null | string> {
   if (
     (pr.draft && !finishingLinked && !stoppedCheckout && !stoppedRepairCheckout &&
@@ -160,6 +196,25 @@ async function localOwnership(
   if (listing.code !== 0 || !listing.stdout.endsWith("\0")) return null;
   const records = listing.stdout.split("\0\0").filter(Boolean).map((record) => record.split("\0"));
   if (!records.length || records.some((record) => !record[0]?.startsWith("worktree "))) return null;
+  if (publications?.size) {
+    for (const a of publications.keys()) {
+      const branch = a.skill === "work-issue" ? headBranch : `fix-pr/${pr.number}`;
+      if (
+        !records.some((row) =>
+          row[0] === "worktree " + a.worktree &&
+          row.includes("branch refs/heads/" + branch) &&
+          row.includes("HEAD " + a.pullRequest!.verifiedHead)
+        )
+      ) {
+        return "The completed worker’s registered checkout, branch or commit changed";
+      }
+    }
+    const ref = "refs/heads/" + headBranch;
+    const live = await run("git", ["ls-remote", "--heads", "origin", ref], cwd);
+    if (live.code !== 0 || remoteCommit(live.stdout, ref) !== pr.head) {
+      return "Recheck the remote publication";
+    }
+  }
   const matching = records.filter((record) =>
     record.includes(`branch refs/heads/${headBranch}`) || record.includes(`HEAD ${pr.head}`) ||
     record.includes(`branch refs/heads/fix-pr/${pr.number}`)
@@ -238,6 +293,7 @@ export async function githubQueueFacts(
   finishingLinked = false,
   settledCheckouts?: ReadonlyArray<{ path: string; head: string; unused?: true }>,
   repairDirectory?: string,
+  publications?: Publications,
 ): Promise<Partial<QueueItemEvidence>> {
   if (
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
@@ -246,7 +302,8 @@ export async function githubQueueFacts(
     throw new BranchCheckError("prCommitMalformed");
   }
   const fields =
-    "number,state,headRefOid,headRefName,headRepository,baseRefName,baseRefOid,mergeable,statusCheckRollup,reviews,comments";
+    "number,state,headRefOid,headRefName,headRepository,baseRefName,baseRefOid,mergeable,statusCheckRollup,reviews,comments" +
+    (publications?.size ? ",body" : "");
   const details = await json(run, [
     "pr",
     "view",
@@ -265,6 +322,17 @@ export async function githubQueueFacts(
     !reading.headRepository || !reading.reviews || !reading.comments
   ) throw new BranchCheckError("prMetadataIncomplete");
   const pullRequest = withSourceBranch(pr, first);
+  for (const [worker, proof] of publications ?? []) {
+    if (!signedPublication(worker, proof.author, details, pullRequest)) {
+      return {
+        pullRequest,
+        activeAuthor: null,
+        repairInProgress: null,
+        repairAccess: "unknown",
+        obstacle: "Recheck the issue link and signed publication for the completed worker",
+      };
+    }
+  }
   let reportedBaseState: "current" | "ancestor" = "current";
   if (pr.base !== baseTip) {
     const baseCompare = await json(
@@ -292,6 +360,7 @@ export async function githubQueueFacts(
     finishingLinked,
     settledCheckouts,
     repairDirectory,
+    publications,
   );
   if (active !== false) {
     return {
@@ -364,6 +433,9 @@ export async function githubQueueFacts(
     fields,
   ]);
   const confirmed = compareReadings(first, readDetails(latest));
+  if (publications?.size && latest.body !== details.body) {
+    throw new BranchCheckError("prEvidenceChanged");
+  }
   if (confirmed === "base-changed") throw new ReportedBaseRefreshError("prEvidenceChanged");
   if (confirmed === "changed") throw new BranchCheckError("prEvidenceChanged");
   if (confirmed === "unreadable") throw new BranchCheckError("prMetadataIncomplete");
