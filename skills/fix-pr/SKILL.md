@@ -115,9 +115,9 @@ Design section: "What happens when Josh types it".
         If it lists commits, cherry-pick each listed commit onto the saved branch in order,
         resolving conflicts without dropping another session's changes. With an empty list, there
         is nothing to bring over. A merge commit's own conflict edits are not listed, so also
-        check `git log --merges --oneline fix-pr/<number>..origin/<branch>` (stopping if it
-        fails or cannot be read) and name any merge commit to check by hand. Then rebase onto
-        `origin/dev` as usual.
+        check `git log --merges --oneline "fix-pr/<number>..origin/<branch>" "^origin/dev"`
+        (stopping if it fails or cannot be read) and name any merge commit to check by hand. Then
+        rebase onto `origin/dev` as usual.
         Recheck the saved changes against the current pull request, run the applicable checks
         in step 3 and obtain any required confirmation for this push in step 6.
       - Discard saved commits only if Josh explicitly asks to start fresh for this pull request.

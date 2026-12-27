@@ -2755,7 +2755,7 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
   ],
   [
     "remote merge commit check",
-    "git log --merges --oneline fix-pr/<number>..origin/<branch>",
+    'git log --merges --oneline "fix-pr/<number>..origin/<branch>" "^origin/dev"',
   ],
   [
     "explicit discard",
@@ -2922,8 +2922,8 @@ for (
     ],
     [
       "remote merge commit check",
+      'git log --merges --oneline "fix-pr/<number>..origin/<branch>" "^origin/dev"',
       "git log --merges --oneline fix-pr/<number>..origin/<branch>",
-      "skip merge commits",
     ],
   ]
 ) {
