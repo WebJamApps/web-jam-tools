@@ -43,6 +43,7 @@ import {
   recordQuestion,
   refreshPullRequestRun,
   reserveRepairCheckout,
+  resumeRun,
   startRun,
   transitionContinuationLaunch,
 } from "../src/director/run.ts";
@@ -3662,6 +3663,7 @@ esac`,
             prefixLength: priorLine.length,
             prefixDigest,
             promptDigest,
+            worktreeDigest: beforeDigest,
           },
           launch: pathKind === "finished"
             ? {
@@ -3701,11 +3703,18 @@ esac`,
           verifySession: () => Promise.resolve(true),
           realPath: (p: string) => Promise.resolve(p),
         };
+        let providerCalls = 0;
         const indeterminateOpts = pathKind === "refusal"
           ? {
             ...recoveryOpts,
             retryPrompt: "Retry after refusal",
             checkPlan: () => Promise.resolve(true),
+            agyDelivery: {
+              launch: () => {
+                providerCalls++;
+                return Promise.reject(new Error("Unexpected provider call"));
+              },
+            },
           }
           : recoveryOpts;
         const assertIndeterminateHeld = async () => {
@@ -3724,6 +3733,7 @@ esac`,
           assertEquals(cont?.outcome?.status, "uncertain");
           assertEquals(cont?.recovery?.decision, "indeterminate");
           assertEquals(cont?.recovery?.successorContinuationId, undefined);
+          assertEquals(providerCalls, 0);
         };
         const validPr = {
           number: 42,
@@ -3733,6 +3743,65 @@ esac`,
           baseRefName: "dev",
           baseRefOid: baseSha,
         };
+
+        await setRemote(`${sha}\trefs/heads/feature`);
+        await writeStub("gh", `printf '%s\\n' '${JSON.stringify([validPr])}'`);
+        const initial = await readRun(run.runId, options);
+        assert("record" in initial);
+        const original = structuredClone(initial.record.assignments[0].continuation!);
+        for (
+          const conflict of [
+            "prompt",
+            "worker",
+            "coordinator",
+            "generation",
+            "checkout",
+            "launch digest",
+            "receipt digest",
+            "released reservation",
+          ] as const
+        ) {
+          const savedConflict = await readRun(run.runId, options);
+          assert("record" in savedConflict);
+          const cont = structuredClone(original);
+          switch (conflict) {
+            case "prompt":
+              cont.launch!.promptDigest = await invocationDigest("A different instruction");
+              break;
+            case "worker":
+              cont.external!.sessionId = "another-conversation";
+              break;
+            case "coordinator":
+              cont.external!.coordinatorSessionId = SESSION_B;
+              break;
+            case "generation":
+              cont.coordinatorGeneration = 2;
+              break;
+            case "checkout":
+              cont.launch!.worktree = join(fx.root, "different-checkout");
+              break;
+            case "launch digest":
+              cont.launch!.worktreeDigest = afterDigest;
+              break;
+            case "receipt digest":
+              cont.external!.worktreeDigest = afterDigest;
+              break;
+            case "released reservation":
+              cont.allowanceReservation = {
+                allowances: ["agy-gemini"],
+                reservedAt: "2026-12-27T01:00:00.000Z",
+                releasedAt: "2026-12-27T01:00:01.000Z",
+              };
+              break;
+          }
+          savedConflict.record.assignments[0].continuation = cont;
+          await saveRecord(savedConflict.record, options);
+          await assertIndeterminateHeld();
+        }
+        const restoredEvidence = await readRun(run.runId, options);
+        assert("record" in restoredEvidence);
+        restoredEvidence.record.assignments[0].continuation = original;
+        await saveRecord(restoredEvidence.record, options);
 
         // Deleted remote branch must stay indeterminate even if gh lists the saved PR.
         await setRemote("");
@@ -3794,10 +3863,22 @@ esac`,
         restored.record.assignments[0].pullRequest = { ...savedPullRequest };
         await saveRecord(restored.record, options);
         await writeStub("gh", `printf '%s\\n' '${JSON.stringify([validPr])}'`);
-        const ok = await recoverIssueContinuation(run.runId, claim.key, contId, recoveryOpts);
+        await fx.session(SESSION_B);
+        await fx.invocation(SESSION_B, `resume ${run.runId}`);
+        fx.env(SESSION_B).AGY_HOOK_RECORD_PATH = hookPath;
+        const newOwner = fx.options(SESSION_B, {
+          readAllowanceBalances: () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.9] }),
+          allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+        });
+        await resumeRun(run.runId, newOwner);
+        const ok = await recoverIssueContinuation(run.runId, claim.key, contId, {
+          ...recoveryOpts,
+          director: newOwner,
+        });
         assertEquals(
           ok.kind,
           pathKind === "finished" ? "message-arrived-finished" : "refused-before-delivery",
+          ok.decision.reason,
         );
         const done = await readRun(run.runId, options);
         assert("record" in done);

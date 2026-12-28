@@ -1111,6 +1111,38 @@ export async function recoverIssueContinuation(
         );
       const clearHold = !hasOtherIntents;
 
+      // A receipt proves this attempt only when its independent bindings agree. Resolve
+      // the original owner by generation, not by the coordinator now recovering it.
+      const external = continuation.external;
+      const launch = continuation.launch;
+      const owners = [record.coordinator, ...record.previousCoordinators].filter((owner) =>
+        owner.generation === continuation.coordinatorGeneration
+      );
+      if (
+        continuation.allowanceReservation?.releasedAt ||
+        (external && (
+          owners.length !== 1 || owners[0].sessionId !== external.coordinatorSessionId ||
+          external.sessionId !== assignment.worker.sessionRef ||
+          (external.worktreeDigest !== undefined && assignment.worktreeDigest !== undefined &&
+            external.worktreeDigest !== assignment.worktreeDigest)
+        )) ||
+        (launch && (
+          !external || launch.tool !== tool || launch.worktree !== assignment.worktree ||
+          launch.promptDigest !== external.promptDigest ||
+          (external.worktreeDigest !== undefined &&
+            launch.worktreeDigest !== external.worktreeDigest) ||
+          (assignment.worktreeDigest !== undefined &&
+            launch.worktreeDigest !== assignment.worktreeDigest)
+        ))
+      ) {
+        return {
+          decision: "indeterminate" as const,
+          evidenceSource: "insufficient" as const,
+          reason:
+            "Continuation launch, reservation, or conversation evidence conflicts with the original assignment",
+        };
+      }
+
       let workerState: "idle" | "running-self" | "other-busy" | "unknown" = "unknown";
       try {
         if (options.isIdle) {
@@ -1179,7 +1211,6 @@ export async function recoverIssueContinuation(
       const expectedBeforeDigest = continuation.launch?.worktreeDigest ??
         continuation.external?.worktreeDigest ??
         assignment.worktreeDigest;
-      const launch = continuation.launch;
       const launchAllowsDelivery = launch !== undefined &&
         launch.state === "delivering" &&
         launch.tool === tool &&
