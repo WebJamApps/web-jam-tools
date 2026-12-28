@@ -10,18 +10,18 @@ metadata:
 
 ## Authoritative rules
 
-Before reviewing, read the following named sections. If any required file is unreadable, STOP, name
+Requirements: `~/WebJamApps/web-jam-tools/publications/pr-review-2.13.0.md`.
+Before reviewing, read these sections from the local checkout. If any required file is unreadable, STOP, name
 its full path, and do not reconstruct its rules from memory or examples.
 
-- `~/Dropbox/web-jam-llms/Token_Savings/pr-review-self-posting-design-2026-08-22.md`: “Review
-  workflow”, “Named-model eligibility” and its subsections, “Guarded GitHub writes”, “Review post
-  form”, “Findings and repository checks”, and “The version check”.
-- `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`: “How the order is
+- [Pull request review](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/pr-review-2.13.0.md)
+  covers “Review workflow”, “Named-model eligibility” and its subsections including fix attribution
+  and Codex identity, “Guarded GitHub writes”, “Review post form”, “Findings and repository checks”,
+  and “The version check”.
+- [Model tier order](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/model-tier-order-1.31.0.md)
+  lives at `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.31.0.md`. Read “How the order is
   used”, especially item 3 for reviewer selection, and “Label-to-model names” for historical author
   footers.
-- `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`: “The comment”, for attribution
-  of fix commits. On Codex also read “Which model signs Codex’s work” in
-  `~/Dropbox/web-jam-llms/Token_Savings/codex-integration-design-2026-09-23.md`.
 
 Worked examples and procedural reference are at
 `~/WebJamApps/web-jam-tools/docs/skills/pr-review.md`. If required reference material cannot be

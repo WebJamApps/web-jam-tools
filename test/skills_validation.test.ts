@@ -1289,7 +1289,7 @@ Deno.test("skills/design-issue/SKILL.md contains Design Tiers and Delegation Rul
 });
 
 // web-jam-tools#1337 runs the same three-surface check for fix-pr.
-for (const skill of ["design-issue", "file-issue", "fix-pr", "director"]) {
+for (const skill of ["design-issue", "file-issue", "pr-review", "fix-pr", "director"]) {
   const surfaces = skill === "director"
     ? "Claude Code and Codex with agy workers only"
     : "Claude Code, agy, and Codex";
@@ -1390,21 +1390,36 @@ for (const skill of ["design-issue", "file-issue", "fix-pr", "director"]) {
         "Codex skill must resolve into fixture canonical clone",
       );
 
-      if (skill === "design-issue" || skill === "file-issue") {
-        const publication = "publications/design-issue-2.55.0.md";
+      const publications = skill === "pr-review"
+        ? ["pr-review-2.13.0.md", "model-tier-order-1.31.0.md"]
+        : skill === "design-issue" || skill === "file-issue"
+        ? ["design-issue-2.55.0.md"]
+        : [];
+      if (publications.length) {
         await Deno.mkdir(join(fixtureCanonical, "publications"));
-        const design = join(fixtureCanonical, publication);
-        await Deno.copyFile(join(root, publication), design);
+        for (const file of publications) {
+          const dest = join(fixtureCanonical, "publications", file);
+          await Deno.copyFile(join(root, "publications", file), dest);
+        }
         for (const link of [claudeSymlink, agySymlink, codexSymlink]) {
           const installed = await Deno.readTextFile(join(link, "SKILL.md"));
           const source = installed.match(/^Requirements: `(~\/[^`\n]+)`/m)?.[1];
           assertExists(source, link);
-          assertEquals(await Deno.realPath(join(tempHome, source.slice(2))), design);
-          assertStringIncludes(
-            installed,
-            `https://github.com/WebJamApps/web-jam-tools/blob/dev/${publication}`,
-          );
-          assertFalse(installed.includes("design-issue-file-issue-design"), link);
+          assertEquals(source, `~/WebJamApps/web-jam-tools/publications/${publications[0]}`);
+          for (const file of publications) {
+            const path = `WebJamApps/web-jam-tools/publications/${file}`;
+            assertStringIncludes(installed, "~/" + path);
+            assertEquals(
+              await Deno.realPath(join(tempHome, path)),
+              join(fixtureCanonical, "publications", file),
+            );
+            assertStringIncludes(
+              installed,
+              `https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/${file}`,
+            );
+          }
+          if (skill === "pr-review") assertFalse(installed.includes("Dropbox"), link);
+          else assertFalse(installed.includes("design-issue-file-issue-design"), link);
         }
       }
     } finally {
@@ -1694,7 +1709,7 @@ Deno.test("skills/work-issue/SKILL.md keeps the unmet-blocker and Codex author s
 
 Deno.test("pr-review uses the tier design for reviewer selection", async () => {
   const text = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(text, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(text, "model-tier-order-1.31.0.md");
   assertStringIncludes(text.replace(/\s+/g, " "), "How the order is used");
 });
 

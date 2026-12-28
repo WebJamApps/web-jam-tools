@@ -65,7 +65,7 @@ Deno.test("Haiku model names: new authors use the current roster and old PR foot
     assertEquals(result.code, expected);
   }
   const skill = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(skill, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(skill, "model-tier-order-1.31.0.md");
   assertStringIncludes(skill, "PR author attribution");
 });
 
