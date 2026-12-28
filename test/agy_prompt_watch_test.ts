@@ -83,6 +83,15 @@ async function readAlertLog(logFile: string): Promise<string[]> {
   }
 }
 
+async function waitFor(condition: () => Promise<boolean>, message: string): Promise<void> {
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline) {
+    if (await condition()) return;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(`Timed out waiting for ${message}`);
+}
+
 async function setPaneText(socketName: string, tmpDir: string, paneId: string, text: string) {
   // Clear the pane, then print the literal line
   await run("tmux", ["-L", socketName, "send-keys", "-t", paneId, "clear", "Enter"], {
@@ -318,6 +327,34 @@ for (const tc of MUST_NOT_ALERT_CASES) {
 Deno.test("timing case: marker absent at look 1 and present at look 2 gives one alert call", async () => {
   await withThrowawayTmux(async (socketName, tmpDir) => {
     const logFile = await setupStubAlert(tmpDir);
+    const tmuxPath = await run("which", ["tmux"]);
+    assertEquals(tmuxPath.code, 0, tmuxPath.stderr);
+    // Proxy only this watcher's tmux calls. Hold its second capture until the
+    // test has put the marker on the pane, regardless of scheduler delays.
+    await Deno.writeTextFile(
+      `${tmpDir}/bin/tmux`,
+      `#!/usr/bin/env bash
+for arg in "$@"; do
+  if [ "$arg" = capture-pane ]; then
+    if [ ! -e "$WATCH_SYNC_DIR/first-capture" ]; then
+      if "$REAL_TMUX" "$@"; then
+        : > "$WATCH_SYNC_DIR/first-capture"
+        exit 0
+      fi
+      exit 1
+    fi
+    : > "$WATCH_SYNC_DIR/second-capture"
+    for ((i=0; i<500; i++)); do
+      [ -e "$WATCH_SYNC_DIR/release" ] && exec "$REAL_TMUX" "$@"
+      sleep 0.02
+    done
+    exit 1
+  fi
+done
+exec "$REAL_TMUX" "$@"
+`,
+    );
+    await Deno.chmod(`${tmpDir}/bin/tmux`, 0o755);
     await run(
       "tmux",
       [
@@ -343,28 +380,49 @@ Deno.test("timing case: marker absent at look 1 and present at look 2 gives one 
     // Start with empty pane
     await setPaneText(socketName, tmpDir, paneId, "");
 
-    const res = await run("bash", [PROMPT_WATCH_SCRIPT], {
-      TMUX_TMPDIR: tmpDir,
-      TMUX_SOCKET: socketName,
-      TMUX_PANE: paneId,
-      PATH: `${tmpDir}/bin:${Deno.env.get("PATH") ?? ""}`,
-      AGY_PROMPT_WATCH_DELAY1: "0.10",
-      AGY_PROMPT_WATCH_DELAY2: "0.15",
-    });
-    assertEquals(res.code, 0, res.stderr);
+    try {
+      const res = await run("bash", [PROMPT_WATCH_SCRIPT], {
+        TMUX_TMPDIR: tmpDir,
+        TMUX_SOCKET: socketName,
+        TMUX_PANE: paneId,
+        PATH: `${tmpDir}/bin:${Deno.env.get("PATH") ?? ""}`,
+        REAL_TMUX: tmuxPath.stdout.trim(),
+        WATCH_SYNC_DIR: tmpDir,
+        AGY_PROMPT_WATCH_ALERT_CMD: `${tmpDir}/bin/agent-alert.sh`,
+        AGY_PROMPT_WATCH_DELAY1: "0.01",
+        AGY_PROMPT_WATCH_DELAY2: "0.01",
+      });
+      assertEquals(res.code, 0, res.stderr);
 
-    // Wait 120ms (look 1 has completed and found nothing)
-    await new Promise((r) => setTimeout(r, 120));
-    let calls = await readAlertLog(logFile);
-    assertEquals(calls, [], "no alert after look 1 on empty pane");
+      await waitFor(async () => {
+        try {
+          await Deno.stat(`${tmpDir}/second-capture`);
+          return true;
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) return false;
+          throw error;
+        }
+      }, "the second capture to start after the empty first capture");
+      assertEquals(await readAlertLog(logFile), [], "no alert after look 1 on empty pane");
 
-    // Introduce marker before look 2 (which fires 150ms after look 1, around 250ms total)
-    await setPaneText(socketName, tmpDir, paneId, "  ↑/↓ Navigate · tab Amend");
-
-    // Wait until look 2 has completed (around 320ms total)
-    await new Promise((r) => setTimeout(r, 180));
-    calls = await readAlertLog(logFile);
-    assertEquals(calls, ["agy prompt"], "alert should have fired after look 2");
+      await setPaneText(socketName, tmpDir, paneId, "  ↑/↓ Navigate · tab Amend");
+      await waitFor(async () => {
+        const capture = await run("tmux", ["-L", socketName, "capture-pane", "-p", "-t", paneId], {
+          TMUX_TMPDIR: tmpDir,
+        });
+        assertEquals(capture.code, 0, capture.stderr);
+        return capture.stdout.includes("tab Amend");
+      }, "the marker to appear in the pane");
+      await Deno.writeTextFile(`${tmpDir}/release`, "");
+      await waitFor(async () => (await readAlertLog(logFile)).length > 0, "the alert");
+      assertEquals(
+        await readAlertLog(logFile),
+        ["agy prompt"],
+        "alert should fire once after look 2",
+      );
+    } finally {
+      await Deno.writeTextFile(`${tmpDir}/release`, "");
+    }
   });
 });
 
