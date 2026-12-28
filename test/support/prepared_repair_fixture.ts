@@ -34,6 +34,7 @@ import {
   withDirectorFixture,
 } from "./director_fixture.ts";
 import { runRealGit } from "./director_repair_git.ts";
+import { installAlertFixture } from "./codex_alert_fixture.ts";
 
 export type SurfaceKind = "codex" | "claude-code" | "agy";
 
@@ -214,6 +215,13 @@ export async function verifyInstalledTestHomeSkillLinks(home: string): Promise<{
       await Deno.writeTextFile(join(hooksDir, name), "#!/bin/sh\nexit 0\n");
     }
   }
+  await Deno.mkdir(join(canonicalClone, "hooks"), { recursive: true });
+  for (
+    const [dir, name] of [["hooks", "codex-permission-alert.sh"], ["scripts", "agent-alert.sh"]]
+  ) {
+    await Deno.copyFile(join(actual, dir, name), join(canonicalClone, dir, name));
+  }
+  await installAlertFixture(canonicalClone, home);
   assertEquals(installCodex({ home, repo: canonicalClone }), 0);
   const claudeDest = join(home, ".claude/skills");
   const agyDest = join(home, ".gemini/config/plugins/webjam-tasks/skills");

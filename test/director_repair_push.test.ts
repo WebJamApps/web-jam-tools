@@ -1213,120 +1213,138 @@ Deno.test("Both surfaces: Codex, Claude Code and Antigravity fixture pass with w
   });
 });
 
-Deno.test("installed repair commands and simulated coordinator alert counts", async () => {
-  await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
-    const repo = fromFileUrl(new URL("../", import.meta.url));
-    const bin = join(env.root, "installed-bin");
-    await Deno.mkdir(bin);
-    await stubDirectorServices(bin);
-    await Deno.mkdir(join(env.home, ".local/state/web-jam-tools"), { recursive: true });
-    await Deno.symlink(env.stateDir, join(env.home, ".local/state/web-jam-tools/director"));
-    const pr = {
-      number: env.pullRequest,
-      state: "OPEN",
-      title: env.title,
-      headRefName: env.branch,
-      headRefOid: env.remoteCommit,
-      baseRefName: env.baseBranch,
-      baseRefOid: env.reportedBase,
-      headRepository: { nameWithOwner: env.repository },
-      isCrossRepository: false,
-    };
-    await Deno.writeTextFile(
-      join(bin, "gh"),
-      `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(pr)}'\n`,
-      { mode: 0o755 },
-    );
-    await Deno.writeTextFile(
-      join(bin, "git"),
-      `#!/bin/sh\ncase "$*" in\n  'remote get-url --push --all origin') printf '%s\\n' 'https://github.com/${env.repository}.git' ;;\n  push*) exit 1 ;;\n  *) exec /usr/bin/git "$@" ;;\nesac\n`,
-      { mode: 0o755 },
-    );
-    const codex = join(bin, "codex");
-    await Deno.symlink(await Deno.realPath(Deno.execPath()), codex);
-    const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
-    const started = await new Deno.Command("setsid", {
-      args: ["-f", codex, "run", "-A", parent, repo, "--server", env.root],
-      cwd: repo,
-      clearEnv: true,
-      stdin: "null",
-      stdout: "null",
-      stderr: "null",
-      env: {
-        HOME: env.home,
-        CODEX_HOME: join(env.root, "codex"),
-        CODEX_THREAD_ID: env.sessionId,
-        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
-        DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
-        DIRECTOR_TEST_DETACHED: "1",
-      },
-    }).output();
-    assertEquals(started.code, 0);
-    let index = 0;
-    const execute = async (args: string[], task = "director") => {
-      const id = index++;
-      await Deno.writeTextFile(
-        join(env.root, `request-${id}.json`),
-        JSON.stringify({ args, task }),
-      );
-      for (let attempt = 0; attempt < 200; attempt++) {
-        try {
-          return JSON.parse(await Deno.readTextFile(join(env.root, `result-${id}.json`))) as {
-            code: number;
-            stdout: string;
-            stderr: string;
-          };
-        } catch (error) {
-          if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) throw error;
-          await new Promise((resolve) => setTimeout(resolve, 50));
-        }
-      }
-      throw new Error("The installed repair command did not finish");
-    };
-    try {
-      const first = await execute(env.askArgs());
-      assertEquals(first.code, 0, first.stderr);
-      const asked = JSON.parse(first.stdout) as { created: boolean; question: PendingQuestion };
-      const alerts: string[] = [];
-      if (asked.created) alerts.push("question");
-      const repeated = await execute(env.askArgs());
-      assertEquals(repeated.code, 0, repeated.stderr);
-      const retried = JSON.parse(repeated.stdout) as {
-        created: boolean;
-        question: PendingQuestion;
+Deno.test("installed repair commands use one private terminal prompt and simulated alerts", async () => {
+  for (const scopeKind of ["urgent", "epic"] as const) {
+    await withPreparedRepairFixture({ scopeKind }, async (env) => {
+      const repo = fromFileUrl(new URL("../", import.meta.url));
+      const bin = join(env.root, "installed-bin");
+      await Deno.mkdir(bin);
+      await stubDirectorServices(bin);
+      await Deno.mkdir(join(env.home, ".local/state/web-jam-tools"), { recursive: true });
+      await Deno.symlink(env.stateDir, join(env.home, ".local/state/web-jam-tools/director"));
+      const pr = {
+        number: env.pullRequest,
+        state: "OPEN",
+        title: env.title,
+        headRefName: env.branch,
+        headRefOid: env.remoteCommit,
+        baseRefName: env.baseBranch,
+        baseRefOid: env.reportedBase,
+        headRepository: { nameWithOwner: env.repository },
+        isCrossRepository: false,
       };
-      if (retried.created) alerts.push("question");
-      assertEquals(retried.question.id, asked.question.id);
-      await env.show(asked.question.text);
-      const reply = await env.say(`force push ${env.repository}#${env.pullRequest}`);
-      const answered = await execute([
-        "answer",
-        env.runId,
-        env.assignmentKey,
-        asked.question.id,
-        reply,
-        "--checks-file",
-        env.checksFile,
-      ]);
-      assertEquals(answered.code, 0, answered.stderr);
-      const recovered = await execute(env.askArgs());
-      assertEquals(recovered.code, 0, recovered.stderr);
-      assertEquals(JSON.parse(recovered.stdout).alreadyAuthorized, true);
-      const refused = await execute(["--repo-dir", env.worktree, ...env.pushArgs()], "push");
-      assertEquals(refused.code, 1);
-      assert(refused.stderr.includes("interactive terminal"), refused.stderr);
-      assertEquals(await env.readRemoteHead(), env.remoteCommit);
-      // The coordinator's terminal alert is simulated only after the injected prompt is displayed.
-      env.setConfirm(() => {
-        alerts.push("terminal");
-        return true;
-      });
-      assertEquals(await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }), 0);
-      assertEquals(alerts, ["question", "terminal"]);
-      assertEquals(env.events.prompts.length, 1);
-      assertEquals(env.events.pushes.length, 1);
-    } finally {
-      await Deno.writeTextFile(join(env.root, "stop"), "");
-    }
-  });
+      await Deno.writeTextFile(
+        join(bin, "gh"),
+        `#!/bin/sh\ncase "$1 $2" in\n  'pr view') head=$(/usr/bin/git --git-dir='${env.bareRemote}' rev-parse 'refs/heads/${env.branch}') || exit 1; printf '%s\\n' '${
+          JSON.stringify(pr)
+        }' | sed "s/${env.remoteCommit}/$head/" ;;\n  'pr comment') printf 'comment\\n' >> '${env.root}/posts' ;;\n  *) exit 1 ;;\nesac\n`,
+        { mode: 0o755 },
+      );
+      await Deno.writeTextFile(
+        join(bin, "git"),
+        `#!/bin/sh\ncase "$*" in\n  'remote get-url --push --all origin') printf '%s\\n' 'https://github.com/${env.repository}.git' ;;\n  'push origin --force-with-lease=refs/heads/${env.branch}:${env.remoteCommit} ${env.localCommit}:refs/heads/${env.branch}') printf 'push\\n' >> '${env.root}/pushes'; exec /usr/bin/git "$@" ;;\n  push*) exit 1 ;;\n  *) exec /usr/bin/git "$@" ;;\nesac\n`,
+        { mode: 0o755 },
+      );
+      const codex = join(bin, "codex");
+      await Deno.symlink(await Deno.realPath(Deno.execPath()), codex);
+      const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
+      const started = await new Deno.Command("setsid", {
+        args: ["-f", codex, "run", "-A", parent, repo, "--server", env.root],
+        cwd: repo,
+        clearEnv: true,
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+        env: {
+          HOME: env.home,
+          CODEX_HOME: join(env.root, "codex"),
+          CODEX_THREAD_ID: env.sessionId,
+          PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+          GIT_ALLOW_PROTOCOL: "file",
+          DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+          DIRECTOR_TEST_DETACHED: "1",
+        },
+      }).output();
+      assertEquals(started.code, 0);
+      let index = 0;
+      const execute = async (args: string[], task = "director", input?: string) => {
+        const id = index++;
+        await Deno.writeTextFile(
+          join(env.root, `request-${id}.json`),
+          JSON.stringify({ args, task, input }),
+        );
+        for (let attempt = 0; attempt < 800; attempt++) {
+          try {
+            return JSON.parse(await Deno.readTextFile(join(env.root, `result-${id}.json`))) as {
+              code: number;
+              stdout: string;
+              stderr: string;
+            };
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) {
+              throw error;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        }
+        throw new Error("The installed repair command did not finish");
+      };
+      try {
+        const first = await execute(env.askArgs());
+        assertEquals(first.code, 0, first.stderr);
+        const asked = JSON.parse(first.stdout) as { created: boolean; question: PendingQuestion };
+        const alertPath = join(env.root, "alerts");
+        const alert = (name: string) =>
+          Deno.writeTextFile(alertPath, `${name}\n`, { append: true });
+        if (asked.created) await alert("question");
+        const repeated = await execute(env.askArgs());
+        assertEquals(repeated.code, 0, repeated.stderr);
+        const retried = JSON.parse(repeated.stdout) as {
+          created: boolean;
+          question: PendingQuestion;
+        };
+        if (retried.created) await alert("question");
+        assertEquals(retried.question.id, asked.question.id);
+        await env.show(asked.question.text);
+        const reply = await env.say(`force push ${env.repository}#${env.pullRequest}`);
+        const answered = await execute([
+          "answer",
+          env.runId,
+          env.assignmentKey,
+          asked.question.id,
+          reply,
+          "--checks-file",
+          env.checksFile,
+        ]);
+        assertEquals(answered.code, 0, answered.stderr);
+        const recovered = await execute(env.askArgs());
+        assertEquals(recovered.code, 0, recovered.stderr);
+        assertEquals(JSON.parse(recovered.stdout).alreadyAuthorized, true);
+        const refused = await execute(["--repo-dir", env.worktree, ...env.pushArgs()], "push");
+        assertEquals(refused.code, 1);
+        assert(refused.stderr.includes("interactive terminal"), refused.stderr);
+        assertEquals(await env.readRemoteHead(), env.remoteCommit);
+        const pushed = await execute(
+          ["--repo-dir", env.worktree, ...env.pushArgs()],
+          "push",
+          "private-pty",
+        );
+        assertEquals(pushed.code, 0, pushed.stdout);
+        assertEquals(pushed.stdout.split("Authorize this force push?").length - 1, 1);
+        assertEquals(await env.readRemoteHead(), env.localCommit);
+        const retriedPush = await execute(
+          ["--repo-dir", env.worktree, ...env.pushArgs()],
+          "push",
+          "private-pty",
+        );
+        assertEquals(retriedPush.code, 1, retriedPush.stdout);
+        assert(!retriedPush.stdout.includes("Authorize this force push?"));
+        assertEquals(await Deno.readTextFile(alertPath), "question\nterminal\n");
+        assertEquals(await Deno.readTextFile(join(env.root, "pushes")), "push\n");
+        assertEquals(await Deno.readTextFile(join(env.root, "posts")), "comment\n");
+      } finally {
+        await Deno.writeTextFile(join(env.root, "stop"), "");
+      }
+    });
+  }
 });
