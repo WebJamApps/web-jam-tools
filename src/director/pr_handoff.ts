@@ -18,6 +18,7 @@ import {
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
   refreshPullRequestRun,
+  refuseStaleReview,
   releaseStoppedReviewer,
 } from "./run.ts";
 import { ownershipLockPath, readRun, runPaths, saveRecord, withFileLock } from "./store.ts";
@@ -47,6 +48,7 @@ import { isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import {
   compareReadings,
+  hasRemoteActivitySinceAttempt,
   readPullRequest,
   reservedInspection,
   sameInspection,
@@ -55,7 +57,13 @@ import {
 } from "./pr_reading.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { openPrHistory } from "./pr_history.ts";
-import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
+import {
+  matchesLink,
+  savedLink,
+  stillSelected,
+  verifyIssueLink,
+  verifyLinkedAction,
+} from "./issue_pr_links.ts";
 import { hasPostedReviewForHead } from "./pr_handoff_source.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
@@ -808,6 +816,59 @@ export async function preparePrHandoff(
   }
 }
 
+/** A base advance invalidates the pinned link. Read the live issue set without granting a launch. */
+async function refuseAdvancedReview(
+  record: RunRecord,
+  assignment: RunRecord["assignments"][number],
+  source: PrHandoffSource,
+  options: DirectorOptions,
+): Promise<AgyOutcome | undefined> {
+  const { repository, number, prAction: action, key } = assignment;
+  const link = savedLink(record, repository, number);
+  const handoff = assignment.handoffs.at(-1)!;
+  const { baseAdvanced, terminalReviewUnposted, issueHistory } = source;
+  if (
+    assignment.worker.tool !== "agy" || assignment.skill !== "pr-review" ||
+    assignment.pullRequest?.number !== number || !action?.linkedIssues?.length ||
+    !action.inspectionDigest || !action.headBranch || action.sourceUnknown || action.directReview ||
+    !link || !baseAdvanced || !terminalReviewUnposted || !issueHistory ||
+    !link.issues.every((issue) =>
+      record.selectedIssueRefs?.some((ref) => issueKey(ref) === issueKey(issue))
+    )
+  ) return;
+  const read = async () => {
+    await verifyLinkedAction(record, assignment, issueHistory());
+    const item = await source.inspect(repository, number, link.issues);
+    const { pullRequest: pr, currentBaseTip: tip, review } = item;
+    if (
+      !tip || tip === action.baseTip || pr.head !== action.head ||
+      pr.repository.toLowerCase() !== repository.toLowerCase() || pr.number !== number ||
+      pr.headRepository?.toLowerCase() !== repository.toLowerCase() ||
+      pr.headBranch !== action.headBranch || pr.baseBranch !== action.baseBranch ||
+      pr.draft !== link.draft || item.branch?.state !== "behind" ||
+      reviewQueue([item]).items[0].action !== "repair-base" ||
+      !review || review.head !== pr.head || review.baseTip !== tip ||
+      (review.baseBranch !== undefined && review.baseBranch !== action.baseBranch) ||
+      hasRemoteActivitySinceAttempt(review.findings, handoff.intendedAt, pr.head) ||
+      await source.checkout(repository, action.worktree, action.head, "pr-review") !==
+        action.worktreeDigest
+    ) return;
+    await baseAdvanced(repository, action.baseTip, tip);
+    return item;
+  };
+  const first = await read();
+  if (!first) return;
+  const reason =
+    `Review refused before launch. ${action.baseBranch} advanced from ${action.baseTip} to ${first.currentBaseTip}. Refresh the queue for branch repair.`;
+  await refuseStaleReview(record, key, handoff.id, reason, async (refused) => {
+    if (!await source.stopped(refused)) return false;
+    const latest = await read();
+    return !!latest && sameInspection(first, latest) && await terminalReviewUnposted(assignment) &&
+      await source.stopped(refused);
+  }, options);
+  return { evidence: { notStarted: true }, turn: "failed", launchRefusal: reason };
+}
+
 /** Recheck the prepared action and use the existing provider adapter exactly once. */
 export async function launchPrHandoff(
   runId: string,
@@ -819,6 +880,7 @@ export async function launchPrHandoff(
     director?: DirectorOptions;
     launchClaude?: typeof runClaudeTurn;
     launchAgy?: typeof runAgyPrAction;
+    recheckOnly?: boolean;
     claudeBusy?: () => Promise<boolean>;
   } = {},
 ): Promise<ClaudeOutcome | AgyOutcome> {
@@ -854,8 +916,32 @@ export async function launchPrHandoff(
   let item: QueueItemEvidence;
   let selection: PrSelection;
   let fingerprint: string;
+  const refused = async () => {
+    try {
+      return await refuseAdvancedReview(saved.record, assignment, source, options.director ?? {});
+    } catch (error) {
+      if (error instanceof DirectorRefusal) throw error;
+      throw new DirectorRefusal("unreadable", "The unused review evidence is unreadable");
+    }
+  };
+  if (options.recheckOnly) {
+    const outcome = await refused();
+    if (outcome) return outcome;
+    throw new DirectorRefusal("conflict", "No unused linked review with a verified base advance");
+  }
   try {
     item = await source.inspect(assignment.repository, assignment.number);
+  } catch {
+    const outcome = await refused();
+    if (outcome) return outcome;
+    throw new DirectorRefusal("unreadable", "Current PR inspection evidence is unreadable");
+  }
+  if (item.currentBaseTip !== action.baseTip) {
+    const outcome = await refused();
+    if (outcome) return outcome;
+    throw new DirectorRefusal("conflict", "The PR target changed");
+  }
+  try {
     selection = await source.select(
       assignment.repository,
       assignment.number,
@@ -875,7 +961,7 @@ export async function launchPrHandoff(
     item.pullRequest.number !== assignment.number || item.pullRequest.state !== "open" ||
     item.pullRequest.head !== action.head || item.pullRequest.baseBranch !== action.baseBranch ||
     !new ConfirmedSource(action.headBranch).confirms(item.pullRequest.headBranch) ||
-    item.currentBaseTip !== action.baseTip || fingerprint !== action.worktreeDigest ||
+    fingerprint !== action.worktreeDigest ||
     decision.action !== action.action || !selection || selection.eligible !== true ||
     selection.workerSettingsVerified !== true ||
     !independentSelection(assignment.worker, selection) ||

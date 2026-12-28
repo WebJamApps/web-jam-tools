@@ -1,3 +1,4 @@
+import { directorCommand } from "../scripts/director.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { RunRecord } from "../src/director/record.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
@@ -1698,5 +1699,135 @@ for (
       const next = await refresh();
       assertEquals(next.issueLinks?.[0].issues ?? [], change.remaining);
       if (!change.remaining.length) assertEquals(next.items, []);
+    }));
+}
+
+for (const command of ["launch-pr", "recheck-pr"]) {
+  Deno.test(`${command} retires only the unbound linked Neon review after dev advances`, () =>
+    withDirectorFixture(async (fx) => {
+      const { runId, options, source, prs, queue, data } = await linkedReview(fx, { draft: true });
+      const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
+      const director = {
+        ...options,
+        allowanceMinimums: { "agy-gemini": 0.09 },
+        readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9] }),
+      };
+      let starts = 0, unchanged = true, idle = true, unposted = true, intervene = false;
+      const advanced = "e".repeat(40);
+      const prHandoffSource = {
+        ...source,
+        issueHistory: queue.issueHistory,
+        pullRequests: prs,
+        select: async () => ({ ...await source.select(), model: worker.model, reviewer: "Neon" }),
+        inspect: async (_repo: string, _number: number, issues?: typeof local[]) => {
+          if (!issues && data.tip !== base) throw new Error("The linked PR changed");
+          const item = await source.inspect();
+          if (data.tip !== base) item.branch!.state = "behind";
+          return item;
+        },
+        stopped: () => {
+          if (intervene) data.pr.draft = false;
+          return Promise.resolve(idle);
+        },
+        checkout: () => Promise.resolve((unchanged ? "c" : "f").repeat(64)),
+        terminalReviewUnposted: () => Promise.resolve(unposted),
+        baseAdvanced: (_repo: string, old: string, tip: string) => {
+          if (old !== base || tip !== advanced) throw new Error("Unverified ancestry");
+          return Promise.resolve();
+        },
+      };
+      const h = await preparePrHandoff(
+        runId,
+        {
+          repository: repo,
+          number: 11,
+          skill: "pr-review",
+          worker,
+          worktree: fx.root,
+          instructions: "Review independently.",
+        },
+        prHandoffSource,
+        director,
+      );
+      const check = (prompt = h.prompt) =>
+        directorCommand(
+          [command, runId, h.key, h.handoffId, prompt],
+          {
+            director,
+            prHandoffSource,
+            launchPrAgy: () => {
+              starts++;
+              throw new Error("Unexpected provider start");
+            },
+          },
+        );
+      const saved = async () => {
+        const value = await readRun(runId, director);
+        assert("record" in value);
+        return value.record;
+      };
+      if (command === "recheck-pr") await assertRejects(() => check());
+      data.tip = advanced;
+      if (command === "recheck-pr") {
+        await refreshReviewQueue(runId, queue, undefined, director);
+      }
+      const before = await saved();
+      assertEquals(!!savedLinks(before)[0].unverified, command === "recheck-pr");
+      await assertRejects(() => check(h.prompt + " changed"));
+      unchanged = false;
+      await assertRejects(() => check());
+      unchanged = true;
+      idle = false;
+      await assertRejects(() => check());
+      idle = true;
+      unposted = false;
+      await assertRejects(() => check());
+      unposted = true;
+      data.tip = "f".repeat(40);
+      await assertRejects(() => check());
+      data.tip = advanced;
+      intervene = true;
+      await assertRejects(() => check());
+      intervene = false;
+      data.pr.draft = true;
+      assertEquals(await saved(), before);
+      for (const state of ["bound", "consumed", "held", "old generation"]) {
+        const blocked = structuredClone(before);
+        const pending = blocked.assignments.at(-1)!;
+        if (state === "bound") {
+          pending.handoffs[0].agyPrRoute = {
+            pid: 100,
+            parent: 99,
+            challengeDigest: "a".repeat(64),
+          };
+        } else if (state === "consumed") pending.prAction!.launchConsumed = true;
+        else if (state === "held") blocked.recoveryHolds = [pending.key.toLowerCase()];
+        else delete pending.handoffs[0].coordinatorGeneration;
+        await saveRecord(blocked, director);
+        await assertRejects(() => check());
+        assertEquals(await saved(), blocked);
+      }
+      await saveRecord(before, director);
+      const outcomes = await Promise.allSettled([check(), check()]);
+      assertEquals(outcomes.filter((outcome) => outcome.status === "fulfilled").length, 1);
+      const result = outcomes.find((outcome) => outcome.status === "fulfilled")?.value;
+      assert(result && typeof result === "object" && "launchRefusal" in result);
+      const after = await saved();
+      const attempt = after.assignments.at(-1)!;
+      assertEquals(attempt.status, "failed");
+      assert(attempt.handoffs[0].launchRefusal?.reason.includes(advanced));
+      assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
+      assertEquals(attempt.prAction?.launchConsumed, undefined);
+      assertEquals(after.assignments[0], before.assignments[0]);
+      assertEquals(after.recoveryHolds, before.recoveryHolds);
+      await assertRejects(() => check());
+      assertEquals(starts, 0);
+      const next = await refreshReviewQueue(
+        runId,
+        { ...queue, inspect: prHandoffSource.inspect },
+        undefined,
+        director,
+      );
+      assertEquals(next.items[0].action, "repair-base");
     }));
 }

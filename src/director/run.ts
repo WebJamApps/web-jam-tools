@@ -2741,6 +2741,55 @@ export function finishPrPreparation(
     : changePrReservation(before, activeAssignment(before, key)!, change, options);
 }
 
+/** Refuse an obsolete review before the wrapper can bind. Never release a bound or held launch. */
+export function refuseStaleReview(
+  before: RunRecord,
+  key: string,
+  handoffId: string,
+  reason: string,
+  confirm: (attempt: Assignment) => Promise<boolean>,
+  options: DirectorOptions,
+) {
+  return withFileLock(ownershipLockPath(options), () =>
+    changeRun(
+      before.runId,
+      async (record) => {
+        const item = requirePendingPr(record, key, handoffId, before);
+        const handoff = item.handoffs.at(-1)!;
+        if (
+          spelled(record) !== spelled(before) || item.skill !== "pr-review" ||
+          item.worker.tool !== "agy" || item.continuation || handoff.agyPrRoute ||
+          item.prAction?.action !== "review" || !item.prAction.linkedIssues?.length ||
+          hasBlockingQuestion(record, key, assignmentAllowances(item)) ||
+          hasPendingWriteForPr(record, item.repository, item.number, item.prAction.head) ||
+          record.reviewReceipts?.some((receipt) =>
+            receipt.repository.toLowerCase() === item.repository.toLowerCase() &&
+            receipt.number === item.number && receipt.head === item.prAction!.head
+          )
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The pending review changed or has a pending write",
+          );
+        }
+        const now = nowIso(options);
+        const refused = recordLaunchRefusal(record, key, handoffId, {
+          tool: "agy",
+          reason,
+          recordedAt: now,
+          coordinatorGeneration: record.coordinator.generation,
+        });
+        // The process check needs the pre-start refusal. Publish neither record until it passes.
+        if (!await confirm(structuredClone(activeAssignment(refused, key)!))) {
+          throw new DirectorRefusal("conflict", "The unused review could not be verified");
+        }
+        return recordHandoffOutcome(refused, key, handoffId, { notStarted: true }, now);
+      },
+      true,
+      { ...options, readUnder: before.coordinator },
+    ), options);
+}
+
 /** Only one verified Director can bind the pending handoff to its live wrapper. */
 export function bindAgyPrLaunch(
   before: RunRecord,

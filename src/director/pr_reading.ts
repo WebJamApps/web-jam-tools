@@ -4,7 +4,11 @@
  * are a change, and a value that only one read could read shows nothing. A list says the same thing
  * in any order.
  */
-import { isoTimestampMs, selectCurrentReviewFindings } from "../fix-pr/review_findings.ts";
+import {
+  isoTimestampMs,
+  isSignedReviewBody,
+  selectCurrentReviewFindings,
+} from "../fix-pr/review_findings.ts";
 import { isBranchName, isCommitSha } from "./branch_target.ts";
 import { issueKey } from "./discovery.ts";
 import type { PullRequest } from "./pull_requests.ts";
@@ -282,4 +286,40 @@ export function reservedInspection(
     (consumingCheckout ? owners.length !== 1 || owners[0] !== linkedRun : owners.length !== 0)
   ) throw new DirectorRefusal("conflict", "The linked PR owners do not match the reservation");
   return { ...before, ownerRuns: [linkedRun] };
+}
+
+/** Fail closed when remote reviews/comments match the target head or arrived during the attempt. */
+export function hasRemoteActivitySinceAttempt(
+  findings: unknown,
+  intendedAt: string,
+  head: string,
+): boolean {
+  if (!findings || typeof findings !== "object" || Array.isArray(findings)) return true;
+  const raw = findings as Record<string, unknown>;
+  if (!Array.isArray(raw.reviews) || !Array.isArray(raw.comments)) return true;
+  const since = Date.parse(intendedAt);
+  if (!Number.isFinite(since)) return true;
+  for (const entry of raw.reviews) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return true;
+    const row = entry as Record<string, unknown>;
+    const commit = row.commit && typeof row.commit === "object" && !Array.isArray(row.commit)
+      ? (row.commit as Record<string, unknown>).oid
+      : undefined;
+    if (typeof commit !== "string" || typeof row.body !== "string") return true;
+    if (commit === head && isSignedReviewBody(row.body)) return true;
+    const submitted = typeof row.submittedAt === "string" ? Date.parse(row.submittedAt) : NaN;
+    if (!Number.isFinite(submitted) || submitted >= since) return true;
+  }
+  for (const entry of raw.comments) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return true;
+    const row = entry as Record<string, unknown>;
+    const stamp = typeof row.createdAt === "string"
+      ? row.createdAt
+      : typeof row.submittedAt === "string"
+      ? row.submittedAt
+      : "";
+    const created = Date.parse(stamp);
+    if (!Number.isFinite(created) || created >= since) return true;
+  }
+  return false;
 }
