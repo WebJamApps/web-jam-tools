@@ -3,6 +3,7 @@ import { ClaudeSession } from "./support/claude_fixture.ts";
 import { localRecoverySource } from "../src/director/recovery_source.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { repairDestination } from "../src/director/pr_worktree_progress.ts";
 import {
   idleRepairCheckout,
   initRealRepairFixtureRepo,
@@ -639,6 +640,53 @@ for (
       saved = await readRun(run.runId, director);
       assert("record" in saved);
       assertEquals(saved.record.assignments[0].worktreeDigest, updatedDigest);
+      const record = structuredClone(saved.record);
+      const worker = record.assignments[0];
+      const inspectDestination = () =>
+        repairDestination(record, worker, {
+          ...progress,
+          pullRequests: {
+            ...progress.pullRequests,
+            read: () => Promise.resolve({ ...pr, head: remote, headBranch: "feature" }),
+          },
+        });
+      const savedHeadBranch = record.repairCheckouts![0].headBranch;
+      delete record.repairCheckouts![0].headBranch;
+      await assertRejects(inspectDestination, Error, "Unverified repair destination");
+      record.repairCheckouts![0].headBranch = savedHeadBranch ?? "feature";
+      assertEquals(await inspectDestination(), {
+        repository: repo,
+        branch: "feature",
+        target: "dev",
+        targetTip: base,
+        remote: head,
+        pr: 7,
+      });
+      // When dev advances on GitHub during a repair, repairDestination still succeeds
+      // and records targetMoved + recordedTargetTip instead of blocking inventory.
+      const advancedBase = "c".repeat(40);
+      assertEquals(
+        await repairDestination(record, worker, {
+          ...progress,
+          pullRequests: {
+            ...progress.pullRequests,
+            read: () => Promise.resolve({ ...pr, head: remote, headBranch: "feature" }),
+            baseTip: () => Promise.resolve(advancedBase),
+          },
+        }),
+        {
+          repository: repo,
+          branch: "feature",
+          target: "dev",
+          targetTip: advancedBase,
+          recordedTargetTip: base,
+          targetMoved: true,
+          remote: head,
+          pr: 7,
+        },
+      );
+      remote = "8".repeat(40);
+      await assertRejects(inspectDestination, Error, "destination changed");
       remote = updated;
       const repaired = { ...pr, head: updated, base };
       const finalSource = {

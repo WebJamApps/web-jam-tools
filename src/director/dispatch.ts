@@ -7,6 +7,7 @@ import {
   verifyClaudeSettings,
 } from "./claude.ts";
 import { DirectorRefusal, readSelfProcessIdentity } from "./identity.ts";
+import { REPORT_WORK } from "./inventory_record.ts";
 import {
   activeAssignment,
   type Assignment,
@@ -386,7 +387,7 @@ export async function dispatchClaude(
     const repoName = request.repository.split("/")[1];
     outcome = await (options.launch ?? runClaudeTurn)({
       ...turn,
-      prompt: `/work-issue ${repoName}#${request.number}\n\n${turn.prompt}`,
+      prompt: `/work-issue ${repoName}#${request.number}\n\n${turn.prompt}\n\n${REPORT_WORK}`,
     });
   } catch {
     // It may have started before the failure: retain ownership until checked.
@@ -484,7 +485,7 @@ export async function prepareCodexHandoff(
     ),
     prompt: `Director handoff: ${claim.handoffId}\n$work-issue ${
       request.repository.split("/")[1]
-    }#${request.number}\n\n${prompt}`,
+    }#${request.number}\n\n${prompt}\n\n${REPORT_WORK}`,
   };
 }
 

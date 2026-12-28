@@ -1,4 +1,5 @@
 /** Structured Antigravity turns run only through the credential-scrubbing task wrapper. */
+import { REPORT_WORK } from "./inventory_record.ts";
 import type { HandoffEvidence } from "./record.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
@@ -127,7 +128,7 @@ export async function runAgyTurn(
   try {
     child = new Deno.Command("bash", {
       args: [wrapper, "--director-turn", "--no-land", `${repo}#${number}`],
-      env: { AGY_MODELS: model },
+      env: { AGY_MODELS: model, DIRECTOR_WORK_REPORT: REPORT_WORK },
       stdin: "null",
       stdout: "piped",
       stderr: "piped",

@@ -11,6 +11,11 @@
  * run holds it, or a record cannot be read, the claim is refused.
  */
 import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
+import {
+  patchStates,
+  validPatchPathSyntax,
+  validPendingPatchPathSyntax,
+} from "./inventory_record.ts";
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { reassignedRepairHead } from "./reassigned_repair_target.ts";
@@ -4348,6 +4353,111 @@ export function recordAssignmentProgress(
     true,
     options,
   );
+}
+
+export async function checkInventoryOwnership(
+  expected: RunRecord,
+  key: string,
+  options: DirectorOptions,
+) {
+  const prior = activeAssignment(expected, key);
+  if (!prior || prior.skill === "pr-review") {
+    throw new DirectorRefusal("conflict", "Worker checkout is missing");
+  }
+  for (const item of await listRuns(options)) {
+    if (!("record" in item)) {
+      throw new DirectorRefusal("unreadable", "Work ownership is unreadable");
+    }
+    if (
+      item.record.assignments.some((a) =>
+        ACTIVE_STATUSES.includes(a.status) &&
+        !(item.runId === expected.runId && a.key === prior.key) &&
+        (a.key.toLowerCase() === key.toLowerCase() ||
+          (prior.worktree && a.worktree === prior.worktree) ||
+          (prior.pullRequest && isActiveForPr(a, prior.repository, prior.pullRequest.number)))
+      )
+    ) {
+      throw new DirectorRefusal("conflict", "Competing assignment owns this work");
+    }
+  }
+  return prior;
+}
+
+/** Read outside the locks, then compare the owner, assignment and checkout
+ * claims again under the same lock order used to reserve them. */
+export async function recordWorkInventory(
+  expected: RunRecord,
+  key: string,
+  inventory:
+    | { handoffId: string; register: string }
+    | { handoffId: string; retire: string; disposition: "applied" | "discarded" }
+    | NonNullable<RunRecord["assignments"][number]["inventory"]>,
+  options: DirectorOptions = {},
+) {
+  return await withFileLock(ownershipLockPath(options), async () => {
+    const prior = await checkInventoryOwnership(expected, key, options);
+    return await changeRun(
+      expected.runId,
+      (r) => {
+        requireRecovered(r, key);
+        const a = activeAssignment(r, key);
+        const isPatchOp = "register" in inventory || "retire" in inventory;
+        const validStatus = isPatchOp
+          ? (a?.status === "intended" || a?.status === "dispatched")
+          : a?.status === "dispatched";
+        if (
+          !a || !validStatus ||
+          JSON.stringify(r.coordinator) !== JSON.stringify(expected.coordinator) ||
+          JSON.stringify(a) !== JSON.stringify(prior) ||
+          JSON.stringify(r.repairCheckouts) !== JSON.stringify(expected.repairCheckouts) ||
+          a.handoffs.at(-1)?.id !== inventory.handoffId ||
+          (!isPatchOp &&
+            (verifiedWorktreeTurn(a) !== inventory.turn ||
+              a.worktreeObservedTurn !== inventory.turn))
+        ) throw new DirectorRefusal("conflict", "Worker changed during inventory");
+        if ("register" in inventory) {
+          const valid = a.worktree
+            ? validPatchPathSyntax(inventory.register, a.worktree)
+            : validPendingPatchPathSyntax(inventory.register);
+          if (!valid) throw new DirectorRefusal("conflict", "Invalid patch path");
+          const handoff = a.handoffs.at(-1)!;
+          const paths = handoff.registeredPatches ??= [];
+          if (!paths.includes(inventory.register)) paths.push(inventory.register);
+          if (handoff.retiredPatches) {
+            handoff.retiredPatches = handoff.retiredPatches.filter((item) =>
+              item.path !== inventory.register
+            );
+            if (!handoff.retiredPatches.length) delete handoff.retiredPatches;
+          }
+        } else if ("retire" in inventory) {
+          if (
+            inventory.disposition !== "applied" && inventory.disposition !== "discarded"
+          ) throw new DirectorRefusal("conflict", "Invalid patch retirement disposition");
+          const known = a.handoffs.some((h) => h.registeredPatches?.includes(inventory.retire)) ||
+            a.inventory?.entries.some((e) => e.layer === "patch" && e.path === inventory.retire) ||
+            a.inventory?.omitted.some((o) => o.layer === "patch" && o.path === inventory.retire);
+          if (!known) {
+            throw new DirectorRefusal("conflict", "Cannot retire an unregistered patch path");
+          }
+          const previous = patchStates(a.handoffs).get(inventory.retire);
+          if (previous && previous !== "active") {
+            if (previous !== inventory.disposition) {
+              throw new DirectorRefusal(
+                "conflict",
+                "Patch was already retired with a different disposition",
+              );
+            }
+          } else {
+            const retired = a.handoffs.at(-1)!.retiredPatches ??= [];
+            retired.push({ path: inventory.retire, disposition: inventory.disposition });
+          }
+        } else a.inventory = inventory;
+        return r;
+      },
+      true,
+      options,
+    );
+  }, options);
 }
 
 /** Publish the post-turn fingerprint only for the exact still-owned PR worker. */
