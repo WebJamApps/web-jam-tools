@@ -208,6 +208,7 @@ export async function publicationQueue(fx: DirectorFixture) {
   };
   await fx.session(SESSION_B);
   await fx.invocation(SESSION_B, "prs web-jam-tools");
+  fx.env(SESSION_B).AGY_HOOK_RECORD_PATH = log;
   const options = fx.options(SESSION_B);
   const { runId } = await startRun({ kind: "prs", repository, goal: "PRs" }, options);
   await refreshPullRequestRun(runId, pulls, options);

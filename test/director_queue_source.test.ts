@@ -568,8 +568,10 @@ Deno.test("a signed repair publication can go to independent review only at its 
       live,
       author,
       digest,
+      log,
       pathToRepair: worktree,
     } = await publicationQueue(fx);
+    assertEquals(options.env?.("AGY_HOOK_RECORD_PATH"), log);
     const { repository, number, head, headBranch, baseBranch, base: baseTip } = pr;
     const key = "pr:" + repository + "#7", updated = "f".repeat(40);
     record.assignments.push(structuredClone(a));
