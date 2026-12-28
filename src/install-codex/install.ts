@@ -108,6 +108,19 @@ export function installCodex(options: InstallOptions): number {
         }
       }
     }
+    const alertPath = join(home, ".claude/hooks/agent-alert.sh");
+    try {
+      const alert = Deno.statSync(alertPath);
+      if (
+        !alert.isFile || !((alert.mode ?? 0) & 0o111) ||
+        Deno.readTextFileSync(alertPath) !==
+          Deno.readTextFileSync(join(sourceRepo, "scripts/agent-alert.sh"))
+      ) throw new Error("installed alert sender differs or is not executable");
+    } catch {
+      missingHooks.push(
+        `missing hook ${alertPath} or installed script changed; run scripts/install-hooks.sh first`,
+      );
+    }
     const rulesSource = join(sourceRepo, "codex/rules/web-jam-tools.rules");
     let rules: string;
     try {

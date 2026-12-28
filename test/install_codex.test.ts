@@ -58,6 +58,7 @@ function fixture(run: (home: string, repo: string) => void): void {
       Deno.mkdirSync(dir, { recursive: true });
     }
     Deno.writeTextFileSync(join(repo, "scripts/install-hooks.sh"), HOOKS);
+    Deno.copyFileSync(join(ROOT, "scripts/agent-alert.sh"), join(repo, "scripts/agent-alert.sh"));
     Deno.writeTextFileSync(join(repo, "codex/rules/web-jam-tools.rules"), RULES);
     Deno.mkdirSync(join(repo, "hooks"));
     Deno.copyFileSync(
@@ -78,6 +79,11 @@ function fixture(run: (home: string, repo: string) => void): void {
         }
       }
     }
+    Deno.copyFileSync(
+      join(repo, "scripts/agent-alert.sh"),
+      join(home, ".claude/hooks/agent-alert.sh"),
+    );
+    Deno.chmodSync(join(home, ".claude/hooks/agent-alert.sh"), 0o755);
     run(home, repo);
   } finally {
     Deno.removeSync(temporary, { recursive: true });
@@ -156,6 +162,19 @@ Deno.test("changed or non-executable installed permission handler prevents write
     const missingMode = snapshot(home);
     assertEquals(capture(() => installCodex({ home, repo, check: true })).code, 1);
     assertEquals(snapshot(home), missingMode);
+  });
+});
+
+Deno.test("missing alert sender prevents registration and is reported by check", () => {
+  fixture((home, repo) => {
+    Deno.removeSync(join(home, ".claude/hooks/agent-alert.sh"));
+    const before = snapshot(home);
+    for (const check of [true, false]) {
+      const result = capture(() => installCodex({ home, repo, check }));
+      assertEquals(result.code, 1);
+      assertStringIncludes(result.output, "agent-alert.sh");
+      assertEquals(snapshot(home), before);
+    }
   });
 });
 
