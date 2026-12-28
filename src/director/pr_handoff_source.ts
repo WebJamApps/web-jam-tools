@@ -1,4 +1,5 @@
 /** Production evidence for a guarded, independent PR review handoff. */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { launchReservations } from "./codex_reservation_override.ts";
 import {
   isoTimestampMs,
@@ -552,9 +553,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     let available = workerCheck.status === "available";
     let reviewerAvailable = skill === "pr-review" ||
       (!!reviewAllowance && reviewCheck.status === "available");
-    if ((options.readAllowanceBalances || claude) && (available || reviewerAvailable)) {
-      const balances = await options.readAllowanceBalances?.();
-      const reserved = await launchReservations(record, options, runs, exclude);
+    const check = (options.readAllowanceBalances || claude) && (available || reviewerAvailable);
+    const balances = check ? await options.readAllowanceBalances?.() : undefined;
+    const reserved = await launchReservations(record, options, runs, exclude);
+    if (check) {
       const fits = (allowance: Allowance, remaining: number[]) => {
         const required = minimums?.[allowance];
         if (allowance === "agy-claude-gpt") {
@@ -671,6 +673,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         given,
       );
     } catch (error) {
+      if (error instanceof UncertainAuthorship) throw error;
       return error instanceof DirectorRefusal
         ? error
         : new DirectorRefusal("unreadable", "The capacity to start it is unreadable");

@@ -14,7 +14,7 @@ import type { readCodexSession } from "../shared/codex_running_model.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { type RepairTarget, verifyRepairAssignment } from "./repair_authority.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
-import { humanMessages, latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import { latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
 import {
   invocationDigest,
   invocationMatchesScope,
@@ -70,13 +70,10 @@ export async function verifyDirectorRepair(
   if (env("WJT_UNATTENDED") === "1") {
     throw new Error("An unattended session cannot authorize a Director repair");
   }
-  const injected = await options.readSession?.({ env: options.env });
-  const messages = injected
-    ? humanMessages(injected.text)
-    : await readHumanMessages(identity, options);
+  const messages = await readHumanMessages(identity, { env, readCodex: options.readSession });
   const call = latestHumanSkillCall(messages);
   if (
-    (injected && injected.threadId !== identity.sessionId) || !call || call.cancelled ||
+    !call || call.cancelled ||
     call.name.split(":").at(-1) !== "director"
   ) {
     throw new Error("The initiating human session has no active Director call");

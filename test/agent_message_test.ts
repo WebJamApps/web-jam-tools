@@ -378,8 +378,19 @@ Deno.test("an agent cannot acquire a phone lock; two senders cannot interleave",
       await assertRejects(() => m.send(2, "Hello"), Error, "busy");
       assertEquals(f.keys, []);
     }
+    // Race the two senders at the empty input box. Otherwise one can finish its
+    // entire delivery while the other is still reading the list of reservations.
+    const ready = Promise.withResolvers<void>();
+    const read = f.read;
+    let arrivals = 0;
+    f.read = async (owner) => {
+      if (++arrivals === 2) ready.resolve();
+      await ready.promise;
+      return read(owner);
+    };
     const results = await Promise.allSettled([m.send(2, "one"), m.send(2, "two")]);
     assertEquals(results.filter((r) => r.status === "fulfilled").length, 1);
+    assertEquals(results.filter((r) => r.status === "rejected" && /busy/.test(r.reason)).length, 1);
     assertEquals(f.keys.length, 2);
   }));
 

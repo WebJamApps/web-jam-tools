@@ -1,3 +1,6 @@
+import { replay, replayRepair } from "./support/director_delivery_fixture.ts";
+import { approval, checkIn, offer } from "./fixtures/agent_messages.ts";
+import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
 import { assertCallerLoss } from "./support/director_caller_loss.ts";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
@@ -1231,4 +1234,94 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
         })
       );
     }));
+}
+
+for (const owner of ["claude", "codex"] as const) {
+  for (
+    const event of [
+      "uncertain",
+      "under lock",
+      "stop",
+      "expired",
+      "peer choice",
+      "new invocation",
+    ] as const
+  ) {
+    Deno.test(
+      owner + " refuses " + event + " before a PR claim without creating a recovery hold",
+      () =>
+        withDirectorFixture(async (fx) => {
+          const f = await replay(fx, owner, true);
+          const { source } = orderedQueueSource();
+          if (event === "peer choice") await f.deliver("1");
+          else await f.authorize();
+          if (event === "uncertain") await f.deliver("1", "1");
+          if (event === "expired") f.at(approval + 3600000);
+          if (event === "new invocation") await f.invoke("resume", offer);
+          const director = {
+            ...f.director,
+            readAllowanceBalances: async () => {
+              if (event === "under lock") await f.deliver("1", "1");
+              if (event === "stop") await f.say("Do not start this worker");
+              const balances = await f.director.readAllowanceBalances();
+              if (["uncertain", "under lock", "stop"].includes(event)) balances.codex = [0.9];
+              return balances;
+            },
+          };
+          const message = event === "uncertain" || event === "under lock"
+            ? "Cannot tell who sent"
+            : event === "stop"
+            ? "cancelled"
+            : event === "new invocation"
+            ? "invocation"
+            : "Insufficient codex capacity";
+          await assertRejects(
+            () => preparePrHandoff(f.run.runId, reviewTarget(1), source, director),
+            Error,
+            message,
+          );
+          const active = await f.read();
+          assertEquals(active.assignments, []);
+          assertEquals(active.recoveryHolds ?? [], []);
+          assertEquals(activeAllowanceReservations([f.priorRecord, active]).minimums.codex, 0.54);
+        }),
+    );
+  }
+  for (const provider of ["agy", "claude-code"] as const) {
+    Deno.test(
+      owner + " coordinator, " + provider + " launch keeps the approval and consumes only once",
+      () =>
+        withDirectorFixture(async (fx) => {
+          const f = await replayRepair(fx, owner, provider);
+          await f.deliver(checkIn, checkIn);
+          await Promise.allSettled([f.launch(), f.launch()]);
+          await assertRejects(() => f.launch());
+          assertEquals(f.starts(), 1);
+          const active = await f.read();
+          assertEquals(active.codexReservationOverride, f.saved);
+          assertEquals(active.assignments[0].prAction?.launchConsumed, true);
+          assertEquals(activeAllowanceReservations([f.priorRecord, active]).minimums.codex, 0.64);
+        }),
+    );
+    Deno.test(
+      owner + " coordinator, " + provider + " expiration after claim leaves a specific hold",
+      () =>
+        withDirectorFixture(async (fx) => {
+          const f = await replayRepair(fx, owner, provider);
+          await f.deliver(checkIn);
+          f.at(approval + 3600000);
+          const launch = f.launch();
+          if (provider === "agy") await launch;
+          else await assertRejects(() => launch, Error, "Insufficient codex capacity");
+          assertEquals(f.starts(), 0);
+          const active = await f.read();
+          assert(active.recoveryHolds?.includes(f.key.toLowerCase()));
+          assertStringIncludes(
+            active.assignments[0].handoffs[0].launchRefusal!.reason,
+            "Insufficient codex capacity",
+          );
+          assertEquals(activeAllowanceReservations([f.priorRecord, active]).minimums.codex, 0.64);
+        }),
+    );
+  }
 }

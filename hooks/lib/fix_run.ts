@@ -1,3 +1,4 @@
+import { authorizationEntries, UncertainAuthorship } from "./agent_messages.ts";
 import {
   type CodexSkillCall,
   codexSkillCall,
@@ -38,10 +39,21 @@ export function isFixPrSkill(name: string): boolean {
 }
 
 /** Read only human calls in this conversation; plain replies preserve the newest skill. */
-export function latestTypedSkillCall(context: ResolvedWriteContext): CodexSkillCall | null {
+export function latestTypedSkillCall(
+  context: ResolvedWriteContext,
+  home?: string,
+): CodexSkillCall | null {
   if (context.isSubagentInvocation || !context.ownConversationId) return null;
-  for (let i = context.entries.length - 1; i >= 0; i--) {
-    const entry = context.entries[i];
+  const entries = context.source
+    ? authorizationEntries(
+      { tool: context.source.tool, session: context.ownConversationId },
+      context.source.raw,
+      context.entries,
+      home,
+    )
+    : context.entries;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
     const human = isAntigravityEntry(entry)
       ? isOwnSessionUserTurnBoundary(entry, context.ownConversationId)
       : isHumanPrompt(entry);
@@ -56,8 +68,9 @@ export function latestTypedSkillCall(context: ResolvedWriteContext): CodexSkillC
     ) return null;
     const text = stripUserRequestWrapper(extractEntryText(entry));
     const wrapped = slashCommandFromInvocationWrapper(text);
+    const timestamp = isAntigravityEntry(entry) ? entry.created_at : entry.timestamp;
     const dated = (call: CodexSkillCall): CodexSkillCall =>
-      typeof entry.timestamp === "string" ? { ...call, timestamp: entry.timestamp } : call;
+      typeof timestamp === "string" ? { ...call, timestamp } : call;
     if (wrapped) {
       const args = text.match(/<command-args>([\s\S]*?)<\/command-args>/);
       return dated({ name: wrapped, arguments: args?.[1].trim() ?? "", text });
@@ -81,14 +94,15 @@ export async function readTypedSkillCall(
     const surface = env("WJT_SURFACE");
     if (surface === "codex" || (surface === "claude" && !claudeId)) return null;
     const context = claudeId
-      ? await resolveClaudeCodeWriteContext(claudeId, true)
+      ? await resolveClaudeCodeWriteContext(claudeId, true, env("HOME") ?? "")
       : await resolveAntigravityWriteContext(true, {
         conversationId: env("AGY_CONVERSATION_ID"),
         transcriptPath: env("AGY_TRANSCRIPT_PATH"),
         recordPath: env("AGY_HOOK_RECORD_PATH"),
       });
-    return context ? latestTypedSkillCall(context) : null;
-  } catch {
+    return context ? latestTypedSkillCall(context, env("HOME") ?? "") : null;
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) throw error;
     return null;
   }
 }

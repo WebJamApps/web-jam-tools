@@ -1,3 +1,4 @@
+import { emptyHistory } from "../fixtures/agent_messages.ts";
 import { join } from "@std/path";
 import type { DirectorOptions } from "../../src/director/run.ts";
 import type { RunScope } from "../../src/director/record.ts";
@@ -94,6 +95,7 @@ export async function withDirectorFixture(
     prefix: "director-",
     ...(directory ? { dir: directory } : {}),
   });
+  emptyHistory(join(root, "home"));
   const codexHome = join(root, "codex");
   const stateDir = join(root, "state", "director");
   const sessionDir = join(codexHome, "sessions", "2026", "12", "18");

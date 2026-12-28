@@ -1,3 +1,4 @@
+import { emptyHistory } from "./fixtures/agent_messages.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { parseClaudeUsage, readClaudeCapacity } from "../src/director/claude_capacity.ts";
@@ -55,6 +56,7 @@ Deno.test("Claude display is isolated, refreshed between passes and rechecked un
     const env = fx.env(SESSION_A);
     env.PATH = bin;
     env.HOME = fx.root;
+    emptyHistory(env.HOME);
     await Deno.writeTextFile(
       bin + "/tmux",
       `#!/bin/sh

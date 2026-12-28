@@ -76,6 +76,66 @@ export function row(tool: Tool, text: string, time: number, n = 1) {
   };
 }
 
+/** Link the last original input in a native test session at its recorded time. */
+export function linkDelivery(tool: Tool, session: string, path: string, body: string): Delivery {
+  const recipient = { ...to, tool, session };
+  const history = transcript(recipient, Deno.readTextFileSync(path));
+  const turn = history.turns.at(-1)!;
+  return {
+    id: crypto.randomUUID(),
+    from: sender,
+    to: recipient,
+    typing: turn.time - 21000,
+    enter: turn.time - 20000,
+    text: labelled(sender, body),
+    outcome: "sent",
+    link: { ref: turn.ref, time: turn.time },
+    boundary: boundary(history, turn.index),
+  };
+}
+
+/** For stateless hook suites. The module owns one private, read-only, empty fixture. */
+export function hookTestHome() {
+  const home = Deno.makeTempDirSync();
+  emptyHistory(home);
+  globalThis.addEventListener("unload", () => Deno.removeSync(home, { recursive: true }), {
+    once: true,
+  });
+  return home;
+}
+
+export function claudeRows(sessionId: string, entries: unknown[]) {
+  let parentUuid: string | null = null;
+  return entries.map((value, i) => {
+    const entry = value as Record<string, unknown>;
+    const result = {
+      sessionId,
+      uuid: "row-" + i,
+      parentUuid,
+      timestamp: iso(approval + i),
+      entrypoint: "cli",
+      ...entry,
+    };
+    if (!entry.isSidechain) parentUuid = result.uuid;
+    return result;
+  });
+}
+export function codexFields() {
+  return {
+    id: crypto.randomUUID(),
+    internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+  };
+}
+
+/** Install a valid, empty delivery history in a disposable test home. */
+export function emptyHistory(home: string) {
+  const dir = home + "/.claude/state/agent-messages";
+  Deno.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const path = dir + "/sent.jsonl";
+  Deno.writeTextFileSync(path, json({ coverageStart: 0 }), { mode: 0o600 });
+  return path;
+}
+
 export const approval = Date.parse("2026-12-24T21:38:56-05:00");
 export const offer = approval + 206000;
 export const checkIn =

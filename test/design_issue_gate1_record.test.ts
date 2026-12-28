@@ -3,6 +3,7 @@
 // Unit tests for Gate 1 disk record helper (gate1_record.ts) and CLI commands
 // (design:gate1-approve and design:gate1-status).
 
+import { historyFixture, iso, linkDelivery, offer } from "./fixtures/agent_messages.ts";
 import { assertEquals, assertInstanceOf, assertRejects } from "@std/assert";
 import * as path from "@std/path";
 import {
@@ -1904,7 +1905,11 @@ Deno.test("agy: a reply in a turn the transcript attributes to another conversat
       { env: session.env, log: () => {}, errorLog: (m) => err.push(m) },
     );
     assertEquals(code, 1);
-    assertEquals(err.join("\n").includes("does not appear word for word"), true, err.join("\n"));
+    assertEquals(
+      err.join("\n").includes("Cannot verify the receiving session"),
+      true,
+      err.join("\n"),
+    );
     assertEquals((await getGate1Status(docPath, { stateDir })).status, "open");
   } finally {
     await Deno.remove(tempDir, { recursive: true });
@@ -2081,3 +2086,31 @@ Deno.test("approveGate1Record saves the approval and warns when the approved cop
     await Deno.remove(tempDir, { recursive: true });
   }
 });
+
+for (const surface of FIXTURES) {
+  Deno.test(
+    surface.name + " Gate 1 choice and approval use the linked turn, including cuts",
+    async () => {
+      const tool = surface.name === "Codex" ? "codex" : surface.name === "agy" ? "agy" : "claude";
+      using state = historyFixture(tool);
+      const reply = "I approve document two as written";
+      const session = await surface.build(state.home, [{
+        kind: "josh",
+        text: reply,
+        at: new Date(offer),
+      }]);
+      const link = linkDelivery(tool, session.sessionId, session.transcriptPath, reply);
+      for (const time of [{}, { after: iso(offer - 1000) }]) {
+        const verify = () => verifyReplyTypedByJosh({ ...session, ...time, reply });
+        state.save([link]);
+        await assertRejects(verify, Error, "does not appear word for word");
+        state.save([{ ...link, link: undefined, outcome: "pending" }]);
+        await assertRejects(verify, Error, "Cannot tell who sent");
+        state.save([]);
+        assertEquals((await verify()).turnAt, offer);
+        Deno.removeSync(state.path);
+        await assertRejects(verify, Error, state.path);
+      }
+    },
+  );
+}

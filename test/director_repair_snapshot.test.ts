@@ -1,3 +1,4 @@
+import { emptyHistory } from "./fixtures/agent_messages.ts";
 import { remoteCommit } from "../src/director/git_output.ts";
 import { ReplayConflict, verifyRebaseRange } from "../src/director/rebase_evidence.ts";
 import { repairSnapshot } from "../src/director/repair_snapshot.ts";
@@ -102,6 +103,7 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
       pullRequest: { number: 12 },
     });
     await saveRecord(rec, { stateDir });
+    emptyHistory(root);
     const vars: Record<string, string> = { HOME: root, CODEX_HOME: codex, CODEX_THREAD_ID: coord };
     const target = {
       repository: "WebJamApps/web-jam-tools",
@@ -152,6 +154,9 @@ Deno.test("snapshot checks live PR, exact handoff, workspace and all commits", a
           threadId: coord,
           path: "fake",
           text: JSON.stringify({
+            type: "session_meta",
+            payload: { id: coord, source: "cli", originator: "codex-tui" },
+          }) + "\n" + JSON.stringify({
             type: "response_item",
             timestamp: now,
             payload: {

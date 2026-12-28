@@ -1,14 +1,10 @@
 /** Record a current human report without saving the human message itself. */
-import { readCodexSession } from "../shared/codex_running_model.ts";
+
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexCapacity } from "./codex_capacity.ts";
-import {
-  hasValidHumanSessionMeta,
-  type HumanMessage,
-  humanMessages,
-  readHumanMessages,
-} from "./human_messages.ts";
+import { type HumanMessage, readHumanMessages } from "./human_messages.ts";
 import { type CoordinatorTool, DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import { type Capacity, readAgyClaudeUsage, readAgyGeminiCapacity } from "./quota.ts";
@@ -222,15 +218,7 @@ async function sessionMessages(
   sessionId: string,
   options: DirectorOptions,
 ): Promise<HumanMessage[] | null> {
-  if (tool === "claude-code") return await readHumanMessages({ tool, sessionId }, options);
-  const parent = options.env ?? ((name: string) => Deno.env.get(name));
-  const session = await readCodexSession({
-    env: (name) => name === "CODEX_THREAD_ID" ? sessionId : parent(name),
-  });
-  if (session.threadId !== sessionId || !hasValidHumanSessionMeta(session.text, sessionId)) {
-    return null;
-  }
-  return humanMessages(session.text);
+  return await readHumanMessages({ tool, sessionId }, options);
 }
 
 async function readReportMessage(
@@ -1175,7 +1163,8 @@ export async function inspectOperatorCapacity(
       sessionId: report.sessionId,
       messageId: report.messageId,
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) throw error;
     return { status: "unknown", invalid: true };
   }
 }

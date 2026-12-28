@@ -1505,7 +1505,6 @@ for (const tool of ["claude-code", "codex"] as const) {
         "What time is it?",
         "ok",
         "1",
-        " ",
       ]
     ) assertEquals(await saves(answer(text)), false, text);
     for (const text of ["Yes", "ok, go ahead.", "Yes please!", "No", "no, don’t do it"]) {
@@ -1565,6 +1564,8 @@ for (const tool of ["claude-code", "codex"] as const) {
       ),
       true,
     );
+    // An empty original holds the entire conversation. Exercise it last.
+    assertEquals(await saves(answer(" ")), false);
   });
 }
 
@@ -1826,16 +1827,16 @@ opus(
   },
 );
 
-opus("a reply copied from another conversation cannot show a question", async (claude) => {
-  await claude.start("work Epic 2352");
-  const options = claude.options();
-  const run = await startRun(EPIC_SCOPE, options);
-  for (
-    const [id, extra] of Object.entries({
-      foreign: { sessionId: SESSION_B },
-      copied: { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } },
-    })
-  ) {
+for (
+  const [id, extra] of Object.entries({
+    foreign: { sessionId: SESSION_B },
+    copied: { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } },
+  })
+) {
+  opus(`a ${id} reply from another conversation cannot show a question`, async (claude) => {
+    await claude.start("work Epic 2352");
+    const options = claude.options();
+    const run = await startRun(EPIC_SCOPE, options);
     const text = `Proceed with the ${id} one?`;
     await recordQuestion(run.runId, {
       id,
@@ -1852,8 +1853,8 @@ opus("a reply copied from another conversation cannot show a question", async (c
       DirectorRefusal,
       "cannot be verified",
     );
-  }
-});
+  });
+}
 
 opus("one reply cannot answer the questions of two runs", async (claude, fx) => {
   await fx.session(SESSION_B);

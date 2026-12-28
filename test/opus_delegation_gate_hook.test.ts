@@ -1,3 +1,12 @@
+import {
+  claudeRows,
+  historyFixture,
+  hookTestHome,
+  json,
+  linkDelivery,
+  offer,
+} from "./fixtures/agent_messages.ts";
+const home = hookTestHome();
 // opus_delegation_gate_hook.test.ts — web-jam-tools#641
 //
 // Exercises hooks/opus-delegation-gate.sh end-to-end by shelling out to it
@@ -26,13 +35,15 @@ interface RunResult {
 async function runHook(
   payload: Record<string, unknown>,
   env: Record<string, string> = {},
+  args = [SCRIPT_PATH],
 ): Promise<RunResult> {
   const input = JSON.stringify(payload);
   const cmd = new Deno.Command("bash", {
-    args: [SCRIPT_PATH],
+    args,
     // CircleCI's Bash startup file can prepend real binaries ahead of the test fixtures,
     // and live ~/.claude/state/workflow-switch.json must not release unrelated test cases.
     env: {
+      HOME: home,
       WORKFLOW_SWITCH_PATH: "/nonexistent/workflow-switch.json",
       WORKFLOW_SWITCH_LOG_PATH: "/nonexistent/workflow-switch.log",
       ...env,
@@ -60,7 +71,10 @@ async function withTranscript(
 ): Promise<void> {
   const path = await Deno.makeTempFile({ suffix: ".jsonl" });
   try {
-    await Deno.writeTextFile(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    await Deno.writeTextFile(
+      path,
+      json(...claudeRows(path.split("/").at(-1)!.slice(0, -6), lines)),
+    );
     await fn(path);
   } finally {
     await Deno.remove(path);
@@ -212,7 +226,7 @@ async function withSession(
     lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
   try {
     await Deno.mkdir(subagentsDir, { recursive: true });
-    await Deno.writeTextFile(`${root}/sess.jsonl`, toJsonl(main));
+    await Deno.writeTextFile(`${root}/sess.jsonl`, json(...claudeRows("sess", main)));
     for (const agent of agents) {
       if (agent.meta) {
         await Deno.writeTextFile(
@@ -1721,4 +1735,63 @@ Deno.test("1.3.0: an unreadable session identity applies the workflow default", 
     transcript_path: "/nonexistent/transcript.jsonl",
   });
   assertAllowedWithNote(res, "could not be read");
+});
+
+Deno.test("Claude delegation symlink and agy shim use the same gate with disposable delivery evidence", async () => {
+  using history = historyFixture("claude");
+  const hooks = history.home + "/.claude/hooks";
+  Deno.mkdirSync(hooks);
+  const gate = hooks + "/opus-delegation-gate.sh";
+  const shim = hooks + "/agy-hook-shim.sh";
+  Deno.symlinkSync(SCRIPT_PATH, gate);
+  Deno.symlinkSync(new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname, shim);
+  assertEquals(Deno.realPathSync(gate), Deno.realPathSync(SCRIPT_PATH));
+  const ask = "fable edit ok, spawn a Fable subagent";
+  const transcript_path = history.home + "/dest.jsonl";
+  const entries = claudeRows("dest", [{
+    ...userTurn(ask),
+    timestamp: new Date(offer).toISOString(),
+  }, spawnTurn("toolu_a")]);
+  Deno.writeTextFileSync(transcript_path, json(...entries));
+  Deno.mkdirSync(history.home + "/dest/subagents", { recursive: true });
+  Deno.writeTextFileSync(
+    history.home + "/dest/subagents/agent-a.meta.json",
+    JSON.stringify({ model: "fable", toolUseId: "toolu_a" }),
+  );
+  const env = { HOME: history.home, AGY_HOOK_RECORD_PATH: "off" };
+  const decision = (agent_id?: string) =>
+    runHook(
+      {
+        tool_name: "Edit",
+        agent_id,
+        permission_mode: "auto",
+        tool_input: { file_path: IN_REPO_FILE },
+        transcript_path,
+      },
+      env,
+      [gate],
+    );
+  const link = linkDelivery("claude", "dest", transcript_path, ask);
+  history.save([link]);
+  assertDenied((await decision()).stdout);
+  assertDenied((await decision("a")).stdout);
+  history.save([{ ...link, link: undefined, outcome: "pending" }]);
+  assertAllowedWithNote(await decision(), "Cannot tell who sent");
+  history.save([]);
+  assertAllowed(await decision());
+  const result = await runHook(
+    {
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "touch " + IN_REPO_FILE, Cwd: Deno.cwd() },
+      },
+      modelName: "gemini-4-neon-high",
+      conversationId: "dest",
+      transcriptPath: transcript_path,
+    },
+    env,
+    [shim, "PreToolUse", btoa("Bash"), gate],
+  );
+  assertEquals(result.code, 0);
+  assertEquals(JSON.parse(result.stdout).decision, "allow");
 });

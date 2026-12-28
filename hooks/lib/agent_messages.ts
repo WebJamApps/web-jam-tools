@@ -1,4 +1,10 @@
 /** Attribute original input turns. A delivery is evidence about one turn, never a new clock. */
+import { currentBranch } from "../../src/agent-message/prompts.ts";
+import {
+  isUserTurnBoundary,
+  queuedClaudePrompt,
+  type TranscriptEntry,
+} from "./select_transcript_entry.ts";
 import {
   type Delivery,
   labels,
@@ -74,11 +80,11 @@ interface Attempt {
 }
 
 /** Only a verified original consumes a delivery. An absent or damaged link proves nothing. */
-async function inspect(d: Delivery, t: Transcript, refs: Map<string, Turn>): Promise<Attempt> {
+function inspect(d: Delivery, t: Transcript, refs: Map<string, Turn>): Attempt {
   if (
     d.outcome === "typed, not entered" && d.released === "cleared" &&
     d.boundary.count <= t.lines.length &&
-    (await boundary(t, d.boundary.count)).digest === d.boundary.digest
+    boundary(t, d.boundary.count).digest === d.boundary.digest
   ) {
     // Recovery verified an empty input box with no new turn since this boundary.
     return { delivery: d, releasedAt: d.boundary.count - 1 };
@@ -92,7 +98,7 @@ async function inspect(d: Delivery, t: Transcript, refs: Map<string, Turn>): Pro
     turn && turn.time === d.link?.time && turn.index >= d.boundary.count &&
     d.enter !== undefined && turn.time <= d.enter + 60000 &&
     compare(d, comparable(turn.text)) === "agent" &&
-    (await boundary(t, d.boundary.count)).digest === d.boundary.digest
+    boundary(t, d.boundary.count).digest === d.boundary.digest
   ) return { delivery: d, original: turn };
   return { delivery: d };
 }
@@ -155,11 +161,11 @@ function classify(
  * Supply the tool-verified owner and its entire original transcript (including setup rows).
  * Re-read the private history on every decision. A broken transcript cannot yield a partial list.
  */
-export async function readAgentMessages(
+export function readAgentMessages(
   owner: Recipient,
   raw: string,
   home = Deno.env.get("HOME"),
-): Promise<MessageHistory> {
+): MessageHistory {
   const dir = (home || "~") + "/.claude/state/agent-messages";
   const path = dir + "/sent.jsonl";
   const uncertain = (reason: string): Uncertain => ({
@@ -186,11 +192,70 @@ export async function readAgentMessages(
   const attempts: Attempt[] = [];
   for (const d of list.deliveries) {
     if (d.outcome !== "not typed" && sameSession(owner, d.to)) {
-      attempts.push(await inspect(d, t, refs));
+      attempts.push(inspect(d, t, refs));
     }
   }
   return {
     kind: "read",
     turns: t.turns.map((turn) => classify(turn, attempts, list.coverageStart, path)),
   };
+}
+
+/** Preserve the reason all the way to a refusal. Never turn a failed read into an empty list. */
+export class UncertainAuthorship extends Error {
+  constructor(evidence: Evidence) {
+    const path = evidence.reason.includes(evidence.path) ? "" : ` (${evidence.path})`;
+    super(`Cannot tell who sent the instruction. ${evidence.reason}${path}`);
+    this.name = "UncertainAuthorship";
+  }
+}
+
+/** Keep only the independently verified instructions. A consumer can identify a fresh request
+ * that supersedes a particular earlier uncertainty, but cannot turn it into an instruction. */
+export function humanTurns(
+  history: MessageHistory,
+  superseded?: (turn: AttributedMessage, later: AttributedMessage[]) => boolean,
+): AttributedMessage[] {
+  if (history.kind === "uncertain") throw new UncertainAuthorship(history);
+  const human: AttributedMessage[] = [];
+  for (const turn of history.turns.toReversed()) {
+    if (turn.kind === "human") human.push(turn);
+    if (turn.kind === "uncertain" && !superseded?.(turn, human)) {
+      throw new UncertainAuthorship(turn);
+    }
+  }
+  return human.reverse();
+}
+
+/** Keep assistant evidence and original command wrappers. Only verified prompts can supply
+ * a grant or revoke one. Always match by row, never by similar text in another turn. */
+export function authorizationEntries(
+  owner: Recipient,
+  raw: string,
+  entries: readonly TranscriptEntry[],
+  home?: string,
+) {
+  const turns = humanTurns(readAgentMessages(owner, raw, home));
+  const byIndex = new Map(turns.map((turn) => [turn.index, turn]));
+  const branch = owner.tool === "claude"
+    ? new Set(currentBranch(entries.filter((r) => r.isSidechain !== true)))
+    : undefined;
+  return entries.flatMap((entry, i): TranscriptEntry[] => {
+    if (branch && entry.type === "assistant" && !branch.has(entry)) return [];
+    const turn = byIndex.get(i);
+    if (!turn) {
+      return isUserTurnBoundary(entry) || entry.type === "USER_INPUT" || queuedClaudePrompt(entry)
+        ? []
+        : [entry];
+    }
+    if (queuedClaudePrompt(entry)) {
+      return [{
+        ...entry,
+        type: "user",
+        origin: { kind: "human" },
+        message: { role: "user", content: turn.text },
+      }];
+    }
+    return [entry];
+  });
 }

@@ -1,3 +1,4 @@
+import { claudeRows, emptyHistory, json } from "./fixtures/agent_messages.ts";
 // write_issue_approval_token.test.ts — web-jam-tools#595
 //
 // Unit tests and round-trip integration tests for scripts/write_issue_approval_token.ts
@@ -124,8 +125,18 @@ async function writeAuthorizingTranscriptFixture(
       message: { role: "assistant", content: "working on the delegated task" },
     });
   }
-  await Deno.writeTextFile(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  emptyHistory(dir);
+  await Deno.writeTextFile(
+    path,
+    json(
+      ...claudeRows(
+        "test-conv",
+        lines.map((l) => ({ origin: { kind: "human" }, ...(l as object) })),
+      ),
+    ),
+  );
   return {
+    HOME: dir,
     WRITE_ISSUE_APPROVAL_TOKEN_TEST_TRANSCRIPT_PATH: path,
     WRITE_ISSUE_APPROVAL_TOKEN_TEST_CONVERSATION_ID: "test-conv",
   };
@@ -579,7 +590,16 @@ Deno.test("CLI: succeeds when the most recent authorizing turn invoked /design-i
       { type: "user", message: { role: "user", content: "looks good, approved" } },
       { type: "assistant", message: { role: "assistant", content: "Writing the approval token." } },
     ];
-    await Deno.writeTextFile(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    emptyHistory(dir);
+    await Deno.writeTextFile(
+      path,
+      json(
+        ...claudeRows(
+          "test-conv",
+          lines.map((l) => ({ origin: { kind: "human" }, ...(l as object) })),
+        ),
+      ),
+    );
 
     const res = await runCli(
       [
@@ -593,6 +613,7 @@ Deno.test("CLI: succeeds when the most recent authorizing turn invoked /design-i
         tokenPath,
       ],
       envWith({
+        HOME: dir,
         WRITE_ISSUE_APPROVAL_TOKEN_TEST_TRANSCRIPT_PATH: path,
         WRITE_ISSUE_APPROVAL_TOKEN_TEST_CONVERSATION_ID: "test-conv",
       }),
@@ -758,7 +779,16 @@ Deno.test("CLI: refuses when a wrapper-form /work-issue invocation follows the f
         },
       },
     ];
-    await Deno.writeTextFile(path, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+    emptyHistory(dir);
+    await Deno.writeTextFile(
+      path,
+      json(
+        ...claudeRows(
+          "test-conv",
+          lines.map((l) => ({ origin: { kind: "human" }, ...(l as object) })),
+        ),
+      ),
+    );
 
     const res = await runCli(
       [
@@ -772,6 +802,7 @@ Deno.test("CLI: refuses when a wrapper-form /work-issue invocation follows the f
         tokenPath,
       ],
       envWith({
+        HOME: dir,
         WRITE_ISSUE_APPROVAL_TOKEN_TEST_TRANSCRIPT_PATH: path,
         WRITE_ISSUE_APPROVAL_TOKEN_TEST_CONVERSATION_ID: "test-conv",
       }),
@@ -1229,10 +1260,17 @@ Deno.test("authorizeWrite: end-to-end via an explicit in-process transcriptPath 
     const path = `${dir}/transcript.jsonl`;
     await Deno.writeTextFile(
       path,
-      JSON.stringify({ type: "user", message: { role: "user", content: "/file-issue thing" } }) +
-        "\n",
+      json(
+        ...claudeRows("test-conv", [{
+          type: "user",
+          origin: { kind: "human" },
+          message: { role: "user", content: "/file-issue thing" },
+        }]),
+      ),
     );
+    emptyHistory(dir);
     const result = await authorizeWrite({
+      home: dir,
       sessionId: "irrelevant-since-transcript-path-given",
       transcriptPath: path,
       conversationId: "test-conv",
@@ -1894,6 +1932,7 @@ async function makeAgyBrain(
   withSpawnRecord: boolean,
 ): Promise<{ root: string; brain: string; transcript: (id: string) => string }> {
   const root = await Deno.makeTempDir();
+  emptyHistory(root);
   const brain = `${root}/brain`;
   const transcript = (id: string) => `${brain}/${id}/.system_generated/logs/transcript_full.jsonl`;
   for (const [id, prompt] of Object.entries(prompts)) {
@@ -1904,6 +1943,7 @@ async function makeAgyBrain(
         type: "USER_INPUT",
         source: "USER_EXPLICIT",
         step_index: 0,
+        created_at: "2026-12-01T01:00:00Z",
         content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
       }) + "\n",
     );
@@ -1988,6 +2028,7 @@ Deno.test("authorizeWrite: authorizes a main Antigravity conversation whose own 
     const result = await authorizeWrite({
       sessionId: "",
       transcriptPath: transcript(AGY_PARENT),
+      home: root,
       conversationId: AGY_PARENT,
     });
     assertEquals(result.ok, true);
@@ -2147,6 +2188,7 @@ function agyCaseEnv(root: string, changes: Record<string, string | null>): Recor
 for (const c of CONVERSATION_CASES) {
   Deno.test(`CLI on agy, case ${c.name}: ${c.writes ? "writes a token from conv-a's transcript" : "writes no token"}`, async () => {
     const root = await Deno.makeTempDir();
+    emptyHistory(root);
     const brain = `${root}/brain`;
     const transcript = (id: string) =>
       `${brain}/${id}/.system_generated/logs/transcript_full.jsonl`;
@@ -2164,6 +2206,7 @@ for (const c of CONVERSATION_CASES) {
           type: "USER_INPUT",
           source: "USER_EXPLICIT",
           step_index: 0,
+          created_at: "2026-12-01T01:00:00Z",
           content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
         }) + "\n",
       );

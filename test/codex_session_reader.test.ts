@@ -1,5 +1,12 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { approval, historyFixture, offer } from "./fixtures/agent_messages.ts";
+import {
+  approval,
+  codexFields,
+  emptyHistory,
+  historyFixture,
+  iso,
+  offer,
+} from "./fixtures/agent_messages.ts";
 import {
   codexSkillCall,
   readCodexTypedSession,
@@ -54,7 +61,8 @@ type Damage = typeof damages[number];
 function message(text: string, role = "user") {
   return {
     type: "response_item",
-    payload: { type: "message", role, content: [{ type: "input_text", text }] },
+    timestamp: iso(approval),
+    payload: { ...codexFields(), type: "message", role, content: [{ type: "input_text", text }] },
   };
 }
 
@@ -63,6 +71,7 @@ async function fixture(
   metadata: Record<string, unknown> = meta,
 ) {
   const home = await Deno.makeTempDir();
+  emptyHistory(home);
   const directory = `${home}/sessions/2026/10/11`;
   await Deno.mkdir(directory, { recursive: true });
   const path = `${directory}/rollout-test-${threadId}.jsonl`;
@@ -74,7 +83,7 @@ async function fixture(
       "\n",
   );
   const env = (name: string) =>
-    ({ CODEX_THREAD_ID: threadId, CODEX_HOME: home } as Record<string, string>)[name];
+    ({ HOME: home, CODEX_THREAD_ID: threadId, CODEX_HOME: home } as Record<string, string>)[name];
   return { home, path, env };
 }
 
@@ -303,8 +312,10 @@ const typedCalls: [string, unknown[], string | null, number][] = [
   [
     "text with image",
     [{
+      timestamp: iso(approval),
       type: "response_item",
       payload: {
+        ...codexFields(),
         type: "message",
         role: "user",
         content: [{ type: "input_text", text: "$file-issue" }, { type: "input_image" }],

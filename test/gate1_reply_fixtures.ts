@@ -1,3 +1,4 @@
+import { claudeRows, codexFields, emptyHistory } from "./fixtures/agent_messages.ts";
 // test/gate1_reply_fixtures.ts — web-jam-tools#1412
 //
 // Session-transcript fixtures for the Gate 1 reply check, one per tool: a Claude Code transcript, an
@@ -75,7 +76,8 @@ export async function claudeCodeFixture(
         };
     }
   });
-  await writeLines(transcriptPath, records);
+  emptyHistory(home);
+  await writeLines(transcriptPath, claudeRows(sessionId, records));
   return {
     surface: "Claude Code",
     sessionId,
@@ -126,6 +128,7 @@ export async function agyFixture(
       content: t.text,
     };
   });
+  emptyHistory(home);
   await writeLines(transcriptPath, records);
   // A subagent's opening prompt lives in its own conversation, which the parent lists.
   if (subagentTurns.length > 0) {
@@ -217,6 +220,9 @@ export async function codexFixture(
       payload: {
         type: "message",
         role: "user",
+        internal_chat_message_metadata_passthrough: {
+          content_item_kinds: ["agents_md.instructions"],
+        },
         content: [{
           type: "input_text",
           text: "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nrules\n</INSTRUCTIONS>",
@@ -230,7 +236,12 @@ export async function codexFixture(
       records.push({
         timestamp,
         type: "response_item",
-        payload: { type: "message", role: "user", content: [{ type: "input_text", text: t.text }] },
+        payload: {
+          ...codexFields(),
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: t.text }],
+        },
       });
     } else if (t.kind === "agent") {
       records.push({
@@ -250,6 +261,9 @@ export async function codexFixture(
         payload: {
           type: "message",
           role: "user",
+          internal_chat_message_metadata_passthrough: {
+            content_item_kinds: ["skills.selected_skill_instructions"],
+          },
           content: [{
             type: "input_text",
             text: `<skill>\n<name>design-issue</name>\n${t.text}\n</skill>`,
@@ -264,6 +278,7 @@ export async function codexFixture(
       });
     }
   }
+  emptyHistory(home);
   await writeLines(transcriptPath, records);
   return {
     surface: "Codex",

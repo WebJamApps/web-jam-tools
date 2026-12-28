@@ -1,4 +1,5 @@
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, refreshForStart } from "./queue_run.ts";
 import { decideReview } from "./review_decision.ts";
@@ -9,6 +10,7 @@ import {
   type DirectorOptions,
   finishPrPreparation,
   finishVerifiedPrAssignment,
+  LaunchEvidenceRefusal,
   prCheckouts,
   reconcileWorkerNotices,
   recordAgyPrStart,
@@ -714,7 +716,7 @@ export async function preparePrHandoff(
   try {
     initial = await inspect();
   } catch (error) {
-    if (error instanceof DirectorRefusal) throw error;
+    if (error instanceof DirectorRefusal || error instanceof UncertainAuthorship) throw error;
     throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
   }
   const handoff = target.skill === "fix-pr"
@@ -801,7 +803,7 @@ export async function preparePrHandoff(
     return { key: claim.key, handoffId: claim.handoffId, taskName, prompt };
   } catch (error) {
     await finishPrPreparation(claim, true, options);
-    if (error instanceof DirectorRefusal) throw error;
+    if (error instanceof DirectorRefusal || error instanceof UncertainAuthorship) throw error;
     throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
   }
 }
@@ -835,6 +837,19 @@ export async function launchPrHandoff(
   ) {
     throw new DirectorRefusal("conflict", "The prepared PR handoff is unavailable");
   }
+  // Only the path before handing off to a worker can prove that no start occurred.
+  // A competing claim or lost ownership must keep the original attempt protected.
+  const rememberRefusal = async (error: unknown): Promise<never> => {
+    const tool = assignment.worker.tool;
+    if (
+      (error instanceof UncertainAuthorship || error instanceof LaunchEvidenceRefusal) &&
+      tool !== "codex"
+    ) {
+      await recordPrLaunchRefusal(runId, key, handoffId, tool, error.message, options.director)
+        .catch(() => {});
+    }
+    throw error;
+  };
   const skill = assignment.skill as PrSelection["skill"];
   let item: QueueItemEvidence;
   let selection: PrSelection;
@@ -848,7 +863,10 @@ export async function launchPrHandoff(
       skill,
     );
     fingerprint = await source.checkout(assignment.repository, action.worktree, action.head, skill);
-  } catch {
+  } catch (error) {
+    if (error instanceof UncertainAuthorship || error instanceof LaunchEvidenceRefusal) {
+      return await rememberRefusal(error);
+    }
     throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
   }
   const decision = reviewQueue([item]).items[0];
@@ -912,7 +930,7 @@ export async function launchPrHandoff(
       action,
       options.director,
       saved.record,
-    );
+    ).catch(rememberRefusal);
     try {
       outcome = await (options.launchClaude ?? runClaudeTurn)({
         cwd: action.worktree,
@@ -954,7 +972,7 @@ export async function launchPrHandoff(
       handoffId,
       await invocationDigest(challenge),
       options.director ?? {},
-    );
+    ).catch(rememberRefusal);
     try {
       outcome = await (options.launchAgy ?? runAgyPrAction)({
         home,

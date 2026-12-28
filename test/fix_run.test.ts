@@ -1,3 +1,5 @@
+import { FIXTURES } from "./gate1_reply_fixtures.ts";
+import { emptyHistory, historyFixture, linkDelivery, offer } from "./fixtures/agent_messages.ts";
 /**
  * test/fix_run.test.ts
  *
@@ -26,6 +28,7 @@ const DENO_CONFIG_PATH = new URL("../deno.json", import.meta.url).pathname;
 function agyTranscriptLine(text: string, stepIndex = 0): string {
   return JSON.stringify({
     type: "USER_INPUT",
+    created_at: "2026-11-18T01:10:57.943Z",
     timestamp: "2026-11-18T01:10:57.943Z",
     source: "USER_EXPLICIT",
     step_index: stepIndex,
@@ -45,6 +48,7 @@ interface AgyHarness {
 
 async function setupAgyHarness(): Promise<AgyHarness> {
   const root = await Deno.makeTempDir({ prefix: "fix-run-1845-" });
+  emptyHistory(root);
   const brainRoot = join(root, ".gemini", "antigravity-cli", "brain");
   const convATranscript = join(
     brainRoot,
@@ -370,6 +374,7 @@ Deno.test("web-jam-tools#1845: all 12 agy strict conversation-binding cases in r
       }
 
       const envReader = makeEnvReader({
+        HOME: harness.root,
         AGY_HOOK_RECORD_PATH: harness.recordPath,
         AGY_CONVERSATION_ID: c.conversationId,
         AGY_TRANSCRIPT_PATH: c.transcriptPath,
@@ -506,6 +511,7 @@ Deno.test("resolveAntigravityWriteContext(true): fails closed when damaged lines
     await Deno.writeTextFile(harness.recordPath, `${convARow}\n`);
     const call = await readTypedSkillCall(
       makeEnvReader({
+        HOME: harness.root,
         AGY_HOOK_RECORD_PATH: harness.recordPath,
         AGY_CONVERSATION_ID: "conv-a",
         AGY_TRANSCRIPT_PATH: "",
@@ -1274,6 +1280,7 @@ Deno.test("readTypedSkillCall refuses a Claude Code helper's turn, so --from-ses
   const home = await Deno.makeTempDir();
   const id = "12345678-1234-5678-abcd-123456789abc";
   try {
+    emptyHistory(home);
     await Deno.mkdir(`${home}/.claude/projects/probe`, { recursive: true });
     const write = (sidechain: boolean) =>
       Deno.writeTextFile(
@@ -1281,6 +1288,9 @@ Deno.test("readTypedSkillCall refuses a Claude Code helper's turn, so --from-ses
         JSON.stringify({
           type: "user",
           timestamp: "2026-11-26T01:00:00Z",
+          uuid: "request",
+          entrypoint: "cli",
+          sessionId: id,
           origin: { kind: "human" },
           isSidechain: sidechain,
           message: { role: "user", content: "/fix-pr web-jam-tools#1907" },
@@ -1360,3 +1370,41 @@ Deno.test("fixPrInstructions leaves what Josh asked once the target's mentions a
   ];
   for (const [args, expected] of cases) assertEquals(fixPrInstructions(args), expected, args);
 });
+
+for (const surface of FIXTURES) {
+  Deno.test(
+    surface.name + " a delivered fix-pr cannot retarget a push and doubtful input blocks it",
+    async () => {
+      const tool = surface.name === "Codex" ? "codex" : surface.name === "agy" ? "agy" : "claude";
+      using state = historyFixture(tool);
+      const original = "/fix-pr web-jam-tools#2345";
+      const text = "/fix-pr web-jam-tools#6789";
+      const session = await surface.build(state.home, [
+        { kind: "josh", text: original, at: new Date(offer - 90000) },
+        { kind: "josh", text, at: new Date(offer) },
+      ]);
+      const readSkillCall = () =>
+        readTypedSkillCall((name) =>
+          name === "CLAUDE_CODE_SESSION_ID" && tool === "claude"
+            ? session.sessionId
+            : session.env(name)
+        );
+      const link = linkDelivery(tool, session.sessionId, session.transcriptPath, text);
+      state.save([link]);
+      assertEquals((await readSkillCall())?.arguments, "web-jam-tools#2345");
+      state.save([{ ...link, link: undefined, outcome: "pending" }]);
+      let pushes = 0;
+      assertEquals(
+        await runPush([], state.home, {
+          branch: "feature",
+          readSkillCall,
+          spawnPush: () => Promise.resolve(++pushes),
+        }),
+        1,
+      );
+      assertEquals(pushes, 0);
+      const resolved = await resolveTargetCli(["--from-session"], { readSkillCall });
+      assertStringIncludes(JSON.stringify(resolved), "Cannot tell who sent");
+    },
+  );
+}

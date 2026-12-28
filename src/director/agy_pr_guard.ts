@@ -1,4 +1,5 @@
 /** Consume a reserved PR handoff only after rereading its target and checkout. */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { PR_CALLER_REFUSED } from "./agy.ts";
@@ -9,7 +10,12 @@ import {
   hasBlockingQuestion,
   sameCoordinator,
 } from "./record.ts";
-import { consumeAgyPrLaunch, type DirectorOptions, recordPrLaunchRefusal } from "./run.ts";
+import {
+  consumeAgyPrLaunch,
+  type DirectorOptions,
+  LaunchEvidenceRefusal,
+  recordPrLaunchRefusal,
+} from "./run.ts";
 import { readRun } from "./store.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
@@ -157,7 +163,14 @@ export async function verifyAndConsumeAgyPr(
 ): Promise<boolean> {
   if (!supportedNewLaunch("agy", model)) return false;
   const coordinator = await verifyCoordinator(options);
-  const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
+  let uncertain: UncertainAuthorship | undefined;
+  const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options).catch(
+    (error) => {
+      if (!(error instanceof UncertainAuthorship)) throw error;
+      uncertain = error;
+      return readDirectorInvocation(coordinator, options, "record-refusal");
+    },
+  );
   const saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
@@ -196,6 +209,7 @@ export async function verifyAndConsumeAgyPr(
     }
     return false;
   };
+  if (uncertain) return await refuse(uncertain.message);
   try {
     if (handoff.terminalOrigin) {
       const resolved = await resolveTerminalOriginDetail(options);
@@ -251,7 +265,10 @@ export async function verifyAndConsumeAgyPr(
   }
   try {
     await consumeAgyPrLaunch(runId, key, handoffId, model, action, options, saved.record);
-  } catch {
+  } catch (error) {
+    if (error instanceof UncertainAuthorship || error instanceof LaunchEvidenceRefusal) {
+      return await refuse(error.message);
+    }
     return await refuse("Terminal or allowance reservation could not be verified before launch");
   }
   return true;
