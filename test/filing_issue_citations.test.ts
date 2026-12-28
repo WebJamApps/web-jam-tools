@@ -36,11 +36,18 @@ for (const row of cases) {
         : `## What this builds\n${row.body}`;
       const deps = withPassingProbe({
         readFileText: () => Promise.resolve(body),
+        sleep: () => Promise.resolve(),
         runCmd: (cmd: string[]) => {
           calls.push(cmd);
           return Promise.resolve({
             code: 0,
-            stdout: JSON.stringify({ body: "Old body" }),
+            stdout: JSON.stringify(
+              verb === "review" && cmd.includes("--jq")
+                ? { head_sha: "abc" }
+                : verb === "review" && cmd[2] === "view"
+                ? { reviews: [{ body, commit: { oid: "abc" } }] }
+                : { body: "Old body" },
+            ),
             stderr: "",
           });
         },

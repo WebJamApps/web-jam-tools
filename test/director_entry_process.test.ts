@@ -853,6 +853,17 @@ for (const scope of ["urgent", "epic"] as const) {
             "## PR Review Summary\n**🛑 Changes Requested**\n\n### 🛑 Must Fix Items\n- 🛑 Fix the fixture.\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Tests**: 🛑 Failing.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra";
           const bodyFile = join(fx.root, "review-body.md");
           await Deno.writeTextFile(bodyFile, reviewBody);
+          await Deno.writeTextFile(
+            join(fx.root, "review-state.json"),
+            JSON.stringify({
+              ...details,
+              reviews: [{
+                body: reviewBody,
+                submittedAt: new Date().toISOString(),
+                commit: { oid: head },
+              }],
+            }),
+          );
           const posted = await new Deno.Command(Deno.execPath(), {
             args: [
               "task",

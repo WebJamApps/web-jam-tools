@@ -1998,6 +1998,15 @@ Deno.test("guarded review post verifies reported-base ancestry before capture an
             onWrite?.();
             return Promise.resolve({ code: 0, stdout: "", stderr: "" });
           }
+          if (args.includes("reviews") && !args.includes("--jq")) {
+            return Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({
+                reviews: [{ body: APPROVED_REVIEW_BODY, commit: { oid: head } }],
+              }),
+              stderr: "",
+            });
+          }
           return Promise.resolve({
             code: 0,
             stdout: JSON.stringify({ head_sha: head, last_review_sha: head }),
@@ -2162,6 +2171,15 @@ Deno.test("guarded review post verifies reported-base ancestry before capture an
         if (args[2] === "review") {
           writes8++;
           return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+        }
+        if (args.includes("reviews") && !args.includes("--jq")) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({
+              reviews: [{ body: APPROVED_REVIEW_BODY, commit: { oid: head } }],
+            }),
+            stderr: "",
+          });
         }
         return Promise.resolve({
           code: 0,

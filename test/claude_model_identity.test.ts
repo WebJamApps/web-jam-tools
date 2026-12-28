@@ -503,6 +503,7 @@ async function posts(
   signing: Parameters<typeof resolveSigningAuthor>[1],
 ): Promise<{ posted: boolean; error: string }> {
   const writes: string[][] = [], errors: string[] = [];
+  let postedBody = body;
   const original = console.error;
   console.error = (...args: unknown[]) => errors.push(args.join(" "));
   try {
@@ -510,10 +511,16 @@ async function posts(
       signing,
       readFileText: () => Promise.resolve(body),
       sleep: () => Promise.resolve(),
-      runCmd: (cmd: string[]) => {
+      runCmd: async (cmd: string[]) => {
         if (cmd.includes("--check-author")) return realProbeRunner(cmd);
-        if (cmd[2] !== "view") writes.push(cmd);
-        return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+        if (cmd[2] !== "view") {
+          writes.push(cmd);
+          postedBody = await rewriteSigningLines(body, signing, true);
+        }
+        const stdout = cmd.includes("--jq")
+          ? JSON.stringify({ head_sha: "abc" })
+          : JSON.stringify({ reviews: [{ body: postedBody, commit: { oid: "abc" } }] });
+        return { code: 0, stdout, stderr: "" };
       },
     });
     assertEquals(code === 0, writes.length === 1, errors.join("\n"));
