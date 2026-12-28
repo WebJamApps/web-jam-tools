@@ -113,7 +113,7 @@ async function main() {
   await permissionAlert(event, verify, async (mode) => {
     await new Deno.Command(`${home}/.claude/hooks/agent-alert.sh`, {
       args: ["codex", "prompt", "", mode],
-      env: { TMUX_SOCKET: "" },
+      env: { TMUX_SOCKET: "", AGENT_ALERT_ID: "" },
       stdin: "null",
       stdout: "null",
       stderr: "null",

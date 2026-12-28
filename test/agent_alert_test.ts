@@ -58,7 +58,7 @@ Deno.test("managed Codex handler sends once per event from its verified pane", a
     await Deno.symlink(ALERT_SCRIPT, home + "/.claude/hooks/agent-alert.sh");
     await Deno.writeTextFile(
       home + "/bin/curl",
-      '#!/bin/sh\nprintf "attempt\\n" >> "$CURL_OUT"\nexit "${CURL_FAILURE:-0}"\n',
+      '#!/bin/sh\nfor arg in "$@"; do case "$arg" in X-Sequence-ID:*) exit 99;; esac; done\nprintf "attempt\\n" >> "$CURL_OUT"\nexit "${CURL_FAILURE:-0}"\n',
     );
     await Deno.chmod(home + "/bin/curl", 0o755);
     const created = await tmux([
@@ -132,7 +132,7 @@ Deno.test("managed Codex handler sends once per event from its verified pane", a
     assert(found, "fake Codex must hold its writer lock");
     const payload = { session_id: id, turn_id: turn, transcript_path: rollout };
     for (let i = 0; i < 2; i++) {
-      const result = await invoke(payload);
+      const result = await invoke(payload, { AGENT_ALERT_ID: "same-id" });
       assertEquals(result.code, 0);
       assertEquals(new TextDecoder().decode(result.stdout), "");
       assertEquals(new TextDecoder().decode(result.stderr), "");
