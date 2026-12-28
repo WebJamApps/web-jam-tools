@@ -40,13 +40,11 @@ export function repairPushBindingFromSnapshot(
   };
 }
 
-export function matchesRepairPushSnapshot(
+export function matchesRepairPushTarget(
   binding: RepairPushQuestionBinding,
   snapshot: RepairPushSnapshot,
 ): boolean {
   return binding.runId === snapshot.runId &&
-    binding.coordinatorSessionId === snapshot.coordinatorSession &&
-    binding.coordinatorGeneration === snapshot.coordinatorGeneration &&
     binding.assignment === snapshot.assignmentKey &&
     binding.handoffId === snapshot.handoffId &&
     binding.repository.toLowerCase() === snapshot.repository.toLowerCase() &&
@@ -55,6 +53,15 @@ export function matchesRepairPushSnapshot(
     binding.localCommit === snapshot.localCommit &&
     binding.remoteCommit === snapshot.remoteCommit &&
     binding.baseCommit === snapshot.baseCommit;
+}
+
+export function matchesRepairPushSnapshot(
+  binding: RepairPushQuestionBinding,
+  snapshot: RepairPushSnapshot,
+): boolean {
+  return matchesRepairPushTarget(binding, snapshot) &&
+    binding.coordinatorSessionId === snapshot.coordinatorSession &&
+    binding.coordinatorGeneration === snapshot.coordinatorGeneration;
 }
 
 /**

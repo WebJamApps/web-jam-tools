@@ -11,7 +11,11 @@ import { type RepairContextOptions, verifyDirectorRepair } from "./repair_contex
 import type { RepairTarget } from "./repair_authority.ts";
 import type { RepairPushSnapshot } from "./repair_gate.ts";
 import { authorizesForcePush } from "./repair_imperative.ts";
-import { matchesLegacyRepairQuestion, matchesRepairPushSnapshot } from "./repair_question.ts";
+import {
+  matchesLegacyRepairQuestion,
+  matchesRepairPushSnapshot,
+  matchesRepairPushTarget,
+} from "./repair_question.ts";
 
 export interface PreparedPush {
   localCommit: string;
@@ -268,9 +272,14 @@ export async function repairSnapshot(
       uniqueShortRepository: true,
       uniqueBranch: true,
     };
+    let sawPreviousOwnerQuestion = false;
     for (const question of verified.run.pendingQuestions) {
       if (question.repairPush) {
-        if (!matchesRepairPushSnapshot(question.repairPush, snapshot)) continue;
+        if (!matchesRepairPushTarget(question.repairPush, snapshot)) continue;
+        if (!matchesRepairPushSnapshot(question.repairPush, snapshot)) {
+          sawPreviousOwnerQuestion = true;
+          continue;
+        }
         const reply = question.answer?.reply;
         if (!reply || reply.tool !== tool) {
           throw new Error("The recorded force-push answer lacks valid reply provenance");
@@ -294,6 +303,9 @@ export async function repairSnapshot(
           timestamp: reply.timestamp,
         });
       }
+    }
+    if (boundAnswers.length === 0 && sawPreviousOwnerQuestion) {
+      throw new Error("The coordinator changed since the force-push request was recorded");
     }
     if (boundAnswers.length > 0) {
       const first = boundAnswers[0];

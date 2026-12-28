@@ -2028,3 +2028,35 @@ opus("a usage report keeps its tool when both tools share a session ID", async (
   await resumeRun(run.runId, codex);
   assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "exhausted");
 });
+
+for (const tool of ["claude-code", "codex"] as const) {
+  opus(
+    `ask refuses putting a force-push authorization in a numbered list (${tool})`,
+    async (claude, fx) => {
+      const { options } = await urgentHost(tool, claude, fx);
+      options.readNativeListing = () => Promise.resolve({ "/root": "running" });
+      options.readAllowanceBalances = () =>
+        Promise.resolve({ "agy-gemini": [1, 1], codex: [1, 1] });
+      const { runId } = await startRun(URGENT_SCOPE, options);
+      const { key } = await claimAssignment(runId, {
+        repository: URGENT_SCOPE.repository,
+        number: 7,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+      }, options);
+      const before = await snapshot(fx.stateDir);
+      await assertRejects(
+        () =>
+          requestWorkerDecision(
+            runId,
+            key,
+            "Prepared rebase.\n1. Force push WebJamApps/web-jam-back#7\n2. Hold",
+            options,
+          ),
+        DirectorRefusal,
+        "Never ask Josh to choose a number to authorize a force push",
+      );
+      assertEquals(await snapshot(fx.stateDir), before);
+    },
+  );
+}
