@@ -157,6 +157,9 @@ Deno.test("work reports omit unsafe/missing items with incomplete=true while ref
     const detectorPath = "hooks/lib/detect_credential_literal.ts";
     await Deno.mkdir(join(cwd, "hooks", "lib"), { recursive: true });
     await write(detectorPath, "export const ok = true;\n");
+    const tokenSource = "src/github-token/check_expiry.ts";
+    await Deno.mkdir(join(cwd, "src/github-token"), { recursive: true });
+    await write(tokenSource, "export const expiry = 1;\n");
     await Deno.mkdir(join(cwd, "dist"), { recursive: true });
     await write("dist/output.js", "generated\n");
     await write(".env", "PRIVATE=1\n");
@@ -164,7 +167,7 @@ Deno.test("work reports omit unsafe/missing items with incomplete=true while ref
     await write("secret.patch", "diff\n");
 
     const cleanSpecial = await readWorkSnapshot(cwd, branch, destination, {
-      files: [pngPath, detectorPath],
+      files: [pngPath, detectorPath, tokenSource],
       patches: ["review.patch"],
     });
     assertEquals(cleanSpecial.incomplete, false);
@@ -172,6 +175,7 @@ Deno.test("work reports omit unsafe/missing items with incomplete=true while ref
     assertEquals(cleanSpecial.entries.map((e) => [e.layer, e.path]), [
       ["new", pngPath],
       ["new", detectorPath],
+      ["new", tokenSource],
       ["patch", "review.patch"],
     ]);
 
@@ -243,6 +247,19 @@ Deno.test("work reports omit unsafe/missing items with incomplete=true while ref
     );
     await git("remote", "set-url", "origin", "https://github.com/WebJamApps/other.git");
     await assertRejects(read);
+  }));
+
+Deno.test("an oversized staged blob is omitted without losing the inventory", () =>
+  withDirectorFixture(async (fx) => {
+    const { cwd, git, destination, head } = await checkout(fx.root);
+    const big = "src/large.bin";
+    using output = await Deno.open(join(cwd, big), { create: true, write: true });
+    await output.truncate(32 * 1024 * 1024 + 1);
+    await git("add", big);
+    const result = await readWorkSnapshot(cwd, branch, destination, { files: [big], patches: [] });
+    assertEquals(result.commits, [head]);
+    assertEquals(result.incomplete, true);
+    assertEquals(result.omitted, [{ layer: "index", path: big, reason: "size-limit" }]);
   }));
 
 const workers: WorkerRef[] = [
@@ -367,11 +384,52 @@ for (const worker of workers) {
           path: "review.patch",
           disposition: "applied",
         }]);
+        // A later handoff must honor a prior disposition until a new registration starts a lifecycle.
+        const later = structuredClone(savedAfterRetire.record);
+        const assignment = later.assignments[0];
+        const nextId = crypto.randomUUID();
+        const next = structuredClone(assignment.handoffs[0]);
+        next.id = nextId;
+        delete next.registeredPatches;
+        delete next.retiredPatches;
+        assignment.handoffs.push(next);
+        assignment.worktreeObservedTurn = `handoff:${nextId}`;
+        await saveRecord(later, director);
+        const laterArgs = [run.runId, claim.key, nextId];
+        await assertRejects(
+          () =>
+            directorCommand(
+              ["retire-patch", ...laterArgs, "review.patch", "discarded"],
+              { director },
+            ),
+          Error,
+          "different disposition",
+        );
+        await write("review.patch", "new review\n");
+        await directorCommand(["register-patch", ...laterArgs, "review.patch"], { director });
+        const again = await directorCommand(["inventory-work", ...laterArgs], {
+          director,
+          inventorySource: source,
+          assessmentInput: { files: [file], patches: [] },
+        }) as WorkInventory;
+        assertEquals(again.entries.map((entry) => entry.path), ["review.patch"]);
+        await directorCommand(["retire-patch", ...laterArgs, "review.patch", "discarded"], {
+          director,
+        });
         // Same repository, different run. A concurrent claim makes even reading unsafe.
         const competing = structuredClone(savedAfterRetire.record);
         competing.runId = newRunId(new Date());
         await saveRecord(competing, director);
-        await assertRejects(() => capture(), Error, "Competing assignment");
+        await assertRejects(
+          () =>
+            directorCommand(["inventory-work", ...laterArgs], {
+              director,
+              inventorySource: source,
+              assessmentInput: { files: [file], patches: [] },
+            }),
+          Error,
+          "Competing assignment",
+        );
         for (
           const bad of [
             { handoffId: "unknown" },

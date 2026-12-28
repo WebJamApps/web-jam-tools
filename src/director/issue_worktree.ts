@@ -133,7 +133,18 @@ export async function issueDestination(
   }
   const targetTip = refs.get(target), remote = refs.get(branch) ?? null;
   if (!targetTip || (pr && pr.head !== remote)) throw new Error("Unverified issue destination");
-  return { repository, branch, target, targetTip, remote, ...(pr ? { pr: pr.number } : {}) };
+  const recordedTargetTip = a.pullRequest?.baseTip;
+  return {
+    repository,
+    branch,
+    target,
+    targetTip,
+    remote,
+    ...(pr ? { pr: pr.number } : {}),
+    ...(recordedTargetTip && recordedTargetTip !== targetTip
+      ? { recordedTargetTip, targetMoved: true }
+      : {}),
+  };
 }
 
 export async function observeIssueWorktree(

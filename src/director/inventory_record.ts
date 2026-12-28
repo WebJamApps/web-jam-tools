@@ -76,6 +76,21 @@ export interface WorkInventory {
 export const REPORT_WORK =
   "Report the exact repository-relative files you changed. Register each separate .patch or .diff with the coordinator as you create it, even when Git is clean. Use a checkout-relative path or an absolute path under <checkout>.patches/ outside the checkout. Send paths only, never contents.";
 
+/** Resolve each path in handoff order; registration starts a new patch lifecycle. */
+export function patchStates(
+  handoffs: readonly {
+    registeredPatches?: string[];
+    retiredPatches?: Array<{ path: string; disposition: "applied" | "discarded" }>;
+  }[],
+): Map<string, "active" | "applied" | "discarded"> {
+  const states = new Map<string, "active" | "applied" | "discarded">();
+  for (const handoff of handoffs) {
+    for (const path of handoff.registeredPatches ?? []) states.set(path, "active");
+    for (const item of handoff.retiredPatches ?? []) states.set(item.path, item.disposition);
+  }
+  return states;
+}
+
 const GENERATED_SEGMENT_RE =
   /^(?:node_modules|dist|build|coverage|cov_profile|generated|vendor|target|.*\.map|.*\.generated\..*)$/i;
 const STRICT_SENSITIVE_SEGMENT_RE =
@@ -96,10 +111,12 @@ export function validWorkPathSyntax(path: string): boolean {
 export function omitReasonForWorkPath(
   path: string,
 ): "generated-output" | "sensitive-path" | null {
-  for (const p of path.split("/")) {
+  const segments = path.split("/");
+  const ordinary = ORDINARY_TEXT_OR_ASSET_EXT_RE.test(segments.at(-1) ?? "");
+  for (const p of segments) {
     if (GENERATED_SEGMENT_RE.test(p)) return "generated-output";
     if (STRICT_SENSITIVE_SEGMENT_RE.test(p)) return "sensitive-path";
-    if (SENSITIVE_KEYWORD_RE.test(p) && !ORDINARY_TEXT_OR_ASSET_EXT_RE.test(p)) {
+    if (SENSITIVE_KEYWORD_RE.test(p) && !ordinary) {
       return "sensitive-path";
     }
   }

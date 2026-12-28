@@ -265,6 +265,12 @@ export async function readWorkSnapshot(
           await append(layer, path, inspected);
         } else {
           requireEvidence(/^[0-9a-f]{40}$/.test(oid));
+          const size = await line("cat-file", "-s", oid);
+          requireEvidence(/^(0|[1-9]\d*)$/.test(size) && Number.isSafeInteger(Number(size)));
+          if (Number(size) > remaining) {
+            omit(layer, path, "size-limit");
+            continue;
+          }
           await append(layer, path, {
             kind: "ok",
             mode,

@@ -11,7 +11,11 @@
  * run holds it, or a record cannot be read, the claim is refused.
  */
 import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
-import { validPatchPathSyntax, validPendingPatchPathSyntax } from "./inventory_record.ts";
+import {
+  patchStates,
+  validPatchPathSyntax,
+  validPendingPatchPathSyntax,
+} from "./inventory_record.ts";
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { reassignedRepairHead } from "./reassigned_repair_target.ts";
@@ -4435,17 +4439,16 @@ export async function recordWorkInventory(
           if (!known) {
             throw new DirectorRefusal("conflict", "Cannot retire an unregistered patch path");
           }
-          const handoff = a.handoffs.at(-1)!;
-          const retired = handoff.retiredPatches ??= [];
-          const existing = retired.find((item) => item.path === inventory.retire);
-          if (existing) {
-            if (existing.disposition !== inventory.disposition) {
+          const previous = patchStates(a.handoffs).get(inventory.retire);
+          if (previous && previous !== "active") {
+            if (previous !== inventory.disposition) {
               throw new DirectorRefusal(
                 "conflict",
                 "Patch was already retired with a different disposition",
               );
             }
           } else {
+            const retired = a.handoffs.at(-1)!.retiredPatches ??= [];
             retired.push({ path: inventory.retire, disposition: inventory.disposition });
           }
         } else a.inventory = inventory;

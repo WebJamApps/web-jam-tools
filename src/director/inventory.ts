@@ -1,5 +1,6 @@
 import { requireOwnedRun } from "./authority.ts";
 import {
+  patchStates,
   validPatchPathSyntax,
   type WorkDestination,
   type WorkInventory,
@@ -73,18 +74,16 @@ export async function inventoryWork(
   const cwd = a.worktree, turn = a.worktreeObservedTurn;
   await checkInventoryOwnership(record, key, options);
   const report = parseWorkReport(input, cwd);
-  const retired = new Set<string>();
-  for (const h of a.handoffs) {
-    for (const item of h.retiredPatches ?? []) retired.add(item.path);
-  }
-  for (const h of a.handoffs) {
-    for (const path of h.registeredPatches ?? []) {
-      if (retired.has(path)) continue;
-      if (!validPatchPathSyntax(path, cwd)) {
-        throw new Error("Registered patch path is outside the observed checkout");
-      }
-      if (!report.patches.includes(path)) report.patches.push(path);
+  const states = patchStates(a.handoffs);
+  const retired = new Set(
+    [...states].filter(([, state]) => state !== "active").map(([path]) => path),
+  );
+  for (const [path, state] of states) {
+    if (state !== "active") continue;
+    if (!validPatchPathSyntax(path, cwd)) {
+      throw new Error("Registered patch path is outside the observed checkout");
     }
+    if (!report.patches.includes(path)) report.patches.push(path);
   }
   // An incomplete subsequent report must not silently retire earlier patches.
   for (const entry of a.inventory?.entries ?? []) {

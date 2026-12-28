@@ -176,6 +176,17 @@ Deno.test("the issue destination distinguishes a new feature branch from incompl
   refs = baseRow + "\n" + featureRow;
   a.pullRequest = { number: 19, verifiedHead: head, baseBranch: target };
   assertEquals((await read()).remote, head);
+  a.pullRequest.baseTip = "c".repeat(40);
+  assertEquals(await read(), {
+    repository,
+    branch,
+    target,
+    targetTip: tip,
+    remote: head,
+    pr: 19,
+    recordedTargetTip: "c".repeat(40),
+    targetMoved: true,
+  });
   refs = baseRow;
   await assertRejects(read, Error, "destination");
   a.pullRequest.verifiedHead = tip;
