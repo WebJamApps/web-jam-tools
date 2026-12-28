@@ -189,6 +189,7 @@ Deno.test("a Claude reviewer's reading ends at its window reset, or is read agai
     const bin = `${fx.root}/bin`, env: Record<string, string> = fx.env(SESSION_A);
     await Deno.mkdir(bin);
     Object.assign(env, { PATH: bin, HOME: fx.root });
+    emptyHistory(env.HOME);
     await Deno.writeTextFile(
       `${bin}/tmux`,
       `#!/bin/sh
