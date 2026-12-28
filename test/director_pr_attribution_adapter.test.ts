@@ -64,7 +64,7 @@ esac
     const oldPath = Deno.env.get("PATH");
     Deno.env.set("PATH", `${bin}:${oldPath ?? ""}`);
     try {
-      const source = githubPrAttributionSource(true);
+      const source = githubPrAttributionSource({ requireMatchingRange: true });
       assertEquals(await source.read(ref), {
         ref,
         head,
