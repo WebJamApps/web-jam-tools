@@ -57,7 +57,7 @@ CHECK_MODE=0
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   CHECK_MODE=1
   for name in SESSION_START_HOOKS SESSION_END_HOOKS STOP_HOOKS SUBAGENT_START_HOOKS \
-    SUBAGENT_STOP_HOOKS USER_PROMPT_SUBMIT_HOOKS PRE_TOOL_USE_HOOKS CODEX_ONLY_PRE_TOOL_USE_HOOKS \
+    SUBAGENT_STOP_HOOKS USER_PROMPT_SUBMIT_HOOKS CODEX_PERMISSION_REQUEST_HOOKS PRE_TOOL_USE_HOOKS CODEX_ONLY_PRE_TOOL_USE_HOOKS \
     POST_TOOL_USE_HOOKS AGY_ONLY_PRE_TOOL_USE_HOOKS AGY_ONLY_PRE_INVOCATION_HOOKS; do
     if ! registrations="$(read_registration_array "$name")"; then
       echo "error: cannot read $name from $REPO_DIR/scripts/install-hooks.sh" >&2
@@ -754,7 +754,7 @@ record_check_status() {
 declare -A direct_hooks=([agy-hook-shim.sh]=1 [codex-reaper-startup-check.sh]=1)
 for entry in "${SESSION_START_HOOKS[@]}" "${SESSION_END_HOOKS[@]}" "${STOP_HOOKS[@]}" \
   "${SUBAGENT_START_HOOKS[@]}" "${SUBAGENT_STOP_HOOKS[@]}" "${USER_PROMPT_SUBMIT_HOOKS[@]}" \
-  "${PRE_TOOL_USE_HOOKS[@]}" "${CODEX_ONLY_PRE_TOOL_USE_HOOKS[@]}" "${POST_TOOL_USE_HOOKS[@]}" \
+  "${PRE_TOOL_USE_HOOKS[@]}" "${CODEX_ONLY_PRE_TOOL_USE_HOOKS[@]}" "${CODEX_PERMISSION_REQUEST_HOOKS[@]}" "${POST_TOOL_USE_HOOKS[@]}" \
   "${AGY_ONLY_PRE_INVOCATION_HOOKS[@]}"; do
   direct_hooks["${entry##*::}"]=1
 done

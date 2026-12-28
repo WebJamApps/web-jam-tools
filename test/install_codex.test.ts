@@ -59,6 +59,11 @@ function fixture(run: (home: string, repo: string) => void): void {
     }
     Deno.writeTextFileSync(join(repo, "scripts/install-hooks.sh"), HOOKS);
     Deno.writeTextFileSync(join(repo, "codex/rules/web-jam-tools.rules"), RULES);
+    Deno.mkdirSync(join(repo, "hooks"));
+    Deno.copyFileSync(
+      join(ROOT, "hooks/codex-permission-alert.sh"),
+      join(repo, "hooks/codex-permission-alert.sh"),
+    );
     for (const entry of Deno.readDirSync(join(ROOT, "skills"))) {
       if (entry.isDirectory) Deno.mkdirSync(join(repo, "skills", entry.name));
     }
@@ -67,6 +72,10 @@ function fixture(run: (home: string, repo: string) => void): void {
       for (const group of groups) {
         const name = group.hooks[0].command.split("/").at(-1)!.slice(0, -1);
         Deno.writeTextFileSync(join(home, ".claude/hooks", name), "#!/bin/sh\nexit 0\n");
+        if (name === "codex-permission-alert.sh") {
+          Deno.copyFileSync(join(repo, "hooks", name), join(home, ".claude/hooks", name));
+          Deno.chmodSync(join(home, ".claude/hooks", name), 0o755);
+        }
       }
     }
     run(home, repo);
@@ -94,6 +103,61 @@ function capture(run: () => number): { code: number; output: string } {
     console.error = error;
   }
 }
+
+Deno.test("permission handler repairs duplicates and legacy while preserving unrelated handlers", () => {
+  fixture((home, repo) => {
+    const current = hookCommand(join(home, ".claude/hooks/codex-permission-alert.sh"));
+    const legacy = `${home}/.claude/hooks/agent-alert.sh codex prompt`;
+    const handler = (command: string) =>
+      `[[hooks.PermissionRequest.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\n`;
+    const path = putConfig(
+      home,
+      `[[hooks.PermissionRequest]]\nmatcher = ".*"\n${handler(legacy)}${handler(current)}${
+        handler(current)
+      }${handler("/opt/personal.sh")}`,
+    );
+    assertEquals(installCodex({ home, repo }), 0);
+    const after = Deno.readTextFileSync(path);
+    const groups =
+      (parse(after).hooks as Record<string, { hooks: { command: string }[] }[]>).PermissionRequest;
+    assertEquals(
+      groups.flatMap((g) => g.hooks.map((h) => h.command)).sort(),
+      [current, "/opt/personal.sh"].sort(),
+    );
+    assertEquals(installCodex({ home, repo }), 0);
+    assertEquals(Deno.readTextFileSync(path), after);
+    assertEquals(installCodex({ home, repo, check: true }), 0);
+  });
+});
+
+Deno.test("conflicting permission alert is refused before any writes", () => {
+  fixture((home, repo) => {
+    putConfig(
+      home,
+      `[[hooks.PermissionRequest]]\nmatcher = ".*"\n[[hooks.PermissionRequest.hooks]]\ntype = "command"\ncommand = "/other/agent-alert.sh codex prompt"\n`,
+    );
+    const before = snapshot(home);
+    const result = capture(() => installCodex({ home, repo }));
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.output, "conflicting Codex permission alert source");
+    assertEquals(snapshot(home), before);
+  });
+});
+
+Deno.test("changed or non-executable installed permission handler prevents writes", () => {
+  fixture((home, repo) => {
+    const handler = join(home, ".claude/hooks/codex-permission-alert.sh");
+    Deno.writeTextFileSync(handler, "#!/bin/sh\nexit 1\n");
+    const before = snapshot(home);
+    assertEquals(capture(() => installCodex({ home, repo })).code, 1);
+    assertEquals(snapshot(home), before);
+    Deno.copyFileSync(join(repo, "hooks/codex-permission-alert.sh"), handler);
+    Deno.chmodSync(handler, 0o644);
+    const missingMode = snapshot(home);
+    assertEquals(capture(() => installCodex({ home, repo, check: true })).code, 1);
+    assertEquals(snapshot(home), missingMode);
+  });
+});
 
 Deno.test("fresh home: exact nested registrations, matcher fidelity, sandbox and regular rules", () => {
   fixture((home, repo) => {
@@ -149,6 +213,7 @@ Deno.test("fresh home: exact nested registrations, matcher fidelity, sandbox and
       ]],
       // The prompt check is a UserPromptSubmit hook on Codex (web-jam-tools#1861).
       UserPromptSubmit: [[undefined, "block-personal-numbers-prompt.sh"]],
+      PermissionRequest: [[".*", "codex-permission-alert.sh"]],
     };
     const hooks = config.hooks as Record<string, { matcher?: string; hooks: unknown[] }[]>;
     for (const event of EVENTS) {

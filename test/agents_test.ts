@@ -1120,7 +1120,7 @@ Deno.test("claude-settings.json configures prompt moment for permission_prompt a
   );
 });
 
-Deno.test("agents starts codex with overrides passing prompt moment for PermissionRequest and finished moment for notify (web-jam-tools#1211)", async () => {
+Deno.test("agents leaves permission registration to installer and keeps finished notify", async () => {
   await withThrowawayTmux(async (socketName, tmpDir) => {
     const binDir = `${tmpDir}/bin`;
     await Deno.mkdir(binDir);
@@ -1153,12 +1153,7 @@ Deno.test("agents starts codex with overrides passing prompt moment for Permissi
     }
     const lines = args.trim().split("\n");
     const home = Deno.env.get("HOME")!;
-    assert(
-      lines.includes("-c") && lines.includes(
-        `hooks.PermissionRequest=[{matcher=".*",hooks=[{type="command",command="${home}/.claude/hooks/agent-alert.sh codex prompt"}]}]`,
-      ),
-      `expected PermissionRequest override with prompt moment in: ${args}`,
-    );
+    assert(!args.includes("hooks.PermissionRequest"), `unexpected override in: ${args}`);
     assert(
       lines.includes("-c") && lines.includes(
         `notify=["${home}/.claude/hooks/agent-alert.sh", "codex", "finished"]`,

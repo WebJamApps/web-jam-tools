@@ -7,6 +7,7 @@ export const EVENTS = [
   "PostToolUse",
   "Stop",
   "UserPromptSubmit",
+  "PermissionRequest",
 ] as const;
 export type Event = typeof EVENTS[number];
 export interface Registration {
@@ -62,6 +63,7 @@ export function readHookRegistrations(source: string, home: string): Record<Even
     "POST_TOOL_USE_HOOKS",
     "STOP_HOOKS",
     "USER_PROMPT_SUBMIT_HOOKS",
+    "CODEX_PERMISSION_REQUEST_HOOKS",
   ];
   return Object.fromEntries(EVENTS.map((event, index) => {
     const entries = arrayEntries(source, arrays[index]);
@@ -88,6 +90,8 @@ export function readHookRegistrations(source: string, home: string): Record<Even
           ? "Bash"
           : paired
           ? parts[0]
+          : event === "PermissionRequest"
+          ? ".*"
           : event === "SessionStart"
           ? "startup|resume"
           : undefined;

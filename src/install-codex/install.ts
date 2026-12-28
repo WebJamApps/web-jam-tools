@@ -60,9 +60,21 @@ export function installCodex(options: InstallOptions): number {
         const name = command.slice(command.lastIndexOf("/") + 1, -1);
         const path = join(home, ".claude/hooks", name);
         try {
-          if (!Deno.statSync(path).isFile) throw new Error("not a file");
+          const installed = Deno.statSync(path);
+          if (!installed.isFile) throw new Error("not a file");
+          if (name === "codex-permission-alert.sh") {
+            const source = join(sourceRepo, "hooks", name);
+            if (
+              !((installed.mode ?? 0) & 0o111) ||
+              Deno.readTextFileSync(path) !== Deno.readTextFileSync(source)
+            ) {
+              throw new Error("installed permission handler differs or is not executable");
+            }
+          }
         } catch {
-          missingHooks.push(`missing hook ${path}; run scripts/install-hooks.sh first`);
+          missingHooks.push(
+            `missing hook ${path} or installed script changed; run scripts/install-hooks.sh first`,
+          );
         }
       }
     }

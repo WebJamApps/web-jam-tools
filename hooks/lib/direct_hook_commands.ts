@@ -114,7 +114,13 @@ export function extractDirectCommandHookScripts(
 
   // 5b. Prompt hooks: Claude Code UserPromptSubmit and agy PreInvocation, both
   // run as a literal direct command (web-jam-tools#1861).
-  for (const arrayName of ["USER_PROMPT_SUBMIT_HOOKS", "AGY_ONLY_PRE_INVOCATION_HOOKS"]) {
+  for (
+    const arrayName of [
+      "USER_PROMPT_SUBMIT_HOOKS",
+      "AGY_ONLY_PRE_INVOCATION_HOOKS",
+      "CODEX_PERMISSION_REQUEST_HOOKS",
+    ]
+  ) {
     for (const script of readInstallerHookArray(installerContent, arrayName)) {
       directHooks.add(script);
     }
