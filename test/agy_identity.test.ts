@@ -1055,7 +1055,7 @@ Deno.test("Integration: check_agy_skill_run -> agy-skill-run.sh -> verifyAgyIden
       modelName: "gemini-4-neon-high",
       transcriptPath: humanTranscript,
     };
-    const hookResult = handlePreToolUse(humanPayload);
+    const hookResult = handlePreToolUse(humanPayload, undefined, undefined, fx.home);
     assertEquals(hookResult.decision, "allow");
     assert(hookResult.overwrite?.CommandLine);
 
@@ -1075,10 +1075,15 @@ Deno.test("Integration: check_agy_skill_run -> agy-skill-run.sh -> verifyAgyIden
       `deno eval --no-config --allow-read --allow-env 'import { verifyAgyIdentity } from ${
         JSON.stringify(IDENTITY_MODULE_URL)
       }; const r = await verifyAgyIdentity(); if (!r.ok) { console.error(r.reason); Deno.exit(1); } console.log(JSON.stringify(r.record));'`;
-    const rewrittenForVerify = handlePreToolUse({
-      ...humanPayload,
-      toolCall: { name: "run_command", args: { CommandLine: verifyCmd } },
-    }).overwrite!.CommandLine.replace(INSTALLED_SCRIPT_PATH, SKILL_RUN_SCRIPT);
+    const rewrittenForVerify = handlePreToolUse(
+      {
+        ...humanPayload,
+        toolCall: { name: "run_command", args: { CommandLine: verifyCmd } },
+      },
+      undefined,
+      undefined,
+      fx.home,
+    ).overwrite!.CommandLine.replace(INSTALLED_SCRIPT_PATH, SKILL_RUN_SCRIPT);
 
     const runOut = await new Deno.Command("bash", {
       args: ["-c", rewrittenForVerify],
@@ -1110,12 +1115,17 @@ Deno.test("Integration: check_agy_skill_run -> agy-skill-run.sh -> verifyAgyIden
       "run tests",
       "delegated work",
     );
-    const helperHook = handlePreToolUse({
-      toolCall: { name: "run_command", args: { CommandLine: verifyCmd } },
-      conversationId: "helper-1",
-      modelName: "gemini-helium-high",
-      transcriptPath: helperTranscriptPath,
-    });
+    const helperHook = handlePreToolUse(
+      {
+        toolCall: { name: "run_command", args: { CommandLine: verifyCmd } },
+        conversationId: "helper-1",
+        modelName: "gemini-helium-high",
+        transcriptPath: helperTranscriptPath,
+      },
+      undefined,
+      undefined,
+      fx.home,
+    );
     assertEquals(helperHook.decision, "allow");
     assert(helperHook.overwrite?.CommandLine);
     assertStringIncludes(helperHook.overwrite.CommandLine, "--conversation-id 'helper-1'");

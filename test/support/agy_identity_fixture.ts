@@ -1,4 +1,5 @@
 import { dirname, join } from "@std/path";
+import { emptyHistory } from "../fixtures/agent_messages.ts";
 import {
   type AgyIdentityRecord,
   identityDirForRecordPath,
@@ -69,6 +70,8 @@ export async function writeAgyHumanTranscript(
     JSON.stringify({
       type: "USER_INPUT",
       source: "USER_EXPLICIT",
+      step_index: 0,
+      created_at: FIXED_IDENTITY_TIME,
       content: `<USER_REQUEST>\n${userMessage}\n</USER_REQUEST>`,
     }) + "\n",
   );
@@ -97,10 +100,14 @@ export async function writeAgyHelperTranscript(
       JSON.stringify({
         type: "USER_INPUT",
         source: "USER_EXPLICIT",
+        step_index: 0,
+        created_at: FIXED_IDENTITY_TIME,
         content: `<USER_REQUEST>\n${parentMessage}\n</USER_REQUEST>`,
       }),
       JSON.stringify({
         type: "TOOL_RESPONSE",
+        step_index: 1,
+        created_at: FIXED_IDENTITY_TIME,
         content: `Created the following subagents:\n${
           JSON.stringify({ conversationId: helperId })
         }`,
@@ -130,6 +137,8 @@ export async function writeAgyHelperTranscript(
     JSON.stringify({
       type: "USER_INPUT",
       source: "USER_EXPLICIT",
+      step_index: 0,
+      created_at: FIXED_IDENTITY_TIME,
       content: `<USER_REQUEST>\n${helperPrompt}\n</USER_REQUEST>`,
     }) + "\n",
   );
@@ -162,6 +171,7 @@ export async function withAgyIdentityFixture(
   const expectedUid = (await Deno.lstat(root)).uid;
   const home = join(root, "home");
   await Deno.mkdir(home, { recursive: true, mode: 0o700 });
+  emptyHistory(home);
   const recordPath = join(root, "invocations.jsonl");
   const identityDir = identityDirForRecordPath(recordPath);
 
