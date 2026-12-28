@@ -491,43 +491,53 @@ Deno.test("personal confirmation trial: shorter forms pass when unique and hold 
 
 Deno.test("personal confirmation trial: older numbered incident question with and without complete evidence", async () => {
   // 1. With complete evidence: force-push command settles it preserving ID/wording and proceeds to terminal prompt.
-  await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
-    const read = await readRun(env.runId, { stateDir: env.stateDir });
-    assert("record" in read);
-    const legacyId = "legacy-incident-q1";
-    const legacyText = [
-      `Prepared rebase for ${env.repository}#${env.pullRequest} (branch ${env.branch}).`,
-      `Local commit: ${env.localCommit}`,
-      `Expected remote commit: ${env.remoteCommit}`,
-      `Target tip: ${env.baseCommit}`,
-      "How should I proceed?",
-      `1. Force push ${env.repository}#${env.pullRequest}`,
-      "2. Hold and leave local",
-    ].join("\n");
-    const savedAt = env.nextIso();
-    const withLegacy = addPendingQuestion(read.record, {
-      id: legacyId,
-      assignment: env.assignmentKey,
-      from: "coordinator",
-      text: legacyText,
-      askedAt: savedAt,
-    });
-    withLegacy.pendingQuestions[0].savedAt = savedAt;
-    await saveRecord(withLegacy, { stateDir: env.stateDir });
+  for (const branch of ["repair", "repair,old", "repair)old"]) {
+    await withPreparedRepairFixture({ scopeKind: "urgent", branch }, async (env) => {
+      const read = await readRun(env.runId, { stateDir: env.stateDir });
+      assert("record" in read);
+      const legacyId = "legacy-incident-q1";
+      const legacyText = [
+        `Prepared rebase for ${env.repository}#${env.pullRequest} (branch ${env.branch}).`,
+        `Local commit: ${env.localCommit}`,
+        `Expected remote commit: ${env.remoteCommit}`,
+        `Target tip: ${env.baseCommit}`,
+        "How should I proceed?",
+        `1. Force push ${env.repository}#${env.pullRequest}`,
+        "2. Hold and leave local",
+      ].join("\n");
+      const savedAt = env.nextIso();
+      const withLegacy = addPendingQuestion(read.record, {
+        id: legacyId,
+        assignment: env.assignmentKey,
+        from: "coordinator",
+        text: legacyText,
+        askedAt: savedAt,
+      });
+      withLegacy.pendingQuestions[0].savedAt = savedAt;
+      await saveRecord(withLegacy, { stateDir: env.stateDir });
 
-    await env.show(legacyText);
-    const replyId = await env.say(`force push ${env.repository}#${env.pullRequest}`);
-    const answered = await directorCommand(
-      ["answer", env.runId, env.assignmentKey, legacyId, replyId, "--checks-file", env.checksFile],
-      { director: env.directorOptions },
-    ) as PendingQuestion;
-    assertEquals(answered.id, legacyId);
-    assertEquals(answered.text, legacyText);
-    assertEquals(answered.answer?.reply?.messageId, replyId);
-    assertEquals(await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }), 0);
-    assertEquals(env.events.prompts.length, 1);
-    assertEquals(await env.readRemoteHead(), env.localCommit);
-  });
+      await env.show(legacyText);
+      const replyId = await env.say(`force push ${env.repository}#${env.pullRequest}`);
+      const answered = await directorCommand(
+        [
+          "answer",
+          env.runId,
+          env.assignmentKey,
+          legacyId,
+          replyId,
+          "--checks-file",
+          env.checksFile,
+        ],
+        { director: env.directorOptions },
+      ) as PendingQuestion;
+      assertEquals(answered.id, legacyId);
+      assertEquals(answered.text, legacyText);
+      assertEquals(answered.answer?.reply?.messageId, replyId);
+      assertEquals(await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }), 0);
+      assertEquals(env.events.prompts.length, 1);
+      assertEquals(await env.readRemoteHead(), env.localCommit);
+    });
+  }
 
   // 2. Answering "1" to the older numbered question settles only that choice, never authorizes a push.
   await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
@@ -619,6 +629,34 @@ Deno.test("personal confirmation trial: older numbered incident question with an
         ].join("\n"),
       }),
     ],
+    ...[",old", ")old", ";old", "'old"].map((suffix): typeof incompleteCases[number] => [
+      `punctuation ${suffix} remains part of the branch`,
+      (e) => ({
+        from: "coordinator",
+        text: [
+          `Prepared rebase for ${e.repository}#${e.pullRequest} (branch ${e.branch}${suffix}).`,
+          `Local commit: ${e.localCommit}`,
+          `Expected remote commit: ${e.remoteCommit}`,
+          `Target tip: ${e.baseCommit}`,
+          `1. Force push ${e.repository}#${e.pullRequest}`,
+          "2. Hold",
+        ].join("\n"),
+      }),
+    ]),
+    [
+      "quoted branch is ambiguous with a literal quoted ref",
+      (e) => ({
+        from: "coordinator",
+        text: [
+          `Prepared rebase for ${e.repository}#${e.pullRequest} (branch '${e.branch}').`,
+          `Local commit: ${e.localCommit}`,
+          `Expected remote commit: ${e.remoteCommit}`,
+          `Target tip: ${e.baseCommit}`,
+          `1. Force push ${e.repository}#${e.pullRequest}`,
+          "2. Hold",
+        ].join("\n"),
+      }),
+    ],
     [
       "command embedded in arbitrary question text",
       (e) => ({
@@ -688,6 +726,11 @@ Deno.test("personal confirmation trial: older numbered incident question with an
       );
       assertEquals(await Deno.readTextFile(statePath), beforeState, label);
       assertEquals(await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }), 1);
+      assertEquals(await Deno.readTextFile(statePath), beforeState, label);
+      assertEquals(env.events.prompts.length, 0, label);
+      assertEquals(env.events.pushes.length, 0, label);
+      assertEquals(env.events.posts.length, 0, label);
+      assertEquals(await env.readRemoteHead(), env.remoteCommit, label);
     });
   }
 });

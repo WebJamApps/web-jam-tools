@@ -264,9 +264,24 @@ export function matchesLegacyRepairQuestion(
     legacy.remoteCommit !== snapshot.remoteCommit ||
     legacy.baseCommit !== snapshot.baseCommit
   ) return false;
-  // Only explicit branch labels identify a complete branch, never a substring of another ref.
-  const branches = [...question.text.matchAll(/\bbranch\s*:?\s+[`"']?([^\s)`"',;]+)/gi)]
-    .map((match) => match[1].replace(/\.$/, ""));
+  // A branch can itself contain commas, parentheses and quotes. Only the whole
+  // parenthesized incident field or a standalone label gives it a boundary.
+  const branches: string[] = [];
+  for (const line of question.text.split(/\r?\n/)) {
+    const labels = [...line.matchAll(/\bbranch\s*:?\s+/gi)];
+    if (!labels.length) continue;
+    if (labels.length !== 1) return false;
+    const field = line.match(/\(branch\s+(.+)\)\.\s*$/i) ??
+      line.match(/^\s*branch\s*:\s+(.+)\s*$/i);
+    if (!field) return false;
+    const branch = field[1];
+    // Quoted fields are ambiguous because Git also permits literal quotes in refs.
+    if (
+      /^[`"'].*[`"']$/.test(branch) ||
+      [...branch].some((char) => char.charCodeAt(0) <= 32 || char.charCodeAt(0) === 127)
+    ) return false;
+    branches.push(branch);
+  }
   return branches.length > 0 && branches.every((branch) => branch === snapshot.targetBranch);
 }
 
