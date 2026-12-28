@@ -10,6 +10,10 @@ export function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+export function alertSource(command: string): boolean {
+  return /agent-alert\.sh|codex-permission-alert\.sh|notify-send|ntfy|\bcurl\b/i.test(command);
+}
+
 function managed(handler: unknown, home: string, event: Event): boolean {
   if (!object(handler) || handler.type !== "command" || typeof handler.command !== "string") {
     return false;
@@ -22,7 +26,7 @@ function managed(handler: unknown, home: string, event: Event): boolean {
       command === current || command === legacy ||
       command === "$HOME/.claude/hooks/agent-alert.sh codex prompt"
     ) return true;
-    if (/alert|notif|ntfy|\bcurl\b/i.test(command)) {
+    if (alertSource(command)) {
       throw new Error(
         "conflicting Codex permission alert source; inspect registration before installing",
       );

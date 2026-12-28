@@ -159,6 +159,37 @@ Deno.test("changed or non-executable installed permission handler prevents write
   });
 });
 
+Deno.test("separate Codex hook file is preserved and conflicting alert refuses installation", () => {
+  fixture((home, repo) => {
+    const path = join(home, ".codex/hooks.json");
+    Deno.mkdirSync(dirname(path), { recursive: true });
+    const other = {
+      hooks: {
+        PermissionRequest: [{
+          matcher: ".*",
+          hooks: [{ type: "command", command: "/opt/personal-hook.sh" }],
+        }],
+      },
+    };
+    Deno.writeTextFileSync(path, JSON.stringify(other));
+    assertEquals(installCodex({ home, repo }), 0);
+    assertEquals(JSON.parse(Deno.readTextFileSync(path)), other);
+    other.hooks.PermissionRequest[0].hooks[0].command = "/opt/agent-alert.sh codex prompt";
+    Deno.writeTextFileSync(path, JSON.stringify(other));
+    const before = snapshot(home);
+    const result = capture(() => installCodex({ home, repo }));
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.output, "conflicting Codex permission alert source");
+    assertEquals(snapshot(home), before);
+    Deno.writeTextFileSync(path, "{");
+    const invalid = snapshot(home);
+    const check = capture(() => installCodex({ home, repo, check: true }));
+    assertEquals(check.code, 1);
+    assertStringIncludes(check.output, "cannot inspect permission hooks");
+    assertEquals(snapshot(home), invalid);
+  });
+});
+
 Deno.test("fresh home: exact nested registrations, matcher fidelity, sandbox and regular rules", () => {
   fixture((home, repo) => {
     assertEquals(installCodex({ home, repo }), 0);

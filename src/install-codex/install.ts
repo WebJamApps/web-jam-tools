@@ -1,5 +1,5 @@
 import { dirname, fromFileUrl, join, resolve } from "@std/path";
-import { updateConfig } from "./config.ts";
+import { alertSource, object, updateConfig } from "./config.ts";
 import { readHookRegistrations } from "./hooks.ts";
 
 export interface InstallOptions {
@@ -29,6 +29,36 @@ function textOrEmpty(path: string): string {
 function directory(path: string): void {
   const info = stat(path);
   if (info && !info.isDirectory) throw new Error(`refusing non-directory ${path}`);
+}
+
+/** The separate hooks.json remains untouched, but a second alert source must not be hidden. */
+function checkOtherPermissionHooks(path: string): void {
+  if (!stat(path)) return;
+  let data: unknown;
+  try {
+    data = JSON.parse(Deno.readTextFileSync(path));
+  } catch {
+    throw new Error(`cannot inspect permission hooks in ${path}`);
+  }
+  if (!object(data) || (data.hooks !== undefined && !object(data.hooks))) {
+    throw new Error(`cannot inspect permission hooks in ${path}`);
+  }
+  const event = object(data.hooks) ? data.hooks.PermissionRequest : undefined;
+  if (event === undefined) return;
+  if (!Array.isArray(event)) throw new Error(`cannot inspect permission hooks in ${path}`);
+  for (const group of event) {
+    if (!object(group) || !Array.isArray(group.hooks)) {
+      throw new Error(`cannot inspect permission hooks in ${path}`);
+    }
+    for (const handler of group.hooks) {
+      if (!object(handler) || typeof handler.command !== "string") {
+        throw new Error(`cannot inspect permission hooks in ${path}`);
+      }
+      if (alertSource(handler.command)) {
+        throw new Error(`conflicting Codex permission alert source in ${path}`);
+      }
+    }
+  }
 }
 
 function writeFile(path: string, contents: string): void {
@@ -86,6 +116,7 @@ export function installCodex(options: InstallOptions): number {
       throw new Error(`missing or unreadable rules file ${rulesSource}`);
     }
     const codex = join(home, ".codex");
+    checkOtherPermissionHooks(join(codex, "hooks.json"));
     const configPath = join(codex, "config.toml");
     const rulesPath = join(codex, "rules/web-jam-tools.rules");
     for (const path of [codex, dirname(rulesPath), join(codex, "skills")]) directory(path);
