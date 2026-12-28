@@ -8,8 +8,12 @@ import {
 import type { RepairPushSnapshot } from "./repair_gate.ts";
 
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const FULL_SHA_CAPTURE = "(?:[0-9a-f]{40}|[0-9a-f]{64})";
 const NUMBERED_LINE = /^\s*\d+[.)]\s/m;
+const LABELED_SHA_LINE =
+  /^\s*(?:[-*]\s*)?([A-Za-z][A-Za-z ]*?)\s*:\s*`?([0-9a-f]{40}|[0-9a-f]{64})`?(?=$|\s|[),.;])/i;
+const PR_REF_WORD = /[A-Za-z0-9_/-]/;
+const BRANCH_LEFT_DELIM = /[\s(`"'/:]/;
+const BRANCH_RIGHT_DELIM = /[\s)`"',.;:]/;
 
 function hasUnsafeControls(text: string, allowLines: boolean): boolean {
   return [...text].some((character) => {
@@ -18,8 +22,24 @@ function hasUnsafeControls(text: string, allowLines: boolean): boolean {
   });
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function containsToken(
+  haystack: string,
+  needle: string,
+  opts: {
+    ignoreCase?: boolean;
+    leftOk: (ch: string | undefined) => boolean;
+    rightOk: (ch: string | undefined) => boolean;
+  },
+): boolean {
+  const source = opts.ignoreCase ? haystack.toLowerCase() : haystack;
+  const target = opts.ignoreCase ? needle.toLowerCase() : needle;
+  if (!target) return false;
+  for (let at = source.indexOf(target); at >= 0; at = source.indexOf(target, at + 1)) {
+    const before = at > 0 ? source[at - 1] : undefined;
+    const after = at + target.length < source.length ? source[at + target.length] : undefined;
+    if (opts.leftOk(before) && opts.rightOk(after)) return true;
+  }
+  return false;
 }
 
 export function repairPushBindingFromSnapshot(
@@ -105,15 +125,53 @@ export function formatRepairForcePushQuestion(
 }
 
 function labeledCommit(text: string, labels: readonly string[]): string | undefined {
-  const pattern = new RegExp(
-    `(?:^|\\n)\\s*(?:[-*]\\s*)?(?:${
-      labels.join("|")
-    })\\s*:\\s*\`?(${FULL_SHA_CAPTURE})\`?(?=$|\\s|[),.;])`,
-    "gi",
-  );
-  const matches = [...text.matchAll(pattern)].map((match) => match[1].toLowerCase());
+  const allowed = new Set(labels.map((label) => label.toLowerCase()));
+  const matches: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = LABELED_SHA_LINE.exec(line);
+    if (!match) continue;
+    if (allowed.has(match[1].trim().toLowerCase())) {
+      matches.push(match[2].toLowerCase());
+    }
+  }
   const unique = [...new Set(matches)];
   return unique.length === 1 && OID.test(unique[0]) ? unique[0] : undefined;
+}
+
+function mentionsPullRequest(text: string, repo: string, pr: number): boolean {
+  const notPrWord = (ch: string | undefined) => ch === undefined || !PR_REF_WORD.test(ch);
+  const notWordOrSlash = (ch: string | undefined) => ch === undefined || !/[A-Za-z0-9_/]/.test(ch);
+  return containsToken(text, `${repo}#${pr}`, {
+    ignoreCase: true,
+    leftOk: notPrWord,
+    rightOk: notWordOrSlash,
+  }) ||
+    containsToken(text, `https://github.com/${repo}/pull/${pr}`, {
+      ignoreCase: true,
+      leftOk: notPrWord,
+      rightOk: notWordOrSlash,
+    });
+}
+
+function optionNamesPullRequest(line: string, repo: string, pr: number): boolean {
+  const notDigit = (ch: string | undefined) => ch === undefined || !/[0-9]/.test(ch);
+  const notWord = (ch: string | undefined) => ch === undefined || !/[A-Za-z0-9_]/.test(ch);
+  return mentionsPullRequest(line, repo, pr) ||
+    containsToken(line, `#${pr}`, {
+      ignoreCase: true,
+      leftOk: (ch) => ch === undefined || !/[A-Za-z0-9_/-]/.test(ch),
+      rightOk: notDigit,
+    }) ||
+    containsToken(line, `pr ${pr}`, {
+      ignoreCase: true,
+      leftOk: notWord,
+      rightOk: notDigit,
+    }) ||
+    containsToken(line, `pr #${pr}`, {
+      ignoreCase: true,
+      leftOk: notWord,
+      rightOk: notDigit,
+    });
 }
 
 export interface LegacyRepairCommits {
@@ -155,18 +213,12 @@ export function extractLegacyRepairQuestion(
   if (!/^\s*1[.)]\s/m.test(question.text)) return undefined;
   const repo = assignment.repository;
   const pr = assignment.pullRequest.number;
-  const prMention = new RegExp(
-    `(?:^|[^\\w/-])(?:${escapeRegExp(repo)}#${pr}|https://github\\.com/${
-      escapeRegExp(repo)
-    }/pull/${pr})(?=$|[^\\w/])`,
-    "i",
-  );
-  if (!prMention.test(question.text)) return undefined;
+  if (!mentionsPullRequest(question.text, repo, pr)) return undefined;
   // Require a numbered option specifically offering the force push for this PR, not arbitrary text.
   const optionLine = question.text.split(/\r?\n/).some((line) =>
     /^\s*\d+[.)]\s+/.test(line) &&
     /\bforce(?:\s+|-)push\b/i.test(line) &&
-    new RegExp(`(?:${escapeRegExp(repo)}#${pr}|#${pr}|\\bPR\\s+#?${pr}\\b)`, "i").test(line)
+    optionNamesPullRequest(line, repo, pr)
   );
   if (!optionLine) return undefined;
   const localCommit = labeledCommit(question.text, [
@@ -215,10 +267,8 @@ export function matchesLegacyRepairQuestion(
     legacy.baseCommit !== snapshot.baseCommit
   ) return false;
   // Require the exact branch name to appear explicitly in the saved question wording.
-  const branchPattern = new RegExp(
-    `(?:^|[\\s(\`"'/:])(?:branch\\s+)?\`?${
-      escapeRegExp(snapshot.targetBranch)
-    }\`?(?=$|[\\s)\`"',.;:])`,
-  );
-  return branchPattern.test(question.text);
+  return containsToken(question.text, snapshot.targetBranch, {
+    leftOk: (ch) => ch === undefined || BRANCH_LEFT_DELIM.test(ch),
+    rightOk: (ch) => ch === undefined || BRANCH_RIGHT_DELIM.test(ch),
+  });
 }
