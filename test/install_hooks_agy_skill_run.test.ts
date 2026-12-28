@@ -413,6 +413,23 @@ Deno.test("working-directory grants install safely and both checks read only sav
         assertEquals(backups().length, 1);
       }
     }
+    if (Deno.uid() !== 0) {
+      await Deno.writeTextFile(sandbox.agySettingsPath, JSON.stringify(settings));
+      await Deno.chmod(sandbox.agySettingsPath, 0o000);
+      try {
+        for (const script of [INSTALL_SCRIPT, CHECK_SCRIPT]) {
+          const args = installerArgs(sandbox, true);
+          args[0] = script;
+          const result = await run("bash", args, env);
+          assertEquals(result.code, 1, result.stdout + result.stderr);
+          assert(result.stderr.includes("cannot read agy permissions"), result.stderr);
+          assert(!result.stderr.includes("drift: agy allow-list entry"), result.stderr);
+          assertEquals(backups().length, 1);
+        }
+      } finally {
+        await Deno.chmod(sandbox.agySettingsPath, 0o600);
+      }
+    }
     try {
       await Deno.stat(callLog);
       throw new Error("verification invoked agy");
