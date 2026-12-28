@@ -15,7 +15,13 @@ import { assert, assertEquals } from "@std/assert";
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const INSTALL_SCRIPT = `${REPO_ROOT}scripts/install-hooks.sh`;
+const CHECK_SCRIPT = `${REPO_ROOT}scripts/check-hooks.sh`;
 const AGY_SKILL_RUN_ALLOW_ENTRY = "command(/home/joshua/.claude/hooks/agy-skill-run.sh)";
+const MANAGED_ENTRIES = [
+  AGY_SKILL_RUN_ALLOW_ENTRY,
+  `write_file(${Deno.env.get("HOME")}/Dropbox/web-jam-llms)`,
+  `write_file(${Deno.env.get("HOME")}/WebJamApps)`,
+];
 const AGY_SKILL_RUN_HOOK_COMMAND = "$HOME/.claude/hooks/agy-skill-run-hook.sh";
 
 interface RunResult {
@@ -300,6 +306,128 @@ async function fakeAgy(
   };
 }
 
+Deno.test("working-directory grants install safely and both checks read only saved settings", async () => {
+  await withSandbox(async (sandbox) => {
+    const home = `${sandbox.dir}/home`;
+    await Deno.mkdir(home, { recursive: true });
+    const entries = [
+      AGY_SKILL_RUN_ALLOW_ENTRY,
+      `write_file(${home}/Dropbox/web-jam-llms)`,
+      `write_file(${home}/WebJamApps)`,
+    ];
+    const baseEnv = { HOME: home };
+    const initial = {
+      custom: "keep",
+      permissions: { allow: ["command(echo hello)"], deny: [entries[2]], ask: [entries[1]] },
+    };
+    await Deno.writeTextFile(sandbox.agySettingsPath, JSON.stringify(initial));
+    const installed = await run("bash", installerArgs(sandbox), baseEnv);
+    assertEquals(installed.code, 0, installed.stdout + installed.stderr);
+    const settings = JSON.parse(await Deno.readTextFile(sandbox.agySettingsPath));
+    assertEquals(settings, {
+      ...initial,
+      permissions: { ...initial.permissions, allow: [...initial.permissions.allow, ...entries] },
+    });
+    const backups = () =>
+      [...Deno.readDirSync(sandbox.dir)].filter((e) => e.name.startsWith("agy-settings.json.bak-"));
+    assertEquals(backups().length, 1);
+    const before = await Deno.readTextFile(sandbox.agySettingsPath);
+    const repeat = await run("bash", installerArgs(sandbox), baseEnv);
+    assertEquals(repeat.code, 0, repeat.stdout + repeat.stderr);
+    assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), before);
+    assertEquals(backups().length, 1);
+    const fake = await fakeAgy(sandbox, "", 1);
+    const callLog = `${sandbox.dir}/calls`;
+    await Deno.writeTextFile(
+      `${sandbox.dir}/bin/agy`,
+      `#!/bin/bash\nprintf called >> "$AGY_TEST_CALL_LOG"\nexit 1\n`,
+    );
+    const env = { ...fake, ...baseEnv, AGY_TEST_CALL_LOG: callLog };
+    const cases: Array<[unknown, string[] | null]> = [
+      [settings, []],
+      ...entries.map((entry): [unknown, string[]] => [
+        { permissions: { allow: entries.filter((e) => e !== entry) } },
+        [entry],
+      ]),
+      [{
+        permissions: {
+          allow: [entries[0], `${entries[2]}-extra`, `other\n${entries[2]}`],
+          deny: [entries[2]],
+          ask: [entries[1]],
+        },
+      }, [entries[1], entries[2]]],
+      [{}, entries],
+      [{ permissions: {} }, entries],
+      [{ permissions: null }, null],
+      [{ permissions: { allow: [1] } }, null],
+      [{ permissions: { allow: "wrong" } }, null],
+    ];
+    for (const [value, missing] of cases) {
+      await Deno.writeTextFile(sandbox.agySettingsPath, JSON.stringify(value));
+      const content = await Deno.readTextFile(sandbox.agySettingsPath);
+      const stat = await Deno.stat(sandbox.agySettingsPath);
+      const link = await Deno.readLink(`${sandbox.hooksDir}/agy-skill-run.sh`);
+      for (const script of [INSTALL_SCRIPT, CHECK_SCRIPT]) {
+        const args = installerArgs(sandbox, true);
+        args[0] = script;
+        const result = await run("bash", args, env);
+        assertEquals(result.code, missing?.length === 0 ? 0 : 1, result.stdout + result.stderr);
+        if (missing === null) {
+          assert(result.stderr.includes("cannot read agy permissions"), result.stderr);
+        } else {for (const entry of entries) {
+            const line = `drift: agy allow-list entry ${entry} is missing`;
+            assertEquals(
+              result.stderr.split(line).length - 1,
+              missing.includes(entry) ? 1 : 0,
+              result.stderr,
+            );
+          }}
+        assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), content);
+        assertEquals(
+          (await Deno.stat(sandbox.agySettingsPath)).mtime?.getTime(),
+          stat.mtime?.getTime(),
+        );
+        assertEquals(await Deno.readLink(`${sandbox.hooksDir}/agy-skill-run.sh`), link);
+        assertEquals(backups().length, 1);
+      }
+    }
+    for (const content of ["{", null]) {
+      if (content === null) await Deno.remove(sandbox.agySettingsPath);
+      else await Deno.writeTextFile(sandbox.agySettingsPath, content);
+      for (const script of [INSTALL_SCRIPT, CHECK_SCRIPT]) {
+        const args = installerArgs(sandbox, true);
+        args[0] = script;
+        const result = await run("bash", args, env);
+        assertEquals(result.code, 1, result.stdout + result.stderr);
+        if (content === null) {
+          for (const entry of entries) {
+            assert(
+              result.stderr.includes(`drift: agy allow-list entry ${entry} is missing`),
+              result.stderr,
+            );
+          }
+        } else {
+          assert(result.stderr.includes("cannot read agy permissions"), result.stderr);
+          assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), content);
+        }
+        assertEquals(backups().length, 1);
+      }
+    }
+    try {
+      await Deno.stat(callLog);
+      throw new Error("verification invoked agy");
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
+    const claude = await Deno.readTextFile(sandbox.settingsPath);
+    const codex = await Deno.readTextFile(`${sandbox.dir}/codex-hooks.json`);
+    for (const entry of entries) {
+      assert(!claude.includes(entry));
+      assert(!codex.includes(entry));
+    }
+  });
+});
+
 Deno.test("installer refuses unreadable successful CLI output without changing permissions", async () => {
   await withSandbox(async (sandbox) => {
     const original = JSON.stringify({ permissions: { allow: ["command(echo hello)"] } });
@@ -337,6 +465,76 @@ Deno.test("installer refuses unreadable successful CLI output without changing p
   });
 });
 
+Deno.test("installer adds only missing managed rules and rejects disagreement and failed backup", async () => {
+  await withSandbox(async (sandbox) => {
+    const home = `${sandbox.dir}/home`;
+    await Deno.mkdir(home, { recursive: true });
+    const entries = [
+      AGY_SKILL_RUN_ALLOW_ENTRY,
+      `write_file(${home}/Dropbox/web-jam-llms)`,
+      `write_file(${home}/WebJamApps)`,
+    ];
+    const env = { HOME: home };
+    for (
+      const existing of [
+        [],
+        [entries[0]],
+        ...entries.map((_, i) => entries.filter((__, j) => i !== j)),
+      ]
+    ) {
+      const original = {
+        marker: "keep",
+        permissions: { allow: existing, deny: ["deny-rule"], ask: ["ask-rule"] },
+      };
+      await Deno.writeTextFile(sandbox.agySettingsPath, JSON.stringify(original));
+      const result = await run("bash", installerArgs(sandbox), env);
+      assertEquals(result.code, 0, result.stdout + result.stderr);
+      assertEquals(JSON.parse(await Deno.readTextFile(sandbox.agySettingsPath)), {
+        ...original,
+        permissions: {
+          ...original.permissions,
+          allow: [...existing, ...entries.filter((e) => !existing.includes(e))],
+        },
+      });
+    }
+    const original = JSON.stringify({ permissions: { allow: [] } });
+    await Deno.writeTextFile(sandbox.agySettingsPath, original);
+    const beforeBackups = [...Deno.readDirSync(sandbox.dir)].filter((e) =>
+      e.name.startsWith("agy-settings.json.bak-")
+    ).map((e) => e.name).sort();
+    const mismatch = await run("bash", installerArgs(sandbox), {
+      ...await fakeAgy(sandbox, `global allow ${entries[2]}`),
+      ...env,
+    });
+    assertEquals(mismatch.code, 1, mismatch.stdout + mismatch.stderr);
+    assert(mismatch.stderr.includes("disagrees"), mismatch.stderr);
+    assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), original);
+    assertEquals(
+      [...Deno.readDirSync(sandbox.dir)].filter((e) => e.name.startsWith("agy-settings.json.bak-"))
+        .map((e) => e.name).sort(),
+      beforeBackups,
+    );
+    const bin = `${sandbox.dir}/bin`;
+    await Deno.remove(`${bin}/agy`);
+    await Deno.writeTextFile(
+      `${bin}/cp`,
+      '#!/bin/bash\ncase "$2" in *.bak-*) exit 1;; esac\nexec /usr/bin/cp "$@"\n',
+    );
+    await Deno.chmod(`${bin}/cp`, 0o755);
+    const failed = await run("bash", installerArgs(sandbox), {
+      ...env,
+      PATH: `${bin}:${Deno.execPath().slice(0, Deno.execPath().lastIndexOf("/"))}:/usr/bin:/bin`,
+    });
+    assertEquals(failed.code, 1, failed.stdout + failed.stderr);
+    assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), original);
+    assertEquals(
+      [...Deno.readDirSync(sandbox.dir)].filter((e) => e.name.startsWith("agy-settings.json.bak-"))
+        .map((e) => e.name).sort(),
+      beforeBackups,
+    );
+  });
+});
+
 Deno.test("installer requires an exact global allow row, preserving other grants", async () => {
   await withSandbox(async (sandbox) => {
     for (
@@ -359,12 +557,15 @@ Deno.test("installer requires an exact global allow row, preserving other grants
       assertEquals(install.code, 0, install.stdout + install.stderr);
       assertEquals(JSON.parse(await Deno.readTextFile(sandbox.agySettingsPath)), {
         ...original,
-        permissions: { ...original.permissions, allow: [AGY_SKILL_RUN_ALLOW_ENTRY] },
+        permissions: { ...original.permissions, allow: MANAGED_ENTRIES },
       });
     }
-    const original = JSON.stringify({ permissions: { allow: [AGY_SKILL_RUN_ALLOW_ENTRY] } });
+    const original = JSON.stringify({ permissions: { allow: MANAGED_ENTRIES } });
     await Deno.writeTextFile(sandbox.agySettingsPath, original);
-    const env = await fakeAgy(sandbox, `global\tallow\t${AGY_SKILL_RUN_ALLOW_ENTRY}`);
+    const env = await fakeAgy(
+      sandbox,
+      MANAGED_ENTRIES.map((e) => `global\tallow\t${e}`).join("\n"),
+    );
     const install = await run("bash", installerArgs(sandbox), env);
     assertEquals(install.code, 0, install.stdout + install.stderr);
     assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), original);

@@ -431,6 +431,11 @@ AGY_SKILL_RUN_DEST="$HOOKS_DEST/agy-skill-run.sh"
 # shellcheck disable=SC2016
 AGY_SKILL_RUN_HOOK_COMMAND='$HOME/.claude/hooks/agy-skill-run-hook.sh'
 AGY_SKILL_RUN_ALLOW_ENTRY="command(/home/joshua/.claude/hooks/agy-skill-run.sh)"
+AGY_MANAGED_ALLOW_ENTRIES=(
+  "$AGY_SKILL_RUN_ALLOW_ENTRY"
+  "write_file($HOME/Dropbox/web-jam-llms)"
+  "write_file($HOME/WebJamApps)"
+)
 
 # Read versioned permissions as data, including rules that name protected paths.
 install_config_file="$(checkout_path "$reviewed_repo_real" "$REPO_DIR/scripts/install-hooks-config.json")"
@@ -917,10 +922,12 @@ if [ "$agy_perm_status" -ne 0 ]; then
   echo "error: cannot read agy permissions from $AGY_SETTINGS_PATH" >&2
   READ_FAILURE=1
 else
-  if ! printf '%s\n' "$agy_perm_out" | grep -Fx "$AGY_SKILL_RUN_ALLOW_ENTRY" >/dev/null 2>&1; then
-    echo "drift: agy allow-list entry $AGY_SKILL_RUN_ALLOW_ENTRY is missing" >&2
-    DRIFT=1
-  fi
+  for entry in "${AGY_MANAGED_ALLOW_ENTRIES[@]}"; do
+    if ! jq -e --arg entry "$entry" 'index($entry) != null' <<< "$agy_perm_out" >/dev/null; then
+      echo "drift: agy allow-list entry $entry is missing" >&2
+      DRIFT=1
+    fi
+  done
 fi
 
 agents_md_status=0
