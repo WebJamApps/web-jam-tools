@@ -88,6 +88,28 @@ function rule(fn: () => unknown, includes: string): void {
   assertThrows(fn, RecordRuleError, includes);
 }
 
+Deno.test("an assignment-only checkout must name the issues it reserved", () => {
+  const record = fresh();
+  const claim = {
+    id: crypto.randomUUID(),
+    repository: EPIC_SCOPE.repository,
+    number: 11,
+    head: "a".repeat(40),
+    baseBranch: "dev",
+    baseTip: "b".repeat(40),
+    status: "reserved",
+    path: "/tmp/fix-pr-11",
+    assignmentOnly: true,
+  };
+  const read = (fields: object) =>
+    parseRunRecord({ ...record, repairCheckouts: [{ ...claim, ...fields }] }, RUN_ID);
+  const linkedIssues = [KEY.toLowerCase()];
+  assertEquals(read({ linkedIssues }).repairCheckouts?.[0].linkedIssues, linkedIssues);
+  assertThrows(() => read({}), Error, "assignmentOnly");
+  assertThrows(() => read({ assignmentOnly: "true", linkedIssues }), Error, "assignmentOnly");
+  assertThrows(() => read({ linkedIssues: [] }), Error, "linkedIssues");
+});
+
 Deno.test("notice-aware runs fence older writers and never turn a worker stop into permission", () => {
   const blocked = recordHandoffOutcome(intended(), KEY, "handoff-1", {
     ...reportedTurn({ turn: "blocked", permissionBlocked: true }),

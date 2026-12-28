@@ -1977,6 +1977,7 @@ const recoveryOrders = [
   "restart-before-refresh",
   "urgent-prereq",
   "partial-at-handoff",
+  "missing-at-handoff",
 ] as const;
 for (
   const { legacy, order } of recoveryOrders.flatMap(
@@ -2447,15 +2448,18 @@ for (
       assertEquals(remoteWrites, 0);
       assertEquals(afterFirst.record.assignments.length, 1);
 
-      const partial = order === "partial-at-handoff";
-      const refs = partial ? [local] : [local, remote];
-      if (partial) {
+      const refs = order === "missing-at-handoff"
+        ? []
+        : order === "partial-at-handoff"
+        ? [local]
+        : [local, remote];
+      if (refs.length < 2) {
         afterFirst.record.selectedIssueRefs = refs;
         await saveRecord(afterFirst.record, activeOwner);
         await refreshReviewQueue(runId, makeQueueSource(activeOwner), undefined, activeOwner);
         const changed = await readRun(runId, activeOwner);
         assert("record" in changed);
-        assertEquals(savedLinks(changed.record)[0].issues, refs);
+        assertEquals(savedLinks(changed.record).flatMap((link) => link.issues), refs);
       }
       const handoffQueue = makeQueueSource(activeOwner, true);
       const handoffSource = {
@@ -2489,7 +2493,7 @@ for (
           handoffSource,
           activeOwner,
         );
-      if (partial) {
+      if (refs.length < 2) {
         await assertRejects(prepare, Error, "original issue selection");
         const held = await readRun(runId, activeOwner);
         assert("record" in held);

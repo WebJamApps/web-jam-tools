@@ -797,6 +797,8 @@ export interface RunRecord {
     path: string;
     /** Issue selection captured when this checkout was reserved. */
     linkedIssues?: string[];
+    /** This reservation was made directly from observed issue work, without a queue link. */
+    assignmentOnly?: true;
     status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
     digest?: string;
     /** Recorded outcome when an unused reservation is released after the source head changed. */
@@ -2375,6 +2377,12 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         fail("repairCheckouts", "invalid or duplicate claim");
       }
       checkSourceUnknown(claim, "repairCheckouts");
+      if (
+        claim.assignmentOnly !== undefined &&
+        (claim.assignmentOnly !== true || claim.linkedIssues === undefined)
+      ) {
+        fail("repairCheckouts.assignmentOnly", "requires the original issue assignments");
+      }
       if (claim.linkedIssues !== undefined) {
         const issues = claim.linkedIssues;
         if (

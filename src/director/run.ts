@@ -2544,6 +2544,8 @@ export function refreshCreatedRepairCheckout(
           baseTip: tip,
           headBranch: live.headBranch,
         };
+        // Reconciliation of an issue repair always verifies a queue link.
+        delete replacement.assignmentOnly;
         record.repairCheckouts!.push(replacement);
         if (reassessed) {
           record.decisions.push({
@@ -2912,6 +2914,20 @@ export function releaseUnusedRepairCheckout(
   });
 }
 
+/** A worker can publish a PR before discovery has recorded a queue link. */
+function observedIssueKeys(record: RunRecord, repository: string, number: number) {
+  const keys = record.assignments.filter((item) =>
+    item.targetKind !== "pr" && item.skill === "work-issue" && item.status === "completed" &&
+    item.repository.toLowerCase() === repository.toLowerCase() &&
+    item.pullRequest?.number === number && item.pullRequest.verifiedHead
+  ).map((item) => item.key.toLowerCase());
+  if (record.selectedIssueRefs) {
+    const selected = new Set(record.selectedIssueRefs.map(issueKey));
+    if (keys.some((key) => !selected.has(key))) return [];
+  }
+  return [...new Set(keys)].sort();
+}
+
 /** Recheck issue ownership while holding the same lock used to claim the PR. */
 function mayClaimIssuePr(
   record: RunRecord,
@@ -3027,7 +3043,7 @@ export function reserveRepairCheckout(
   before?: RunRecord,
 ): Promise<RunRecord> {
   return refusing(async () => {
-    if (claim.status !== "reserved" || claim.digest !== undefined) {
+    if (claim.status !== "reserved" || claim.digest !== undefined || claim.assignmentOnly) {
       throw new DirectorRefusal("conflict", "An unstarted checkout claim is required");
     }
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);
@@ -3078,7 +3094,14 @@ export function reserveRepairCheckout(
         ) {
           throw new DirectorRefusal("conflict", "The issue selection changed before reservation");
         }
-        const savedClaim = linkedIssues ? { ...claim, linkedIssues } : claim;
+        let savedClaim = linkedIssues ? { ...claim, linkedIssues } : claim;
+        if (record.scope.kind !== "prs" && !issueLink) {
+          const keys = observedIssueKeys(record, claim.repository, claim.number);
+          if (!keys.length) {
+            throw new DirectorRefusal("conflict", "The repair has no verified issue assignment");
+          }
+          savedClaim = { ...claim, assignmentOnly: true, linkedIssues: keys };
+        }
         return await save(
           { ...record, repairCheckouts: [...record.repairCheckouts ?? [], savedClaim] },
           options,
@@ -3225,11 +3248,15 @@ export function claimPullRequestAction(
         if (checkout && record.scope.kind !== "prs") {
           const links = savedLinksFor(record, request.repository, request.number);
           const keys = checkout.linkedIssues;
-          if (
-            !keys?.length || links.length !== 1 ||
-            spelled(keys) !== spelled(links[0].issues.map(issueKey).sort()) ||
-            spelled(keys) !== spelled(request.prAction!.linkedIssues)
-          ) {
+          // Missing links must never turn a linked or legacy claim into an assignment-only one.
+          const matches = links.length === 0
+            ? checkout.assignmentOnly && request.prAction!.linkedIssues === undefined &&
+              spelled(keys) ===
+                spelled(observedIssueKeys(record, request.repository, request.number))
+            : links.length === 1 &&
+              spelled(keys) === spelled(links[0].issues.map(issueKey).sort()) &&
+              spelled(keys) === spelled(request.prAction!.linkedIssues);
+          if (!keys?.length || !matches) {
             throw new DirectorRefusal(
               "conflict",
               "The original issue selection changed or is unavailable",
