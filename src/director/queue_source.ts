@@ -398,7 +398,8 @@ export function githubQueueSource(
               claim.repository.toLowerCase() === repository.toLowerCase() &&
               claim.number === number && !!claim.digest &&
               ((claim.status === "cancelled" &&
-                claim.release?.reason === "source-head-changed") ||
+                (claim.release?.reason === "source-head-changed" ||
+                  claim.release?.reason === "repair-obsolete")) ||
                 (claim.status === "consumed" &&
                   item.record.prRecoveryDecisions?.some((decision) =>
                     decision.decision === "unused-repair-released" &&

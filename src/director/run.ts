@@ -1443,16 +1443,18 @@ export function releaseRecoveryHold(
   key: string,
   expected: string,
   options: DirectorOptions = {},
+  recheck?: () => Promise<void>,
 ): Promise<RunRecord> {
   return changeRun(
     runId,
-    (record) => {
+    async (record) => {
       if (
         record.recoveryPending !== undefined || JSON.stringify(record) !== expected ||
         !record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())
       ) {
         throw new DirectorRefusal("conflict", "The recovery hold changed before release");
       }
+      await recheck?.();
       record.recoveryHolds = record.recoveryHolds.filter((item) =>
         item.toLowerCase() !== key.toLowerCase()
       );
@@ -2412,6 +2414,15 @@ export function refreshCreatedRepairCheckout(
           );
         }
         const link = links[0];
+        if (
+          !original.linkedIssues || JSON.stringify(original.linkedIssues) !==
+            JSON.stringify(link.issues.map(issueKey).sort())
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The original issue selection changed or is unavailable",
+          );
+        }
         if (link.unverified) {
           throw new DirectorRefusal(
             "conflict",
@@ -2745,6 +2756,7 @@ export function releaseUnusedRepairCheckout(
   tip: string,
   recheck: () => Promise<void>,
   options: DirectorOptions = {},
+  reason: "source-head-changed" | "repair-obsolete" = "source-head-changed",
 ): Promise<RunRecord> {
   return refusing(async () => {
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);
@@ -2768,7 +2780,10 @@ export function releaseUnusedRepairCheckout(
         live.draft !== (original.draft === true) ||
         live.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
         !sourceBranch?.branch || !sourceBranch.confirms(live.headBranch) ||
-        !/^[0-9a-f]{40}$/i.test(live.head) || live.head === original.head ||
+        !/^[0-9a-f]{40}$/i.test(live.head) ||
+        (reason === "source-head-changed" && live.head === original.head) ||
+        (reason === "repair-obsolete" && (live.head !== original.head ||
+          original.status !== "created")) ||
         !/^[0-9a-f]{40}$/i.test(tip)
       ) {
         throw new DirectorRefusal(
@@ -2852,7 +2867,7 @@ export function releaseUnusedRepairCheckout(
         const old = record.repairCheckouts!.find((item) => item.id === claimId)!;
         old.status = "cancelled";
         old.release = {
-          reason: "source-head-changed",
+          reason,
           observedHead: live.head,
           observedBaseTip: tip,
           coordinatorSessionId: record.coordinator.sessionId,
@@ -2868,6 +2883,13 @@ export function releaseUnusedRepairCheckout(
           tracked.baseTip = tip;
           delete tracked.obstacle;
           delete tracked.approval;
+        }
+        if (reason === "repair-obsolete" && record.scope.kind !== "prs") {
+          const link = savedLinksFor(record, original.repository, original.number)[0];
+          if (link) {
+            link.baseTip = tip;
+            link.reportedBase = live.base;
+          }
         }
         record.recoveryHolds = record.recoveryHolds?.filter((item) => item.toLowerCase() !== key);
         return await save(record, options);
@@ -3035,8 +3057,16 @@ export function reserveRepairCheckout(
         ) {
           throw new DirectorRefusal("conflict", "The pull request is outside the run");
         }
+        const issueLink = savedLink(record, claim.repository, claim.number);
+        const linkedIssues = issueLink?.issues.map(issueKey).sort();
+        if (
+          claim.linkedIssues && JSON.stringify(claim.linkedIssues) !== JSON.stringify(linkedIssues)
+        ) {
+          throw new DirectorRefusal("conflict", "The issue selection changed before reservation");
+        }
+        const savedClaim = linkedIssues ? { ...claim, linkedIssues } : claim;
         return await save(
-          { ...record, repairCheckouts: [...record.repairCheckouts ?? [], claim] },
+          { ...record, repairCheckouts: [...record.repairCheckouts ?? [], savedClaim] },
           options,
         );
       }, options);

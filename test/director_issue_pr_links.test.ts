@@ -473,9 +473,12 @@ for (const advanced of [false, true]) {
     "Epic checkout, forward base advance = " + advanced,
     () =>
       withDirectorFixture(async (fx) => {
-        const { runId, options, inspectClaim, prs, data } = await linkedReview(fx, {
-          draft: true,
-        });
+        const { runId, options, inspectClaim, prs, data, queue: baseQueue } = await linkedReview(
+          fx,
+          {
+            draft: true,
+          },
+        );
         const state: { claimId?: string } = {};
         const inspect = async () => {
           const result = await inspectClaim(state.claimId);
@@ -510,6 +513,7 @@ for (const advanced of [false, true]) {
         const oldTip = data.tip;
         const queue = {
           inspect,
+          issueHistory: baseQueue.issueHistory,
           pullRequests: {
             ...prs,
             compare: () =>
@@ -1047,7 +1051,10 @@ Deno.test("the linked repair checkout must match the assessed head, target and d
     }
     const claim = repairClaim();
     const saved = await reserveRepairCheckout(runId, claim, options);
-    assertEquals(saved.repairCheckouts, [claim]);
+    assertEquals(saved.repairCheckouts, [{
+      ...claim,
+      linkedIssues: [issueKey(remote), issueKey(local)].sort(),
+    }]);
     assertEquals(saved.assignments, []);
     await assertRejects(() => reserveRepairCheckout(runId, repairClaim(), options));
   }));
@@ -2090,7 +2097,6 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
 
       let currentTip = oldTip;
       let remoteWrites = 0;
-      const launches = 0;
       const prState = {
         repository: repo,
         number: prNumber,
@@ -2375,7 +2381,7 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
         stateAfterFirst,
       );
 
-      // Checkout files and git state on disk are completely untouched; zero launches or remote writes.
+      // Checkout files and git state on disk are completely untouched; no remote writes occurred.
       assertEquals(await runRealGit(checkoutPath, ["rev-parse", "HEAD"]), prHead);
       assertEquals(
         await runRealGit(checkoutPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
@@ -2390,7 +2396,6 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
         savedDigest,
       );
       assertEquals(remoteWrites, 0);
-      assertEquals(launches, 0);
       assertEquals(afterFirst.record.assignments.length, 1);
 
       // Next normal step: preparePrHandoff consumes the successor reservation EXACTLY ONCE!
@@ -2476,6 +2481,10 @@ for (
     ["changed-checkout-digest", "saved repair checkout changed"],
     ["changed-checkout-index", "index or local working-tree changes"],
     ["changed-checkout-separate-patch", "Separate repair patches"],
+    ["late-separate-patch", "Separate repair patches"],
+    ["unchanged-tip-pending-comment", "Pending local repair artifacts"],
+    ["partial-selection-after-refresh", "original issue selection"],
+    ["changed-source-unverified-link", "issue link changed or is ambiguous"],
     ["changed-source-branch", "PR repair evidence changed"],
     ["changed-source-repo", "PR repair evidence changed"],
     ["changed-target-branch", "PR repair evidence changed"],
@@ -2514,7 +2523,10 @@ for (
       const newTip = "7".repeat(40);
       const thirdTip = "8".repeat(40);
 
-      const inspect = async () => {
+      const inspect = async (_repository?: string, _number?: number, issues?: unknown[]) => {
+        if (deniedCase === "changed-source-unverified-link" && state.claimId && !issues) {
+          throw new Error("issue link changed or is ambiguous");
+        }
         if (state.claimId) inspectCount++;
         if (
           deniedCase === "second-merge-during-final-read" && state.claimId && inspectCount === 3
@@ -2564,6 +2576,7 @@ for (
       };
       let verifyDigest = "c".repeat(64);
       let possibleLaunchFlag = false;
+      let localChecks = 0;
       let localWork = {
         indexClean: true,
         separatePatches: [] as string[],
@@ -2574,7 +2587,13 @@ for (
         realPath: (value) => Promise.resolve(String(value)),
         verify: () => Promise.resolve(verifyDigest),
         possibleLaunch: () => Promise.resolve(possibleLaunchFlag),
-        inspectLocalWork: () => Promise.resolve(localWork),
+        inspectLocalWork: () => {
+          localChecks++;
+          if (deniedCase === "late-separate-patch" && localChecks >= 2) {
+            return Promise.resolve({ ...localWork, separatePatches: ["/tmp/fix-pr-11.patch"] });
+          }
+          return Promise.resolve(localWork);
+        },
         git: (_cwd, args) => {
           switch (args[0]) {
             case "remote":
@@ -2786,6 +2805,17 @@ for (
           separatePatches: ["/tmp/fix-pr-11.patch"],
           pendingWrites: [],
         };
+      } else if (deniedCase === "unchanged-tip-pending-comment") {
+        data.tip = oldTip;
+        localWork = {
+          indexClean: true,
+          separatePatches: [],
+          pendingWrites: ["/tmp/fix-pr-11-comment.md"],
+        };
+      } else if (deniedCase === "partial-selection-after-refresh") {
+        saved.record.selectedIssueRefs = [local];
+      } else if (deniedCase === "changed-source-unverified-link") {
+        prOverride = { head: "9".repeat(40) };
       } else if (deniedCase === "changed-source-branch") {
         prOverride = { headBranch: "renamed" };
       } else if (deniedCase === "changed-source-repo") {
@@ -2852,7 +2882,32 @@ for (
       }
 
       await saveRecord(saved.record, director);
+      if (deniedCase === "partial-selection-after-refresh") {
+        await refreshReviewQueue(runId, repairQueue, undefined, director);
+      }
       const stateBefore = await Deno.readTextFile(runPaths(runId, director).state);
+
+      if (deniedCase === "obsolete-repair-ready" || deniedCase === "obsolete-repair-review") {
+        const result = await reconcileRepairCheckout(
+          runId,
+          claim.claimId,
+          repairQueue,
+          director,
+          deps,
+        );
+        assertEquals(result.status, "released");
+        const after = await readRun(runId, director);
+        assert("record" in after);
+        assertEquals(after.record.repairCheckouts?.[0].status, "cancelled");
+        assertEquals(after.record.repairCheckouts?.[0].release?.reason, "repair-obsolete");
+        assertEquals(after.record.recoveryHolds, [unrelatedHold]);
+        const reassessed = await refreshReviewQueue(runId, repairQueue, undefined, director);
+        assertEquals(
+          reassessed.items[0].action,
+          deniedCase === "obsolete-repair-review" ? "review" : "ready",
+        );
+        return;
+      }
 
       await assertRejects(
         () => reconcileRepairCheckout(runId, claim.claimId, repairQueue, director, deps),

@@ -1827,17 +1827,18 @@ Deno.test("repository PR queue forward base advance clears only its hold and sta
     );
     await saveRecord(cleanSnapshot, directorA);
 
-    // 2. Obsolete repair, active agy process, local patch/comment, staged index all refuse & preserve holds.
+    // 2. An obsolete repair is released once, preserving unrelated holds.
     branchState = "current";
-    await assertRejects(
-      () =>
-        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
-          director: directorA,
-          queueSource: source,
-        }),
-      Error,
-      "no longer needed",
-    );
+    const obsolete = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+      director: directorA,
+      queueSource: source,
+    }) as { status: string };
+    assertEquals(obsolete.status, "released");
+    const afterObsolete = await readRun(run.runId, directorA);
+    assert("record" in afterObsolete);
+    assertEquals(afterObsolete.record.repairCheckouts?.[0].status, "cancelled");
+    assertEquals(afterObsolete.record.recoveryHolds, [unrelatedHold]);
+    await saveRecord(cleanSnapshot, directorA);
     branchState = "behind";
 
     agyProcs = [{ pid: 999999, cwd: checkoutPath }];
