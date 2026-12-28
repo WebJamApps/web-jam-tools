@@ -227,19 +227,54 @@ export async function inspectSentinelFile(
 async function defaultExecuteWorker(
   args: string[],
   env: Record<string, string>,
+  progress: () => void,
 ): Promise<WorkerRunResult> {
-  const decoder = new TextDecoder();
-  const output = await new Deno.Command(Deno.execPath(), {
+  const child = new Deno.Command(Deno.execPath(), {
     args,
     env,
     stdin: "null",
     stdout: "piped",
     stderr: "piped",
-  }).output();
+  }).spawn();
+  const [status, stdout, stderr] = await Promise.all([
+    child.status,
+    readWorkerOutput(child.stdout, progress),
+    readWorkerOutput(child.stderr, progress),
+  ]);
   return {
-    code: output.code,
-    stdout: decoder.decode(output.stdout),
-    stderr: decoder.decode(output.stderr),
+    code: status.code,
+    stdout,
+    stderr,
+  };
+}
+
+/** Buffer diagnostics while signalling only actual output, never its contents. */
+export async function readWorkerOutput(
+  stream: ReadableStream<Uint8Array>,
+  progress: () => void,
+): Promise<string> {
+  const decoder = new TextDecoder();
+  let output = "";
+  for await (const bytes of stream) {
+    if (bytes.length === 0) continue;
+    output += decoder.decode(bytes, { stream: true });
+    progress();
+  }
+  return output + decoder.decode();
+}
+
+/** Report worker output at most once per interval; no timer can hide a stalled worker. */
+export function workerProgressReporter(
+  report: () => void,
+  now: () => number = Date.now,
+): () => void {
+  let lastReport = now();
+  return () => {
+    const current = now();
+    if (current - lastReport >= 30_000) {
+      lastReport = current;
+      report();
+    }
   };
 }
 
@@ -253,7 +288,6 @@ export async function runCoverageWorkers(options: CoverageRunOptions = {}): Prom
   const err = options.stderr ?? ((line: string) => console.error(line));
   const covDir = options.covDir ?? "cov_profile";
   const noCheck = env.COVERAGE_NO_CHECK === "1";
-  const executeWorker = options.executeWorker ?? defaultExecuteWorker;
 
   let workerCount: number;
   try {
@@ -290,7 +324,12 @@ export async function runCoverageWorkers(options: CoverageRunOptions = {}): Prom
           ...bucket,
         ];
         const startedAt = Date.now();
-        const result = await executeWorker(args, workerEnv);
+        const progress = workerProgressReporter(() =>
+          out(`[coverage] worker ${workerNum}/${buckets.length} is producing test output`)
+        );
+        const result = options.executeWorker
+          ? await options.executeWorker(args, workerEnv)
+          : await defaultExecuteWorker(args, workerEnv, progress);
         const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
         const sentinelFailures = await inspectSentinelFile(sentinelPath, workerNum);
         const status = result.code === 0 && sentinelFailures.length === 0 ? "passed" : "failed";

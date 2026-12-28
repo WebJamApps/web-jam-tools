@@ -607,7 +607,7 @@ for (
         livePr = { ...livePr, headBranch: "other" };
         await assertRejects(verifyLinked);
         await saveRecord(authority.run, options);
-        const queue = (input = proof, stopped = true) =>
+        const queue = (input = proof, stopped = true, idle = true) =>
           githubQueueSource(
             run.runId,
             options,
@@ -628,6 +628,18 @@ for (
             undefined,
             undefined,
             input,
+            undefined,
+            undefined,
+            async (path, expectedDigest) => {
+              // This fixture verifies Git and content independently of host lsof support.
+              // checkoutIdle's real, fail-closed scan has its own tests.
+              if (!idle) throw new Error("The checkout is not verified idle");
+              assertEquals(path, checkoutPath);
+              if (await worktreeFingerprint(path) !== expectedDigest) {
+                throw new Error("The saved checkout changed");
+              }
+              return await git(path, ["rev-parse", "--verify", "HEAD^{commit}"]);
+            },
           );
         assertEquals((await queue().inspect(repo, number)).activeAuthor, false);
         assertEquals(observedHead, head);
@@ -724,6 +736,7 @@ for (
         await saveRecord(other.record, options);
         assertEquals((await queue().inspect(repo, number)).activeAuthor, false);
         assertEquals(observedFormer, checkoutPath);
+        assertEquals((await queue(proof, true, false).inspect(repo, number)).activeAuthor, true);
         other.record.assignments = [];
         await saveRecord(other.record, options);
         await assertRejects(() => queue({ ...proof, head: "f".repeat(40) }).inspect(repo, number));

@@ -7,13 +7,41 @@ import {
   inspectSentinelFile,
   parseWorkerCount,
   partitionTestFiles,
+  readWorkerOutput,
   runCoverageWorkers,
   SENTINEL_CONTENT,
+  workerProgressReporter,
   WORKFLOW_SWITCH_TEST_LOG_PATH,
   WORKFLOW_SWITCH_TEST_PATH,
 } from "../src/coverage-check/run.ts";
 
 const REPO_ROOT = new URL("../", import.meta.url).pathname;
+
+Deno.test("worker progress follows output without exposing contents or masking a stall", async () => {
+  let time = 0;
+  const messages: string[] = [];
+  const progress = workerProgressReporter(() => messages.push("worker made progress"), () => time);
+  const stream = new TransformStream<Uint8Array>();
+  const writer = stream.writable.getWriter();
+  const result = readWorkerOutput(stream.readable, progress);
+  const bytes = new TextEncoder().encode("private € diagnostic");
+
+  time = 29_999;
+  await writer.write(bytes.slice(0, 9));
+  assertEquals(messages, []);
+  time = 30_000;
+  await writer.write(bytes.slice(9, 10));
+  assertEquals(messages, ["worker made progress"]);
+  time = 120_000; // No bytes arrive: elapsed time alone must not generate output.
+  await Promise.resolve();
+  assertEquals(messages, ["worker made progress"]);
+  await writer.write(new Uint8Array());
+  assertEquals(messages, ["worker made progress"]);
+  await writer.write(bytes.slice(10));
+  assertEquals(messages, ["worker made progress", "worker made progress"]);
+  await writer.close();
+  assertEquals(await result, "private € diagnostic");
+});
 
 Deno.test("Case 1: partitionTestFiles balances all discovered test/ files across 4 workers with top 4 heavy files separate", async () => {
   const files = await discoverTestFiles(join(REPO_ROOT, "test"));
