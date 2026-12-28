@@ -1734,7 +1734,7 @@ export async function directorCommand(
       options.repairCheckoutDependencies,
     );
   }
-  if (command === "launch-pr" && rest.length === 4) {
+  if ((command === "launch-pr" || command === "recheck-pr") && rest.length === 4) {
     const prHandoffSource = options.prHandoffSource ??
       githubPrHandoffSource(runId, options.director, {
         attribution: options.prAttributionSource,
@@ -1744,6 +1744,7 @@ export async function directorCommand(
       director: options.director,
       launchClaude: options.launch,
       launchAgy: options.launchPrAgy,
+      recheckOnly: command === "recheck-pr",
       claudeBusy: options.claudeBusy,
     });
   }
@@ -2016,7 +2017,7 @@ export async function directorCommand(
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions> [--minimums JSON]",
-    "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
+    "launch-pr|recheck-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "approve-urgent-epic <run-id> <repo> <issue>",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",

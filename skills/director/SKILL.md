@@ -138,6 +138,14 @@ For a held issue worker, first refresh and attest the remaining plan, then run
 dependencies, allowance and stopped worker and checkout before releasing the hold. An uncertain
 external outcome or changed evidence remains held for investigation.
 
+When the target branch advances before a linked Antigravity review starts, `launch-pr` checks
+whether the unused review can return to the queue. If an earlier launch stopped at that check
+and the same coordinator still has the exact preparation, run
+`recheck-pr <run-id> <assignment> <handoff-id> <prepared-prompt>` from that preparation.
+This command cannot start a worker. After a verified refusal, refresh `queue <run-id>` for the
+current action. Keep a separately verified review with its original commit. It grants no approval
+for the new target. Preserve unresolved attempts under “Recovering a pull request” in the design.
+
 For a held pull request (in a repository PR queue or linked to an issue), run
 `reconcile-held <run-id> pr:<owner/repo>#<number>` without an issue plan. Director rereads the saved
 attempt, recorded pre-start launch refusal, worker process and checkout, live target branch
