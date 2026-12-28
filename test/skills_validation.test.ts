@@ -1289,7 +1289,7 @@ Deno.test("skills/design-issue/SKILL.md contains Design Tiers and Delegation Rul
 });
 
 // web-jam-tools#1337 runs the same three-surface check for fix-pr.
-for (const skill of ["design-issue", "fix-pr", "director"]) {
+for (const skill of ["design-issue", "file-issue", "fix-pr", "director"]) {
   const surfaces = skill === "director"
     ? "Claude Code and Codex with agy workers only"
     : "Claude Code, agy, and Codex";
@@ -1297,8 +1297,8 @@ for (const skill of ["design-issue", "fix-pr", "director"]) {
     const root = new URL("../", import.meta.url).pathname;
     const tempDir = await Deno.makeTempDir({ prefix: `${skill.replace("-", "_")}_symlink_test_` });
     try {
-      const fixtureCanonical = join(tempDir, "canonical-clone");
       const tempHome = join(tempDir, "home");
+      const fixtureCanonical = join(tempHome, "WebJamApps/web-jam-tools");
 
       await Deno.mkdir(join(fixtureCanonical, `skills/${skill}`), { recursive: true });
       await Deno.copyFile(
@@ -1389,6 +1389,24 @@ for (const skill of ["design-issue", "fix-pr", "director"]) {
         await Deno.realPath(join(fixtureCanonical, `skills/${skill}`)),
         "Codex skill must resolve into fixture canonical clone",
       );
+
+      if (skill === "design-issue" || skill === "file-issue") {
+        const publication = "publications/design-issue-2.55.0.md";
+        await Deno.mkdir(join(fixtureCanonical, "publications"));
+        const design = join(fixtureCanonical, publication);
+        await Deno.copyFile(join(root, publication), design);
+        for (const link of [claudeSymlink, agySymlink, codexSymlink]) {
+          const installed = await Deno.readTextFile(join(link, "SKILL.md"));
+          const source = installed.match(/^Requirements: `(~\/[^`\n]+)`/m)?.[1];
+          assertExists(source, link);
+          assertEquals(await Deno.realPath(join(tempHome, source.slice(2))), design);
+          assertStringIncludes(
+            installed,
+            `https://github.com/WebJamApps/web-jam-tools/blob/dev/${publication}`,
+          );
+          assertFalse(installed.includes("design-issue-file-issue-design"), link);
+        }
+      }
     } finally {
       try {
         await Deno.remove(tempDir, { recursive: true });
@@ -2339,7 +2357,7 @@ export function assertBacklogGroomRules(text: string): void {
   // 9. Does not restate the level tests, the shares or the ranking
   assertStringIncludes(
     text,
-    'what each Priority level means is in "Priority Levels" in `~/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`',
+    'what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`',
     "skills/backlog-groom/SKILL.md must point to Priority Levels in design-issue and file-issue design",
   );
   assertStringIncludes(
