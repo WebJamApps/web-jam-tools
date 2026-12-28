@@ -15,6 +15,7 @@ import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
 import {
   advanceRepairCheckout,
+  claimAssignment,
   claimPullRequestAction,
   type DirectorOptions,
   finishVerifiedPrAssignment,
@@ -71,11 +72,12 @@ const COORDINATORS: Record<string, (fx: DirectorFixture) => Promise<Coordinator>
   },
 };
 
-/** A run with one draft that Antigravity wrote. Its checkout is clean and no session is live. */
+/** A run with one standalone draft. Its checkout is clean and no session is live. */
 async function handoverFixture(
   fx: DirectorFixture,
   tool = "Codex",
   kind: "prs" | "epic" | "urgent" = "prs",
+  authorTool: "agy" | "Claude Code" = "agy",
 ) {
   const home = join(fx.root, "home"), sessions = join(home, ".claude", "sessions");
   const locks = join(fx.codexHome, "thread-writer-locks");
@@ -92,14 +94,21 @@ async function handoverFixture(
   );
   const agy: Array<{ pid: number; cwd?: string }> = [];
   const director = coordinator.options({ readAgyProcesses: () => Promise.resolve(agy) });
-  const draft = await draftFixture(fx, await DRAFT_AUTHORS.Codex(fx));
+  // For agy drafts the stand-in publisher only populates the checkout and never releases it.
+  const publisher = await DRAFT_AUTHORS[authorTool === "agy" ? "Codex" : authorTool](fx);
+  const draft = await draftFixture(fx, publisher);
   await draft.publish();
   const { pr, base, checkout } = draft;
   pr.title = "Calendar fix";
   pr.createdAt = new Date(Date.now() - 7_200_000).toISOString();
   const open: PullRequest[] = [pr];
   const linked = kind !== "prs";
-  const author = linked ? "agy — Gemini Neon" : AUTHOR;
+  const author = authorTool === "Claude Code"
+    ? publisher.signature
+    : linked
+    ? "agy — Gemini Neon"
+    : AUTHOR;
+  const model = authorTool === "Claude Code" ? "Opus" : linked ? "Neon" : "Hydrogen";
   const bodies = new Map([[7, `${linked ? "Closes #2355" : "Draft"}\n\n🤖 Work by ${author}`]]);
   draft.sign(bodies.get(7)!);
   const history: PrHistoryEntry[] = [{
@@ -119,8 +128,8 @@ async function handoverFixture(
   const source = {
     ...draft.source,
     issueHistory,
-    label: (signature: string) =>
-      Promise.resolve(signature === author ? (linked ? "Neon" : "Hydrogen") : "Astra"),
+    read: async () => ({ ...await draft.source.read(), baseTip: pr.base }),
+    label: (signature: string) => Promise.resolve(signature === author ? model : "Astra"),
   };
   const received = new Map<string, number>();
   const handoverSource: HandoverSource = {
@@ -134,7 +143,7 @@ async function handoverFixture(
     open: () => Promise.resolve(open),
     read: (_repo: string, number: number) =>
       Promise.resolve(open.find((item) => item.number === number)!),
-    baseTip: () => Promise.resolve(base),
+    baseTip: () => Promise.resolve(pr.base),
   };
   const { runId } = await startRun(
     kind === "epic" ? EPIC_SCOPE : { kind, repository: DRAFT_REPO, goal: "PRs" },
@@ -175,7 +184,7 @@ async function handoverFixture(
         headRefOid: viewed.head,
         headRefName: viewed.headBranch,
         baseRefName: "dev",
-        baseRefOid: base,
+        baseRefOid: viewed.base,
         headRepository: { nameWithOwner: DRAFT_REPO },
         mergeable: "MERGEABLE",
         reviews,
@@ -183,7 +192,11 @@ async function handoverFixture(
         statusCheckRollup: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
       }
       : args[1].includes("/compare/")
-      ? { base_commit: { sha: base }, merge_base_commit: { sha: base }, status: "ahead" }
+      ? {
+        base_commit: { sha: pr.base },
+        merge_base_commit: { sha: base },
+        status: pr.base === base ? "ahead" : "diverged",
+      }
       : { permissions: { push: true } };
     return { code: 0, stdout: JSON.stringify(value) };
   };
@@ -230,7 +243,7 @@ async function handoverFixture(
         ...options,
         assessmentInput: {
           digest,
-          contributors: [{ commit: pr.head, source: "body", model: linked ? "Neon" : "Hydrogen" }],
+          contributors: [{ commit: pr.head, source: "body", model }],
         },
       });
     },
@@ -279,16 +292,37 @@ async function handoverFixture(
   };
 }
 
+async function independentReview(fx: DirectorFixture, head: string) {
+  const design = join(fx.root, "home", "Dropbox/web-jam-llms/Token_Savings");
+  await Deno.mkdir(design, { recursive: true });
+  await Deno.writeTextFile(
+    join(design, "model-tier-order-design-2026-10-02.md"),
+    "## The tier order\n\n**Luna = Haiku → Terra = Sonnet → Sol = Opus → Helium → Neon → Carbon → Astra → Fable**\n\n## Next\n",
+  );
+  return {
+    submittedAt: "2026-12-28T12:00:00Z",
+    commit: { oid: head },
+    state: "COMMENTED",
+    body: [
+      "## PR Review Summary",
+      "**🛑 Changes Requested**",
+      "### 🛑 Must Fix Items",
+      "- 🛑 Preserve the original link.",
+      "### Checklist Verification",
+      "- Scope 🛑",
+      "### Suggestions",
+      "✅ None",
+      "### Nits",
+      "✅ None",
+      "🤖 Reviewed by Codex — GPT-6.3 Astra",
+    ].join("\n"),
+  };
+}
+
 for (const kind of ["epic", "urgent"] as const) {
   Deno.test(`${kind} sends a handed-over Neon draft with independent findings back for repair`, () =>
     withDirectorFixture(async (fx) => {
       const at = await handoverFixture(fx, kind === "epic" ? "Codex" : "Claude Code", kind);
-      const design = join(fx.root, "home", "Dropbox/web-jam-llms/Token_Savings");
-      await Deno.mkdir(design, { recursive: true });
-      await Deno.writeTextFile(
-        join(design, "model-tier-order-design-2026-10-02.md"),
-        "## The tier order\n\n**Luna = Haiku → Terra = Sonnet → Sol = Opus → Helium → Neon → Carbon → Astra → Fable**\n\n## Next\n",
-      );
       at.open.push({ ...at.pr, number: 8, title: "Unrelated draft" });
       assertEquals((await at.queue()).items.map((i) => i.number), [7]);
       await at.judge();
@@ -298,24 +332,7 @@ for (const kind of ["epic", "urgent"] as const) {
       assertEquals((await at.queue()).notices, undefined);
       assertEquals((await at.challenge()).drafts.map((d) => d.pullRequest.number), [7]);
       await assertRejects(() => at.handOver("unrelated", [8]), Error, "not in the current list");
-      const review = {
-        submittedAt: "2026-12-28T12:00:00Z",
-        commit: { oid: at.pr.head },
-        state: "COMMENTED",
-        body: [
-          "## PR Review Summary",
-          "**🛑 Changes Requested**",
-          "### 🛑 Must Fix Items",
-          "- 🛑 Preserve the original link.",
-          "### Checklist Verification",
-          "- Scope 🛑",
-          "### Suggestions",
-          "✅ None",
-          "### Nits",
-          "✅ None",
-          "🤖 Reviewed by Codex — GPT-6.3 Astra",
-        ].join("\n"),
-      };
+      const review = await independentReview(fx, at.pr.head);
       at.reviews.push(review);
       assertEquals((await at.queue()).items[0].action, "blocked");
       await at.handOver();
@@ -352,7 +369,66 @@ for (const kind of ["epic", "urgent"] as const) {
       at.history[0].headSha = at.pr.head;
       assertEquals((await at.queue()).items[0].action, "blocked");
     }));
+
+  Deno.test(`${kind} accepts a Claude Code release with independent findings without operator handover`, () =>
+    withDirectorFixture(async (fx) => {
+      const at = await handoverFixture(fx, "Codex", kind, "Claude Code");
+      await at.queue();
+      await at.judge();
+      at.reviews.push(await independentReview(fx, at.pr.head));
+      assertStringIncludes((await at.queue()).items[0].reason, "has not released this commit");
+      await at.release();
+      const repair = (await at.queue()).items[0];
+      assertEquals(repair.action, "fix-implementer", repair.reason);
+      assertEquals((await at.inspect()).draftAuthor?.checkout, at.checkout);
+      assertEquals((await at.record()).draftHandovers, undefined);
+    }));
 }
+
+Deno.test("a handed-over linked draft schedules repair on the first refresh after dev advances", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await handoverFixture(fx, "Codex", "epic");
+    await at.queue();
+    await at.handOver();
+    await at.git(["commit", "--allow-empty", "-m", "advance dev"], at.root);
+    at.pr.base = await at.git(["rev-parse", "HEAD"], at.root);
+    assertEquals((await at.challenge()).drafts.map((d) => d.pullRequest.number), [7]);
+    const repair = (await at.queue()).items[0];
+    assertEquals(repair.action, "repair-base", repair.reason);
+    const link = savedLinks(await at.record())[0];
+    assertEquals([link.reportedBase, link.baseTip, link.head], [
+      at.pr.base,
+      at.pr.base,
+      at.pr.head,
+    ]);
+  }));
+
+Deno.test("a live issue claim in another run blocks handover after the last queue refresh", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await handoverFixture(fx, "Codex", "epic");
+    await at.queue();
+    const messageId = await at.coordinator.say(WORDS);
+    const { digest } = await at.challenge();
+    await fx.session(SESSION_C);
+    await fx.invocation(SESSION_C, "urgent issues web-jam-tools");
+    const outside = fx.options(SESSION_C);
+    const owner = await startRun(
+      { kind: "urgent", repository: DRAFT_REPO, goal: "Urgent work" },
+      outside,
+    );
+    await claimAssignment(owner.runId, {
+      repository: DRAFT_REPO,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, outside);
+    await assertRejects(
+      () => at.attest({ digest, messageId, fits: [7] }),
+      DraftHold,
+      "already working",
+    );
+    assertEquals((await at.record()).draftHandovers, undefined);
+  }));
 
 Deno.test("linked handover requires the same selected issue and fresh, unique evidence through save", () =>
   withDirectorFixture(async (fx) => {

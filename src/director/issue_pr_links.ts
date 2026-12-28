@@ -51,7 +51,11 @@ export function linkedDraft(record: RunRecord, pr: PullRequest, issues?: IssueRe
     links.length !== 1 || link.unverified || !link.draft || !pr.draft ||
     link.headRepository?.toLowerCase() !== pr.repository.toLowerCase() ||
     !pr.headBranch || !matchesLink(record, pr.repository, pr.number, {
-      ...pr,
+      // The reported base can advance during refresh. The queue checks the
+      // updated base separately before dispatch.
+      head: pr.head,
+      headBranch: pr.headBranch,
+      baseBranch: pr.baseBranch,
       baseTip: link.baseTip,
       linkedIssues: issues?.map(issueKey).sort(),
     })

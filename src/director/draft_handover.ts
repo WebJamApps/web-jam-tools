@@ -21,7 +21,7 @@ import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
 import { isActive, type RunRecord } from "./record.ts";
 import type { QueueItemDecision } from "./review_queue.ts";
 import { type DirectorOptions, type ReadUnder, updateRun } from "./run.ts";
-import { listRuns } from "./store.ts";
+import { listRuns, ownershipLockPath, withFileLock } from "./store.ts";
 
 /** Josh's word for one commit. His message stays in the session that he sent it to. */
 export interface DraftHandover {
@@ -207,22 +207,6 @@ export async function attestDraftHandover(
   if (received + 1000 > sentAt) {
     throw new DraftHold("its latest commit arrived after Josh's message; ask him again");
   }
-  for (const run of await listRuns(options)) {
-    if (!("record" in run)) throw new DraftHold("a saved Director run cannot be read");
-    const { assignments, repairCheckouts = [] } = run.record;
-    const sameRepo = (item: { repository: string }) =>
-      item.repository.toLowerCase() === pr.repository.toLowerCase();
-    if (
-      assignments.some((item) =>
-        isActive(item) && sameRepo(item) &&
-        (item.targetKind === "pr" ? item.number : item.pullRequest?.number) === pr.number
-      ) ||
-      repairCheckouts.some((item) =>
-        sameRepo(item) && item.number === pr.number &&
-        !["consumed", "cancelled"].includes(item.status)
-      )
-    ) throw new DraftHold("Director is already working on it");
-  }
   const { remains } = await checkLocalWork(pr, [pr.head], current, options, {
     repairs: true,
   });
@@ -237,29 +221,54 @@ export async function attestDraftHandover(
     timestamp: message.timestamp,
     ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
   };
-  await updateRun(
-    runId,
-    (record) => {
-      if (link && JSON.stringify(linkedDraft(record, pr)) !== JSON.stringify(link)) {
-        throw new DraftHold("The linked draft changed during handover");
-      }
-      return {
-        ...record,
-        draftHandovers: [
-          ...(record.draftHandovers ?? []).filter((item) => !isFor(pr.repository, pr.number)(item)),
-          handover,
-        ],
-      };
-    },
-    options,
-    owner,
-  );
+  // No new issue or PR claim may slip between the live ownership check and the save.
+  await withFileLock(ownershipLockPath(options), async () => {
+    await requireUnclaimedDraft(handover, options);
+    await updateRun(
+      runId,
+      (record) => {
+        if (link && JSON.stringify(linkedDraft(record, pr)) !== JSON.stringify(link)) {
+          throw new DraftHold("The linked draft changed during handover");
+        }
+        return {
+          ...record,
+          draftHandovers: [
+            ...(record.draftHandovers ?? []).filter((item) =>
+              !isFor(pr.repository, pr.number)(item)
+            ),
+            handover,
+          ],
+        };
+      },
+      options,
+      owner,
+    );
+  }, options);
   return {
     handedOver: { number: pr.number, title: pr.title, author, head: pr.head },
     unpublishedWork: remains
       ? "None was found in its checkout"
       : "Unknown, because no checkout of its branch remains on this computer",
   };
+}
+
+async function requireUnclaimedDraft(handover: DraftHandover, options: DirectorOptions) {
+  const same = isFor(handover.repository, handover.number);
+  const issues = new Set(handover.linkedIssues);
+  for (const run of await listRuns(options)) {
+    if (!("record" in run)) throw new DraftHold("a saved Director run cannot be read");
+    const { assignments, repairCheckouts = [] } = run.record;
+    if (
+      assignments.some((item) => {
+        if (!isActive(item)) return false;
+        if (item.targetKind === "pr") return same(item);
+        return issues.has(item.key.toLowerCase()) ||
+          (item.pullRequest &&
+            same({ repository: item.repository, number: item.pullRequest.number }));
+      }) ||
+      repairCheckouts.some((item) => same(item) && !["consumed", "cancelled"].includes(item.status))
+    ) throw new DraftHold("Director is already working on it");
+  }
 }
 
 /** The checkouts where Director's own repair of this pull request is still under way. */
