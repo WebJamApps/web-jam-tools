@@ -448,7 +448,7 @@ design document that needs it names the master and the section, and never restat
 body, not in its tool-by-tool table, not in its premises. Guard and hook behaviour on every tool is
 owned by `~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md`; how the filing tools apply
 the model-label policy, and everything the two skills themselves do, by this document; the
-model-label policy itself by `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`.
+model-label policy itself by [Model tier order](model-tier-order-1.31.0.md).
 Before a run writes a rule into a document, it searches the other design documents for the same
 rule; where one already states it, the run revises it there and points at it, and where two
 documents already state it, the run keeps one as the master, turns the other into a pointer, and
@@ -1003,8 +1003,8 @@ GitHub-write guards design (`~/Dropbox/web-jam-llms/AI_Misbehaves/github-write-g
 "Filing from an Antigravity helper") owns parent approval-token binding on agy.
 
 A session already running on an everyday-lane or shared-lane coding model (see
-`~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, "How the order is
-used") files directly with no self-delegation. The filing agent receives the approved plan and its
+[How the order is used](model-tier-order-1.31.0.md#how-the-order-is-used)) files directly with no
+self-delegation. The filing agent receives the approved plan and its
 design paths. It files and reports.
 
 14. **File in plan order — the epic first, then each child** — the filing agent writes each body
@@ -1427,8 +1427,7 @@ the plan table is the gate, so a wrong call is caught there.
 
 ### Sizing
 
-A non-epic issue takes its model label from the triage table in the tier-order design,
-`~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, which names the label
+A non-epic issue takes its model label from the [triage table](model-tier-order-1.31.0.md#triage-which-label-an-issue-gets), which names the label
 for each kind and size of work; this document does not restate that table. Sizing is governed by the
 reviewer's burden in one sitting rather than raw file count. An issue is sized correctly when all
 of these hold: one repository; one layer, frontend or backend, not both; roughly 600 changed lines
@@ -1469,7 +1468,7 @@ acceptance criteria enumerate every adversarial input case the fix has to handle
 "handle edge cases," the actual list. Where that list splits along tested behaviors, file one issue
 per behavior, each with its own closed case list. Where the fix is a single, non-decomposable
 change whose case list cannot be pinned down at design time, file it under the row for coding whose
-case list cannot be closed in "Triage: which label an issue gets" in `model-tier-order-design-2026-10-02.md`
+case list cannot be closed in [the triage table](model-tier-order-1.31.0.md#triage-which-label-an-issue-gets)
 instead, and say why it could not be split.
 
 **A case list counts as closed only when it enumerates input strings, never categories.** The rule
@@ -2095,9 +2094,8 @@ Chrome presentation. The case list is in "Case Lists" under "Chrome launch detac
 
 ### The model-label rule
 
-The tier-order design at
-`~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, under “How the order
-is used”, owns the permitted model-label sets and what work each single label permits. This
+[How the order is used](model-tier-order-1.31.0.md#how-the-order-is-used) defines the permitted
+model-label sets and what work each single label permits. This
 document designs how the filing tools apply that policy, not a second policy list. The shared
 module `src/shared/model_label_rule.ts` provides two readers:
 
@@ -2122,8 +2120,7 @@ its widening is sequenced with the shared policy before a plan depends on newly 
 - **The high-consequence floor check.** `src/shared/model_label_rule.ts` exports a deterministic
   floor check (`highConsequenceFloorViolation`) called by `design:lint-plan`, `design:file-plan`,
   and `create-issue` to enforce the top-lane path, size, lower-lane refusal, and required-lane rules
-  owned by `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md` ("Triage:
-  which label an issue gets"):
+  defined in [Triage](model-tier-order-1.31.0.md#triage-which-label-an-issue-gets).
   - The check inspects a non-Epic coding row or issue's `Size` estimate, title prefix, and
     `## Files changed` section against the high-consequence criteria in the tier-order design,
     refusing any lower-lane label set and naming the triggering path or size. Human-only manual
@@ -3503,7 +3500,7 @@ Run every row of Model-label cases against the shared module and the issue-creat
 
 Missing or malformed model vocabulary refuses in the shared filing tools, naming the path. For an unreadable vocabulary the hook uses its workflow default and reports the read failure.
 
-| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from `model-tier-order-design-2026-10-02.md`, "Model-label cases") |
+| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from [Model-label cases](model-tier-order-1.31.0.md#model-label-cases)) |
 |---|---|
 | `Helium` | Helium (single known model label from `model-labels.json`) |
 | `Terra / Sonnet` | Terra, Sonnet (slash-separated pair) |
