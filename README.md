@@ -15,6 +15,7 @@ project directories that live alongside it on the same machine.
 
 ## What's in here
 
+- [Designing and filing issues](publications/design-issue-2.55.0.md) — the December 2026 public edition of the shared design for `/design-issue` and `/file-issue`
 - **`docs/`** — system-setup and integration documentation (rclone, Google APIs, etc.)
 - **`scripts/`** — workspace bootstrapping, environment checks, and example scraping/data-prep utilities
 - **`src/`** — Deno TypeScript tools: task-queue (CLI), gig-scraper (Playwright + xlsx), devotional (daily email sender), dropbox-link (share-link CLI for Setlist play links)
