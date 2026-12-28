@@ -305,6 +305,13 @@ Deno.test("Codex permission alerts require a human input within the active turn"
   assert(hasActiveUserTurn(base, "t"));
   assertEquals(hasActiveUserTurn({ ...base, active: false }, "t"), false);
   assertEquals(hasActiveUserTurn({ ...base, turns: [{ ...base.turns[0], index: 0 }] }, "t"), false);
+  assertEquals(
+    hasActiveUserTurn({
+      ...base,
+      turns: [{ ...base.turns[0], text: "Generate a concise, single-line task title" }],
+    }, "t"),
+    false,
+  );
   assertEquals(hasActiveUserTurn(base, "different"), false);
 });
 
