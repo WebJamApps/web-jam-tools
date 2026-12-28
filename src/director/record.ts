@@ -3092,10 +3092,28 @@ export function setVerifiedRepairTarget(
  * Every continuation the next one would replace, so its reservation evidence is never lost. An
  * older one that saved no reservation keeps the one inferred for it.
  */
+export function priorContinuationReservations(assignment: Assignment): SettledContinuation[] {
+  const settled = assignment.settledContinuations ?? [];
+  const known = new Set(settled.map((item) => item.id));
+  return [
+    ...settled,
+    ...(assignment.previousContinuations ?? []).filter((item) => !known.has(item.id)).map((
+      item,
+    ) => ({
+      id: item.id,
+      attempted: item.outcome?.attempted !== false,
+      allowanceReservation: attemptReservation(
+        { ...assignment, continuation: item },
+        "continuation",
+      ),
+    })),
+  ];
+}
+
 function settledContinuations(assignment: Assignment): SettledContinuation[] {
   const previous = assignment.continuation;
   return [
-    ...(assignment.settledContinuations ?? []),
+    ...priorContinuationReservations(assignment),
     ...(previous
       ? [{
         id: previous.id,
@@ -3400,9 +3418,7 @@ export function recordContinuationRecovery(
       observedEffort: continuation.outcome?.observedEffort ?? "unknown",
       observedUltracode: continuation.outcome?.observedUltracode ?? "unknown",
     };
-    if (continuation.allowanceReservation && !continuation.allowanceReservation.releasedAt) {
-      continuation.allowanceReservation.releasedAt = input.now;
-    }
+    releaseEndedReservation(continuation.allowanceReservation, input.now);
     if (input.clearHold) {
       next.recoveryHolds = next.recoveryHolds?.filter((item) =>
         item.toLowerCase() !== input.key.toLowerCase()
@@ -3434,9 +3450,7 @@ export function recordContinuationRecovery(
       observedUltracode: input.finished.observedUltracode,
       reason: `Verified delivered continuation result: ${input.reason.trim()}`,
     };
-    if (continuation.allowanceReservation && !continuation.allowanceReservation.releasedAt) {
-      continuation.allowanceReservation.releasedAt = input.now;
-    }
+    releaseEndedReservation(continuation.allowanceReservation, input.now);
     next = setAssignmentProgress(next, input.key, assignment.handoffs.at(-1)!.id, {
       worktree: assignment.worktree,
       worktreeDigest: input.finished.worktreeDigest,

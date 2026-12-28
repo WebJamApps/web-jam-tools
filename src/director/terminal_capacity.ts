@@ -17,6 +17,7 @@ import {
   assignmentAllowances,
   attemptReservation,
   isActive,
+  priorContinuationReservations,
   reservationReleased,
   reservationRoles,
   type RunRecord,
@@ -1889,7 +1890,7 @@ async function surveyTerminalJobs(
         ].filter((s): s is string => typeof s === "string" && s.length > 0),
       );
       const continuations = new Set(
-        [assignment.continuation, ...(assignment.settledContinuations ?? [])]
+        [assignment.continuation, ...priorContinuationReservations(assignment)]
           .flatMap((item) => item ? [item.id] : []),
       );
       const checkout = assignment.worktree ?? handoff.started?.worktree ??
@@ -2071,7 +2072,7 @@ function assignmentAttempts(assignment: Assignment): Attempt[] {
     ended: originalEnded,
     ...(originalEnded ? {} : { unresolvedAt: handoff.outcome?.recordedAt }),
   }];
-  for (const item of assignment.settledContinuations ?? []) {
+  for (const item of priorContinuationReservations(assignment)) {
     attempts.push({ id: item.id, reservation: item.allowanceReservation, ended: true });
   }
   if (assignment.continuation) {

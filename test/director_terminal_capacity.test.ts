@@ -2450,6 +2450,10 @@ Deno.test("activity restores the amount of the exact attempt it names", async ()
     await gemini(replacedContinuation(), { ...job, continuationId: "continuation-1" }),
     [2, 0.2],
   );
+  // Records created before settledContinuations existed retain the full prior attempt.
+  const legacy = replacedContinuation();
+  delete legacy.assignments[0].settledContinuations;
+  assertEquals(await gemini(legacy, { ...job, continuationId: "continuation-1" }), [2, 0.2]);
 });
 
 Deno.test("a continuation needs room for the review its assignment still holds", () =>

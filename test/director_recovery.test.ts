@@ -3759,6 +3759,7 @@ esac`,
             "launch digest",
             "receipt digest",
             "released reservation",
+            "released share",
           ] as const
         ) {
           const savedConflict = await readRun(run.runId, options);
@@ -3791,6 +3792,22 @@ esac`,
                 allowances: ["agy-gemini"],
                 reservedAt: "2026-12-27T01:00:00.000Z",
                 releasedAt: "2026-12-27T01:00:01.000Z",
+              };
+              break;
+            case "released share":
+              cont.allowanceReservation = {
+                allowances: ["agy-gemini", "codex"],
+                reservedAt: "2026-12-27T01:00:00.000Z",
+                releases: [{
+                  allowance: "agy-gemini",
+                  roles: ["worker"],
+                  releasedAt: "2026-12-27T01:00:01.000Z",
+                  basis: "operator-accepted",
+                  reason: "released",
+                  evidence: "receipt",
+                  authorization: "approved",
+                  decidedBy: { sessionId: SESSION_A, coordinatorGeneration: 1 },
+                }],
               };
               break;
           }
