@@ -1702,8 +1702,9 @@ for (
     }));
 }
 
-for (const command of ["launch-pr", "recheck-pr"]) {
-  Deno.test(`${command} retires only the unbound linked Neon review after dev advances`, () =>
+for (const mode of ["launch-pr", "recheck-pr", "separate signed review"]) {
+  const command = mode === "launch-pr" ? mode : "recheck-pr";
+  Deno.test(`${mode} retires only the unbound linked Neon review after dev advances`, () =>
     withDirectorFixture(async (fx) => {
       const { runId, options, source, prs, queue, data } = await linkedReview(fx, { draft: true });
       const worker = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
@@ -1714,7 +1715,24 @@ for (const command of ["launch-pr", "recheck-pr"]) {
       };
       let starts = 0, unchanged = true, idle = true, unposted = true, intervene = false;
       const advanced = "e".repeat(40);
+      const external = mode === "separate signed review";
+      const body = "## PR Review Summary\n\n**✅ Approved**\n\n🤖 Reviewed by agy — Gemini Neon";
+      const submittedAt = "2030-01-01T00:00:00Z";
+      let changedPost = false;
+      const github = githubPrHandoffSource(runId, director, {
+        command: (_name, args) => {
+          assert(args.includes(`repos/${repo}/pulls/11/reviews?per_page=100`));
+          return Promise.resolve(JSON.stringify([[{
+            id: 42,
+            commit_id: head,
+            state: "COMMENTED",
+            submitted_at: submittedAt,
+            body: changedPost ? "unrelated review" : body,
+          }]]));
+        },
+      });
       const prHandoffSource = {
+        separateReview: github.separateReview,
         ...source,
         issueHistory: queue.issueHistory,
         pullRequests: prs,
@@ -1722,7 +1740,15 @@ for (const command of ["launch-pr", "recheck-pr"]) {
         inspect: async (_repo: string, _number: number, issues?: typeof local[]) => {
           if (!issues && data.tip !== base) throw new Error("The linked PR changed");
           const item = await source.inspect();
-          if (data.tip !== base) item.branch!.state = "behind";
+          if (data.tip !== base) {
+            item.branch!.state = "behind";
+            if (external) {
+              item.review!.findings = {
+                reviews: [{ body, submittedAt, commit: { oid: head } }],
+                comments: [],
+              };
+            }
+          }
           return item;
         },
         stopped: () => {
@@ -1730,7 +1756,7 @@ for (const command of ["launch-pr", "recheck-pr"]) {
           return Promise.resolve(idle);
         },
         checkout: () => Promise.resolve((unchanged ? "c" : "f").repeat(64)),
-        terminalReviewUnposted: () => Promise.resolve(unposted),
+        terminalReviewUnposted: () => Promise.resolve(!external && unposted),
         baseAdvanced: (_repo: string, old: string, tip: string) => {
           if (old !== base || tip !== advanced) throw new Error("Unverified ancestry");
           return Promise.resolve();
@@ -1781,7 +1807,9 @@ for (const command of ["launch-pr", "recheck-pr"]) {
       await assertRejects(() => check());
       idle = true;
       unposted = false;
+      changedPost = true;
       await assertRejects(() => check());
+      changedPost = false;
       unposted = true;
       data.tip = "f".repeat(40);
       await assertRejects(() => check());
@@ -1819,6 +1847,8 @@ for (const command of ["launch-pr", "recheck-pr"]) {
       assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
       assertEquals(attempt.prAction?.launchConsumed, undefined);
       assertEquals(after.assignments[0], before.assignments[0]);
+      assertEquals(after.reviewReceipts, before.reviewReceipts);
+      assertEquals(after.reviewPosts, before.reviewPosts);
       assertEquals(after.recoveryHolds, before.recoveryHolds);
       await assertRejects(() => check());
       assertEquals(starts, 0);

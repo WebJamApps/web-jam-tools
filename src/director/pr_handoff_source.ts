@@ -185,7 +185,9 @@ export async function terminalReviewFindings(
   repository: string,
   number: number,
   command: Command,
-): Promise<{ reviews: Array<{ body: string; commit: { oid: string } }> }> {
+): Promise<
+  { reviews: Array<{ body: string; commit: { oid: string }; submittedAt: string; state: string }> }
+> {
   issueKey({ repo: repository, number });
   const pages: unknown = JSON.parse(
     await command("gh", [
@@ -224,12 +226,17 @@ export async function terminalReviewFindings(
       !isCommitSha(row.commit_id) || typeof row.body !== "string" ||
       typeof row.state !== "string" ||
       !["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"].includes(row.state) ||
-      isoTimestampMs(row.submitted_at) === undefined
+      typeof row.submitted_at !== "string" || isoTimestampMs(row.submitted_at) === undefined
     ) {
       throw new Error("Review history is ambiguous");
     }
     ids.add(row.id as number);
-    return { body: row.body, commit: { oid: row.commit_id } };
+    return {
+      body: row.body,
+      commit: { oid: row.commit_id },
+      submittedAt: row.submitted_at,
+      state: row.state,
+    };
   });
   return { reviews };
 }
@@ -265,7 +272,12 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     }
     return runs.flatMap((entry) => "record" in entry ? [entry.record] : []);
   };
-  const terminalReview = async (assignment: Assignment, refusedAuthor?: string, posted = false) => {
+  const terminalReview = async (
+    assignment: Assignment,
+    evidence: { author?: string; posted?: true } | { separate: unknown },
+  ) => {
+    const refusedAuthor = "author" in evidence ? evidence.author : undefined;
+    const posted = "posted" in evidence && evidence.posted;
     const action = assignment.prAction;
     if (!action || assignment.skill !== "pr-review") return false;
     const handoff = assignment.handoffs.at(-1)!;
@@ -308,6 +320,28 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       assignment.number,
       command,
     );
+    if ("separate" in evidence) {
+      const { separate } = evidence;
+      // No route ever bound this reservation. Verify a separate, already published review
+      // against both GitHub reads. It is never a receipt for this handoff or the new base.
+      if (
+        assignment.status !== "intended" || assignment.worker.tool !== "agy" ||
+        handoff.agyPrRoute || handoff.started || handoff.outcome || action.launchConsumed ||
+        assignment.worker.sessionRef || !separate || typeof separate !== "object" ||
+        !("reviews" in separate) || !Array.isArray(separate.reviews) ||
+        separate.reviews.length !== 1 ||
+        !("comments" in separate) || !Array.isArray(separate.comments) ||
+        separate.comments.length ||
+        findings.reviews.length !== 1
+      ) return false;
+      const [row] = findings.reviews;
+      const [seen] = separate.reviews;
+      return row.state !== "DISMISSED" && row.commit.oid === action.head &&
+        row.body === seen?.body && seen?.commit?.oid === action.head &&
+        row.submittedAt === seen.submittedAt &&
+        Date.parse(row.submittedAt) >= Date.parse(handoff.intendedAt) &&
+        isSignedReviewBody(row.body) && !!signedReviewer(row.body) && clear(await readRuns());
+    }
     if (posted) {
       const runs = await readRuns();
       const posts = runs.find((r) => r.runId === runId)?.reviewPosts?.filter((entry) =>
@@ -1012,8 +1046,9 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const observed = await recovery(assignment);
       return observed.worker === "stopped" && observed.worktree === "unchanged";
     },
-    terminalReviewUnposted: (assignment, author) => terminalReview(assignment, author),
-    historicalPost: (assignment, author) => terminalReview(assignment, author, true),
+    terminalReviewUnposted: (assignment, author) => terminalReview(assignment, { author }),
+    separateReview: (assignment, findings) => terminalReview(assignment, { separate: findings }),
+    historicalPost: (assignment, author) => terminalReview(assignment, { author, posted: true }),
     ...(dependencies.workerAuthor ? { workerAuthor: dependencies.workerAuthor } : {}),
     async reviewed(assignment: Assignment, item: QueueItemEvidence, author: string) {
       const action = assignment.prAction, handoff = assignment.handoffs.at(-1);

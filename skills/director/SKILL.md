@@ -143,7 +143,8 @@ whether the unused review can return to the queue. If an earlier launch stopped 
 and the same coordinator still has the exact preparation, run
 `recheck-pr <run-id> <assignment> <handoff-id> <prepared-prompt>` from that preparation.
 This command cannot start a worker. After a verified refusal, refresh `queue <run-id>` for the
-current action. Preserve an unresolved attempt and follow “Recovering a pull request” in the design.
+current action. Keep a separately verified review with its original commit. It grants no approval
+for the new target. Preserve unresolved attempts under “Recovering a pull request” in the design.
 
 For a held pull request (in a repository PR queue or linked to an issue), run
 `reconcile-held <run-id> pr:<owner/repo>#<number>` without an issue plan. Director rereads the saved

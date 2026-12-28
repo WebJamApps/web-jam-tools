@@ -116,6 +116,11 @@ export interface PrHandoffSource extends QueueSource {
     assignment: import("./record.ts").Assignment,
     refusedAuthor?: string,
   ): Promise<boolean>;
+  /** Verify a separate signed post without treating it as this reservation's result. */
+  separateReview?(
+    assignment: RunRecord["assignments"][number],
+    findings: unknown,
+  ): Promise<boolean>;
   historicalPost?(assignment: import("./record.ts").Assignment, author: string): Promise<boolean>;
   workerAuthor?: typeof verifiedWorkerAuthor;
   reviewed?: (
@@ -849,7 +854,6 @@ async function refuseAdvancedReview(
       reviewQueue([item]).items[0].action !== "repair-base" ||
       !review || review.head !== pr.head || review.baseTip !== tip ||
       (review.baseBranch !== undefined && review.baseBranch !== action.baseBranch) ||
-      hasRemoteActivitySinceAttempt(review.findings, handoff.intendedAt, pr.head) ||
       await source.checkout(repository, action.worktree, action.head, "pr-review") !==
         action.worktreeDigest
     ) return;
@@ -858,13 +862,19 @@ async function refuseAdvancedReview(
   };
   const first = await read();
   if (!first) return;
+  const findings = first.review!.findings;
+  const activity = hasRemoteActivitySinceAttempt(findings, handoff.intendedAt, action.head);
+  const note = activity ? " A separate signed review remains on the original head." : "";
   const reason =
-    `Review refused before launch. ${action.baseBranch} advanced from ${action.baseTip} to ${first.currentBaseTip}. Refresh the queue for branch repair.`;
+    `Review refused before launch. ${action.baseBranch} advanced from ${action.baseTip} to ${first.currentBaseTip}.${note} Refresh the queue for branch repair.`;
   await refuseStaleReview(record, key, handoff.id, reason, async (refused) => {
     if (!await source.stopped(refused)) return false;
     const latest = await read();
-    return !!latest && sameInspection(first, latest) && await terminalReviewUnposted(assignment) &&
-      await source.stopped(refused);
+    if (!latest || !sameInspection(first, latest)) return false;
+    const settled = activity
+      ? !!findings && await source.separateReview?.(assignment, findings) === true
+      : await terminalReviewUnposted(assignment);
+    return settled && await source.stopped(refused);
   }, options);
   return { evidence: { notStarted: true }, turn: "failed", launchRefusal: reason };
 }
