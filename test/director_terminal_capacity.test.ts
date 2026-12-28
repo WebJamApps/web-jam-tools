@@ -975,6 +975,19 @@ await Deno.rename(reqDir + "/server-stopped.tmp", reqDir + "/server-stopped");
     }
   };
 
+  const runTmux = async (args: string[]) => {
+    const out = await new Deno.Command("tmux", {
+      args: ["-S", tmuxSocket, ...args],
+      clearEnv: true,
+      env: cleanEnv,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+    return new TextDecoder().decode(out.stdout).trim();
+  };
+
   const waitForServerShutdown = async () => {
     try {
       const pid = Number(await waitForFile(join(root, "server-ready"), 15_000));
@@ -988,19 +1001,6 @@ await Deno.rename(reqDir + "/server-stopped.tmp", reqDir + "/server-stopped");
     } catch {
       throw new Error("Fixture server shutdown was not confirmed; temporary files retained");
     }
-  };
-
-  const runTmux = async (args: string[]) => {
-    const out = await new Deno.Command("tmux", {
-      args: ["-S", tmuxSocket, ...args],
-      clearEnv: true,
-      env: cleanEnv,
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
-    assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
-    return new TextDecoder().decode(out.stdout).trim();
   };
 
   let serverStarted = false;
