@@ -2031,7 +2031,7 @@ export async function directorCommand(
         runId,
         options.director,
         options.pullRequests,
-        localRecoverySource(options.director),
+        options.recoveryInspect ?? localRecoverySource(options.director),
         true,
         undefined,
         undefined,

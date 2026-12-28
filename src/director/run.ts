@@ -153,10 +153,12 @@ import {
 } from "./store.ts";
 import { issueKey, type IssueRef } from "./discovery.ts";
 import { githubDiscovery } from "./discovery_github.ts";
+import { isBranchName } from "./branch_target.ts";
 import {
   type IssuePrLink,
   matchesLink,
   savedLink,
+  savedLinksFor,
   stillSelected,
   verifyIssueLink,
 } from "./issue_pr_links.ts";
@@ -2354,12 +2356,94 @@ export function refreshCreatedRepairCheckout(
   return refusing(async () => {
     const identity = await verifyCoordinator(options), call = await invocation(identity, options);
     return await withFileLock(ownershipLockPath(options), async () => {
+      await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for ownership",
+        );
+      }
       const original = expected.repairCheckouts?.find((item) => item.id === claimId);
+      const sourceBranch = original && savedClaimSource(expected, original);
       if (
         !original || original.status !== "created" || !original.digest ||
-        !/^[0-9a-f]{40}$/i.test(tip) || tip === original.baseTip
+        !/^[0-9a-f]{40}$/i.test(tip) || tip === original.baseTip ||
+        live.state !== "open" ||
+        live.repository.toLowerCase() !== original.repository.toLowerCase() ||
+        live.number !== original.number ||
+        live.head !== original.head ||
+        live.baseBranch !== original.baseBranch ||
+        live.draft !== (original.draft === true) ||
+        live.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
+        !sourceBranch?.branch || !sourceBranch.confirms(live.headBranch)
       ) {
         throw new DirectorRefusal("conflict", "The created repair checkout cannot be refreshed");
+      }
+      let linkedIssues: Set<string> | undefined;
+      if (expected.scope.kind === "prs") {
+        const matches = (expected.pullRequests ?? []).filter((item) =>
+          item.pullRequest.repository.toLowerCase() === original.repository.toLowerCase() &&
+          item.pullRequest.number === original.number
+        );
+        const tracked = matches.length === 1 ? matches[0] : undefined;
+        if (
+          !tracked || tracked.obstacle || tracked.pullRequest.state !== "open" ||
+          tracked.pullRequest.head !== original.head ||
+          tracked.pullRequest.baseBranch !== original.baseBranch ||
+          tracked.pullRequest.draft !== (original.draft === true) ||
+          tracked.pullRequest.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
+          (tracked.pullRequest.headBranch !== undefined &&
+            !sourceBranch.confirms(tracked.pullRequest.headBranch))
+        ) {
+          throw new DirectorRefusal("conflict", "The tracked pull request cannot be verified");
+        }
+      } else {
+        const links = savedLinksFor(expected, original.repository, original.number);
+        if (links.length === 0) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The linked PR for this repair checkout is missing",
+          );
+        }
+        if (links.length > 1) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Duplicate issue links exist for this repair checkout",
+          );
+        }
+        const link = links[0];
+        if (link.unverified) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The issue link for this repair checkout is unverified",
+          );
+        }
+        const selected = new Set(expected.selectedIssueRefs?.map(issueKey));
+        if (!link.issues.length || !link.issues.every((issue) => selected.has(issueKey(issue)))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The linked issues for this repair checkout are no longer selected",
+          );
+        }
+        if (!Array.isArray(link.owners) || link.owners.some((owner) => owner !== runId)) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Another run owns the linked PR for this repair checkout",
+          );
+        }
+        if (
+          link.head !== original.head || link.baseBranch !== original.baseBranch ||
+          link.draft !== (original.draft === true) ||
+          link.headRepository?.toLowerCase() !== original.repository.toLowerCase() ||
+          !isBranchName(link.headBranch) || !sourceBranch.confirms(link.headBranch) ||
+          !/^[0-9a-f]{40}$/i.test(link.baseTip)
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The original repair link references cannot be verified",
+          );
+        }
+        linkedIssues = new Set(link.issues.map(issueKey));
       }
       const key = assignmentKey(original.repository, original.number, "pr").toLowerCase();
       for (const entry of await listRuns(options)) {
@@ -2367,26 +2451,56 @@ export function refreshCreatedRepairCheckout(
           throw new DirectorRefusal("unreadable", "PR ownership is unreadable");
         }
         if (
-          entry.record.assignments.some((item) =>
-            isActiveForPr(item, original.repository, original.number) ||
-            ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
-              item.worktree === original.path
-          ) || entry.record.repairCheckouts?.some((item) =>
+          entry.record.assignments.some((item) => {
+            const targetsPr = isActiveForPr(item, original.repository, original.number) ||
+              (ACTIVE_STATUSES.includes(item.status) && item.skill === "fix-pr" &&
+                item.worktree === original.path);
+            const matchesThisPr =
+              (item.repository.toLowerCase() === original.repository.toLowerCase() &&
+                (item.number === original.number && item.targetKind === "pr" ||
+                  item.pullRequest?.number === original.number)) ||
+              (item.skill === "fix-pr" && item.worktree === original.path);
+            const possibleLaunch = matchesThisPr && (
+              (item.prAction?.launchConsumed === true &&
+                !["completed", "failed"].includes(item.status)) ||
+              (item.continuation !== undefined &&
+                item.continuation.outcome?.status !== "observed") ||
+              item.handoffs.some((handoff) => !handoff.outcome)
+            );
+            const ownsLinkedIssue = !!linkedIssues && item.targetKind !== "pr" &&
+              ACTIVE_STATUSES.includes(item.status) &&
+              linkedIssues.has(item.key.toLowerCase());
+            return targetsPr || possibleLaunch || ownsLinkedIssue;
+          }) || entry.record.repairCheckouts?.some((item) =>
             !["consumed", "cancelled"].includes(item.status) &&
             (item.path === original.path ||
               item.repository.toLowerCase() === original.repository.toLowerCase() &&
                 item.number === original.number) &&
             (entry.runId !== runId || item.id !== claimId)
-          )
-        ) throw new DirectorRefusal("conflict", "The repair has conflicting ownership");
+          ) ||
+          hasPendingWriteForPr(entry.record, original.repository, original.number, original.head)
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The repair has conflicting ownership, a possible launch, or a pending write",
+          );
+        }
       }
       return await withFileLock(runPaths(runId, options).lock, async () => {
         await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the lock",
+          );
+        }
         const record = await readOwned(runId, identity, options, call);
         if (
           JSON.stringify(record) !== JSON.stringify(expected) ||
           record.recoveryPending !== undefined ||
           hasBlockingQuestion(record, key, []) ||
+          record.recoveryReceiptHolds?.some((item) => item.key.toLowerCase() === key) ||
+          hasPendingWriteForPr(record, original.repository, original.number, original.head) ||
           record.transferIntents?.some((item) =>
             item.assignment.toLowerCase() === key && item.status !== "completed"
           ) ||
@@ -2416,14 +2530,26 @@ export function refreshCreatedRepairCheckout(
           headBranch: live.headBranch,
         };
         record.repairCheckouts!.push(replacement);
-        const tracked = record.pullRequests?.find((item) =>
-          item.pullRequest.repository.toLowerCase() === original.repository.toLowerCase() &&
-          item.pullRequest.number === original.number
-        );
-        if (tracked) {
+        if (record.scope.kind === "prs") {
+          const tracked = record.pullRequests!.find((item) =>
+            item.pullRequest.repository.toLowerCase() === original.repository.toLowerCase() &&
+            item.pullRequest.number === original.number
+          )!;
           tracked.pullRequest = live;
           tracked.baseTip = tip;
           delete tracked.approval;
+        } else {
+          const link = savedLinksFor(record, original.repository, original.number)[0]!;
+          link.baseTip = tip;
+          link.reportedBase = live.base;
+          link.headBranch = live.headBranch!;
+          link.owners = [runId];
+        }
+        if (record.reviewReceipts) {
+          record.reviewReceipts = record.reviewReceipts.filter((receipt) =>
+            !(receipt.repository.toLowerCase() === original.repository.toLowerCase() &&
+              receipt.number === original.number && receipt.baseTip !== tip)
+          );
         }
         record.recoveryHolds = record.recoveryHolds?.filter((item) => item.toLowerCase() !== key);
         return await save(record, options);
@@ -2601,7 +2727,9 @@ export function holdsRepair(
 export function savedClaimSource(record: RunRecord, claim: RepairCheckout): ConfirmedSource {
   return new ConfirmedSource(
     claim.headBranch,
-    listedSourceFor(record, claim.repository, claim.number, claim),
+    record.scope.kind === "prs"
+      ? listedSourceFor(record, claim.repository, claim.number, claim)
+      : undefined,
   );
 }
 

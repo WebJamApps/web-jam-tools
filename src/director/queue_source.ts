@@ -14,7 +14,13 @@ import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { openPrHistory } from "./pr_history.ts";
 import { issueKey } from "./discovery.ts";
-import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
+import {
+  matchesLink,
+  savedLink,
+  savedLinksFor,
+  stillSelected,
+  verifyIssueLink,
+} from "./issue_pr_links.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
@@ -603,19 +609,30 @@ export function githubQueueSource(
         const baseTip = pullRequest.state === "open"
           ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
           : undefined;
+        const reconcilingBase = ownCheckout && checkout!.claim.id === staleCheckoutId;
         if (
           (ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip &&
-          !(ownCheckout && checkout!.claim.id === staleCheckoutId)
+          !reconcilingBase
         ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
         }
         if (
           link && issues === undefined && (pullRequest.state !== "open" ||
-            !matchesLink(saved.record, repository, number, {
-              ...pullRequest,
-              baseTip: baseTip ?? "",
-            }) ||
-            pullRequest.draft !== link.draft || pullRequest.headRepository !== link.headRepository)
+            (reconcilingBase
+              ? link.unverified ||
+                savedLinksFor(saved.record, repository, number).length !== 1 ||
+                !matchesLink(saved.record, repository, number, {
+                  head: pullRequest.head,
+                  headBranch: pullRequest.headBranch,
+                  baseBranch: pullRequest.baseBranch,
+                  baseTip: link.baseTip,
+                })
+              : !matchesLink(saved.record, repository, number, {
+                ...pullRequest,
+                baseTip: baseTip ?? "",
+              })) ||
+            pullRequest.draft !== link.draft ||
+            pullRequest.headRepository?.toLowerCase() !== link.headRepository?.toLowerCase())
         ) {
           throw new Error("The linked PR changed. Refresh the review queue");
         }

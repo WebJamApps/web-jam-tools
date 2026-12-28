@@ -12,7 +12,8 @@ import {
   reservedInspection,
   sameInspection,
 } from "./pr_reading.ts";
-import { savedLink } from "./issue_pr_links.ts";
+import { issueKey } from "./discovery.ts";
+import { savedLink, savedLinksFor, verifyIssueLink } from "./issue_pr_links.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, type QueueSource, refreshForStart } from "./queue_run.ts";
@@ -32,6 +33,7 @@ import {
   type Assignment,
   assignmentAllowances,
   hasBlockingQuestion,
+  hasPendingWriteForPr,
   type RunRecord,
 } from "./record.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -527,6 +529,14 @@ export async function reconcileRepairCheckout(
   if (!confirmed.branch) {
     throw new Error("The original source branch of the repair checkout cannot be established");
   }
+  const links = record.scope.kind === "prs"
+    ? []
+    : savedLinksFor(record, claim.repository, claim.number);
+  if (record.scope.kind !== "prs" && links.length > 1) {
+    throw new Error("Duplicate issue links exist for this repair checkout");
+  }
+  const savedIssueLink = links.length === 1 ? links[0] : undefined;
+  const inspectIssues = savedIssueLink?.issues;
   const safeToCancel = async () => {
     const home = (options.env ?? ((name: string) => Deno.env.get(name)))("HOME"),
       repo = claim.repository.split("/")[1];
@@ -543,27 +553,89 @@ export async function reconcileRepairCheckout(
       branch.code === 1;
   };
   const validateSameHead = (item: Awaited<ReturnType<QueueSource["inspect"]>>) => {
-    const pr = item.pullRequest, action = reviewQueue([item]).items[0]?.action;
+    const pr = item.pullRequest, decision = reviewQueue([item]).items[0], action = decision?.action;
     if (
       pr.repository.toLowerCase() !== claim.repository.toLowerCase() ||
       pr.number !== claim.number ||
-      pr.state !== "open" || pr.draft !== (claim.draft === true) || pr.head !== claim.head ||
+      pr.head !== claim.head ||
       !confirmed.confirms(pr.headBranch) ||
       pr.baseBranch !== claim.baseBranch ||
+      pr.draft !== (claim.draft === true) ||
       pr.headRepository?.toLowerCase() !== claim.repository.toLowerCase() ||
-      (!item.currentBaseTip ||
-        (item.currentBaseTip !== claim.baseTip && claim.status !== "created")) ||
-      item.activeAuthor !== false || item.repairInProgress !== false ||
-      item.repairAccess !== "allowed" ||
-      !["repair-base", "fix-small", "fix-implementer"].includes(action ?? "")
+      !item.currentBaseTip ||
+      (item.currentBaseTip !== claim.baseTip && claim.status !== "created")
     ) {
       throw new Error("The PR repair evidence changed");
     }
+    if (pr.state !== "open" || action === "closed") {
+      throw new Error("The repair is no longer needed; the pull request is not open");
+    }
+    if (item.activeAuthor !== false || item.repairInProgress !== false) {
+      throw new Error(
+        item.obstacle ?? "The pull request has active work or unreadable ownership",
+      );
+    }
+    if (item.repairAccess !== "allowed") {
+      throw new Error("Repair access is not allowed for this pull request");
+    }
+    if (action === "ready" || action === "review") {
+      throw new Error(
+        "The repair is no longer needed; reassess the pull request before starting work",
+      );
+    }
+    if (!["repair-base", "fix-small", "fix-implementer"].includes(action ?? "")) {
+      throw new Error(
+        decision?.reason
+          ? `The PR repair cannot proceed: ${decision.reason}`
+          : "The PR repair evidence changed",
+      );
+    }
     return item;
   };
+  const validateLinkedEvidence = async (item: Awaited<ReturnType<QueueSource["inspect"]>>) => {
+    if (record.scope.kind === "prs") return;
+    if (!savedIssueLink) {
+      throw new Error("The linked PR for this repair checkout is missing");
+    }
+    if (savedIssueLink.unverified) {
+      throw new Error("The issue link for this repair checkout is unverified");
+    }
+    const selected = new Set(record.selectedIssueRefs?.map(issueKey));
+    if (
+      !savedIssueLink.issues.length ||
+      !savedIssueLink.issues.every((issue) => selected.has(issueKey(issue)))
+    ) {
+      throw new Error("The linked issues for this repair checkout are no longer selected");
+    }
+    if (
+      !Array.isArray(savedIssueLink.owners) ||
+      savedIssueLink.owners.some((owner) => owner !== runId)
+    ) {
+      throw new Error("Another run owns the linked PR for this repair checkout");
+    }
+    if (
+      savedIssueLink.head !== claim.head ||
+      savedIssueLink.baseBranch !== claim.baseBranch ||
+      savedIssueLink.draft !== (claim.draft === true) ||
+      savedIssueLink.headRepository?.toLowerCase() !== claim.repository.toLowerCase() ||
+      !isBranchName(savedIssueLink.headBranch) ||
+      !confirmed.confirms(savedIssueLink.headBranch) ||
+      !/^[0-9a-f]{40}$/i.test(savedIssueLink.baseTip)
+    ) {
+      throw new Error("The original repair link references cannot be verified");
+    }
+    if (
+      !Array.isArray(item.ownerRuns) || item.ownerRuns.length !== 1 || item.ownerRuns[0] !== runId
+    ) {
+      throw new Error("The linked PR does not have this run as sole owner");
+    }
+    if (source.issueHistory) {
+      await verifyIssueLink(record, savedIssueLink, source.issueHistory());
+    }
+  };
   const inspect = async () =>
-    validateSameHead(await source.inspect(claim.repository, claim.number));
-  const rawBefore = await source.inspect(claim.repository, claim.number);
+    validateSameHead(await source.inspect(claim.repository, claim.number, inspectIssues));
+  const rawBefore = await source.inspect(claim.repository, claim.number, inspectIssues);
   if (rawBefore.pullRequest.head !== claim.head) {
     if (record.scope.kind === "prs") {
       const tracked = record.pullRequests?.find((item) =>
@@ -582,7 +654,9 @@ export async function reconcileRepairCheckout(
     ) => {
       const [live, item] = await Promise.all([
         confirmed.read(source.pullRequests!, claim.repository, claim.number),
-        preloaded ? Promise.resolve(preloaded) : source.inspect(claim.repository, claim.number),
+        preloaded
+          ? Promise.resolve(preloaded)
+          : source.inspect(claim.repository, claim.number, inspectIssues),
       ]);
       const liveTip = await source.pullRequests!.baseTip(claim.repository, live.baseBranch);
       const pr = item.pullRequest;
@@ -734,42 +808,112 @@ export async function reconcileRepairCheckout(
     };
   }
   const before = validateSameHead(rawBefore);
+  if (claim.status === "created" || claim.status === "creating") {
+    await validateLinkedEvidence(before);
+  }
+  const verifyNoActiveRepairWorker = async () => {
+    if (dependencies.possibleLaunch) {
+      if (
+        await dependencies.possibleLaunch({
+          runId,
+          repository: claim.repository,
+          number: claim.number,
+          path: claim.path,
+          head: claim.head,
+        })
+      ) {
+        throw new Error("A worker launch remains possible for this repair reservation");
+      }
+    }
+    if (!await agyCheckoutIdle(claim.path, undefined, options)) {
+      throw new Error("An Antigravity worker process is active in this repair checkout");
+    }
+  };
   if (before.currentBaseTip !== claim.baseTip) {
-    const tracked = record.pullRequests?.find((item) =>
-      item.pullRequest.repository.toLowerCase() === claim.repository.toLowerCase() &&
-      item.pullRequest.number === claim.number
-    );
-    const original = tracked?.pullRequest, live = before.pullRequest;
+    const live = before.pullRequest;
     const tip = before.currentBaseTip!;
-    if (
-      !tracked || tracked.obstacle || !confirmed.confirms(live.headBranch) ||
-      original?.head !== claim.head ||
-      original.baseBranch !== claim.baseBranch || original.state !== "open" ||
-      original.headRepository?.toLowerCase() !== live.headRepository?.toLowerCase() ||
-      !source.pullRequests.compare || !claim.digest
-    ) throw new Error("The original repair references cannot be verified");
+    if (!claim.digest || claim.status !== "created") {
+      throw new Error("A completed repair checkout reservation with a fingerprint is required");
+    }
+    if (!source.pullRequests.compare) {
+      throw new Error("Live branch comparison is unavailable");
+    }
+    if (record.scope.kind === "prs") {
+      const matches = (record.pullRequests ?? []).filter((item) =>
+        item.pullRequest.repository.toLowerCase() === claim.repository.toLowerCase() &&
+        item.pullRequest.number === claim.number
+      );
+      const tracked = matches.length === 1 ? matches[0] : undefined;
+      const original = tracked?.pullRequest;
+      if (
+        !tracked || tracked.obstacle || !confirmed.confirms(live.headBranch) ||
+        original?.head !== claim.head ||
+        original.baseBranch !== claim.baseBranch || original.state !== "open" ||
+        original.draft !== (claim.draft === true) ||
+        original.headRepository?.toLowerCase() !== live.headRepository?.toLowerCase()
+      ) throw new Error("The original repair references cannot be verified");
+    }
+    const verifyRefreshLocalState = async () => {
+      await verifyNoActiveRepairWorker();
+      const digest = await verifyRepairCheckout(
+        claim.repository,
+        claim.number,
+        claim.path,
+        claim.head,
+        options,
+        dependencies,
+      );
+      if (digest !== claim.digest) {
+        throw new Error("The saved repair checkout changed");
+      }
+      const local = dependencies.inspectLocalWork
+        ? await dependencies.inspectLocalWork({
+          runId,
+          repository: claim.repository,
+          number: claim.number,
+          path: claim.path,
+          head: claim.head,
+        })
+        : await defaultInspectLocalWork(
+          {
+            runId,
+            id: claim.id,
+            repository: claim.repository,
+            number: claim.number,
+            path: claim.path,
+            head: claim.head,
+          },
+          true,
+          options,
+          dependencies,
+        );
+      if (!local.indexClean) {
+        throw new Error("The repair checkout has index or local working-tree changes");
+      }
+      if (local.separatePatches.length > 0) {
+        throw new Error("Separate repair patches require reconciliation before refresh");
+      }
+      if (local.pendingWrites.length > 0) {
+        throw new Error("Pending local repair artifacts block refreshing this reservation");
+      }
+    };
     const recheck = async () => {
       const current = await inspect();
+      await validateLinkedEvidence(current);
       if (
         !sameInspection(before, current) ||
-        await source.pullRequests!.baseTip(claim.repository, claim.baseBranch) !== tip ||
-        await verifyRepairCheckout(
-            claim.repository,
-            claim.number,
-            claim.path,
-            claim.head,
-            options,
-            dependencies,
-          ) !== claim.digest
+        await source.pullRequests!.baseTip(claim.repository, claim.baseBranch) !== tip
       ) {
         throw new Error("The PR or repair checkout changed during refresh");
       }
+      await verifyRefreshLocalState();
       compareBaseToTip(
         await source.pullRequests!.compare!(claim.repository, claim.baseTip, tip),
         claim.baseTip,
         tip,
       );
       const after = await inspect();
+      await validateLinkedEvidence(after);
       if (
         !sameInspection(before, after) ||
         await source.pullRequests!.baseTip(claim.repository, claim.baseBranch) !== tip ||
@@ -809,6 +953,16 @@ export async function reconcileRepairCheckout(
       throw new Error("An unexpected checkout or branch requires investigation");
     }
   } else {
+    if (claim.status === "created") {
+      await verifyNoActiveRepairWorker();
+      const prKey = `pr:${claim.repository}#${claim.number}`.toLowerCase();
+      if (
+        hasPendingWriteForPr(record, claim.repository, claim.number, claim.head) ||
+        record.recoveryReceiptHolds?.some((item) => item.key.toLowerCase() === prKey)
+      ) {
+        throw new Error("A pending write or delivery hold blocks reconciling this repair checkout");
+      }
+    }
     digest = await verifyRepairCheckout(
       claim.repository,
       claim.number,
@@ -822,6 +976,9 @@ export async function reconcileRepairCheckout(
     }
   }
   const after = await inspect();
+  if (claim.status === "created" || claim.status === "creating") {
+    await validateLinkedEvidence(after);
+  }
   if (
     !sameInspection(before, after) || (unstarted && !await safeToCancel()) ||
     (digest && digest !== await verifyRepairCheckout(
@@ -844,5 +1001,9 @@ export async function reconcileRepairCheckout(
   if (current.record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())) {
     await releaseRecoveryHold(runId, key, JSON.stringify(current.record), options);
   }
-  return { status: unstarted ? "cancelled" : "created", path: claim.path };
+  return {
+    status: unstarted ? "cancelled" : "created",
+    path: claim.path,
+    ...(unstarted ? {} : { claimId: claim.id, baseTip: claim.baseTip }),
+  };
 }

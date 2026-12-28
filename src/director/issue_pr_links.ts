@@ -34,6 +34,17 @@ export function savedLinks(record: RunRecord): IssuePrLink[] {
   return queue?.issueLinks ?? [];
 }
 
+export function savedLinksFor(
+  record: RunRecord,
+  repository: string,
+  number: number,
+): IssuePrLink[] {
+  return savedLinks(record).filter((item) =>
+    item.number === number &&
+    item.repository.toLowerCase() === repository.toLowerCase()
+  );
+}
+
 export function savedLink(record: RunRecord, repository: string, number: number) {
   return savedLinks(record).find((item) =>
     item.number === number &&
