@@ -3,6 +3,7 @@ import { fromFileUrl, join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
+import { installAlertFixture } from "./support/codex_alert_fixture.ts";
 import { finishAssignment, recordOutcome, startRun } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
@@ -134,6 +135,7 @@ Deno.test("installed Director reads paginated PR history once per pass and stops
         );
       }
     }
+    await installAlertFixture(root, home);
     assertEquals(installCodex({ home, repo: root }), 0);
 
     // Local Codex model cache, session rollout, and tier design for review ranks.
@@ -893,6 +895,7 @@ printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS"}}\
         );
       }
     }
+    await installAlertFixture(root, home);
     assertEquals(installCodex({ home, repo: root }), 0);
 
     const codexHome = join(home, ".codex");

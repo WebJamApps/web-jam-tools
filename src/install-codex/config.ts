@@ -10,11 +10,29 @@ export function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function managed(handler: unknown, home: string): boolean {
+export function alertSource(command: string): boolean {
+  return /agent-alert\.sh|codex-permission-alert\.sh|notify-send|ntfy|\bcurl\b/i.test(command);
+}
+
+function managed(handler: unknown, home: string, event: Event): boolean {
   if (!object(handler) || handler.type !== "command" || typeof handler.command !== "string") {
     return false;
   }
   const command = handler.command;
+  if (event === "PermissionRequest") {
+    const current = hookCommand(join(home, ".claude/hooks/codex-permission-alert.sh"));
+    const legacy = `${join(home, ".claude/hooks/agent-alert.sh")} codex prompt`;
+    if (
+      command === current || command === legacy ||
+      command === "$HOME/.claude/hooks/agent-alert.sh codex prompt"
+    ) return true;
+    if (alertSource(command)) {
+      throw new Error(
+        "conflicting Codex permission alert source; inspect registration before installing",
+      );
+    }
+    return false;
+  }
   const directory = join(home, ".claude/hooks") + "/";
   // Only a command executing a script in our installed hook directory is ours.
   // An unrelated command mentioning that directory in its arguments is preserved.
@@ -56,6 +74,7 @@ const GROUP_HEADERS: Record<Event, RegExp> = {
   PostToolUse: /^\s*\[\[\s*hooks\s*\.\s*PostToolUse\s*\]\]\s*(?:#.*)?$/,
   Stop: /^\s*\[\[\s*hooks\s*\.\s*Stop\s*\]\]\s*(?:#.*)?$/,
   UserPromptSubmit: /^\s*\[\[\s*hooks\s*\.\s*UserPromptSubmit\s*\]\]\s*(?:#.*)?$/,
+  PermissionRequest: /^\s*\[\[\s*hooks\s*\.\s*PermissionRequest\s*\]\]\s*(?:#.*)?$/,
 };
 
 const HANDLER_HEADERS: Record<Event, RegExp> = {
@@ -64,6 +83,7 @@ const HANDLER_HEADERS: Record<Event, RegExp> = {
   PostToolUse: /^\s*\[\[\s*hooks\s*\.\s*PostToolUse\s*\.\s*hooks\s*\]\]\s*(?:#.*)?$/,
   Stop: /^\s*\[\[\s*hooks\s*\.\s*Stop\s*\.\s*hooks\s*\]\]\s*(?:#.*)?$/,
   UserPromptSubmit: /^\s*\[\[\s*hooks\s*\.\s*UserPromptSubmit\s*\.\s*hooks\s*\]\]\s*(?:#.*)?$/,
+  PermissionRequest: /^\s*\[\[\s*hooks\s*\.\s*PermissionRequest\s*\.\s*hooks\s*\]\]\s*(?:#.*)?$/,
 };
 
 /** Line ranges [start, end) of the installer's own hook tables for one event. */
@@ -94,7 +114,7 @@ function managedRanges(
     if (handlerStarts.length !== handlers.length) {
       throw inPlaceError(`a hooks.${event} table does not use [[hooks.${event}.hooks]] tables`);
     }
-    const ours = handlers.map((handler) => managed(handler, home));
+    const ours = handlers.map((handler) => managed(handler, home, event));
     if (!ours.includes(true)) return;
     if (!ours.includes(false)) ranges.push([start, end]);
     else {
@@ -306,8 +326,8 @@ export function updateConfig(
       if (!object(group) || !Array.isArray(group.hooks)) {
         throw new Error(`hooks.${event}: expected nested hooks array`);
       }
-      const kept = group.hooks.filter((handler: unknown) => !managed(handler, home));
-      const ours = group.hooks.filter((handler: unknown) => managed(handler, home));
+      const kept = group.hooks.filter((handler: unknown) => !managed(handler, home, event));
+      const ours = group.hooks.filter((handler: unknown) => managed(handler, home, event));
       if (ours.length) own.push({ ...group, hooks: ours });
       if (kept.length || !ours.length) other.push({ ...group, hooks: kept });
     }

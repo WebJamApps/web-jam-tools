@@ -1337,6 +1337,18 @@ for (const skill of ["design-issue", "fix-pr", "director"]) {
         }
       }
 
+      await Deno.mkdir(join(fixtureCanonical, "hooks"), { recursive: true });
+      await Deno.copyFile(
+        join(root, "hooks/codex-permission-alert.sh"),
+        join(fixtureCanonical, "hooks/codex-permission-alert.sh"),
+      );
+      await Deno.copyFile(
+        join(root, "scripts/agent-alert.sh"),
+        join(fixtureCanonical, "scripts/agent-alert.sh"),
+      );
+      const { installAlertFixture } = await import("./support/codex_alert_fixture.ts");
+      await installAlertFixture(fixtureCanonical, tempHome);
+
       const code = installCodex({ home: tempHome, repo: fixtureCanonical });
       assertEquals(code, 0, "installCodex should succeed");
 

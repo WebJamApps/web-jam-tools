@@ -1291,6 +1291,14 @@ Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift an
     `${REPO_ROOT}git-hooks`,
   ];
   try {
+    const claudeAlert = [{
+      matcher: "permission_prompt",
+      hooks: [{ type: "command", command: "$HOME/.claude/hooks/agent-alert.sh claude prompt" }],
+    }];
+    await Deno.writeTextFile(
+      settingsPath,
+      JSON.stringify({ hooks: { Notification: claudeAlert } }),
+    );
     const installRes = await run("bash", args, env);
     assertEquals(installRes.code, 0, installRes.stdout + installRes.stderr);
 
@@ -1304,6 +1312,13 @@ Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift an
     const matching = await verify();
     assertEquals(matching.code, 0, matching.stdout + matching.stderr);
     assertStringIncludes(matching.stdout, "check passed (no drift)");
+    assertEquals(JSON.parse(await Deno.readTextFile(settingsPath)).hooks.Notification, claudeAlert);
+    const agy = JSON.parse(await Deno.readTextFile(`${directory}/hooks.json`));
+    assert(
+      agy.hooks.PreToolUse.some((group: { hooks: { command: string }[] }) =>
+        group.hooks.some((hook) => hook.command === "$HOME/.claude/hooks/agy-prompt-watch.sh")
+      ),
+    );
 
     const beforeStandalone = snapshotInstallation(directory);
     const standalone = await run("bash", [

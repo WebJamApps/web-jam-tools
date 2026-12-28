@@ -6,7 +6,7 @@
 # 1. Marks the waiting agent's tab in the `agents` tmux session (shows in red
 #    with `!` in the status bar; clears when the tab is switched to).
 # 2. At the "prompt" moment (an approval or question prompt is on screen),
-#    sends an ntfy notification to the tablet and phone with the body:
+#    sends an ntfy phone alert with the body:
 #    "<Agent> is waiting for you".
 #    At the "finished" moment (the agent finished its turn and is idle),
 #    no notification is sent (tab mark only).
@@ -86,8 +86,11 @@ if [ "$MOMENT" != "prompt" ] && [ "$MOMENT" != "finished" ]; then
   MOMENT="finished"
 fi
 
-# 1. Mark the waiting agent's tab in tmux (agents.sh owns the after-select-window hook that clears it).
-"${TMUX_CMD[@]}" set -w -t "$TMUX_PANE" @waiting 1 2>/dev/null || true
+# The managed Codex handler checks ownership independently before each effect.
+if [ "${4:-}" != "send-only" ]; then
+  "${TMUX_CMD[@]}" set -w -t "$TMUX_PANE" @waiting 1 2>/dev/null || true
+fi
+if [ "${4:-}" = "mark-only" ]; then skip; fi
 
 # For a finished turn, the alert only marks the tab.
 if [ "$MOMENT" = "finished" ]; then

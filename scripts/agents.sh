@@ -129,7 +129,7 @@ CLAUDE_CMD="${AGENTS_CLAUDE_CMD:-claude --settings $CLAUDE_SETTINGS}"
 # $HOME expands here (the single quotes sit inside a double-quoted default); Codex runs
 # the notify argv without a shell, so it needs the real path.
 # shellcheck disable=SC2016 # false positive, see above
-CODEX_CMD="${AGENTS_CODEX_CMD:-codex -c 'hooks.PermissionRequest=[{matcher=\".*\",hooks=[{type=\"command\",command=\"$HOME/.claude/hooks/agent-alert.sh codex prompt\"}]}]' -c 'notify=[\"$HOME/.claude/hooks/agent-alert.sh\", \"codex\", \"finished\"]'}"
+CODEX_CMD="${AGENTS_CODEX_CMD:-codex -c 'notify=[\"$HOME/.claude/hooks/agent-alert.sh\", \"codex\", \"finished\"]'}"
 AGY_CMD="${AGENTS_AGY_CMD:-agy}"
 UPDATE_CMD="${AGENTS_UPDATE_CMD:-$REPO_DIR/scripts/update-all.sh}"
 CHECK_TOKEN_EXPIRY_CMD="${AGENTS_CHECK_TOKEN_EXPIRY_CMD:-deno task --config "$REPO_DIR/deno.json" check-token-expiry}"

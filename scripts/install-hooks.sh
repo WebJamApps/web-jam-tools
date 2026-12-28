@@ -126,6 +126,9 @@ SUBAGENT_STOP_HOOKS=(track-subagent-stop.sh)
 # model sees it. agy's equivalent is AGY_ONLY_PRE_INVOCATION_HOOKS below.
 USER_PROMPT_SUBMIT_HOOKS=(block-personal-numbers-prompt.sh)
 
+# Codex alone registers this handler in config.toml, never in Claude or agy.
+CODEX_PERMISSION_REQUEST_HOOKS=(codex-permission-alert.sh)
+
 # PreToolUse hooks this installer keeps registered in settings.json, as
 # "<matcher>::<script>" pairs (web-jam-tools#265 — generalized from a
 # Bash-only array so a hook can be wired to ANY PreToolUse matcher, not just

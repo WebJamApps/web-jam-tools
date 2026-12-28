@@ -11,6 +11,7 @@ import {
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
+import { installAlertFixture } from "./support/codex_alert_fixture.ts";
 
 const exercisePrRun = (launchMode: "single" | "pair") =>
   withDirectorFixture(async (fx) => {
@@ -40,6 +41,7 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
         await Deno.writeTextFile(join(hooksDir, name), "#!/bin/sh\nexit 0\n");
       }
     }
+    await installAlertFixture(root, home);
     assertEquals(installCodex({ home, repo: root }), 0);
     assertEquals(installCodex({ home, repo: root, check: true }), 0);
     assertEquals(
@@ -491,6 +493,7 @@ for (const scope of ["urgent", "epic"] as const) {
           );
         }
       }
+      await installAlertFixture(root, home);
       assertEquals(installCodex({ home, repo: root }), 0);
       assertEquals(installCodex({ home, repo: root, check: true }), 0);
       const codexHome = join(home, ".codex"), sessions = join(codexHome, "sessions/2026/12/18");

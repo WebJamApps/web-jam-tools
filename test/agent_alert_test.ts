@@ -14,7 +14,306 @@
 // 10. notification body is exactly `<Agent> is waiting for you`
 // 11. exercises the change itself: run claude finished and prompt inside agents session claude tab
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { hasActiveUserTurn, permissionAlert } from "../hooks/lib/codex_permission_alert.ts";
+import type { Endpoint } from "../src/agent-message/record.ts";
+import { tmuxRunner } from "../src/agents-web/server.ts";
+
+Deno.test("managed Codex handler sends once per event from its verified pane", async () => {
+  const home = await Deno.makeTempDir({ prefix: "codex-permission-test-" });
+  const socket = home + "/tmux.sock";
+  const tmux = tmuxRunner(["-S", socket, "-f", "/dev/null"]);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const turn = "22222222-2222-4222-8222-222222222222";
+  const rollout = `${home}/.codex/sessions/day/rollout-${id}.jsonl`;
+  const lock = `${home}/.codex/thread-writer-locks/${id}.lock`;
+  const rows = [
+    { type: "session_meta", payload: { id, source: "cli", originator: "codex-tui" } },
+    { type: "event_msg", payload: { type: "task_started", turn_id: turn } },
+    { type: "turn_context", payload: { turn_id: turn, model: "test", effort: "high" } },
+    {
+      type: "response_item",
+      timestamp: "2026-01-01T00:00:00Z",
+      payload: {
+        type: "message",
+        role: "user",
+        id: "input",
+        content: [{ type: "input_text", text: "test" }],
+        internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+      },
+    },
+  ];
+  try {
+    for (
+      const dir of [
+        home + "/.codex/sessions/day",
+        home + "/.codex/thread-writer-locks",
+        home + "/.claude/hooks",
+        home + "/bin",
+      ]
+    ) await Deno.mkdir(dir, { recursive: true });
+    await Deno.writeTextFile(rollout, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    await Deno.writeTextFile(lock, "");
+    await Deno.symlink("/bin/bash", home + "/codex");
+    await Deno.symlink(ALERT_SCRIPT, home + "/.claude/hooks/agent-alert.sh");
+    await Deno.writeTextFile(
+      home + "/bin/curl",
+      '#!/bin/sh\nfor arg in "$@"; do case "$arg" in X-Sequence-ID:*) exit 99;; esac; done\nprintf "attempt\\n" >> "$CURL_OUT"\nexit "${CURL_FAILURE:-0}"\n',
+    );
+    await Deno.chmod(home + "/bin/curl", 0o755);
+    const created = await tmux([
+      "new-session",
+      "-d",
+      "-s",
+      "agents",
+      "-n",
+      "codex",
+      "-P",
+      "-F",
+      "#{pane_id}",
+      "/bin/bash",
+      "-c",
+      'flock -F "$1" "$2" -c "echo pending-question; read -r line"',
+      "wrapper",
+      lock,
+      home + "/codex",
+    ]);
+    assertEquals(created.code, 0, created.stderr);
+    const pane = created.stdout.trim();
+    const info = await tmux(["display-message", "-p", "-t", pane, "#{pid}"]);
+    const env = {
+      HOME: home,
+      DENO_DIR: Deno.env.get("DENO_DIR") ?? `${Deno.env.get("HOME")}/.cache/deno`,
+      PATH: `${home}/bin:${Deno.env.get("PATH")}`,
+      TMUX: `${socket},${info.stdout.trim()},0`,
+      TMUX_PANE: pane,
+      NTFY_TOPIC: "test-only",
+      NTFY_SERVER: "http://127.0.0.1",
+      CURL_OUT: home + "/attempts",
+      WJT_SURFACE: "codex",
+    };
+    const invoke = async (payload: object, extra: Record<string, string> = {}) => {
+      const process = new Deno.Command("bash", {
+        args: [REPO_ROOT + "hooks/codex-permission-alert.sh"],
+        cwd: home,
+        env: { ...env, ...extra },
+        clearEnv: true,
+        stdin: "piped",
+        stdout: "piped",
+        stderr: "piped",
+      }).spawn();
+      const writer = process.stdin.getWriter();
+      await writer.write(new TextEncoder().encode(JSON.stringify(payload)));
+      await writer.close();
+      return await process.output();
+    };
+    // Wait for the foreground fake's exclusive writer lock, rather than racing startup.
+    const { Owners } = await import("../src/agent-message/owner.ts");
+    const details = await tmux([
+      "display-message",
+      "-p",
+      "-t",
+      pane,
+      "#{pid}\t#{pane_id}\t#{window_index}\t#{pane_tty}\t#{pane_pid}",
+    ]);
+    const [server, p, tab, tty, root] = details.stdout.trim().split("\t");
+    const owners = new Owners(home, env.TMUX);
+    let found = false;
+    for (let i = 0; i < 50 && !found; i++) {
+      found = await owners.identify({
+        server: Number(server),
+        pane: Number(p.slice(1)),
+        tab: Number(tab),
+        tty,
+        root: Number(root),
+      }, false).then(() => true, () => false);
+      if (!found) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(found, "fake Codex must hold its writer lock");
+    const payload = { session_id: id, turn_id: turn, transcript_path: rollout };
+    for (let i = 0; i < 2; i++) {
+      const result = await invoke(payload, { AGENT_ALERT_ID: "same-id" });
+      assertEquals(result.code, 0);
+      assertEquals(new TextDecoder().decode(result.stdout), "");
+      assertEquals(new TextDecoder().decode(result.stderr), "");
+    }
+    assertEquals(await Deno.readTextFile(home + "/attempts"), "attempt\nattempt\n");
+    const helperId = "33333333-3333-4333-8333-333333333333";
+    const helperTurn = "44444444-4444-4444-8444-444444444444";
+    const helperPath = `${home}/.codex/sessions/day/rollout-${helperId}.jsonl`;
+    const helperRows = [
+      {
+        type: "session_meta",
+        payload: {
+          id: helperId,
+          originator: "codex-tui",
+          source: { subagent: { thread_spawn: { parent_thread_id: id, depth: 1 } } },
+        },
+      },
+      { type: "event_msg", payload: { type: "task_started", turn_id: helperTurn } },
+      { type: "turn_context", payload: { turn_id: helperTurn, model: "test", effort: "high" } },
+    ];
+    await Deno.writeTextFile(
+      helperPath,
+      helperRows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
+    const helperResult = await invoke({
+      session_id: id,
+      agent_id: helperId,
+      turn_id: helperTurn,
+      transcript_path: helperPath,
+    });
+    assertEquals(new TextDecoder().decode(helperResult.stderr), "");
+    assertEquals(await Deno.readTextFile(home + "/attempts"), "attempt\nattempt\nattempt\n");
+    await invoke(payload, { CURL_FAILURE: "1" });
+    assertEquals(
+      await Deno.readTextFile(home + "/attempts"),
+      "attempt\nattempt\nattempt\nattempt\n",
+    );
+    const secondId = "55555555-5555-4555-8555-555555555555";
+    const secondPath = `${home}/.codex/sessions/day/rollout-${secondId}.jsonl`;
+    const secondLock = `${home}/.codex/thread-writer-locks/${secondId}.lock`;
+    await Deno.writeTextFile(
+      secondPath,
+      rows.map((row) => JSON.stringify(row).replace(id, secondId)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(secondLock, "");
+    const second = await tmux([
+      "new-window",
+      "-d",
+      "-t",
+      "agents:",
+      "-n",
+      "codex",
+      "-P",
+      "-F",
+      "#{pane_id}",
+      "/bin/bash",
+      "-c",
+      'flock -F "$1" "$2" -c "echo second-question; read -r line"',
+      "wrapper",
+      secondLock,
+      home + "/codex",
+    ]);
+    assertEquals(second.code, 0, second.stderr);
+    const secondPane = second.stdout.trim();
+    const secondDetails = await tmux([
+      "display-message",
+      "-p",
+      "-t",
+      secondPane,
+      "#{pid}\t#{pane_id}\t#{window_index}\t#{pane_tty}\t#{pane_pid}",
+    ]);
+    const [sServer, sPane, sTab, sTty, sRoot] = secondDetails.stdout.trim().split("\t");
+    let secondReady = false;
+    for (let i = 0; i < 50 && !secondReady; i++) {
+      secondReady = await owners.identify({
+        server: Number(sServer),
+        pane: Number(sPane.slice(1)),
+        tab: Number(sTab),
+        tty: sTty,
+        root: Number(sRoot),
+      }, false).then(() => true, () => false);
+      if (!secondReady) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(secondReady);
+    const [a, b] = await Promise.all([
+      invoke(payload, { CURL_OUT: home + "/first" }),
+      invoke({ session_id: secondId, turn_id: turn, transcript_path: secondPath }, {
+        TMUX_PANE: secondPane,
+        CURL_OUT: home + "/second",
+      }),
+    ]);
+    assertEquals(new TextDecoder().decode(a.stderr), "");
+    assertEquals(new TextDecoder().decode(b.stderr), "");
+    assertEquals(await Deno.readTextFile(home + "/first"), "attempt\n");
+    assertEquals(await Deno.readTextFile(home + "/second"), "attempt\n");
+    assertEquals(
+      (await tmux(["show-option", "-w", "-v", "-t", pane, "@waiting"])).stdout.trim(),
+      "1",
+    );
+    assertEquals(
+      (await tmux(["show-option", "-w", "-v", "-t", secondPane, "@waiting"])).stdout.trim(),
+      "1",
+    );
+    assert((await tmux(["capture-pane", "-p", "-t", pane])).stdout.includes("pending-question"));
+    await invoke({ ...payload, turn_id: "stale" });
+    await invoke(payload, { WJT_UNATTENDED: "1" });
+    assertEquals(
+      await Deno.readTextFile(home + "/attempts"),
+      "attempt\nattempt\nattempt\nattempt\n",
+    );
+  } finally {
+    await tmux(["kill-server"]);
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("Codex permission events recheck the exact owner before each effect", async () => {
+  const owner: Endpoint = {
+    tool: "codex",
+    session: "session",
+    server: 1,
+    pane: 2,
+    tab: 2,
+    pid: 3,
+    start: "4",
+    tty: "/dev/pts/1",
+  };
+  const event = { session_id: "session", turn_id: "turn", agent_id: "helper" };
+  const actions: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    await permissionAlert(event, () => Promise.resolve(owner), (mode) => {
+      actions.push(mode);
+      return Promise.resolve();
+    });
+  }
+  assertEquals(actions, ["mark-only", "send-only", "mark-only", "send-only"]);
+  let calls = 0;
+  actions.length = 0;
+  await assertRejects(() =>
+    permissionAlert(
+      event,
+      () => Promise.resolve(++calls === 3 ? { ...owner, pid: 9 } : owner),
+      (mode) => {
+        actions.push(mode);
+        return Promise.resolve();
+      },
+    )
+  );
+  assertEquals(actions, ["mark-only"]);
+  actions.length = 0;
+  await assertRejects(() =>
+    permissionAlert(event, () => Promise.resolve({ ...owner, session: "other" }), (mode) => {
+      actions.push(mode);
+      return Promise.resolve();
+    })
+  );
+  assertEquals(actions, []);
+});
+
+Deno.test("Codex permission alerts require a human input within the active turn", () => {
+  const start = JSON.stringify({
+    type: "event_msg",
+    payload: { type: "task_started", turn_id: "t" },
+  });
+  const base = {
+    lines: [start, "{}"],
+    active: true,
+    turns: [{ ref: "u", text: "", time: 1, index: 1 }],
+  };
+  assert(hasActiveUserTurn(base, "t"));
+  assertEquals(hasActiveUserTurn({ ...base, active: false }, "t"), false);
+  assertEquals(hasActiveUserTurn({ ...base, turns: [{ ...base.turns[0], index: 0 }] }, "t"), false);
+  assertEquals(
+    hasActiveUserTurn({
+      ...base,
+      turns: [{ ...base.turns[0], text: "Generate a concise, single-line task title" }],
+    }, "t"),
+    false,
+  );
+  assertEquals(hasActiveUserTurn(base, "different"), false);
+});
 
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const ALERT_SCRIPT = `${REPO_ROOT}scripts/agent-alert.sh`;
