@@ -488,8 +488,8 @@ question, other instructions, changed target, unclear text or qualified reply re
 On success, continue without asking or alerting again, including on retry.
 
 For a prepared force push in an Epic or Urgent run (outside the repository PR-list rebase policy),
-follow “One command for a prepared repair” and “Approval for a force push” in the design. Never ask
-Josh to choose a number to authorize a force push. Run
+follow “One command for a prepared repair” and “Approval for a force push” in the design. Do not
+use a numbered choice for force-push approval; run
 `ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>]`.
 If it returns `alreadyAuthorized: true`, keep Josh's existing valid instruction and go straight to
 the guarded push command. Otherwise, send the saved `question.text` unchanged, once, in its own
@@ -500,8 +500,8 @@ or after recognized progress updates) or refuses with `no`, record it once with
 report is not at `/tmp/fix-pr-<number>-checks.json`). On a verified force-push command, go straight
 to the guarded push command without a second chat exchange so Josh can answer the separate personal
 terminal prompt, and alert him once when that terminal prompt is visible. On refusal, leave the
-repair local. Never convert a number into a force-push command, manufacture an answer, or search
-past a later human message for permission.
+repair local. Never convert a number into a force-push command, manufacture an answer, or reuse an
+earlier message once Josh has sent another reply.
 
 When confirmation is needed, send only the saved wording, a blank line and
 `Save this answer: "<his exact words>"?`. Save his words after he replies with just "yes". Otherwise
