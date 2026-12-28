@@ -18,7 +18,13 @@ import { invocationDigest } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { compareReadings, readDetails, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
-import { matchesLink, savedLink, tracksPullRequest, verifyIssueLink } from "./issue_pr_links.ts";
+import {
+  linkedDraft,
+  matchesLink,
+  savedLink,
+  tracksPullRequest,
+  verifyIssueLink,
+} from "./issue_pr_links.ts";
 import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
@@ -493,13 +499,16 @@ export async function releasedDraftCheckout(
   baseTip: string,
   options: DirectorOptions,
   source: PrAttributionSource = githubPrAttributionSource(),
+  issues?: IssueRef[],
 ) {
   const { record } = await requireOwnedRun(runId, options);
   const ref = { repo: pr.repository, number: pr.number };
   const entries = Array.isArray(record.prAttributions)
     ? record.prAttributions.filter((a: PrAssessment) => a?.key === issueKey(ref)) as PrAssessment[]
     : [];
-  if (record.scope.kind !== "prs" || entries.length !== 1) return;
+  if (entries.length !== 1 || (record.scope.kind !== "prs" && !linkedDraft(record, pr, issues))) {
+    return;
+  }
   const saved = entries[0];
   const current = await challengePrAttribution(runId, ref, options, source);
   if (

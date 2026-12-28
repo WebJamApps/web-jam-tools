@@ -658,7 +658,7 @@ export function githubQueueSource(
         };
         const handover = !retained && !owned && pullRequest.draft && !verifiedAuthorHead &&
             !verifiedRepairHead
-          ? handoverFor(saved.record, pullRequest)
+          ? handoverFor(saved.record, pullRequest, issues)
           : undefined;
         const recheck = async () => {
           if (!retained) return;
@@ -691,7 +691,7 @@ export function githubQueueSource(
           }
         } else if (
           !retained && !owned && pullRequest.draft && baseTip && !completedAuthors.length &&
-          !completedRepairs.length && saved.record.scope.kind === "prs" &&
+          !completedRepairs.length &&
           Array.isArray(saved.record.prAttributions) && saved.record.prAttributions.some((entry) =>
             entry?.key === repository.toLowerCase() + "#" + number
           )
@@ -703,6 +703,7 @@ export function githubQueueSource(
               baseTip,
               options,
               attribution,
+              issues,
             );
             stoppedCheckout = standaloneAuthor?.checkout;
           } catch (error) {
@@ -757,6 +758,9 @@ export function githubQueueSource(
             facts.review,
             options,
             attribution,
+            undefined,
+            undefined,
+            standaloneAuthor,
           );
         }
         if (facts.review && Array.isArray(saved.record.smallFixAssessments)) {
@@ -808,7 +812,14 @@ export function githubQueueSource(
               ? await recheck()
               : handover
               ? await checkHandover(handover)
-              : await releasedDraftCheckout(runId, pullRequest, baseTip, options, attribution))
+              : await releasedDraftCheckout(
+                runId,
+                pullRequest,
+                baseTip,
+                options,
+                attribution,
+                issues,
+              ))
               ?.digest !== standaloneAuthor.digest
         ) {
           throw new Error("The standalone draft author changed during queue inspection");

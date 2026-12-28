@@ -1,12 +1,17 @@
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
+import { refreshDirectorDiscovery } from "../src/director/discovery_seam.ts";
+import { savedLinks } from "../src/director/issue_pr_links.ts";
+import { type PrHistoryEntry } from "../src/director/pr_history.ts";
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { type HandoverSource, verifyDraftHandover } from "../src/director/draft_handover.ts";
 import { DraftHold } from "../src/director/draft_publication.ts";
 import { latestFolder } from "../src/director/local_work.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
+import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
 import {
   advanceRepairCheckout,
@@ -21,10 +26,11 @@ import {
   startOrResumeRun,
   startRun,
 } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import {
   type DirectorFixture,
+  EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
   SESSION_C,
@@ -66,14 +72,24 @@ const COORDINATORS: Record<string, (fx: DirectorFixture) => Promise<Coordinator>
 };
 
 /** A run with one draft that Antigravity wrote. Its checkout is clean and no session is live. */
-async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
+async function handoverFixture(
+  fx: DirectorFixture,
+  tool = "Codex",
+  kind: "prs" | "epic" | "urgent" = "prs",
+) {
   const home = join(fx.root, "home"), sessions = join(home, ".claude", "sessions");
   const locks = join(fx.codexHome, "thread-writer-locks");
   await Deno.mkdir(sessions, { recursive: true });
   await Deno.mkdir(join(home, ".claude", "projects"));
   await Deno.mkdir(locks, { recursive: true });
   const coordinator = await COORDINATORS[tool](fx);
-  await coordinator.begin("prs web-jam-tools");
+  await coordinator.begin(
+    kind === "prs"
+      ? "prs web-jam-tools"
+      : kind === "epic"
+      ? "work on the Director epic"
+      : "urgent issues web-jam-tools",
+  );
   const agy: Array<{ pid: number; cwd?: string }> = [];
   const director = coordinator.options({ readAgyProcesses: () => Promise.resolve(agy) });
   const draft = await draftFixture(fx, await DRAFT_AUTHORS.Codex(fx));
@@ -82,11 +98,33 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
   pr.title = "Calendar fix";
   pr.createdAt = new Date(Date.now() - 7_200_000).toISOString();
   const open: PullRequest[] = [pr];
-  const bodies = new Map([[7, `Draft\n\n🤖 Work by ${AUTHOR}`]]);
+  const linked = kind !== "prs";
+  const author = linked ? "agy — Gemini Neon" : AUTHOR;
+  const bodies = new Map([[7, `${linked ? "Closes #2355" : "Draft"}\n\n🤖 Work by ${author}`]]);
   draft.sign(bodies.get(7)!);
-  const source = { ...draft.source, label: () => Promise.resolve("Hydrogen") };
+  const history: PrHistoryEntry[] = [{
+    number: pr.number,
+    repository: pr.repository,
+    headRepository: pr.headRepository,
+    headSha: pr.head,
+    headRefName: pr.headBranch!,
+    baseRefName: pr.baseBranch,
+    state: "open",
+    merged: false,
+    body: bodies.get(7)!,
+  }];
+  const issueHistory = () => ({
+    read: (repo: string) => Promise.resolve(history.filter((p) => p.repository === repo)),
+  });
+  const source = {
+    ...draft.source,
+    issueHistory,
+    label: (signature: string) =>
+      Promise.resolve(signature === author ? (linked ? "Neon" : "Hydrogen") : "Astra"),
+  };
   const received = new Map<string, number>();
   const handoverSource: HandoverSource = {
+    issueHistory,
     open: () => Promise.resolve(open),
     bodies: () => Promise.resolve(bodies),
     receivedAt: (_repo, _branch, head) =>
@@ -99,10 +137,30 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
     baseTip: () => Promise.resolve(base),
   };
   const { runId } = await startRun(
-    { kind: "prs", repository: DRAFT_REPO, goal: "PRs" },
+    kind === "epic" ? EPIC_SCOPE : { kind, repository: DRAFT_REPO, goal: "PRs" },
     director,
   );
-  await refreshPullRequestRun(runId, pulls, director);
+  if (!linked) await refreshPullRequestRun(runId, pulls, director);
+  else {
+    await refreshDirectorDiscovery(runId, async () => {
+      const snapshot = await discoverFixture({
+        kind: "epic",
+        ref: { repo: DRAFT_REPO, number: EPIC_SCOPE.epic },
+      });
+      if (kind === "epic") return snapshot;
+      const task = { ...snapshot.issues[1], priority: "Urgent" };
+      return {
+        ...snapshot,
+        selected: [task],
+        issues: [task],
+        dependencyClear: [task],
+        children: [],
+      };
+    }, director);
+  }
+  const reviews: Array<
+    { body: string; submittedAt: string; commit: { oid: string }; state: string }
+  > = [];
   // Local Git is real. Only GitHub's answers are made up.
   const read: QueueRead = async (command, args, cwd) => {
     if (command === "git") {
@@ -120,7 +178,7 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
         baseRefOid: base,
         headRepository: { nameWithOwner: DRAFT_REPO },
         mergeable: "MERGEABLE",
-        reviews: [],
+        reviews,
         comments: [],
         statusCheckRollup: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
       }
@@ -142,6 +200,7 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
     undefined,
     source,
   );
+  queueSource.issueHistory = issueHistory;
   const options = {
     director,
     handoverSource,
@@ -159,6 +218,22 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
     directorCommand(["attest-draft-handover", runId], { ...options, assessmentInput });
   return {
     ...draft,
+    reviews,
+    history,
+    bodies,
+    async judge() {
+      const args = [runId, DRAFT_REPO, "7"];
+      const { digest } = await directorCommand(["challenge-pr-authors", ...args], options) as {
+        digest: string;
+      };
+      await directorCommand(["attest-pr-authors", ...args], {
+        ...options,
+        assessmentInput: {
+          digest,
+          contributors: [{ commit: pr.head, source: "body", model: linked ? "Neon" : "Hydrogen" }],
+        },
+      });
+    },
     source,
     open,
     handoverSource,
@@ -179,9 +254,10 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
           notices?: string[];
         }
       >,
-    inspect: () => queueSource.inspect(DRAFT_REPO, 7),
+    inspect: () =>
+      queueSource.inspect(DRAFT_REPO, 7, linked ? [{ repo: DRAFT_REPO, number: 2355 }] : undefined),
     /** Josh names a draft, and the coordinator says which open drafts fit. */
-    async handOver(words = WORDS, fits = [7]) {
+    async handOver(words = WORDS, fits: (number | string)[] = [7]) {
       const messageId = await coordinator.say(words);
       const { digest } = await challenge();
       return await attest({ digest, messageId, fits });
@@ -202,6 +278,141 @@ async function handoverFixture(fx: DirectorFixture, tool = "Codex") {
     checkout,
   };
 }
+
+for (const kind of ["epic", "urgent"] as const) {
+  Deno.test(`${kind} sends a handed-over Neon draft with independent findings back for repair`, () =>
+    withDirectorFixture(async (fx) => {
+      const at = await handoverFixture(fx, kind === "epic" ? "Codex" : "Claude Code", kind);
+      const design = join(fx.root, "home", "Dropbox/web-jam-llms/Token_Savings");
+      await Deno.mkdir(design, { recursive: true });
+      await Deno.writeTextFile(
+        join(design, "model-tier-order-design-2026-10-02.md"),
+        "## The tier order\n\n**Luna = Haiku → Terra = Sonnet → Sol = Opus → Helium → Neon → Carbon → Astra → Fable**\n\n## Next\n",
+      );
+      at.open.push({ ...at.pr, number: 8, title: "Unrelated draft" });
+      assertEquals((await at.queue()).items.map((i) => i.number), [7]);
+      await at.judge();
+      const held = await at.queue();
+      assertEquals(held.items[0].action, "blocked");
+      assertStringIncludes(held.notices![0], "agy — Gemini Neon");
+      assertEquals((await at.queue()).notices, undefined);
+      assertEquals((await at.challenge()).drafts.map((d) => d.pullRequest.number), [7]);
+      await assertRejects(() => at.handOver("unrelated", [8]), Error, "not in the current list");
+      const review = {
+        submittedAt: "2026-12-28T12:00:00Z",
+        commit: { oid: at.pr.head },
+        state: "COMMENTED",
+        body: [
+          "## PR Review Summary",
+          "**🛑 Changes Requested**",
+          "### 🛑 Must Fix Items",
+          "- 🛑 Preserve the original link.",
+          "### Checklist Verification",
+          "- Scope 🛑",
+          "### Suggestions",
+          "✅ None",
+          "### Nits",
+          "✅ None",
+          "🤖 Reviewed by Codex — GPT-6.3 Astra",
+        ].join("\n"),
+      };
+      at.reviews.push(review);
+      assertEquals((await at.queue()).items[0].action, "blocked");
+      await at.handOver();
+      const repair = await at.queue();
+      assertEquals(repair.items[0].action, "fix-implementer", JSON.stringify(repair));
+      const selector = githubPrHandoffSource(at.runId, at.director, {
+        queue: { inspect: at.inspect },
+        attribution: at.source,
+        native: () => Promise.resolve([]),
+        effort: () => Promise.resolve(["high"]),
+        capacity: () => Promise.resolve(true),
+      });
+      const neon = { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" };
+      const selected = await selector.select(DRAFT_REPO, 7, neon, "fix-pr");
+      assertEquals([selected.eligible, selected.implementer, selected.reviewer], [
+        true,
+        "Neon",
+        "astra",
+      ]);
+      const astra = { tool: "codex" as const, model: "gpt-6.3-astra", effort: "high" };
+      assertEquals((await selector.select(DRAFT_REPO, 7, astra, "fix-pr")).eligible, false);
+      assertEquals((await at.record()).assignments, []);
+      const signed = review.body;
+      review.body = signed.replace("Codex — GPT-6.3 Astra", "agy — Gemini Neon");
+      assertEquals((await at.queue()).items[0].action, "blocked");
+      review.body = signed.replace("🛑 Changes Requested", "✅ Approved")
+        .replace("🛑 Must Fix Items\n- 🛑 Preserve the original link.", "Must Fix Items\n✅ None")
+        .replace("Scope 🛑", "Scope ✅");
+      assertEquals((await at.queue()).items[0].action, "blocked");
+      review.body = signed;
+      review.commit.oid = "e".repeat(40);
+      assertEquals((await at.queue()).items[0].action, "review");
+      await at.publish();
+      at.history[0].headSha = at.pr.head;
+      assertEquals((await at.queue()).items[0].action, "blocked");
+    }));
+}
+
+Deno.test("linked handover requires the same selected issue and fresh, unique evidence through save", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await handoverFixture(fx, "Codex", "epic");
+    await at.queue();
+    const original = await at.record();
+    for (const problem of ["unverified", "duplicate", "deselected", "owned"]) {
+      const changed = structuredClone(original), links = savedLinks(changed);
+      if (problem === "unverified") links[0].unverified = true;
+      if (problem === "duplicate") links.push(structuredClone(links[0]));
+      if (problem === "deselected") changed.selectedIssueRefs = [];
+      if (problem === "owned") links[0].owners.push("another-run");
+      await saveRecord(changed, at.director);
+      assertEquals((await at.challenge()).drafts, []);
+    }
+    await saveRecord(original, at.director);
+    at.history.push({ ...at.history[0], number: 9 });
+    await assertRejects(() => at.challenge(), Error, "ambiguous");
+    at.history.pop();
+    const { receivedAt } = at.handoverSource;
+    at.handoverSource.receivedAt = async (...args) => {
+      const changed = await at.record();
+      changed.selectedIssueRefs = [];
+      await saveRecord(changed, at.director);
+      return await receivedAt(...args);
+    };
+    await assertRejects(() => at.handOver(), Error, "linked draft changed");
+    assertEquals((await at.record()).draftHandovers, undefined);
+  }));
+
+Deno.test("the same draft number in two linked repositories requires the repository name", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await handoverFixture(fx, "Codex", "epic");
+    const sibling = { repo: DRAFT_REPO, number: 2356 };
+    await refreshDirectorDiscovery(at.runId, async (scope) => {
+      const snapshot = await discoverFixture(scope);
+      const task = { ...snapshot.issues[1], ref: sibling };
+      return {
+        ...snapshot,
+        selected: [...snapshot.selected, task],
+        issues: [...snapshot.issues, task],
+        children: [...snapshot.children, { parent: snapshot.issues[0].ref, child: sibling }],
+        dependencyClear: [...snapshot.dependencyClear, task],
+      };
+    }, at.director);
+    await at.queue();
+    const record = await at.record(), other = "WebJamApps/web-jam-back";
+    const links = savedLinks(record);
+    links.push({ ...links[0], repository: other, headRepository: other, issues: [sibling] });
+    await saveRecord(record, at.director);
+    const body = "Part of web-jam-tools#2356";
+    at.history.push({ ...at.history[0], repository: other, headRepository: other, body });
+    at.handoverSource.bodies = (repo) =>
+      Promise.resolve(repo === other ? new Map([[7, body]]) : at.bodies);
+    at.handoverSource.open = (repo) =>
+      Promise.resolve([{ ...at.pr, repository: repo, headRepository: repo }]);
+    await assertRejects(() => at.handOver(), Error, "Several drafts fit");
+    await at.handOver(WORDS, [DRAFT_REPO + "#7"]);
+    assertEquals((await at.record()).draftHandovers?.map((item) => item.repository), [DRAFT_REPO]);
+  }));
 
 type Evidence = "receivedAt" | "bodies";
 for (const [step, evidence] of Object.entries({ handover: "receivedAt", notice: "bodies" })) {

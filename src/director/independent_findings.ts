@@ -11,6 +11,7 @@ import { decideReview, type ReviewEvidence, signedReviewer } from "./review_deci
 import type { PullRequest } from "./pull_requests.ts";
 import type { RunRecord } from "./record.ts";
 import type { DirectorOptions } from "./run.ts";
+import type { DraftAuthorProof } from "./draft_author.ts";
 
 export async function independentFindings(
   record: RunRecord,
@@ -20,16 +21,21 @@ export async function independentFindings(
   source: PrAttributionSource = githubPrAttributionSource(),
   contributors = assessedPrDetails,
   ranks = readReviewRanks,
+  standalone?: DraftAuthorProof,
 ): Promise<ReviewEvidence> {
   const attempt = record.assignments.findLast((a) =>
     a.skill === "pr-review" && a.number === pr.number &&
     a.repository.toLowerCase() === pr.repository.toLowerCase()
   );
+  // An independently reviewed draft can enter a run after the post. It has no
+  // Director review attempt. Only verified findings can return it to its author.
+  const fromDraft = !attempt && pr.draft && standalone?.head === pr.head;
+  const released = attempt?.status === "released" &&
+    attempt.prAction?.baseBranch === pr.baseBranch &&
+    attempt.prAction.headBranch && attempt.prAction.headBranch === pr.headBranch;
   if (
-    review.independent === true || attempt?.status !== "released" ||
-    !attempt.prAction || attempt.prAction.baseBranch !== pr.baseBranch ||
-    review.head !== pr.head || review.baseBranch !== pr.baseBranch ||
-    !attempt.prAction.headBranch || attempt.prAction.headBranch !== pr.headBranch
+    review.independent === true || (!released && !fromDraft) ||
+    review.head !== pr.head || review.baseBranch !== pr.baseBranch
   ) return review;
 
   const selected = selectCurrentReviewFindings(review.findings).find((entry) =>
@@ -54,8 +60,7 @@ export async function independentFindings(
   };
   if (!reviewer) return pending;
   try {
-    // The released attempt may predate the current base. Bind findings to the
-    // freshly assessed range, never to the old attempt or GitHub's cached base.
+    // Bind findings to the freshly assessed range, never to an old attempt or GitHub's cached base.
     const current = await contributors(
       record.runId,
       { repo: pr.repository, number: pr.number },

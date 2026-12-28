@@ -882,6 +882,9 @@ function optionalSessionRef(value: unknown, where: string): void {
 /** Check one saved handover and give the draft that it names. */
 function checkHandover(value: unknown, where: string): string {
   if (!isObj(value)) fail(where, "must be an object");
+  if (value.linkedIssues !== undefined) {
+    for (const key of list(value.linkedIssues, where)) text(key, where);
+  }
   for (const field of ["headBranch", "author", "sessionId", "messageId"]) {
     text(value[field], `${where}.${field}`);
   }
