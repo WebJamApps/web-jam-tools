@@ -492,8 +492,10 @@ follow “One command for a prepared repair” and “Approval for a force push�
 use a numbered choice for force-push approval; run
 `ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>]`.
 If it returns `alreadyAuthorized: true`, keep Josh's existing valid instruction and go straight to
-the guarded push command. Otherwise, send the saved `question.text` unchanged, once, in its own
-message and alert Josh once only when `created: true` (never substitute a notification or a
+the guarded push command. If `created: false` returns an answered question, preserve its decision
+and do not display or alert it again. For an unanswered saved question, reuse its original wording
+without another alert. If `created: true`, send the saved `question.text` unchanged,
+once, in its own message and alert Josh once (never substitute a notification or a
 shortened message). When Josh replies with the exact `force push <owner/repo>#<pr>` command (alone
 or after recognized progress updates) or refuses with `no`, record it once with
 `answer <run-id> <assignment> <question-id> <reply-id>` (pass `--checks-file <file>` if the check

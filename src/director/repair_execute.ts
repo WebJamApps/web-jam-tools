@@ -1,5 +1,5 @@
 /** Execute only a verified Director repair; the standalone push flow remains separate. */
-import { resolve } from "@std/path";
+import { join, resolve } from "@std/path";
 import { readHumanMessages } from "./human_messages.ts";
 import { verifyCoordinator } from "./identity.ts";
 import { carriesReviewHeading, runFormGuards } from "../../scripts/gh-write/guard.ts";
@@ -14,8 +14,10 @@ import {
   latestForceImperative,
 } from "./repair_imperative.ts";
 import { invocationDigest } from "./invocation.ts";
-import { repairSnapshot, type SnapshotDeps } from "./repair_snapshot.ts";
+import { repairPushLanded, repairSnapshot, type SnapshotDeps } from "./repair_snapshot.ts";
 import { listRuns, runPaths, type StoreOptions, withFileLock } from "./store.ts";
+import { assertReplyMatchesRepair } from "./repair_question.ts";
+import { verifyDirectorRepair } from "./repair_context.ts";
 
 export interface DirectorPushDeps {
   snapshot?: typeof repairSnapshot;
@@ -28,6 +30,54 @@ export interface DirectorPushDeps {
   store?: StoreOptions;
   /** Optional snapshot/context overrides for isolated fixtures; never exposed via CLI flags. */
   context?: Omit<SnapshotDeps, "allowOpenQuestionId">;
+  readback?: typeof repairPushLanded;
+}
+
+interface PushReceipt {
+  request: string;
+  commentDigest: string;
+  snapshot: Pick<
+    RepairPushSnapshot,
+    | "runId"
+    | "coordinatorSession"
+    | "coordinatorGeneration"
+    | "assignmentKey"
+    | "handoffId"
+    | "workerSession"
+    | "workerAuthor"
+    | "repository"
+    | "pullRequest"
+    | "targetBranch"
+    | "localCommit"
+    | "remoteCommit"
+    | "baseCommit"
+  >;
+  status: "pending" | "posting" | "complete";
+}
+
+async function saveReceipt(path: string, receipt: PushReceipt): Promise<void> {
+  const temp = await Deno.makeTempFile({ dir: resolve(path, ".."), prefix: ".repair-receipt-" });
+  try {
+    await Deno.chmod(temp, 0o600);
+    const file = await Deno.open(temp, { write: true, truncate: true });
+    try {
+      const bytes = new TextEncoder().encode(JSON.stringify(receipt));
+      let written = 0;
+      while (written < bytes.length) written += await file.write(bytes.subarray(written));
+      await file.sync();
+    } finally {
+      file.close();
+    }
+    await Deno.rename(temp, path);
+    const dir = await Deno.open(resolve(path, ".."), { read: true });
+    try {
+      await dir.sync();
+    } finally {
+      dir.close();
+    }
+  } finally {
+    await Deno.remove(temp).catch(() => {});
+  }
 }
 
 async function directRequest(
@@ -47,11 +97,13 @@ async function directRequest(
     readCodex: context?.readSession,
     readConversation: context?.readConversation,
   });
-  return latestForceImperative(
+  const imperative = latestForceImperative(
     messages,
     coordinator.sessionId,
     forceTargetForRepair(records, snapshot),
   );
+  assertReplyMatchesRepair(records, snapshot, imperative);
+  return imperative;
 }
 
 function validComment(body: string, author: string): void {
@@ -121,6 +173,95 @@ export async function runDirectorRepairPush(
     const readSnapshot = () =>
       deps.snapshot ? deps.snapshot(request) : repairSnapshot(request, snapshotDeps);
     return await withFileLock(runPaths(request.runId, deps.store).lock, async () => {
+      const receiptKey = await invocationDigest(JSON.stringify({ target, prepared }));
+      const receiptPath = join(
+        runPaths(request.runId, deps.store).dir,
+        `personal-push-${receiptKey}.json`,
+      );
+      const requestKey = JSON.stringify({
+        target,
+        prepared,
+        forceWithLease: parsed.forceWithLease,
+      });
+      const body = await Deno.readTextFile(request.fixComment);
+      const commentDigest = await invocationDigest(body);
+      let receipt: PushReceipt | undefined;
+      try {
+        receipt = JSON.parse(await Deno.readTextFile(receiptPath)) as PushReceipt;
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) {
+          throw new Error("The push receipt is unreadable");
+        }
+      }
+      const finish = async (saved: PushReceipt): Promise<number> => {
+        if (
+          saved.request !== requestKey || saved.commentDigest !== commentDigest ||
+          !["pending", "posting", "complete"].includes(saved.status) || !saved.snapshot ||
+          saved.snapshot.runId !== request.runId || saved.snapshot.handoffId !== target.handoffId ||
+          saved.snapshot.repository.toLowerCase() !== target.repository.toLowerCase() ||
+          saved.snapshot.pullRequest !== target.pullRequest ||
+          saved.snapshot.localCommit !== prepared.localCommit ||
+          saved.snapshot.remoteCommit !== prepared.remoteCommit ||
+          saved.snapshot.baseCommit !== prepared.baseCommit
+        ) {
+          throw new Error("The saved push receipt does not match this repair");
+        }
+        validComment(body, saved.snapshot.workerAuthor);
+        if (!deps.snapshot) {
+          const current = await verifyDirectorRepair(request.runId, target, request.repoDir, {
+            ...snapshotDeps,
+            expectedGeneration: saved.snapshot.coordinatorGeneration,
+            expectedWorkerSession: saved.snapshot.workerSession,
+          });
+          if (
+            current.run.coordinator.sessionId !== saved.snapshot.coordinatorSession ||
+            current.assignment.key !== saved.snapshot.assignmentKey ||
+            current.workerAuthor !== saved.snapshot.workerAuthor
+          ) {
+            throw new Error("The saved push belongs to another coordinator");
+          }
+        }
+        if (
+          !await (deps.readback ?? repairPushLanded)(
+            saved.snapshot,
+            parsed.selector.repoDir,
+            snapshotDeps,
+          )
+        ) {
+          throw new Error(
+            "The intended commit is not at both authoritative heads; do not repeat the push",
+          );
+        }
+        if (saved.status === "complete") {
+          throw new Error("This push and comment are already complete");
+        }
+        if (saved.status === "posting") {
+          throw new Error(
+            "The comment outcome is uncertain; verify the PR before posting it manually",
+          );
+        }
+        const temp = await Deno.makeTempFile({ prefix: "director-fix-comment-" });
+        try {
+          await Deno.chmod(temp, 0o600);
+          await Deno.writeTextFile(temp, body);
+          saved.status = "posting";
+          await saveReceipt(receiptPath, saved);
+          const posted = await (deps.post ?? post)(
+            saved.snapshot.repository,
+            saved.snapshot.pullRequest,
+            temp,
+          );
+          if (posted !== 0) {
+            throw new Error("The comment failed; verify the PR before posting it manually");
+          }
+          saved.status = "complete";
+          await saveReceipt(receiptPath, saved);
+          return 0;
+        } finally {
+          await Deno.remove(temp).catch(() => {});
+        }
+      };
+      if (receipt) return await finish(receipt);
       const initial = await readSnapshot();
       const capture = async () => {
         const current = await readSnapshot();
@@ -129,53 +270,77 @@ export async function runDirectorRepairPush(
         }
         return current;
       };
-      const body = await Deno.readTextFile(request.fixComment);
       if (initial.commentDigest && initial.commentDigest !== await invocationDigest(body)) {
         throw new Error("The signed comment changed after verification");
       }
       validComment(body, initial.workerAuthor);
-      const temp = await Deno.makeTempFile({ prefix: "director-fix-comment-" });
-      try {
-        await Deno.chmod(temp, 0o600);
-        await Deno.writeTextFile(temp, body);
-        const code = await guardedDirectorPush(prepared, parsed.forceWithLease, {
-          snapshot: capture,
-          humanRequest: async () => {
-            const event = deps.humanRequest
-              ? await deps.humanRequest(initial)
-              : await directRequest(initial, deps.store, deps.context);
-            if (!deps.humanRequest) {
-              await assertForceImperativeUnused(request.runId, event, deps.store);
-            }
-            return event;
-          },
-          consume: deps.consume ??
-            ((event) =>
-              consumeForceImperative(
-                request.runId,
-                event,
-                `${initial.repository}#${initial.pullRequest} ${initial.targetBranch} ${initial.localCommit} ${initial.remoteCommit} ${initial.baseCommit}`,
-                deps.store,
-              )),
-          isTerminal: deps.isTerminal ?? (() => Deno.stdin.isTerminal()),
-          confirm: deps.confirm ?? globalThis.confirm,
-          push: (gitArgs) => (deps.push ?? spawnPush)(gitArgs, parsed.selector.repoDir),
-        });
-        if (code !== 0) return code;
-        let posted = 1;
-        try {
-          posted = await (deps.post ?? post)(initial.repository, initial.pullRequest, temp);
-        } catch { /* Push already succeeded. */ }
-        if (posted !== 0) {
-          console.error(
-            "Push succeeded, but the fix comment failed; retry posting it without pushing again.",
-          );
-          return 1;
-        }
-        return 0;
-      } finally {
-        await Deno.remove(temp).catch(() => {});
-      }
+      await guardedDirectorPush(prepared, parsed.forceWithLease, {
+        snapshot: capture,
+        humanRequest: async () => {
+          const event = deps.humanRequest
+            ? await deps.humanRequest(initial)
+            : await directRequest(initial, deps.store, deps.context);
+          if (!deps.humanRequest) {
+            await assertForceImperativeUnused(request.runId, event, deps.store);
+          }
+          return event;
+        },
+        consume: deps.consume ??
+          ((event) =>
+            consumeForceImperative(
+              request.runId,
+              event,
+              `${initial.repository}#${initial.pullRequest} ${initial.targetBranch} ${initial.localCommit} ${initial.remoteCommit} ${initial.baseCommit}`,
+              deps.store,
+            )),
+        isTerminal: deps.isTerminal ?? (() => Deno.stdin.isTerminal()),
+        confirm: deps.confirm ?? globalThis.confirm,
+        push: async (gitArgs) => {
+          const {
+            runId,
+            coordinatorSession,
+            coordinatorGeneration,
+            assignmentKey,
+            handoffId,
+            workerSession,
+            workerAuthor,
+            repository,
+            pullRequest,
+            targetBranch,
+            localCommit,
+            remoteCommit,
+            baseCommit,
+          } = initial;
+          receipt = {
+            request: requestKey,
+            commentDigest,
+            snapshot: {
+              runId,
+              coordinatorSession,
+              coordinatorGeneration,
+              assignmentKey,
+              handoffId,
+              workerSession,
+              workerAuthor,
+              repository,
+              pullRequest,
+              targetBranch,
+              localCommit,
+              remoteCommit,
+              baseCommit,
+            },
+            status: "pending",
+          };
+          await saveReceipt(receiptPath, receipt);
+          try {
+            return await (deps.push ?? spawnPush)(gitArgs, parsed.selector.repoDir);
+          } catch {
+            return 1;
+          }
+        },
+      });
+      if (!receipt) throw new Error("The push did not start");
+      return await finish(receipt);
     }, deps.store);
   } catch (error) {
     console.error(

@@ -65,6 +65,38 @@ function object(value: unknown): value is Record<string, unknown> {
 function oid(value: unknown): value is string {
   return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
 }
+
+/** Independently reconcile a failed or lost Git result against both authoritative heads. */
+export async function repairPushLanded(
+  snapshot: Pick<RepairPushSnapshot, "repository" | "pullRequest" | "targetBranch" | "localCommit">,
+  repoDir: string,
+  deps: SnapshotDeps = {},
+): Promise<boolean> {
+  const origin = await (deps.runGit ?? git)(
+    ["remote", "get-url", "--push", "--all", "origin"],
+    repoDir,
+  );
+  if (
+    origin.code !== 0 ||
+    githubRepository(gitLine(origin.stdout))?.toLowerCase() !== snapshot.repository.toLowerCase()
+  ) {
+    throw new Error("The push origin cannot be reconciled");
+  }
+  const ref = `refs/heads/${snapshot.targetBranch}`;
+  const result = await (deps.runGit ?? git)(["ls-remote", "--heads", "origin", ref], repoDir);
+  if (result.code !== 0) throw new Error("The remote ref cannot be reconciled");
+  const head = remoteCommit(result.stdout, ref);
+  const pr = await (deps.readPr ?? pullRequest)(snapshot.repository, snapshot.pullRequest);
+  if (
+    !object(pr) || pr.number !== snapshot.pullRequest || pr.state !== "OPEN" ||
+    pr.isCrossRepository !== false || !object(pr.headRepository) ||
+    typeof pr.headRepository.nameWithOwner !== "string" ||
+    pr.headRepository.nameWithOwner.toLowerCase() !== snapshot.repository.toLowerCase() ||
+    pr.headRefName !== snapshot.targetBranch || !oid(pr.headRefOid) || !oid(head) ||
+    head !== pr.headRefOid
+  ) throw new Error("The remote ref and pull request head cannot be reconciled");
+  return head === snapshot.localCommit;
+}
 function checks(text: string, prepared: PreparedPush): string {
   const data: unknown = JSON.parse(text);
   if (

@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { runPush } from "../scripts/push.ts";
 import {
@@ -13,10 +13,11 @@ import {
 import type { DirectorPushDeps } from "../src/director/repair_execute.ts";
 import type { RepairPushSnapshot } from "../src/director/repair_gate.ts";
 import { consumeForceImperative } from "../src/director/repair_imperative.ts";
+import { repairPushLanded } from "../src/director/repair_snapshot.ts";
 import { readAgyConversation } from "../src/director/human_messages.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
-import { snapshot as dirSnapshot } from "./support/director_fixture.ts";
+import { snapshot as dirSnapshot, stubDirectorServices } from "./support/director_fixture.ts";
 import {
   type SurfaceKind,
   verifyInstalledTestHomeSkillLinks,
@@ -112,6 +113,7 @@ async function fixture(
         events.push("post");
         return Promise.resolve(0);
       },
+      readback: () => Promise.resolve(true),
     };
     await test(args, dir, deps, events);
   } finally {
@@ -185,22 +187,28 @@ Deno.test("Director repair refuses a changed snapshot or unsigned comment before
 Deno.test("Director repair never posts after a failed push and reports a failed post separately", () =>
   fixture(async (args, dir, deps, events) => {
     deps.snapshot = () => Promise.resolve({ ...snapshot, historyRewritten: false });
+    deps.readback = () => Promise.resolve(false);
     deps.push = () => {
       events.push("push");
       return Promise.resolve(1);
     };
     assertEquals(await runPush(args, dir, { director: deps }), 1);
     assertEquals(events, ["push"]);
-    deps.push = () => {
-      events.push("push");
-      return Promise.resolve(0);
-    };
+  }));
+
+Deno.test("Director repair does not repeat a failed comment on retry", () =>
+  fixture(async (args, dir, deps, events) => {
+    deps.snapshot = () => Promise.resolve({ ...snapshot, historyRewritten: false });
     deps.post = () => {
       events.push("post");
       return Promise.reject(new Error("simulated failure"));
     };
     assertEquals(await runPush(args, dir, { director: deps }), 1);
-    assertEquals(events, ["push", "push", "post"]);
+    assertEquals(await runPush(args, dir, { director: deps }), 1);
+    assertEquals(events, [
+      JSON.stringify(["push", "origin", `${local}:refs/heads/feature`]),
+      "post",
+    ]);
   }));
 
 Deno.test("personal confirmation trial: JaMmusic Urgent and Epic scopes accept one command alone and after Tests passed.", async () => {
@@ -598,6 +606,20 @@ Deno.test("personal confirmation trial: older numbered incident question with an
       }),
     ],
     [
+      "branch suffix is not the complete branch",
+      (e) => ({
+        from: "coordinator",
+        text: [
+          `Prepared rebase for ${e.repository}#${e.pullRequest} (branch feature/${e.branch}).`,
+          `Local commit: ${e.localCommit}`,
+          `Expected remote commit: ${e.remoteCommit}`,
+          `Target tip: ${e.baseCommit}`,
+          `1. Force push ${e.repository}#${e.pullRequest}`,
+          "2. Hold",
+        ].join("\n"),
+      }),
+    ],
+    [
       "command embedded in arbitrary question text",
       (e) => ({
         from: "coordinator",
@@ -883,6 +905,75 @@ Deno.test("personal confirmation trial: presentation, identity, unrelated pendin
     assertEquals(await env.readRemoteHead(), contributorCommit);
   });
 
+  // A lost response is recovered after both immediate and delayed authoritative readback.
+  for (const mode of ["nonzero", "thrown", "delayed"] as const) {
+    await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
+      const { question: q } = await directorCommand(env.askArgs(), {
+        director: env.directorOptions,
+      }) as { question: PendingQuestion };
+      await env.show(q.text);
+      const replyId = await env.say(`force push ${env.repository}#${env.pullRequest}`);
+      await directorCommand(
+        ["answer", env.runId, env.assignmentKey, q.id, replyId, "--checks-file", env.checksFile],
+        { director: env.directorOptions },
+      );
+      const originalPush = env.pushDeps.push!;
+      env.pushDeps.push = async (args, cwd) => {
+        assertEquals(await originalPush(args, cwd), 0);
+        if (mode === "thrown") throw new Error("lost response");
+        return 1;
+      };
+      if (mode === "delayed") {
+        let first = true;
+        env.pushDeps.readback = (...args) => {
+          if (first) {
+            first = false;
+            return Promise.reject(new Error("temporary readback failure"));
+          }
+          return repairPushLanded(...args);
+        };
+        assertEquals(await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }), 1);
+        assertEquals(env.events.posts.length, 0);
+      }
+      assertEquals(await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }), 0);
+      assertEquals(await env.readRemoteHead(), env.localCommit);
+      assertEquals(env.events.pushes.length, 1);
+      assertEquals(env.events.posts.length, 1);
+    });
+  }
+
+  for (const answer of ["command", "no"] as const) {
+    await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
+      const { question: q } = await directorCommand(env.askArgs(), {
+        director: env.directorOptions,
+      }) as { question: PendingQuestion };
+      await env.show(q.text);
+      const replyId = await env.say(
+        answer === "no" ? "no" : `force push ${env.repository}#${env.pullRequest}`,
+      );
+      await directorCommand(
+        ["answer", env.runId, env.assignmentKey, q.id, replyId, "--checks-file", env.checksFile],
+        { director: env.directorOptions },
+      );
+      const retry = await directorCommand(env.askArgs(), {
+        director: env.directorOptions,
+      }) as { created: boolean; alreadyAuthorized: boolean; question?: PendingQuestion };
+      assertEquals(retry.created, false);
+      assertEquals(retry.alreadyAuthorized, answer === "command");
+      if (answer === "no") assertEquals(retry.question?.id, q.id);
+      const saved = await readRun(env.runId, { stateDir: env.stateDir });
+      assert("record" in saved);
+      assertEquals(saved.record.pendingQuestions.length, 1);
+      assertEquals(env.events.prompts.length, 0);
+      await env.say(`force push ${env.repository}#${env.pullRequest}`);
+      await assertRejects(
+        () => directorCommand(env.askArgs(), { director: env.directorOptions }),
+        DirectorRefusal,
+        "does not match the saved decision",
+      );
+    });
+  }
+
   // 6. Changing local commit, remote commit, base commit, branch, owner or handoff separately invalidates the attempt.
   for (const mutation of ["local", "remote", "base", "branch", "owner", "handoff"] as const) {
     await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
@@ -895,8 +986,27 @@ Deno.test("personal confirmation trial: presentation, identity, unrelated pendin
         ["answer", env.runId, env.assignmentKey, q.id, replyId, "--checks-file", env.checksFile],
         { director: env.directorOptions },
       );
-      if (mutation === "local") await env.advanceLocalHead();
-      else if (mutation === "remote") await env.advanceRemoteHead();
+      let args = env.pushArgs();
+      if (mutation === "local") {
+        const next = await env.advanceLocalHead();
+        await Deno.writeTextFile(
+          env.checksFile,
+          JSON.stringify({
+            localCommit: next,
+            baseCommit: env.baseCommit,
+            checks: [{ name: "deno task check", result: "passed" }],
+          }),
+        );
+        args = env.pushArgs({ localCommit: next });
+        await assertRejects(
+          () =>
+            directorCommand(env.askArgs({ localCommit: next }), {
+              director: env.directorOptions,
+            }),
+          DirectorRefusal,
+          "different repair evidence",
+        );
+      } else if (mutation === "remote") await env.advanceRemoteHead();
       else if (mutation === "base") await env.advanceBaseTip();
       else if (mutation === "branch") env.setLivePr({ headRefName: "renamed-branch" });
       else if (mutation === "owner") {
@@ -911,7 +1021,7 @@ Deno.test("personal confirmation trial: presentation, identity, unrelated pendin
         await saveRecord(read.record, { stateDir: env.stateDir });
       }
       assertEquals(
-        await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }),
+        await runPush(args, env.worktree, { director: env.pushDeps }),
         1,
         mutation,
       );
@@ -941,6 +1051,65 @@ Deno.test("personal confirmation trial: presentation, identity, unrelated pendin
       DirectorRefusal,
       "PR-list rebases",
     );
+  });
+});
+
+Deno.test("an older saved reply cannot follow a later handoff", async () => {
+  await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
+    const read = await readRun(env.runId, { stateDir: env.stateDir });
+    assert("record" in read);
+    const text = [
+      `Prepared rebase for ${env.repository}#${env.pullRequest} (branch ${env.branch}).`,
+      `Local commit: ${env.localCommit}`,
+      `Expected remote commit: ${env.remoteCommit}`,
+      `Target tip: ${env.baseCommit}`,
+      `1. Force push ${env.repository}#${env.pullRequest}`,
+      "2. Hold",
+    ].join("\n");
+    const savedAt = env.nextIso();
+    const record = addPendingQuestion(read.record, {
+      id: "legacy-old-handoff",
+      assignment: env.assignmentKey,
+      from: "coordinator",
+      text,
+      askedAt: savedAt,
+    });
+    record.pendingQuestions.at(-1)!.savedAt = savedAt;
+    await saveRecord(record, { stateDir: env.stateDir });
+    await env.show(text);
+    const reply = await env.say(`force push ${env.repository}#${env.pullRequest}`);
+    await directorCommand(
+      [
+        "answer",
+        env.runId,
+        env.assignmentKey,
+        "legacy-old-handoff",
+        reply,
+        "--checks-file",
+        env.checksFile,
+      ],
+      { director: env.directorOptions },
+    );
+    const updated = await readRun(env.runId, { stateDir: env.stateDir });
+    assert("record" in updated);
+    const handoff = updated.record.assignments[0].handoffs.at(-1)!;
+    handoff.id = "newer-handoff";
+    handoff.intendedAt = env.nextIso();
+    await saveRecord(updated.record, { stateDir: env.stateDir });
+    await assertRejects(
+      () =>
+        directorCommand(env.askArgs({ handoff: handoff.id }), { director: env.directorOptions }),
+      DirectorRefusal,
+      "different repair evidence",
+    );
+    assertEquals(
+      await runPush(env.pushArgs({ handoff: handoff.id }), env.worktree, {
+        director: env.pushDeps,
+      }),
+      1,
+    );
+    assertEquals(env.events.prompts.length, 0);
+    assertEquals(env.events.pushes.length, 0);
   });
 });
 
@@ -1040,6 +1209,124 @@ Deno.test("Both surfaces: Codex, Claude Code and Antigravity fixture pass with w
         threw = true;
       }
       assertEquals(threw, true);
+    }
+  });
+});
+
+Deno.test("installed repair commands and simulated coordinator alert counts", async () => {
+  await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
+    const repo = fromFileUrl(new URL("../", import.meta.url));
+    const bin = join(env.root, "installed-bin");
+    await Deno.mkdir(bin);
+    await stubDirectorServices(bin);
+    await Deno.mkdir(join(env.home, ".local/state/web-jam-tools"), { recursive: true });
+    await Deno.symlink(env.stateDir, join(env.home, ".local/state/web-jam-tools/director"));
+    const pr = {
+      number: env.pullRequest,
+      state: "OPEN",
+      title: env.title,
+      headRefName: env.branch,
+      headRefOid: env.remoteCommit,
+      baseRefName: env.baseBranch,
+      baseRefOid: env.reportedBase,
+      headRepository: { nameWithOwner: env.repository },
+      isCrossRepository: false,
+    };
+    await Deno.writeTextFile(
+      join(bin, "gh"),
+      `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify(pr)}'\n`,
+      { mode: 0o755 },
+    );
+    await Deno.writeTextFile(
+      join(bin, "git"),
+      `#!/bin/sh\ncase "$*" in\n  'remote get-url --push --all origin') printf '%s\\n' 'https://github.com/${env.repository}.git' ;;\n  push*) exit 1 ;;\n  *) exec /usr/bin/git "$@" ;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    const codex = join(bin, "codex");
+    await Deno.symlink(await Deno.realPath(Deno.execPath()), codex);
+    const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
+    const started = await new Deno.Command("setsid", {
+      args: ["-f", codex, "run", "-A", parent, repo, "--server", env.root],
+      cwd: repo,
+      clearEnv: true,
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+      env: {
+        HOME: env.home,
+        CODEX_HOME: join(env.root, "codex"),
+        CODEX_THREAD_ID: env.sessionId,
+        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+        DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
+        DIRECTOR_TEST_DETACHED: "1",
+      },
+    }).output();
+    assertEquals(started.code, 0);
+    let index = 0;
+    const execute = async (args: string[], task = "director") => {
+      const id = index++;
+      await Deno.writeTextFile(
+        join(env.root, `request-${id}.json`),
+        JSON.stringify({ args, task }),
+      );
+      for (let attempt = 0; attempt < 200; attempt++) {
+        try {
+          return JSON.parse(await Deno.readTextFile(join(env.root, `result-${id}.json`))) as {
+            code: number;
+            stdout: string;
+            stderr: string;
+          };
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
+      throw new Error("The installed repair command did not finish");
+    };
+    try {
+      const first = await execute(env.askArgs());
+      assertEquals(first.code, 0, first.stderr);
+      const asked = JSON.parse(first.stdout) as { created: boolean; question: PendingQuestion };
+      const alerts: string[] = [];
+      if (asked.created) alerts.push("question");
+      const repeated = await execute(env.askArgs());
+      assertEquals(repeated.code, 0, repeated.stderr);
+      const retried = JSON.parse(repeated.stdout) as {
+        created: boolean;
+        question: PendingQuestion;
+      };
+      if (retried.created) alerts.push("question");
+      assertEquals(retried.question.id, asked.question.id);
+      await env.show(asked.question.text);
+      const reply = await env.say(`force push ${env.repository}#${env.pullRequest}`);
+      const answered = await execute([
+        "answer",
+        env.runId,
+        env.assignmentKey,
+        asked.question.id,
+        reply,
+        "--checks-file",
+        env.checksFile,
+      ]);
+      assertEquals(answered.code, 0, answered.stderr);
+      const recovered = await execute(env.askArgs());
+      assertEquals(recovered.code, 0, recovered.stderr);
+      assertEquals(JSON.parse(recovered.stdout).alreadyAuthorized, true);
+      const refused = await execute(["--repo-dir", env.worktree, ...env.pushArgs()], "push");
+      assertEquals(refused.code, 1);
+      assert(refused.stderr.includes("interactive terminal"), refused.stderr);
+      assertEquals(await env.readRemoteHead(), env.remoteCommit);
+      // The coordinator's terminal alert is simulated only after the injected prompt is displayed.
+      env.setConfirm(() => {
+        alerts.push("terminal");
+        return true;
+      });
+      assertEquals(await runPush(env.pushArgs(), env.worktree, { director: env.pushDeps }), 0);
+      assertEquals(alerts, ["question", "terminal"]);
+      assertEquals(env.events.prompts.length, 1);
+      assertEquals(env.events.pushes.length, 1);
+    } finally {
+      await Deno.writeTextFile(join(env.root, "stop"), "");
     }
   });
 });

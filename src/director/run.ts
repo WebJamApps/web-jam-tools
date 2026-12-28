@@ -151,6 +151,7 @@ import {
   latestForceImperative,
 } from "./repair_imperative.ts";
 import {
+  assertReplyMatchesRepair,
   extractLegacyRepairQuestion,
   formatRepairForcePushQuestion,
   matchesLegacyRepairQuestion,
@@ -1789,23 +1790,45 @@ export async function requestRepairForcePush(
       const open = others.flatMap((run) =>
         "record" in run && run.record.status !== "complete" ? [run.record] : []
       );
-      const hasBoundAnswer = record.pendingQuestions.some((question) =>
+      const answeredQuestion = record.pendingQuestions.find((question) =>
         question.answer !== undefined && question.repairPush !== undefined &&
         matchesRepairPushSnapshot(question.repairPush, snapshot)
       );
-      if (!hasBoundAnswer) {
+      {
         const { tool = "codex", sessionId } = record.coordinator;
         const messages = await readHumanMessages({ tool, sessionId }, {
           env: options.env,
           readConversation: options.readConversation,
         }).catch(() => undefined);
         if (messages) {
+          let imperative: HumanImperative | undefined;
           try {
-            const imperative = latestForceImperative(
+            imperative = latestForceImperative(
               messages,
               sessionId,
               forceTargetForRepair([record, ...open], snapshot),
             );
+          } catch {
+            // No valid current force-push instruction yet.
+          }
+          if (imperative) {
+            try {
+              assertReplyMatchesRepair([record, ...open], snapshot, imperative);
+            } catch (error) {
+              throw new DirectorRefusal("conflict", (error as Error).message);
+            }
+            if (answeredQuestion) {
+              const reply = answeredQuestion.answer?.reply;
+              if (
+                !reply || reply.sessionId !== imperative.sessionId ||
+                reply.messageId !== imperative.messageId || reply.timestamp !== imperative.timestamp
+              ) {
+                throw new DirectorRefusal(
+                  "conflict",
+                  "The latest instruction does not match the saved decision for this repair",
+                );
+              }
+            }
             const sentAt = Date.parse(imperative.timestamp);
             const coordSince = Date.parse(record.coordinator.since);
             if (
@@ -1815,10 +1838,12 @@ export async function requestRepairForcePush(
               result = { alreadyAuthorized: true, created: false, imperative };
               return undefined;
             }
-          } catch {
-            // No valid current force-push instruction yet; proceed to create the bound request.
           }
         }
+      }
+      if (answeredQuestion) {
+        result = { alreadyAuthorized: false, created: false, question: answeredQuestion };
+        return undefined;
       }
       return addPendingQuestion(record, {
         id,

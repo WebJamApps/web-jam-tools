@@ -12,8 +12,6 @@ const NUMBERED_LINE = /^\s*\d+[.)]\s/m;
 const LABELED_SHA_LINE =
   /^\s*(?:[-*]\s*)?([A-Za-z][A-Za-z ]*?)\s*:\s*`?([0-9a-f]{40}|[0-9a-f]{64})`?(?=$|\s|[),.;])/i;
 const PR_REF_WORD = /[A-Za-z0-9_/-]/;
-const BRANCH_LEFT_DELIM = /[\s(`"'/:]/;
-const BRANCH_RIGHT_DELIM = /[\s)`"',.;:]/;
 
 function hasUnsafeControls(text: string, allowLines: boolean): boolean {
   return [...text].some((character) => {
@@ -266,9 +264,32 @@ export function matchesLegacyRepairQuestion(
     legacy.remoteCommit !== snapshot.remoteCommit ||
     legacy.baseCommit !== snapshot.baseCommit
   ) return false;
-  // Require the exact branch name to appear explicitly in the saved question wording.
-  return containsToken(question.text, snapshot.targetBranch, {
-    leftOk: (ch) => ch === undefined || BRANCH_LEFT_DELIM.test(ch),
-    rightOk: (ch) => ch === undefined || BRANCH_RIGHT_DELIM.test(ch),
-  });
+  // Only explicit branch labels identify a complete branch, never a substring of another ref.
+  const branches = [...question.text.matchAll(/\bbranch\s*:?\s+[`"']?([^\s)`"',;]+)/gi)]
+    .map((match) => match[1].replace(/\.$/, ""));
+  return branches.length > 0 && branches.every((branch) => branch === snapshot.targetBranch);
+}
+
+/** A saved reply cannot authorize a different repair than the one it answered. */
+export function assertReplyMatchesRepair(
+  records: readonly RunRecord[],
+  snapshot: RepairPushSnapshot,
+  reply: { sessionId: string; messageId: string; timestamp: string },
+): void {
+  for (const record of records) {
+    for (const question of record.pendingQuestions) {
+      const saved = question.answer?.reply;
+      if (!saved || saved.sessionId !== reply.sessionId || saved.messageId !== reply.messageId) {
+        continue;
+      }
+      if (
+        saved.timestamp !== reply.timestamp ||
+        (question.repairPush
+          ? !matchesRepairPushSnapshot(question.repairPush, snapshot)
+          : !matchesLegacyRepairQuestion(record, question, snapshot))
+      ) {
+        throw new Error("The recorded reply belongs to different repair evidence");
+      }
+    }
+  }
 }
