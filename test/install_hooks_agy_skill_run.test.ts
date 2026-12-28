@@ -391,15 +391,43 @@ Deno.test("working-directory grants install safely and both checks read only sav
         assertEquals(backups().length, 1);
       }
     }
+    const metadata = async () => {
+      const stat = await Deno.lstat(sandbox.agySettingsPath);
+      return {
+        isFile: stat.isFile,
+        isSymlink: stat.isSymlink,
+        dev: stat.dev,
+        ino: stat.ino,
+        mode: stat.mode,
+        size: stat.size,
+        mtime: stat.mtime?.getTime(),
+        ctime: stat.ctime?.getTime(),
+      };
+    };
+    const backupNames = () => backups().map((entry) => entry.name).sort();
+    const linkPath = `${sandbox.hooksDir}/agy-skill-run.sh`;
+    const assertMissing = async () => {
+      try {
+        await Deno.lstat(sandbox.agySettingsPath);
+        throw new Error("settings unexpectedly exist");
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    };
     for (const content of ["{", null]) {
       if (content === null) await Deno.remove(sandbox.agySettingsPath);
       else await Deno.writeTextFile(sandbox.agySettingsPath, content);
       for (const script of [INSTALL_SCRIPT, CHECK_SCRIPT]) {
+        if (content === null) await assertMissing();
+        const beforeMetadata = content === null ? null : await metadata();
+        const beforeLink = await Deno.readLink(linkPath);
+        const beforeBackups = backupNames();
         const args = installerArgs(sandbox, true);
         args[0] = script;
         const result = await run("bash", args, env);
         assertEquals(result.code, 1, result.stdout + result.stderr);
         if (content === null) {
+          await assertMissing();
           for (const entry of entries) {
             assert(
               result.stderr.includes(`drift: agy allow-list entry ${entry} is missing`),
@@ -409,8 +437,10 @@ Deno.test("working-directory grants install safely and both checks read only sav
         } else {
           assert(result.stderr.includes("cannot read agy permissions"), result.stderr);
           assertEquals(await Deno.readTextFile(sandbox.agySettingsPath), content);
+          assertEquals(await metadata(), beforeMetadata);
         }
-        assertEquals(backups().length, 1);
+        assertEquals(await Deno.readLink(linkPath), beforeLink);
+        assertEquals(backupNames(), beforeBackups);
       }
     }
     await Deno.writeTextFile(sandbox.agySettingsPath, JSON.stringify(settings));
@@ -425,13 +455,28 @@ Deno.test("working-directory grants install safely and both checks read only sav
       }
       if (unreadable) {
         for (const script of [INSTALL_SCRIPT, CHECK_SCRIPT]) {
+          const beforeMetadata = await metadata();
+          const beforeLink = await Deno.readLink(linkPath);
+          const beforeBackups = backupNames();
           const args = installerArgs(sandbox, true);
           args[0] = script;
           const result = await run("bash", args, env);
           assertEquals(result.code, 1, result.stdout + result.stderr);
           assert(result.stderr.includes("cannot read agy permissions"), result.stderr);
           assert(!result.stderr.includes("drift: agy allow-list entry"), result.stderr);
-          assertEquals(backups().length, 1);
+          assertEquals(await metadata(), beforeMetadata);
+          assertEquals(await Deno.readLink(linkPath), beforeLink);
+          assertEquals(backupNames(), beforeBackups);
+          // Read only after checking the unreadable mode and metadata; restore it for the next entry point.
+          await Deno.chmod(sandbox.agySettingsPath, 0o600);
+          try {
+            assertEquals(
+              await Deno.readTextFile(sandbox.agySettingsPath),
+              JSON.stringify(settings),
+            );
+          } finally {
+            await Deno.chmod(sandbox.agySettingsPath, 0o000);
+          }
         }
       }
     } finally {
