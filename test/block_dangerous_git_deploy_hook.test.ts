@@ -22,10 +22,15 @@ interface RunResult {
   stderr: string;
 }
 
-async function runHook(command: string): Promise<RunResult> {
-  const input = JSON.stringify({ tool_input: { command } });
+async function runHook(command: string, surface = ""): Promise<RunResult> {
+  const input = JSON.stringify(
+    surface === "agy"
+      ? { toolCall: { args: { CommandLine: command } } }
+      : { tool_input: { command } },
+  );
   const cmd = new Deno.Command("bash", {
     args: [SCRIPT_PATH],
+    env: { WJT_SURFACE: surface, BASH_ENV: "/dev/null" },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -751,4 +756,22 @@ Deno.test("hook input that parses but names no command is let through with no ou
     code: 0,
     stderr: "",
   });
+});
+
+Deno.test("all three merge guards refuse every PUT spelling for merges and protection", async () => {
+  for (const surface of ["", "agy", "codex"]) {
+    for (const method of ["-X PUT", "-X=PUT", "-XPUT", "-iXPUT", "--method=PUT"]) {
+      for (const target of ["pulls/5/merge", "branches/dev/protection"]) {
+        const command = `gh api ${method} repos/WebJamApps/web-jam-tools/${target}`;
+        const result = await runHook(command, surface);
+        assertEquals(result.code, 2, `${surface} ${command}`);
+        assertBlocked(result.stderr);
+        assertEquals(
+          result.stderr.includes(target.endsWith("merge") ? "REST API" : "protection"),
+          true,
+          command,
+        );
+      }
+    }
+  }
 });

@@ -169,13 +169,11 @@ When an issue's deliverables are strictly external documents (such as manual ver
    - If the work stops early, post a comment saying where and why.
    - Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure. Never close the issue.
 
-   Workflow Status: option `IFSSO_kgDOBSWASg` for `In progress`, `IFSSO_kgDOBSWASw` for `In review`:
+   Run separately. Use the printed `<id>` with `IFSSO_kgDOBSWASg` (In progress) or `IFSSO_kgDOBSWASw` (In review).
 
    ```bash
-   gh api graphql \
-     -F issueId="$(gh api repos/WebJamApps/<Repo>/issues/<num> --jq .node_id)" \
-     -F optionId=<option-id> \
-     -f query='mutation($issueId: ID!, $optionId: ID!) { updateIssueFieldValue(input: {issueId: $issueId, issueField: {fieldId: "IFSS_kgDOAvCHiQ", singleSelectOptionId: $optionId}}) { clientMutationId } }'
+   gh api repos/WebJamApps/<Repo>/issues/<num> --jq .node_id
+   gh api graphql -F issueId=<id> -F optionId=<option> -f query='mutation($issueId: ID!, $optionId: ID!) { updateIssueFieldValue(input: {issueId: $issueId, issueField: {fieldId: "IFSS_kgDOAvCHiQ", singleSelectOptionId: $optionId}}) { clientMutationId } }'
    ```
 
    Read it back (the value may lag a few seconds):
