@@ -10,6 +10,8 @@ import { githubRepository } from "../../hooks/lib/fix_run.ts";
 import { type RepairContextOptions, verifyDirectorRepair } from "./repair_context.ts";
 import type { RepairTarget } from "./repair_authority.ts";
 import type { RepairPushSnapshot } from "./repair_gate.ts";
+import { authorizesForcePush } from "./repair_imperative.ts";
+import { matchesLegacyRepairQuestion, matchesRepairPushSnapshot } from "./repair_question.ts";
 
 export interface PreparedPush {
   localCommit: string;
@@ -232,7 +234,7 @@ export async function repairSnapshot(
       reportedBase: pr.baseRefOid,
     };
   }
-  return {
+  const snapshot: RepairPushSnapshot = {
     runId: request.runId,
     coordinatorSession: verified.run.coordinator.sessionId,
     coordinatorGeneration: verified.run.coordinator.generation,
@@ -252,7 +254,63 @@ export async function repairSnapshot(
     remoteCommit: remoteHead,
     baseCommit: baseTip,
     historyRewritten: ancestry.code === 1,
-    ...evidence,
     checkSummary,
+  };
+  let recordedAnswer: RepairPushSnapshot["recordedAnswer"];
+  if (deps.allowOpenQuestionId === undefined && snapshot.historyRewritten) {
+    const tool = verified.run.coordinator.tool ?? "codex";
+    const boundAnswers: NonNullable<RepairPushSnapshot["recordedAnswer"]>[] = [];
+    const looseTarget = {
+      repository: snapshot.repository,
+      number: snapshot.pullRequest,
+      branch: snapshot.targetBranch,
+      uniquePrNumber: true,
+      uniqueShortRepository: true,
+      uniqueBranch: true,
+    };
+    for (const question of verified.run.pendingQuestions) {
+      if (question.repairPush) {
+        if (!matchesRepairPushSnapshot(question.repairPush, snapshot)) continue;
+        const reply = question.answer?.reply;
+        if (!reply || reply.tool !== tool) {
+          throw new Error("The recorded force-push answer lacks valid reply provenance");
+        }
+        boundAnswers.push({
+          sessionId: reply.sessionId,
+          messageId: reply.messageId,
+          timestamp: reply.timestamp,
+        });
+      } else if (
+        question.answer && matchesLegacyRepairQuestion(verified.run, question, snapshot) &&
+        authorizesForcePush(question.answer.text, looseTarget)
+      ) {
+        const reply = question.answer.reply;
+        if (!reply || reply.tool !== tool) {
+          throw new Error("The recorded force-push answer lacks valid reply provenance");
+        }
+        boundAnswers.push({
+          sessionId: reply.sessionId,
+          messageId: reply.messageId,
+          timestamp: reply.timestamp,
+        });
+      }
+    }
+    if (boundAnswers.length > 0) {
+      const first = boundAnswers[0];
+      if (
+        boundAnswers.some((item) =>
+          item.sessionId !== first.sessionId || item.messageId !== first.messageId ||
+          item.timestamp !== first.timestamp
+        )
+      ) {
+        throw new Error("Conflicting recorded force-push answers exist for this repair attempt");
+      }
+      recordedAnswer = first;
+    }
+  }
+  return {
+    ...snapshot,
+    ...(recordedAnswer ? { recordedAnswer } : {}),
+    ...evidence,
   };
 }

@@ -462,6 +462,20 @@ export interface ReplyRef {
   timestamp: string;
 }
 
+export interface RepairPushQuestionBinding {
+  runId: string;
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  assignment: string;
+  handoffId: string;
+  repository: string;
+  pullRequest: number;
+  branch: string;
+  localCommit: string;
+  remoteCommit: string;
+  baseCommit: string;
+}
+
 export interface PendingQuestion {
   id: string;
   text: string;
@@ -470,11 +484,31 @@ export interface PendingQuestion {
   assignment?: string;
   /** When set, this capacity question is shared across retries for one allowance in the run. */
   allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
+  /** Bound prepared-repair force-push request; separate from the single-use push receipt. */
+  repairPush?: RepairPushQuestionBinding;
   askedAt: string;
   /** When Director saved the question. Josh can answer it only after that. */
   savedAt?: string;
   /** `reply` is the message from Josh that supplied the text. */
   answer?: { text: string; answeredAt: string; reply?: ReplyRef };
+}
+
+export function sameRepairPushBinding(
+  a?: RepairPushQuestionBinding,
+  b?: RepairPushQuestionBinding,
+): boolean {
+  return !!a && !!b &&
+    a.runId === b.runId &&
+    a.coordinatorSessionId === b.coordinatorSessionId &&
+    a.coordinatorGeneration === b.coordinatorGeneration &&
+    a.assignment === b.assignment &&
+    a.handoffId === b.handoffId &&
+    a.repository.toLowerCase() === b.repository.toLowerCase() &&
+    a.pullRequest === b.pullRequest &&
+    a.branch === b.branch &&
+    a.localCommit === b.localCommit &&
+    a.remoteCommit === b.remoteCommit &&
+    a.baseCommit === b.baseCommit;
 }
 
 export interface WorkerNotice {
@@ -2136,6 +2170,42 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         `pendingQuestions[${index}].allowance`,
       );
     }
+    if (item.repairPush !== undefined) {
+      const where = `pendingQuestions[${index}].repairPush`;
+      if (item.allowance !== undefined) {
+        fail(where, "cannot combine repairPush with allowance");
+      }
+      if (!isObj(item.repairPush)) fail(where, "must be an object");
+      if (text(item.repairPush.runId, `${where}.runId`) !== value.runId) {
+        fail(`${where}.runId`, "does not match the run");
+      }
+      text(item.repairPush.coordinatorSessionId, `${where}.coordinatorSessionId`);
+      positiveInt(item.repairPush.coordinatorGeneration, `${where}.coordinatorGeneration`);
+      const boundAssignment = text(item.repairPush.assignment, `${where}.assignment`);
+      if (typeof item.assignment !== "string" || boundAssignment !== item.assignment) {
+        fail(`${where}.assignment`, "must match the question assignment");
+      }
+      text(item.repairPush.handoffId, `${where}.handoffId`);
+      const repo = text(item.repairPush.repository, `${where}.repository`);
+      if (
+        !REPOSITORY_RE.test(repo) ||
+        repo.split("/").some((part) => part === "." || part === "..")
+      ) {
+        fail(`${where}.repository`, "must be Owner/Repo");
+      }
+      positiveInt(item.repairPush.pullRequest, `${where}.pullRequest`);
+      const branch = text(item.repairPush.branch, `${where}.branch`);
+      if (branch === "dev" || branch === "main" || /^[+-]/.test(branch)) {
+        fail(`${where}.branch`, "must name a non-protected branch");
+      }
+      for (const field of ["localCommit", "remoteCommit", "baseCommit"] as const) {
+        if (
+          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(text(item.repairPush[field], `${where}.${field}`))
+        ) {
+          fail(`${where}.${field}`, "must be a full commit SHA");
+        }
+      }
+    }
     if (item.answer !== undefined) {
       if (!isObj(item.answer)) fail(`pendingQuestions[${index}].answer`, "must be an object");
       text(item.answer.text, `pendingQuestions[${index}].answer.text`);
@@ -3491,6 +3561,28 @@ export function addPendingQuestion(
   ) {
     throw new RecordRuleError(`Question ${question.id} is already recorded`);
   }
+  if (question.repairPush) {
+    const rp = question.repairPush;
+    if (question.allowance !== undefined) {
+      throw new RecordRuleError("A repair force-push question cannot carry an allowance");
+    }
+    if (rp.runId !== record.runId || rp.assignment !== question.assignment) {
+      throw new RecordRuleError("Repair force-push binding does not match the run or assignment");
+    }
+    if (
+      !REPOSITORY_RE.test(rp.repository) ||
+      rp.repository.split("/").some((part) => part === "." || part === "..") ||
+      !Number.isSafeInteger(rp.pullRequest) || rp.pullRequest < 1 ||
+      !Number.isSafeInteger(rp.coordinatorGeneration) || rp.coordinatorGeneration < 1 ||
+      !rp.coordinatorSessionId.trim() || !rp.handoffId.trim() ||
+      !rp.branch.trim() || rp.branch === "dev" || rp.branch === "main" || /^[+-]/.test(rp.branch) ||
+      ![rp.localCommit, rp.remoteCommit, rp.baseCommit].every((sha) =>
+        /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)
+      )
+    ) {
+      throw new RecordRuleError("Repair force-push binding is incomplete or invalid");
+    }
+  }
   const next = copy(record);
   next.pendingQuestions.push({
     id: question.id,
@@ -3498,6 +3590,7 @@ export function addPendingQuestion(
     from: question.from,
     assignment: question.assignment,
     ...(question.allowance ? { allowance: question.allowance } : {}),
+    ...(question.repairPush ? { repairPush: { ...question.repairPush } } : {}),
     askedAt: question.askedAt,
   });
   return next;

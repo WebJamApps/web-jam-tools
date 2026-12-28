@@ -1,6 +1,6 @@
 /** Direct human force-push authorization, read from a verified coordinator rollout. */
 import { type HumanMessage, humanMessages } from "./human_messages.ts";
-import { addApprovalRef, consumeApproval, type RunRecord } from "./record.ts";
+import { ACTIVE_STATUSES, addApprovalRef, consumeApproval, type RunRecord } from "./record.ts";
 import { readRun, saveRecord, type StoreOptions } from "./store.ts";
 export interface ForceTarget {
   repository: string;
@@ -14,6 +14,63 @@ export interface HumanImperative {
   sessionId: string;
   messageId: string;
   timestamp: string;
+}
+
+/**
+ * Compute target uniqueness across all unfinished runs using the push command's own ambiguity
+ * rules. Shared by question preparation, reply verification and the guarded push command.
+ */
+export function forceTargetForRepair(
+  runs: readonly RunRecord[],
+  snapshot: {
+    runId: string;
+    assignmentKey: string;
+    repository: string;
+    pullRequest: number;
+    targetBranch: string;
+  },
+): ForceTarget {
+  const repairs = runs.flatMap((run) =>
+    run.assignments.filter((assignment) =>
+      ACTIVE_STATUSES.includes(assignment.status) && assignment.skill === "fix-pr"
+    ).map((assignment) => ({ runId: run.runId, assignment }))
+  );
+  const otherRepairs = repairs.filter(({ runId, assignment }) =>
+    runId !== snapshot.runId ||
+    assignment.key.toLowerCase() !== snapshot.assignmentKey.toLowerCase()
+  );
+  const otherClaims = runs.flatMap((run) =>
+    (run.repairCheckouts ?? []).filter((claim) =>
+      !["consumed", "cancelled"].includes(claim.status) &&
+      !(run.runId === snapshot.runId &&
+        claim.repository.toLowerCase() === snapshot.repository.toLowerCase() &&
+        claim.number === snapshot.pullRequest)
+    )
+  );
+  const unknown = otherRepairs.some(({ assignment }) => !assignment.pullRequest);
+  const shortRepo = snapshot.repository.split("/")[1].toLowerCase();
+  return {
+    repository: snapshot.repository,
+    number: snapshot.pullRequest,
+    branch: snapshot.targetBranch,
+    uniquePrNumber: !unknown &&
+      !otherRepairs.some(({ assignment }) =>
+        assignment.pullRequest?.number === snapshot.pullRequest
+      ) &&
+      !otherClaims.some((claim) => claim.number === snapshot.pullRequest),
+    uniqueShortRepository: !unknown &&
+      !otherRepairs.some(({ assignment }) =>
+        assignment.repository.toLowerCase() !== snapshot.repository.toLowerCase() &&
+        assignment.repository.split("/")[1].toLowerCase() === shortRepo &&
+        assignment.pullRequest?.number === snapshot.pullRequest
+      ) &&
+      !otherClaims.some((claim) =>
+        claim.repository.toLowerCase() !== snapshot.repository.toLowerCase() &&
+        claim.repository.split("/")[1].toLowerCase() === shortRepo &&
+        claim.number === snapshot.pullRequest
+      ),
+    uniqueBranch: otherRepairs.length === 0 && otherClaims.length === 0,
+  };
 }
 
 /** Recognize one unambiguous imperative naming the current PR or exact branch. */
@@ -70,12 +127,21 @@ export function latestForceImperative(
   return { sessionId, messageId: last.messageId, timestamp: last.timestamp };
 }
 
-async function receiptId(imperative: HumanImperative): Promise<string> {
+export async function forceImperativeReceiptId(imperative: HumanImperative): Promise<string> {
   const bytes = new TextEncoder().encode(`${imperative.sessionId}\u0000${imperative.messageId}`);
   const hash = await crypto.subtle.digest("SHA-256", bytes);
   return `force-${
     Array.from(new Uint8Array(hash), (value) => value.toString(16).padStart(2, "0")).join("")
   }`;
+}
+
+/** Whether this run record already consumed this direct human force-push message. */
+export async function isForceImperativeConsumed(
+  record: Pick<RunRecord, "approvals">,
+  imperative: HumanImperative,
+): Promise<boolean> {
+  const id = await forceImperativeReceiptId(imperative);
+  return record.approvals.some((item) => item.id === id);
 }
 
 /** Refuse a previously consumed human request; caller holds the run lock. */
@@ -88,8 +154,7 @@ export async function assertForceImperativeUnused(
   if (!("record" in read) || read.record.coordinator.sessionId !== imperative.sessionId) {
     throw new Error("The force-push run or coordinator cannot be verified");
   }
-  const id = await receiptId(imperative);
-  if (read.record.approvals.some((item) => item.id === id)) {
+  if (await isForceImperativeConsumed(read.record, imperative)) {
     throw new Error("This force-push request was already used");
   }
 }
@@ -105,7 +170,7 @@ export async function consumeForceImperative(
   const read = await readRun(runId, options);
   if (!("record" in read)) throw new Error("The force-push run cannot be read");
   const now = new Date().toISOString();
-  const id = await receiptId(imperative);
+  const id = await forceImperativeReceiptId(imperative);
   const recorded = addApprovalRef(read.record, {
     id,
     action: "force-push",

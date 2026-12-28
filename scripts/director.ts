@@ -46,6 +46,7 @@ import {
   recordAnswer,
   recordObstacleReview,
   refreshPullRequestRun,
+  requestRepairForcePush,
   requestWorkerDecision,
   startOrResumeRun,
   workerStatus,
@@ -335,9 +336,72 @@ export async function directorCommand(
   if (command === "ask" && rest.length === 3) {
     return await requestWorkerDecision(rest[0], rest[1], rest[2], options.director);
   }
-  if (command === "answer" && rest.length === 4) {
+  if (command === "ask" && rest.length >= 3 && rest[2] === "--force-push") {
+    const [runId, assignment, , ...flags] = rest;
+    const allowed = [
+      "--handoff",
+      "--target",
+      "--repo-dir",
+      "--expected-local",
+      "--expected-remote",
+      "--expected-base",
+      "--checks-file",
+      "--reason",
+      "--outstanding-ci",
+    ] as const;
+    const values: Partial<Record<(typeof allowed)[number], string>> = {};
+    for (let i = 0; i < flags.length; i++) {
+      const flag = flags[i] as (typeof allowed)[number];
+      if (!allowed.includes(flag) || values[flag] !== undefined) {
+        throw new Error(`Unsupported or repeated ask --force-push argument: ${flags[i]}`);
+      }
+      const value = flags[++i];
+      if (!value || value.startsWith("--")) throw new Error(`${flag} needs a value`);
+      values[flag] = value;
+    }
+    const required = [
+      "--handoff",
+      "--target",
+      "--repo-dir",
+      "--expected-local",
+      "--expected-remote",
+      "--expected-base",
+      "--checks-file",
+      "--reason",
+    ] as const;
+    if (required.some((flag) => !values[flag])) {
+      throw new Error("All prepared repair force-push fields are required");
+    }
+    return await requestRepairForcePush(
+      runId,
+      assignment,
+      {
+        handoffId: values["--handoff"]!,
+        target: values["--target"]!,
+        repoDir: values["--repo-dir"]!,
+        localCommit: values["--expected-local"]!,
+        remoteCommit: values["--expected-remote"]!,
+        baseCommit: values["--expected-base"]!,
+        checksFile: values["--checks-file"]!,
+        reason: values["--reason"]!,
+        ...(values["--outstanding-ci"] ? { outstandingCi: values["--outstanding-ci"] } : {}),
+      },
+      options.director,
+    );
+  }
+  if (
+    command === "answer" &&
+    (rest.length === 4 || (rest.length === 6 && rest[4] === "--checks-file"))
+  ) {
     const [id, assignment, question, reply] = rest;
-    const saved = await recordAnswer(id, question, reply, options.director, assignment);
+    const checksFile = rest.length === 6 ? rest[5] : undefined;
+    if (checksFile !== undefined && (!checksFile.trim() || checksFile.startsWith("--"))) {
+      throw new Error("--checks-file needs a value");
+    }
+    const answerOptions = checksFile
+      ? { ...options.director, repairChecksFile: checksFile }
+      : options.director;
+    const saved = await recordAnswer(id, question, reply, answerOptions, assignment);
     return saved.pendingQuestions.find((entry) => entry.id === question);
   }
   const nativeReceipt = {
@@ -2143,7 +2207,7 @@ export async function directorCommand(
   const usage = [
     "Usage: director resume [run-id] | resume-claude|resume-agy <run-id> <assignment> <instructions> [--minimums JSON]",
     "prepare-wait|monitor <run-id>",
-    "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | answer <run-id> <assignment> <question-id> <reply-id>",
+    "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>] | answer <run-id> <assignment> <question-id> <reply-id> [--checks-file <file>]",
     "watch-limit <run-id>",
     "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
     "find-epics | discover <run-id>",

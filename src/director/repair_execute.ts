@@ -9,11 +9,12 @@ import { guardedDirectorPush, type RepairPushSnapshot } from "./repair_gate.ts";
 import {
   assertForceImperativeUnused,
   consumeForceImperative,
+  forceTargetForRepair,
   type HumanImperative,
   latestForceImperative,
 } from "./repair_imperative.ts";
 import { invocationDigest } from "./invocation.ts";
-import { repairSnapshot } from "./repair_snapshot.ts";
+import { repairSnapshot, type SnapshotDeps } from "./repair_snapshot.ts";
 import { listRuns, runPaths, type StoreOptions, withFileLock } from "./store.ts";
 
 export interface DirectorPushDeps {
@@ -25,45 +26,32 @@ export interface DirectorPushDeps {
   push?: (args: string[], cwd: string) => Promise<number>;
   post?: (repo: string, number: number, path: string) => Promise<number>;
   store?: StoreOptions;
+  /** Optional snapshot/context overrides for isolated fixtures; never exposed via CLI flags. */
+  context?: Omit<SnapshotDeps, "allowOpenQuestionId">;
 }
 
-async function directRequest(snapshot: RepairPushSnapshot): Promise<HumanImperative> {
-  const coordinator = await verifyCoordinator();
+async function directRequest(
+  snapshot: RepairPushSnapshot,
+  store?: StoreOptions,
+  context?: Omit<SnapshotDeps, "allowOpenQuestionId">,
+): Promise<HumanImperative> {
+  const coordinator = await verifyCoordinator(context);
   if (coordinator.sessionId !== snapshot.coordinatorSession) {
     throw new Error("The human request belongs to another session");
   }
-  const runs = await listRuns();
+  const runs = await listRuns(store);
   if (runs.some((run) => !("record" in run))) throw new Error("Director ownership is unreadable");
-  const repairs = runs.flatMap((run) =>
-    "record" in run
-      ? run.record.assignments.filter((a) =>
-        ["intended", "dispatched", "uncertain", "identity-mismatch"].includes(a.status) &&
-        a.skill === "fix-pr"
-      ).map((assignment) => ({ runId: run.runId, assignment }))
-      : []
-  );
-  const other = repairs.filter(({ runId, assignment }) =>
-    runId !== snapshot.runId ||
-    assignment.key.toLowerCase() !== snapshot.assignmentKey.toLowerCase()
-  );
-  const unknown = other.some(({ assignment }) => !assignment.pullRequest);
-  const shortRepo = snapshot.repository.split("/")[1].toLowerCase();
-  const messages = await readHumanMessages(coordinator);
-  const event = latestForceImperative(messages, coordinator.sessionId, {
-    repository: snapshot.repository,
-    number: snapshot.pullRequest,
-    branch: snapshot.targetBranch,
-    uniquePrNumber: !unknown &&
-      !other.some(({ assignment }) => assignment.pullRequest?.number === snapshot.pullRequest),
-    uniqueShortRepository: !unknown &&
-      !other.some(({ assignment }) =>
-        assignment.repository.toLowerCase() !== snapshot.repository.toLowerCase() &&
-        assignment.repository.split("/")[1].toLowerCase() === shortRepo &&
-        assignment.pullRequest?.number === snapshot.pullRequest
-      ),
-    uniqueBranch: other.length === 0,
+  const records = runs.flatMap((run) => "record" in run ? [run.record] : []);
+  const messages = await readHumanMessages(coordinator, {
+    env: context?.env,
+    readCodex: context?.readSession,
+    readConversation: context?.readConversation,
   });
-  return event;
+  return latestForceImperative(
+    messages,
+    coordinator.sessionId,
+    forceTargetForRepair(records, snapshot),
+  );
 }
 
 function validComment(body: string, author: string): void {
@@ -129,10 +117,13 @@ export async function runDirectorRepairPush(
       fixComment: resolve(parsed.selector.repoDir, parsed.fixComment),
       prepared,
     };
+    const snapshotDeps: SnapshotDeps = { ...deps.store, ...deps.context };
+    const readSnapshot = () =>
+      deps.snapshot ? deps.snapshot(request) : repairSnapshot(request, snapshotDeps);
     return await withFileLock(runPaths(request.runId, deps.store).lock, async () => {
-      const initial = await (deps.snapshot ?? repairSnapshot)(request);
+      const initial = await readSnapshot();
       const capture = async () => {
-        const current = await (deps.snapshot ?? repairSnapshot)(request);
+        const current = await readSnapshot();
         if (JSON.stringify(current) !== JSON.stringify(initial)) {
           throw new Error("The repair evidence changed; recheck before pushing");
         }
@@ -150,7 +141,9 @@ export async function runDirectorRepairPush(
         const code = await guardedDirectorPush(prepared, parsed.forceWithLease, {
           snapshot: capture,
           humanRequest: async () => {
-            const event = await (deps.humanRequest ?? directRequest)(initial);
+            const event = deps.humanRequest
+              ? await deps.humanRequest(initial)
+              : await directRequest(initial, deps.store, deps.context);
             if (!deps.humanRequest) {
               await assertForceImperativeUnused(request.runId, event, deps.store);
             }

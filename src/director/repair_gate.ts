@@ -20,6 +20,11 @@ export interface RepairPushSnapshot {
   baseCommit: string;
   historyRewritten: boolean;
   checkSummary: string;
+  /**
+   * When a prepared-repair force-push question was recorded for this attempt, the push must
+   * match that exact recorded reply's session, message ID and timestamp.
+   */
+  recordedAnswer?: { sessionId: string; messageId: string; timestamp: string };
 }
 
 export interface PreparedRepair {
@@ -98,6 +103,17 @@ export async function guardedDirectorPush(
       Date.parse(request.timestamp) < Date.parse(before.coordinatorSince)
     ) {
       throw new Error("The human request predates the current coordinator");
+    }
+    if (
+      before.recordedAnswer && (
+        request.sessionId !== before.recordedAnswer.sessionId ||
+        request.messageId !== before.recordedAnswer.messageId ||
+        request.timestamp !== before.recordedAnswer.timestamp
+      )
+    ) {
+      throw new Error(
+        "The human request does not match the recorded answer for this repair attempt",
+      );
     }
     if (!deps.isTerminal()) throw new Error("Force push requires a direct interactive terminal");
     const question =
