@@ -1,5 +1,6 @@
 /** Provenance-checked direct human messages from the coordinator's own session. */
 import { humanTurns, readAgentMessages } from "../../hooks/lib/agent_messages.ts";
+import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import {
   type CodexSkillCall,
   codexSkillCall,
@@ -206,9 +207,126 @@ export async function readHumanMessages(
     env?: (name: string) => string | undefined;
     recordingRefusal?: boolean;
     readCodex?: typeof readCodexSession;
+    readConversation?: typeof readConversation;
   } = {},
 ): Promise<HumanMessage[]> {
-  return sentByJosh(await readConversation(session, options));
+  return sentByJosh(await (options.readConversation ?? readConversation)(session, options));
+}
+
+interface AgyHistoryRow {
+  conversationId?: unknown;
+  timestamp?: unknown;
+  text?: unknown;
+}
+
+function matchesAgyHistory(
+  history: readonly AgyHistoryRow[],
+  sessionId: string,
+  text: string,
+  sentAt: number,
+  isFirstMessage: boolean,
+): boolean {
+  const exact = history.filter((row) =>
+    row.conversationId === sessionId && row.text === text &&
+    typeof row.timestamp === "string" &&
+    Math.abs(Date.parse(row.timestamp) - sentAt) <= 5_000
+  );
+  if (exact.length === 1) return true;
+  if (exact.length > 1 || !isFirstMessage) return false;
+  const first = history.filter((row) =>
+    (row.conversationId === undefined || row.conversationId === null) &&
+    row.text === text && typeof row.timestamp === "string" &&
+    Math.abs(Date.parse(row.timestamp) - sentAt) <= 5_000
+  );
+  return first.length === 1;
+}
+
+/**
+ * Read one Antigravity coordinator conversation from its transcript, typed history and shared
+ * agent-message ledger. Used by disposable Antigravity host fixtures while host installation
+ * remains in web-jam-tools#2584.
+ */
+export function readAgyConversation(
+  sessionId: string,
+  raw: string,
+  home: string,
+  options: { historyRaw?: string } = {},
+): ConversationMessage[] {
+  if (!raw || !raw.endsWith("\n")) {
+    throw new Error("The Antigravity conversation record is incomplete");
+  }
+  const historyRows: AgyHistoryRow[] = [];
+  if (options.historyRaw !== undefined) {
+    for (const line of options.historyRaw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        throw new Error("The Antigravity typed history is unreadable");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Invalid Antigravity typed history entry");
+      }
+      historyRows.push(parsed as AgyHistoryRow);
+    }
+  }
+  const messages: ConversationMessage[] = [];
+  let userCount = 0;
+  for (const line of raw.slice(0, -1).split("\n")) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      throw new Error("The Antigravity conversation record is unreadable");
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("Invalid Antigravity conversation entry");
+    }
+    const row = value as Record<string, unknown>;
+    if (
+      (row.conversationId !== undefined && row.conversationId !== sessionId) ||
+      (row.conversation_id !== undefined && row.conversation_id !== sessionId) ||
+      row.parentConversationId !== undefined
+    ) {
+      throw new Error("Foreign or nested Antigravity conversation");
+    }
+    if (row.type === "PLANNER_RESPONSE" && row.source === "MODEL") {
+      const content = typeof row.content === "string" ? row.content : "";
+      const sentAt = Date.parse(String(row.created_at ?? row.timestamp));
+      const coordinator = row.status === "DONE" &&
+        typeof row.model === "string" && agyModelLabel(row.model) === "Neon";
+      messages.push({ shown: content, sentAt, coordinator });
+    } else if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
+      const match = typeof row.content === "string" &&
+        /^<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>(?:\n|$)/.exec(row.content);
+      const step = row.step_index;
+      const timestamp = typeof row.created_at === "string" ? row.created_at : "";
+      const sentAt = Date.parse(timestamp);
+      if (!match || !Number.isSafeInteger(step) || Number(step) < 0 || !Number.isFinite(sentAt)) {
+        throw new Error("Invalid Antigravity user input step");
+      }
+      const isFirst = userCount++ === 0;
+      if (
+        options.historyRaw !== undefined &&
+        !matchesAgyHistory(historyRows, sessionId, match[1], sentAt, isFirst)
+      ) {
+        continue;
+      }
+      messages.push({
+        josh: {
+          text: match[1],
+          messageId: String(step),
+          timestamp,
+        },
+      });
+    }
+  }
+  const history = readAgentMessages({ tool: "agy", session: sessionId }, raw, home);
+  const verified = humanTurns(history);
+  const ids = new Set(verified.map((turn) => turn.ref));
+  return messages.filter((message) => !("josh" in message) || ids.has(message.josh.messageId));
 }
 
 /** The skill call that one message makes, or null for ordinary text. */

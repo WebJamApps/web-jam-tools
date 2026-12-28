@@ -10,6 +10,12 @@ import { githubRepository } from "../../hooks/lib/fix_run.ts";
 import { type RepairContextOptions, verifyDirectorRepair } from "./repair_context.ts";
 import type { RepairTarget } from "./repair_authority.ts";
 import type { RepairPushSnapshot } from "./repair_gate.ts";
+import { authorizesForcePush } from "./repair_imperative.ts";
+import {
+  matchesLegacyRepairQuestion,
+  matchesRepairPushSnapshot,
+  matchesRepairPushTarget,
+} from "./repair_question.ts";
 
 export interface PreparedPush {
   localCommit: string;
@@ -58,6 +64,38 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 function oid(value: unknown): value is string {
   return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value);
+}
+
+/** Independently reconcile a failed or lost Git result against both authoritative heads. */
+export async function repairPushLanded(
+  snapshot: Pick<RepairPushSnapshot, "repository" | "pullRequest" | "targetBranch" | "localCommit">,
+  repoDir: string,
+  deps: SnapshotDeps = {},
+): Promise<boolean> {
+  const origin = await (deps.runGit ?? git)(
+    ["remote", "get-url", "--push", "--all", "origin"],
+    repoDir,
+  );
+  if (
+    origin.code !== 0 ||
+    githubRepository(gitLine(origin.stdout))?.toLowerCase() !== snapshot.repository.toLowerCase()
+  ) {
+    throw new Error("The push origin cannot be reconciled");
+  }
+  const ref = `refs/heads/${snapshot.targetBranch}`;
+  const result = await (deps.runGit ?? git)(["ls-remote", "--heads", "origin", ref], repoDir);
+  if (result.code !== 0) throw new Error("The remote ref cannot be reconciled");
+  const head = remoteCommit(result.stdout, ref);
+  const pr = await (deps.readPr ?? pullRequest)(snapshot.repository, snapshot.pullRequest);
+  if (
+    !object(pr) || pr.number !== snapshot.pullRequest || pr.state !== "OPEN" ||
+    pr.isCrossRepository !== false || !object(pr.headRepository) ||
+    typeof pr.headRepository.nameWithOwner !== "string" ||
+    pr.headRepository.nameWithOwner.toLowerCase() !== snapshot.repository.toLowerCase() ||
+    pr.headRefName !== snapshot.targetBranch || !oid(pr.headRefOid) || !oid(head) ||
+    head !== pr.headRefOid
+  ) throw new Error("The remote ref and pull request head cannot be reconciled");
+  return head === snapshot.localCommit;
 }
 function checks(text: string, prepared: PreparedPush): string {
   const data: unknown = JSON.parse(text);
@@ -232,7 +270,7 @@ export async function repairSnapshot(
       reportedBase: pr.baseRefOid,
     };
   }
-  return {
+  const snapshot: RepairPushSnapshot = {
     runId: request.runId,
     coordinatorSession: verified.run.coordinator.sessionId,
     coordinatorGeneration: verified.run.coordinator.generation,
@@ -252,7 +290,71 @@ export async function repairSnapshot(
     remoteCommit: remoteHead,
     baseCommit: baseTip,
     historyRewritten: ancestry.code === 1,
-    ...evidence,
     checkSummary,
+  };
+  let recordedAnswer: RepairPushSnapshot["recordedAnswer"];
+  if (deps.allowOpenQuestionId === undefined && snapshot.historyRewritten) {
+    const tool = verified.run.coordinator.tool ?? "codex";
+    const boundAnswers: NonNullable<RepairPushSnapshot["recordedAnswer"]>[] = [];
+    const looseTarget = {
+      repository: snapshot.repository,
+      number: snapshot.pullRequest,
+      branch: snapshot.targetBranch,
+      uniquePrNumber: true,
+      uniqueShortRepository: true,
+      uniqueBranch: true,
+    };
+    let sawPreviousOwnerQuestion = false;
+    for (const question of verified.run.pendingQuestions) {
+      if (question.repairPush) {
+        if (!matchesRepairPushTarget(question.repairPush, snapshot)) continue;
+        if (!matchesRepairPushSnapshot(question.repairPush, snapshot)) {
+          sawPreviousOwnerQuestion = true;
+          continue;
+        }
+        const reply = question.answer?.reply;
+        if (!reply || reply.tool !== tool) {
+          throw new Error("The recorded force-push answer lacks valid reply provenance");
+        }
+        boundAnswers.push({
+          sessionId: reply.sessionId,
+          messageId: reply.messageId,
+          timestamp: reply.timestamp,
+        });
+      } else if (
+        question.answer && matchesLegacyRepairQuestion(verified.run, question, snapshot) &&
+        authorizesForcePush(question.answer.text, looseTarget)
+      ) {
+        const reply = question.answer.reply;
+        if (!reply || reply.tool !== tool) {
+          throw new Error("The recorded force-push answer lacks valid reply provenance");
+        }
+        boundAnswers.push({
+          sessionId: reply.sessionId,
+          messageId: reply.messageId,
+          timestamp: reply.timestamp,
+        });
+      }
+    }
+    if (boundAnswers.length === 0 && sawPreviousOwnerQuestion) {
+      throw new Error("The coordinator changed since the force-push request was recorded");
+    }
+    if (boundAnswers.length > 0) {
+      const first = boundAnswers[0];
+      if (
+        boundAnswers.some((item) =>
+          item.sessionId !== first.sessionId || item.messageId !== first.messageId ||
+          item.timestamp !== first.timestamp
+        )
+      ) {
+        throw new Error("Conflicting recorded force-push answers exist for this repair attempt");
+      }
+      recordedAnswer = first;
+    }
+  }
+  return {
+    ...snapshot,
+    ...(recordedAnswer ? { recordedAnswer } : {}),
+    ...evidence,
   };
 }

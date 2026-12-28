@@ -487,6 +487,24 @@ every earlier message as a work report, result or recommendation about the same 
 question, other instructions, changed target, unclear text or qualified reply requires confirmation.
 On success, continue without asking or alerting again, including on retry.
 
+For a prepared force push in an Epic or Urgent run (outside the repository PR-list rebase policy),
+follow “One command for a prepared repair” and “Approval for a force push” in the design. Do not
+use a numbered choice for force-push approval; run
+`ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>]`.
+If it returns `alreadyAuthorized: true`, keep Josh's existing valid instruction and go straight to
+the guarded push command. If `created: false` returns an answered question, preserve its decision
+and do not display or alert it again. For an unanswered saved question, reuse its original wording
+without another alert. If `created: true`, send the saved `question.text` unchanged,
+once, in its own message and alert Josh once (never substitute a notification or a
+shortened message). When Josh replies with the exact `force push <owner/repo>#<pr>` command (alone
+or after recognized progress updates) or refuses with `no`, record it once with
+`answer <run-id> <assignment> <question-id> <reply-id>` (pass `--checks-file <file>` if the check
+report is not at `/tmp/fix-pr-<number>-checks.json`). On a verified force-push command, go straight
+to the guarded push command without a second chat exchange so Josh can answer the separate personal
+terminal prompt, and alert him once when that terminal prompt is visible. On refusal, leave the
+repair local. Never convert a number into a force-push command, manufacture an answer, or reuse an
+earlier message once Josh has sent another reply.
+
 When confirmation is needed, send only the saved wording, a blank line and
 `Save this answer: "<his exact words>"?`. Save his words after he replies with just "yes". Otherwise
 ask again. Continue unrelated work, and keep guarded confirmation and merge decisions with Josh. Use

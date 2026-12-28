@@ -10,6 +10,7 @@
  * ownership lock shared by every run, after every other run's record has been read: if another
  * run holds it, or a record cannot be read, the claim is refused.
  */
+import { resolve } from "@std/path";
 import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import {
   patchStates,
@@ -87,6 +88,7 @@ import {
   type RunRecord,
   type RunScope,
   sameCoordinator,
+  sameRepairPushBinding,
   setAssignmentProgress,
   type StaleIntent,
   takeOver,
@@ -140,6 +142,23 @@ import { spelled } from "./pr_reading.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
+import { parseDirectorRepairArgs, repairTargetFromArgs } from "./repair_args.ts";
+import {
+  authorizesForcePush,
+  forceTargetForRepair,
+  type HumanImperative,
+  isForceImperativeConsumed,
+  latestForceImperative,
+} from "./repair_imperative.ts";
+import {
+  assertReplyMatchesRepair,
+  extractLegacyRepairQuestion,
+  formatRepairForcePushQuestion,
+  matchesLegacyRepairQuestion,
+  matchesRepairPushSnapshot,
+  repairPushBindingFromSnapshot,
+} from "./repair_question.ts";
+import { repairSnapshot, type SnapshotDeps } from "./repair_snapshot.ts";
 import { classifyWorkerNotices, workerChecks } from "./worker_notices.ts";
 import {
   type DirectorInvocation,
@@ -208,6 +227,14 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   readAllowanceBalances?: () => Promise<Partial<Record<DirectorAllowance, number[]>>>;
   /** Minimum remaining fraction required per allowance for the launch being reserved. */
   allowanceMinimums?: Partial<Record<DirectorAllowance, number>>;
+  /** Injection for disposable host fixtures whose coordinator entry is not yet installed. */
+  readConversation?: typeof readConversation;
+  /** Optional repair snapshot override for isolated tests; production uses repairSnapshot. */
+  repairSnapshot?: typeof repairSnapshot;
+  /** Optional snapshot deps forwarded in isolated tests (runGit, readPr, readChecks, etc.). */
+  repairSnapshotDeps?: Omit<SnapshotDeps, "allowOpenQuestionId">;
+  /** Optional checks report path when verifying a prepared-repair question answer. */
+  repairChecksFile?: string;
 }
 
 /** No worker started when the launcher could not verify consent or fit the reservation. */
@@ -1591,6 +1618,22 @@ export function recordQuestion(
   return changeRun(runId, (record) => addPendingQuestion(record, question), true, options);
 }
 
+export interface RepairForcePushRequest {
+  handoffId: string;
+  target: string;
+  repoDir: string;
+  localCommit: string;
+  remoteCommit: string;
+  baseCommit: string;
+  checksFile: string;
+  reason: string;
+  outstandingCi?: string;
+}
+
+export type RepairForcePushResult =
+  | { alreadyAuthorized: true; created: false; imperative: HumanImperative }
+  | { alreadyAuthorized: false; created: boolean; question: PendingQuestion };
+
 /** A coordinator must name the actual decision separately, even on a blocked turn. */
 export async function requestWorkerDecision(
   runId: string,
@@ -1598,6 +1641,12 @@ export async function requestWorkerDecision(
   text: string,
   options: DirectorOptions = {},
 ) {
+  if (/^\s*\d+[.)]\s/m.test(text) && /\bforce(?:\s+|-)push\b/i.test(text)) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Never ask Josh to choose a number to authorize a force push; use ask --force-push",
+    );
+  }
   const id = crypto.randomUUID();
   const matches = (question: PendingQuestion) =>
     question.assignment === key &&
@@ -1626,6 +1675,191 @@ export async function requestWorkerDecision(
   );
   const question = record.pendingQuestions.find(matches)!;
   return { question, created: question.id === id };
+}
+
+/**
+ * Prepare and save one bound force-push request for a verified repair outside the PR-list rebase
+ * policy. First checks whether Josh has already given a valid unused instruction for this repair;
+ * reuses an identical pending request across retries without writing or alerting again.
+ */
+export async function requestRepairForcePush(
+  runId: string,
+  key: string,
+  input: RepairForcePushRequest,
+  options: DirectorOptions = {},
+): Promise<RepairForcePushResult> {
+  let target;
+  try {
+    const selector = parseDirectorRepairArgs([
+      "--director-run",
+      runId,
+      "--assignment",
+      key,
+      "--handoff",
+      input.handoffId,
+      "--target",
+      input.target,
+      "--repo-dir",
+      input.repoDir,
+    ]);
+    target = repairTargetFromArgs(selector);
+  } catch (error) {
+    throw new DirectorRefusal(
+      "conflict",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+  const id = crypto.randomUUID();
+  let result: RepairForcePushResult | undefined;
+  const saved = await changeRun(
+    runId,
+    async (record) => {
+      const assignment = activeAssignment(record, key);
+      if (!assignment || assignment.key !== key || assignment.skill !== "fix-pr") {
+        throw new DirectorRefusal("conflict", "Name an active fix-pr assignment for this repair");
+      }
+      if (record.scope.kind === "prs" && assignment.prAction?.action === "repair-base") {
+        throw new DirectorRefusal(
+          "conflict",
+          "Repository PR-list rebases do not require a separate force-push question",
+        );
+      }
+      const existing = record.pendingQuestions.find((question) =>
+        !question.answer && question.assignment === key &&
+        question.from === "coordinator" && question.repairPush !== undefined
+      );
+      const snapshotRequest = {
+        runId,
+        target,
+        repoDir: input.repoDir,
+        checksFile: resolve(input.repoDir, input.checksFile),
+        prepared: {
+          localCommit: input.localCommit,
+          remoteCommit: input.remoteCommit,
+          baseCommit: input.baseCommit,
+        },
+      };
+      const snapshotDeps: SnapshotDeps = {
+        ...options,
+        ...options.repairSnapshotDeps,
+        ...(existing ? { allowOpenQuestionId: existing.id } : {}),
+      };
+      let snapshot;
+      try {
+        snapshot = await (options.repairSnapshot ?? repairSnapshot)(snapshotRequest, snapshotDeps);
+      } catch (error) {
+        throw new DirectorRefusal(
+          "conflict",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      if (!snapshot.historyRewritten) {
+        throw new DirectorRefusal("conflict", "The prepared update does not require a force push");
+      }
+      let text: string;
+      try {
+        text = formatRepairForcePushQuestion(snapshot, {
+          reason: input.reason,
+          outstandingCi: input.outstandingCi,
+        });
+      } catch (error) {
+        throw new DirectorRefusal(
+          "conflict",
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      const binding = repairPushBindingFromSnapshot(snapshot);
+      if (existing) {
+        if (existing.text === text && sameRepairPushBinding(existing.repairPush, binding)) {
+          result = { alreadyAuthorized: false, created: false, question: existing };
+          return undefined;
+        }
+        throw new DirectorRefusal(
+          "conflict",
+          "An open force-push request for this assignment has different evidence",
+        );
+      }
+      const others = (await listRuns(options)).filter((run) => run.runId !== runId);
+      const unreadable = others.find((run) => "unreadable" in run);
+      if (unreadable) {
+        throw new DirectorRefusal(
+          "unreadable",
+          `Run ${unreadable.runId} cannot be read, so repair ambiguity cannot be verified`,
+        );
+      }
+      const open = others.flatMap((run) =>
+        "record" in run && run.record.status !== "complete" ? [run.record] : []
+      );
+      const answeredQuestion = record.pendingQuestions.find((question) =>
+        question.answer !== undefined && question.repairPush !== undefined &&
+        matchesRepairPushSnapshot(question.repairPush, snapshot)
+      );
+      {
+        const { tool = "codex", sessionId } = record.coordinator;
+        const messages = await readHumanMessages({ tool, sessionId }, {
+          env: options.env,
+          readConversation: options.readConversation,
+        }).catch(() => undefined);
+        if (messages) {
+          let imperative: HumanImperative | undefined;
+          try {
+            imperative = latestForceImperative(
+              messages,
+              sessionId,
+              forceTargetForRepair([record, ...open], snapshot),
+            );
+          } catch {
+            // No valid current force-push instruction yet.
+          }
+          if (imperative) {
+            try {
+              assertReplyMatchesRepair([record, ...open], snapshot, imperative);
+            } catch (error) {
+              throw new DirectorRefusal("conflict", (error as Error).message);
+            }
+            if (answeredQuestion) {
+              const reply = answeredQuestion.answer?.reply;
+              if (
+                !reply || reply.sessionId !== imperative.sessionId ||
+                reply.messageId !== imperative.messageId || reply.timestamp !== imperative.timestamp
+              ) {
+                throw new DirectorRefusal(
+                  "conflict",
+                  "The latest instruction does not match the saved decision for this repair",
+                );
+              }
+            }
+            const sentAt = Date.parse(imperative.timestamp);
+            const coordSince = Date.parse(record.coordinator.since);
+            if (
+              Number.isFinite(sentAt) && Number.isFinite(coordSince) && sentAt >= coordSince &&
+              !(await isForceImperativeConsumed(record, imperative))
+            ) {
+              result = { alreadyAuthorized: true, created: false, imperative };
+              return undefined;
+            }
+          }
+        }
+      }
+      if (answeredQuestion) {
+        result = { alreadyAuthorized: false, created: false, question: answeredQuestion };
+        return undefined;
+      }
+      return addPendingQuestion(record, {
+        id,
+        assignment: key,
+        from: "coordinator",
+        text,
+        repairPush: binding,
+        askedAt: nowIso(options),
+      });
+    },
+    true,
+    options,
+  );
+  if (result) return result;
+  const created = saved.pendingQuestions.find((question) => question.id === id)!;
+  return { alreadyAuthorized: false, created: true, question: created };
 }
 
 /** Record at most one shared unanswered capacity question per allowance in the run. */
@@ -1723,10 +1957,14 @@ export function recordAnswer(
       if (
         matches.length !== 1 || (assignment !== undefined && matches[0].assignment !== assignment)
       ) throw unverified();
-      const saved = matches[0].answer;
+      const question = matches[0];
+      const saved = question.answer;
       if (saved?.reply?.messageId === messageId) {
         const { reply } = saved;
-        const [original, ...copies] = (await readHumanMessages(reply, options).catch(() => []))
+        const [original, ...copies] = (await readHumanMessages(reply, {
+          env: options.env,
+          readConversation: options.readConversation,
+        }).catch(() => []))
           .filter((message) => message.messageId === messageId);
         if (
           !original || copies.length > 0 || original.timestamp !== reply.timestamp ||
@@ -1748,19 +1986,129 @@ export function recordAnswer(
       const { tool = "codex", sessionId, invocation: request } = record.coordinator;
       if (!request) throw unverified();
       const since = Date.parse(request.timestamp);
-      const conversation = await readConversation({ tool, sessionId }, {
+      const conversation = await (options.readConversation ?? readConversation)({
+        tool,
+        sessionId,
+      }, {
         env: options.env,
         acting: true,
       }).catch(() => {
         throw unverified();
       });
-      const reply = replyToQuestion(
-        conversation,
-        [record, ...open],
-        { runId, id },
-        messageId,
-        since,
-      );
+      const readRepair = async (
+        binding: {
+          assignment: string;
+          handoffId: string;
+          repository: string;
+          pullRequest: number;
+          localCommit: string;
+          remoteCommit: string;
+          baseCommit: string;
+        },
+      ) => {
+        const active = activeAssignment(record, binding.assignment);
+        if (!active || active.key !== binding.assignment || !active.worktree) return undefined;
+        const selector = parseDirectorRepairArgs([
+          "--director-run",
+          runId,
+          "--assignment",
+          binding.assignment,
+          "--handoff",
+          binding.handoffId,
+          "--target",
+          `${binding.repository}#${binding.pullRequest}`,
+          "--repo-dir",
+          active.worktree,
+        ]);
+        const target = repairTargetFromArgs(selector);
+        const checksFile = options.repairChecksFile
+          ? resolve(active.worktree, options.repairChecksFile)
+          : `/tmp/fix-pr-${binding.pullRequest}-checks.json`;
+        return await (options.repairSnapshot ?? repairSnapshot)(
+          {
+            runId,
+            target,
+            repoDir: active.worktree,
+            checksFile,
+            prepared: {
+              localCommit: binding.localCommit,
+              remoteCommit: binding.remoteCommit,
+              baseCommit: binding.baseCommit,
+            },
+          },
+          {
+            ...options,
+            ...options.repairSnapshotDeps,
+            allowOpenQuestionId: question.id,
+          },
+        );
+      };
+      let reply;
+      if (question.repairPush) {
+        const binding = question.repairPush;
+        if (
+          binding.runId !== record.runId ||
+          binding.coordinatorSessionId !== record.coordinator.sessionId ||
+          binding.coordinatorGeneration !== record.coordinator.generation ||
+          binding.assignment !== question.assignment
+        ) throw unverified();
+        const snapshot = await readRepair(binding).catch(() => undefined);
+        if (!snapshot?.historyRewritten || !matchesRepairPushSnapshot(binding, snapshot)) {
+          throw unverified();
+        }
+        const repairForcePush = forceTargetForRepair([record, ...open], snapshot);
+        reply = replyToQuestion(
+          conversation,
+          [record, ...open],
+          { runId, id },
+          messageId,
+          since,
+          { repairForcePush },
+        );
+        if (
+          reply && authorizesForcePush(reply.text, repairForcePush) &&
+          await isForceImperativeConsumed(record, {
+            sessionId,
+            messageId: reply.messageId,
+            timestamp: reply.timestamp,
+          })
+        ) throw unverified();
+      } else {
+        reply = replyToQuestion(
+          conversation,
+          [record, ...open],
+          { runId, id },
+          messageId,
+          since,
+        );
+        if (!reply) {
+          const legacy = extractLegacyRepairQuestion(record, question);
+          if (legacy) {
+            const snapshot = await readRepair(legacy).catch(() => undefined);
+            if (
+              snapshot?.historyRewritten && matchesLegacyRepairQuestion(record, question, snapshot)
+            ) {
+              const repairForcePush = forceTargetForRepair([record, ...open], snapshot);
+              reply = replyToQuestion(
+                conversation,
+                [record, ...open],
+                { runId, id },
+                messageId,
+                since,
+                { repairForcePush },
+              );
+              if (
+                reply && authorizesForcePush(reply.text, repairForcePush) &&
+                await isForceImperativeConsumed(record, {
+                  sessionId,
+                  messageId: reply.messageId,
+                  timestamp: reply.timestamp,
+                })
+              ) throw unverified();
+            }
+          }
+        }
+      }
       if (
         !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since)
       ) throw unverified();

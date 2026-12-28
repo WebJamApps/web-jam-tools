@@ -143,3 +143,119 @@ Deno.test("a direct human authorization is durable and single use even under con
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("personal confirmation literals and competing repair ambiguity checks", async () => {
+  const { forceTargetForRepair, isForceImperativeConsumed } = await import(
+    "../src/director/repair_imperative.ts"
+  );
+  const { addHandoffIntent, newRunRecord, recordHandoffOutcome, setAssignmentProgress } =
+    await import("../src/director/record.ts");
+  const now = "2026-12-27T00:00:00Z";
+  const runA = setAssignmentProgress(
+    recordHandoffOutcome(
+      addHandoffIntent(
+        newRunRecord({
+          runId: "20261227T000000Z-11111111",
+          scope: { kind: "urgent", repository: "WebJamApps/JaMmusic", goal: "urgent" },
+          coordinator: { sessionId: "coord", author: "Codex — GPT-6.3 Astra" },
+          now,
+        }),
+        {
+          repository: "WebJamApps/JaMmusic",
+          number: 1576,
+          skill: "fix-pr",
+          worker: { tool: "codex", model: "gpt-6.1-terra" },
+        },
+        "handoff-a",
+        now,
+      ),
+      "WebJamApps/JaMmusic#1576",
+      "handoff-a",
+      { reportedModel: "gpt-6.1-terra", sessionRef: "worker-a" },
+      now,
+    ),
+    "WebJamApps/JaMmusic#1576",
+    "handoff-a",
+    { pullRequest: { number: 1576 } },
+  );
+  const uniqueTarget = forceTargetForRepair([runA], {
+    runId: runA.runId,
+    assignmentKey: "WebJamApps/JaMmusic#1576",
+    repository: "WebJamApps/JaMmusic",
+    pullRequest: 1576,
+    targetBranch: "repair",
+  });
+  eq(uniqueTarget.uniquePrNumber, true);
+  eq(uniqueTarget.uniqueBranch, true);
+  // Control command and unique short forms pass.
+  for (
+    const ok of [
+      "force push WebJamApps/JaMmusic#1576",
+      "force push #1576",
+      "force push branch repair",
+    ]
+  ) eq(authorizesForcePush(ok, uniqueTarget), true);
+  // All nine non-authorizing replies from "One command for a prepared repair" fail.
+  for (
+    const bad of [
+      "1",
+      "yes",
+      "2",
+      "no",
+      "please continue",
+      "force push WebJamApps/JaMmusic#1575",
+      "force push WebJamApps/web-jam-tools#1576",
+      '"force push WebJamApps/JaMmusic#1576"',
+      "force push WebJamApps/JaMmusic#1576 tomorrow",
+    ]
+  ) eq(authorizesForcePush(bad, uniqueTarget), false);
+
+  // Competing repository claiming #1576 holds both short PR form and branch form, while full form passes.
+  const runB = setAssignmentProgress(
+    recordHandoffOutcome(
+      addHandoffIntent(
+        newRunRecord({
+          runId: "20261227T000000Z-22222222",
+          scope: { kind: "epic", repository: "WebJamApps/web-jam-tools", epic: 2352, goal: "epic" },
+          coordinator: { sessionId: "coord", author: "Codex — GPT-6.3 Astra" },
+          now,
+        }),
+        {
+          repository: "WebJamApps/web-jam-tools",
+          number: 1576,
+          skill: "fix-pr",
+          worker: { tool: "codex", model: "gpt-6.1-terra" },
+        },
+        "handoff-b",
+        now,
+      ),
+      "WebJamApps/web-jam-tools#1576",
+      "handoff-b",
+      { reportedModel: "gpt-6.1-terra", sessionRef: "worker-b" },
+      now,
+    ),
+    "WebJamApps/web-jam-tools#1576",
+    "handoff-b",
+    { pullRequest: { number: 1576 } },
+  );
+  const competing = forceTargetForRepair([runA, runB], {
+    runId: runA.runId,
+    assignmentKey: "WebJamApps/JaMmusic#1576",
+    repository: "WebJamApps/JaMmusic",
+    pullRequest: 1576,
+    targetBranch: "repair",
+  });
+  eq(competing.uniquePrNumber, false);
+  eq(competing.uniqueBranch, false);
+  eq(authorizesForcePush("force push #1576", competing), false);
+  eq(authorizesForcePush("force push branch repair", competing), false);
+  eq(authorizesForcePush("force push WebJamApps/JaMmusic#1576", competing), true);
+  eq(
+    await isForceImperativeConsumed(runA, {
+      sessionId: "coord",
+      messageId: "unused",
+      timestamp: now,
+    }),
+    false,
+  );
+});
