@@ -41,6 +41,11 @@ import {
 } from "../src/director/record.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
+  fixtureProcessExited,
+  holdsFixtureWriterLock,
+  recheckHeldPositive,
+} from "./support/director_terminal_probe.ts";
+import {
   ASTRA_AUTHOR,
   EPIC_SCOPE,
   SESSION_A,
@@ -709,7 +714,7 @@ Deno.test("pending reservation verification reproduces 54% vs 42% math and fails
   }));
 
 Deno.test("shared Codex background server verifies live tmux panes on Linux and fails closed on mismatches", async () => {
-  const root = await Deno.makeTempDir({ prefix: "codex-shared-tmux-" });
+  const root = await Deno.makeTempDir({ prefix: "c-tm-" });
   const sockDir = await Deno.makeTempDir({ prefix: "codex-sock-" });
   const home = join(root, "home");
   const serverBin = join(home, ".codex/packages/app-server-daemon/current/bin/codex");
@@ -771,6 +776,8 @@ Deno.test("shared Codex background server verifies live tmux panes on Linux and 
   await Deno.writeTextFile(
     probeScript,
     `import { resolveTerminalOriginDetail } from ${JSON.stringify(terminalCapacityUrl)};
+const fixtureDelay = Number(Deno.env.get("TEST_FIXTURE_DELAY_MS") || "0");
+if (fixtureDelay) await new Promise((resolve) => setTimeout(resolve, fixtureDelay));
 const timeoutRaw = Deno.env.get("TEST_PROBE_TIMEOUT_MS");
 const result = await resolveTerminalOriginDetail(
   timeoutRaw ? { terminalProbeTimeoutMs: Number(timeoutRaw) } : {},
@@ -868,15 +875,18 @@ const unlockedFile = await Deno.open(locksDirPath + "/" + openUnlockedId + ".loc
   write: true,
 });
 let releasedOnce = false;
-const releaseWatcher = setInterval(async () => {
-  if (releasedOnce) return;
-  try {
-    await Deno.stat(reqDir + "/unlock-release");
-    releasedOnce = true;
-    const f = lockFiles.get(releaseId);
-    if (f) await f.unlock();
-    await Deno.writeTextFile(reqDir + "/unlocked-release", "1");
-  } catch { /* not requested */ }
+let releasePending = Promise.resolve();
+const releaseWatcher = setInterval(() => {
+  releasePending = releasePending.then(async () => {
+    if (releasedOnce) return;
+    try {
+      await Deno.stat(reqDir + "/unlock-release");
+      releasedOnce = true;
+      const f = lockFiles.get(releaseId);
+      if (f) await f.unlock();
+      await Deno.writeTextFile(reqDir + "/unlocked-release", "1");
+    } catch { /* not requested */ }
+  });
 }, 15);
 const listener = Deno.listen({ transport: "unix", path: socketTarget });
 await Deno.symlink(socketTarget, socketLink);
@@ -887,7 +897,8 @@ const conns: Deno.Conn[] = [];
     await conn.write(Uint8Array.of(1));
   }
 })().catch(() => {});
-await Deno.writeTextFile(reqDir + "/server-ready", String(Deno.pid));
+await Deno.writeTextFile(reqDir + "/server-ready.tmp", String(Deno.pid));
+await Deno.rename(reqDir + "/server-ready.tmp", reqDir + "/server-ready");
 for (let index = 0;;) {
   try {
     await Deno.stat(reqDir + "/stop-server");
@@ -903,7 +914,7 @@ for (let index = 0;;) {
     continue;
   }
   const req = JSON.parse(request);
-  const child = await new Deno.Command(denoBin, {
+  const activeProbe = new Deno.Command(denoBin, {
     args: ["run", "--config", repoDir + "/deno.json", "-A", probePath, ...(req.extraArgs ?? [])],
     cwd: repoDir,
     clearEnv: true,
@@ -911,7 +922,15 @@ for (let index = 0;;) {
     stdin: "null",
     stdout: "piped",
     stderr: "piped",
-  }).output();
+  }).spawn();
+  if (req.env.TEST_FIXTURE_DELAY_MS) {
+    await Deno.writeTextFile(reqDir + "/probe-started", "1");
+  }
+  const child = await activeProbe.output();
+  let stopping = false;
+  try { await Deno.stat(reqDir + "/stop-server"); stopping = true; }
+  catch (error) { if (!(error instanceof Deno.errors.NotFound)) throw error; }
+  if (stopping) break;
   // The final filename signals completion to the other process. Publish
   // each JSON message by same-directory rename only after the write closes.
   const resPath = reqDir + "/res-" + index + ".json";
@@ -927,6 +946,7 @@ for (let index = 0;;) {
   index++;
 }
 clearInterval(releaseWatcher);
+await releasePending;
 for (const conn of conns) {
   try { conn.close(); } catch { /* ignore */ }
 }
@@ -935,6 +955,9 @@ for (const file of lockFiles.values()) {
   try { file.close(); } catch { /* ignore */ }
 }
 try { listener.close(); } catch { /* ignore */ }
+// This is the last filesystem write, after requests and timers have stopped.
+await Deno.writeTextFile(reqDir + "/server-stopped.tmp", "1");
+await Deno.rename(reqDir + "/server-stopped.tmp", reqDir + "/server-stopped");
 `,
   );
 
@@ -952,6 +975,21 @@ try { listener.close(); } catch { /* ignore */ }
     }
   };
 
+  const waitForServerShutdown = async () => {
+    try {
+      const pid = Number(await waitForFile(join(root, "server-ready"), 15_000));
+      if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("invalid server identity");
+      await waitForFile(join(root, "server-stopped"), 65_000);
+      const deadline = performance.now() + 15_000;
+      while (!await fixtureProcessExited(pid)) {
+        if (performance.now() >= deadline) throw new Error("server is still running");
+        await new Promise((resolve) => setTimeout(resolve, 30));
+      }
+    } catch {
+      throw new Error("Fixture server shutdown was not confirmed; temporary files retained");
+    }
+  };
+
   const runTmux = async (args: string[]) => {
     const out = await new Deno.Command("tmux", {
       args: ["-S", tmuxSocket, ...args],
@@ -965,6 +1003,8 @@ try { listener.close(); } catch { /* ignore */ }
     return new TextDecoder().decode(out.stdout).trim();
   };
 
+  let serverStarted = false;
+  let fixtureServerPid = 0;
   try {
     // Start detached shared app-server OUTSIDE tmux.
     const started = await new Deno.Command("setsid", {
@@ -993,7 +1033,9 @@ try { listener.close(); } catch { /* ignore */ }
       stderr: "null",
     }).output();
     assertEquals(started.code, 0);
-    await waitForFile(join(root, "server-ready"));
+    serverStarted = true;
+    fixtureServerPid = Number(await waitForFile(join(root, "server-ready")));
+    assert(Number.isSafeInteger(fixtureServerPid) && fixtureServerPid > 1);
 
     const parsePane = (line: string) => {
       const [socketPath, serverPid, paneId, paneTty, panePid] = line.split("|");
@@ -1266,6 +1308,23 @@ sleep 120`,
         assert(!(text ?? "").includes(secret), `Diagnostic leaked private token: ${text}`);
       }
     };
+
+    // Exercise cleanup while a real probe is still running in a disposable child test.
+    const forcedShutdownRecord = Deno.env.get("WJT_TEST_FIXTURE_SHUTDOWN_RECORD");
+    if (forcedShutdownRecord) {
+      await Deno.writeTextFile(
+        forcedShutdownRecord,
+        JSON.stringify({ root, pid: fixtureServerPid }),
+        { createNew: true, mode: 0o600 },
+      );
+      await Deno.writeTextFile(
+        join(root, "req-0.json.tmp"),
+        JSON.stringify({ env: { ...cleanEnv, TEST_FIXTURE_DELAY_MS: "1000" } }),
+      );
+      await Deno.rename(join(root, "req-0.json.tmp"), join(root, "req-0.json"));
+      await waitForFile(join(root, "probe-started"));
+      throw new Error("Intentional fixture interruption");
+    }
 
     // Only the initial positive controls can take a fresh two-pass observation.
     // A changed observation must first prove it released no capacity. All deliberate
@@ -1885,11 +1944,16 @@ printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
       await Deno.remove(freshAfterRestartSnap).catch(() => {});
     }
 
-    const stillP1 = await probeFromServer({
-      CODEX_THREAD_ID: thread1,
-      TMUX: `${p1.socketPath},${p1.serverPid},0`,
-      TMUX_PANE: p1.paneId,
-    });
+    const stillP1 = await recheckHeldPositive(
+      () =>
+        probeFromServer({
+          CODEX_THREAD_ID: thread1,
+          TMUX: `${p1.socketPath},${p1.serverPid},0`,
+          TMUX_PANE: p1.paneId,
+        }),
+      assertCountsAllSix,
+      () => holdsFixtureWriterLock(fixtureServerPid, join(locksDir, `${thread1}.lock`)),
+    );
     assertEquals(
       stillP1.origin?.id,
       `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
@@ -1927,7 +1991,7 @@ printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
       stdout: "null",
       stderr: "null",
     }).output().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (serverStarted) await waitForServerShutdown();
     await Deno.remove(root, { recursive: true }).catch(() => {});
     await Deno.remove(sockDir, { recursive: true }).catch(() => {});
   }
