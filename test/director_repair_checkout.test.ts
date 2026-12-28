@@ -200,6 +200,11 @@ for (
       ]);
       assertEquals(after.record.repairCheckouts?.[1].id, result.claimId);
       assertEquals(after.record.repairCheckouts?.[1].headBranch, "feature");
+      // Repository queues have no issue selection to rebuild.
+      assertEquals(after.record.repairCheckouts?.map((item) => item.linkedIssues), [
+        undefined,
+        undefined,
+      ]);
       assertEquals(after.record.repairCheckouts?.[1].digest, digest);
       assertEquals(after.record.recoveryHolds, []);
       await assertRejects(reconcile);

@@ -2042,7 +2042,7 @@ export async function directorCommand(
       rest[1],
       source,
       options.director,
-      options.repairCheckoutDependencies,
+      { ...options.repairCheckoutDependencies, discover: discovery },
     );
   }
   if (command === "prepare-repair-checkout" && rest.length === 3) {

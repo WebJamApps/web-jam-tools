@@ -1972,8 +1972,18 @@ for (const mode of ["launch-pr", "recheck-pr", "separate signed review"]) {
     }));
 }
 
-for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-prereq"] as const) {
-  Deno.test(`reserved linked repair checkout survives forward base advance (${order})`, () =>
+const recoveryOrders = [
+  "refresh-then-recover",
+  "restart-before-refresh",
+  "urgent-prereq",
+  "partial-at-handoff",
+] as const;
+for (
+  const { legacy, order } of recoveryOrders.flatMap(
+    (order) => [{ order, legacy: false }, { order, legacy: true }],
+  )
+) {
+  Deno.test(`reserved linked repair checkout survives forward base advance (${order}, legacy=${legacy})`, () =>
     withDirectorFixture(async (fx) => {
       const prNumber = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
       const checkoutPath = `/tmp/fix-pr-${prNumber}`;
@@ -2266,6 +2276,8 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
       const withHolds = await readRun(runId, ownerA);
       assert("record" in withHolds);
       assertEquals(withHolds.record.pullRequests, undefined);
+      if (legacy) delete withHolds.record.repairCheckouts![0].linkedIssues;
+      const rediscover = order === "urgent-prereq" ? urgentDiscover : discover;
       withHolds.record.recoveryHolds = [prHold, unrelatedHold];
       await saveRecord(withHolds.record, ownerA);
 
@@ -2300,6 +2312,27 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
         );
       }
 
+      if (legacy && order === "refresh-then-recover") {
+        const ignored = join(checkoutPath, "pending.txt");
+        await Deno.writeTextFile(join(repoPath, ".git/info/exclude"), "\npending.txt\n", {
+          append: true,
+        });
+        await Deno.writeTextFile(ignored, "unpublished work");
+        await assertRejects(
+          () =>
+            directorCommand(["reconcile-repair-checkout", runId, claimId], {
+              director: activeOwner,
+              discover: rediscover,
+              repairCheckoutDependencies: { possibleLaunch: () => Promise.resolve(false) },
+              queueSource: makeQueueSource(activeOwner, true, claimId),
+            }),
+          Error,
+          "index or local working-tree changes",
+        );
+        assertEquals(await Deno.readTextFile(ignored), "unpublished work");
+        await Deno.remove(ignored);
+      }
+
       // Simulate lost save response BEFORE rename -> original claim & holds stay intact.
       let crashed = false;
       const beforeRenameFail = {
@@ -2316,6 +2349,8 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
         () =>
           directorCommand(["reconcile-repair-checkout", runId, claimId], {
             director: beforeRenameFail,
+            discover: rediscover,
+            repairCheckoutDependencies: { possibleLaunch: () => Promise.resolve(false) },
             queueSource: makeQueueSource(beforeRenameFail, true, claimId),
           }),
         Error,
@@ -2328,9 +2363,11 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
       assertEquals(afterCrash.record.repairCheckouts?.[0].baseTip, oldTip);
       assertEquals(afterCrash.record.recoveryHolds, [prHold, unrelatedHold]);
 
-      // First successful recovery via the installed CLI command.
+      // Exercise the command handler with local sources and a real Git checkout.
       const first = await directorCommand(["reconcile-repair-checkout", runId, claimId], {
         director: activeOwner,
+        discover: rediscover,
+        repairCheckoutDependencies: { possibleLaunch: () => Promise.resolve(false) },
         queueSource: makeQueueSource(activeOwner, true, claimId),
       }) as { status: string; claimId: string; path: string; baseTip: string };
       assertEquals(first.status, "created");
@@ -2348,6 +2385,18 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
       ]);
       assertEquals(afterFirst.record.repairCheckouts?.[1].id, first.claimId);
       assertEquals(afterFirst.record.repairCheckouts?.[1].digest, savedDigest);
+      const keys = [local, remote].map(issueKey).sort();
+      assertEquals(afterFirst.record.repairCheckouts?.map((c) => c.linkedIssues), [
+        legacy ? undefined : keys,
+        keys,
+      ]);
+      if (legacy) {
+        assert(
+          afterFirst.record.decisions.some((d) =>
+            d.id === first.claimId && d.summary.includes(claimId)
+          ),
+        );
+      }
       assertEquals(savedLinks(afterFirst.record)[0].baseTip, newTip);
       assertEquals(savedLinks(afterFirst.record)[0].issues, [local, remote]);
       assertEquals(savedLinks(afterFirst.record)[0].owners, [runId]);
@@ -2398,11 +2447,20 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
       assertEquals(remoteWrites, 0);
       assertEquals(afterFirst.record.assignments.length, 1);
 
-      // Next normal step: preparePrHandoff consumes the successor reservation EXACTLY ONCE!
+      const partial = order === "partial-at-handoff";
+      const refs = partial ? [local] : [local, remote];
+      if (partial) {
+        afterFirst.record.selectedIssueRefs = refs;
+        await saveRecord(afterFirst.record, activeOwner);
+        await refreshReviewQueue(runId, makeQueueSource(activeOwner), undefined, activeOwner);
+        const changed = await readRun(runId, activeOwner);
+        assert("record" in changed);
+        assertEquals(savedLinks(changed.record)[0].issues, refs);
+      }
       const handoffQueue = makeQueueSource(activeOwner, true);
       const handoffSource = {
         ...handoffQueue,
-        inspect: () => handoffQueue.inspect(repo, prNumber, [local, remote]),
+        inspect: () => handoffQueue.inspect(repo, prNumber, refs),
         select: () =>
           Promise.resolve({
             eligible: true,
@@ -2417,19 +2475,29 @@ for (const order of ["refresh-then-recover", "restart-before-refresh", "urgent-p
         checkout: () => verifyRepairCheckout(repo, prNumber, checkoutPath, prHead, activeOwner),
         stopped: () => Promise.resolve(true),
       };
-      const prepared = await preparePrHandoff(
-        runId,
-        {
-          repository: repo,
-          number: prNumber,
-          skill: "fix-pr",
-          worker,
-          worktree: checkoutPath,
-          instructions: "Rebase onto updated dev.",
-        },
-        handoffSource,
-        activeOwner,
-      );
+      const prepare = () =>
+        preparePrHandoff(
+          runId,
+          {
+            repository: repo,
+            number: prNumber,
+            skill: "fix-pr",
+            worker,
+            worktree: checkoutPath,
+            instructions: "Rebase onto updated dev.",
+          },
+          handoffSource,
+          activeOwner,
+        );
+      if (partial) {
+        await assertRejects(prepare, Error, "original issue selection");
+        const held = await readRun(runId, activeOwner);
+        assert("record" in held);
+        assertEquals(held.record.repairCheckouts, afterFirst.record.repairCheckouts);
+        assertEquals(held.record.assignments.length, 1);
+        return;
+      }
+      const prepared = await prepare();
       assertEquals(prepared.key, `pr:${repo}#${prNumber}`);
       const afterHandoff = await readRun(runId, activeOwner);
       assert("record" in afterHandoff);
@@ -2494,6 +2562,13 @@ for (
     ["unreadable-history", "issue link changed or is ambiguous"],
     ["unreadable-other-run", "unreadable"],
     ["second-merge-during-final-read", "changed during refresh"],
+    ["obsolete-target-moved", "PR changed during repair reassessment"],
+    ["legacy-unverified", "dependencies could not be verified"],
+    ["legacy-lost-selection", "issue link for this repair checkout is unverified"],
+    ["legacy-unchanged", "created"],
+    ["legacy-obsolete", "released"],
+    ["legacy-late-discovery", "Discovery evidence is missing"],
+    ["legacy-missing-association", "previously associated issue"],
     ["obsolete-repair-ready", "no longer needed"],
     ["obsolete-repair-review", "no longer needed"],
     ["obsolete-repair-closed", "no longer needed"],
@@ -2839,6 +2914,38 @@ for (
         const corruptDir = runPaths("20261228T000000Z-deadbeef", director).dir;
         await Deno.mkdir(corruptDir, { recursive: true });
         await Deno.writeTextFile(join(corruptDir, "state.json"), "{corrupt");
+      } else if (deniedCase === "obsolete-target-moved") {
+        branchState = "current";
+        reviewApproved = true;
+        let comparisons = 0;
+        compareOverride = () => {
+          if (++comparisons === 2) data.tip = thirdTip;
+          return Promise.resolve({
+            base_commit: { sha: oldTip },
+            merge_base_commit: { sha: oldTip },
+            status: "ahead",
+          });
+        };
+      } else if (deniedCase.startsWith("legacy-")) {
+        delete saved.record.repairCheckouts![0].linkedIssues;
+        let discoveries = 0;
+        deps.discover = async (scope) => {
+          if (deniedCase === "legacy-late-discovery" && ++discoveries === 4) {
+            throw new Error("missing page");
+          }
+          const snapshot = await discover(scope);
+          if (deniedCase === "legacy-unverified") snapshot.unverified = [snapshot.issues[1]];
+          return snapshot;
+        };
+        if (deniedCase === "legacy-unchanged") data.tip = oldTip;
+        if (deniedCase === "legacy-obsolete") {
+          branchState = "current";
+          reviewApproved = true;
+        }
+        if (deniedCase === "legacy-missing-association") {
+          savedLinks(saved.record)[0].issues = [remote];
+        }
+        if (deniedCase === "legacy-lost-selection") saved.record.selectedIssueRefs = [local];
       } else if (deniedCase === "obsolete-repair-ready") {
         branchState = "current";
         reviewApproved = true;
@@ -2882,12 +2989,30 @@ for (
       }
 
       await saveRecord(saved.record, director);
-      if (deniedCase === "partial-selection-after-refresh") {
+      if (
+        deniedCase === "partial-selection-after-refresh" || deniedCase === "legacy-lost-selection"
+      ) {
         await refreshReviewQueue(runId, repairQueue, undefined, director);
       }
       const stateBefore = await Deno.readTextFile(runPaths(runId, director).state);
 
-      if (deniedCase === "obsolete-repair-ready" || deniedCase === "obsolete-repair-review") {
+      if (deniedCase === "legacy-unchanged") {
+        const result = await reconcileRepairCheckout(
+          runId,
+          claim.claimId,
+          repairQueue,
+          director,
+          deps,
+        );
+        assertEquals(result.status, "created");
+        assert(result.claimId !== claim.claimId);
+        assertEquals(result.baseTip, oldTip);
+        return;
+      }
+      if (
+        deniedCase === "obsolete-repair-ready" || deniedCase === "obsolete-repair-review" ||
+        deniedCase === "legacy-obsolete"
+      ) {
         const result = await reconcileRepairCheckout(
           runId,
           claim.claimId,
