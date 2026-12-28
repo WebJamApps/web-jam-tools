@@ -10,6 +10,7 @@ import {
   activeAllowanceReservations,
   agyCheckoutIdle,
   agyWorkerIdle,
+  agyWorkerRunningState,
   allowanceFitsWithReservations,
   CODEX_CLIENT_START_BOUNDS_BASH,
   countTerminalLiveJobs,
@@ -186,6 +187,25 @@ Deno.test("agy idle checks distinguish matching, unrelated and ambiguous process
     ),
     true,
   );
+  // Missing checkout path fails closed for BOTH matching and different conversation IDs.
+  for (const conv of ["worker-1", "worker-2"]) {
+    await assertRejects(
+      () =>
+        agyWorkerRunningState("worker-1", "/tmp/one", process([{ pid: 1, conversationId: conv }])),
+      Error,
+      "ambiguous",
+    );
+    await assertRejects(
+      () => agyWorkerIdle("worker-1", "/tmp/one", process([{ pid: 1, conversationId: conv }])),
+      Error,
+      "ambiguous",
+    );
+    await assertRejects(
+      () => agyCheckoutIdle("/tmp/one", "worker-1", process([{ pid: 1, conversationId: conv }])),
+      Error,
+      "ambiguous",
+    );
+  }
   await assertRejects(
     () => agyWorkerIdle("bad session", "/tmp/one", process([])),
     Error,

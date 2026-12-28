@@ -310,6 +310,9 @@ Deno.test("a completed publication survives hook rotation without recreating ide
     await check(undefined);
     env.AGY_HOOK_RECORD_PATH = log;
     options.readAgyProcesses = () => Promise.resolve([{ pid: 77, conversationId: "worker-a" }]);
+    assertEquals((await inspect(a)).worker, "unknown");
+    options.readAgyProcesses = () =>
+      Promise.resolve([{ pid: 77, cwd: a.worktree, conversationId: "worker-a" }]);
     assertEquals((await inspect(a)).worker, "running");
     options.readAgyProcesses = () => Promise.resolve([]);
     const good = await Deno.readTextFile(path);

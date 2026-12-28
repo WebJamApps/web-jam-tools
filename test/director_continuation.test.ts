@@ -1,5 +1,17 @@
 import { assertEquals } from "@std/assert";
 import { type ContinuationObservation, decideContinuation } from "../src/director/continuation.ts";
+import {
+  activeAssignment,
+  addHandoffIntent,
+  addPendingQuestion,
+  answerQuestion,
+  beginContinuation,
+  newRunRecord,
+  observeContinuation,
+  recordContinuationRecovery,
+  recordHandoffOutcome,
+  setAssignmentProgress,
+} from "../src/director/record.ts";
 
 Deno.test("paused workers continue only when authorized and identified", () => {
   const paused = {
@@ -39,4 +51,99 @@ Deno.test("malformed observations cannot authorize continuation", () => {
   ) {
     assertEquals(decideContinuation(evidence as ContinuationObservation).action, "refuse");
   }
+});
+
+Deno.test("recordContinuationRecovery preserves original attempt, saved answers, and reserves one successor on refusal", () => {
+  const now = "2026-12-21T00:00:00.000Z";
+  const key = "WebJamApps/web-jam-tools#2438";
+  const handoffId = "11111111-1111-4111-8111-111111111111";
+  let rec = newRunRecord({
+    runId: "20261221T000000Z-12345678",
+    scope: { kind: "epic", repository: "WebJamApps/web-jam-tools", epic: 2352, goal: "Epic" },
+    coordinator: { sessionId: "sess-a", author: "Codex — GPT-6.3 Astra" },
+    now,
+  });
+  rec = addHandoffIntent(
+    rec,
+    {
+      repository: "WebJamApps/web-jam-tools",
+      number: 2438,
+      skill: "work-issue",
+      worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+    },
+    handoffId,
+    now,
+  );
+  rec = recordHandoffOutcome(
+    rec,
+    key,
+    handoffId,
+    {
+      reportedModel: "gemini-4-neon-high",
+      sessionRef: "conv-1",
+      observedEffort: "high",
+      turnStatus: "finished",
+    },
+    now,
+  );
+  rec = setAssignmentProgress(rec, key, handoffId, {
+    worktree: "/tmp/agy-worktrees/wt-2438",
+    worktreeDigest: "a".repeat(64),
+  });
+  rec = addPendingQuestion(rec, {
+    id: "q-1",
+    text: "Proceed?",
+    from: "agy conv-1",
+    assignment: key,
+    askedAt: now,
+  });
+  rec = answerQuestion(rec, "q-1", "Yes, continue.", now);
+  rec = beginContinuation(rec, key, "cont-1", now, {
+    allowanceReservation: {
+      allowances: ["agy-gemini", "codex"],
+      reservedAt: now,
+    },
+  });
+  rec = observeContinuation(rec, key, "cont-1", { exitCode: 1 }, false, undefined, now);
+
+  // Indeterminate holds without releasing reservation.
+  const indet = recordContinuationRecovery(rec, {
+    key,
+    continuationId: "cont-1",
+    decision: "indeterminate",
+    evidenceSource: "insufficient",
+    reason: "Missing refusal receipt",
+    now,
+  });
+  assertEquals(indet.recoveryHolds, [key.toLowerCase()]);
+  assertEquals(
+    activeAssignment(indet, key)?.continuation?.allowanceReservation?.releasedAt,
+    undefined,
+  );
+
+  // Refused before delivery archives original attempt with finding, releases old reservation,
+  // preserves answered question, and reserves one successor.
+  const retried = recordContinuationRecovery(rec, {
+    key,
+    continuationId: "cont-1",
+    decision: "refused-before-delivery",
+    evidenceSource: "launcher-receipt",
+    reason: "worker-busy",
+    now,
+    clearHold: true,
+    reserveSuccessor: {
+      successorId: "cont-2",
+      allowanceReservation: { allowances: ["agy-gemini", "codex"], reservedAt: now },
+    },
+  });
+  const assignment = activeAssignment(retried, key)!;
+  assertEquals(assignment.continuation?.id, "cont-2");
+  assertEquals(assignment.continuation?.predecessorId, "cont-1");
+  assertEquals(assignment.previousContinuations?.length, 1);
+  assertEquals(assignment.previousContinuations?.[0].id, "cont-1");
+  assertEquals(assignment.previousContinuations?.[0].recovery?.decision, "refused-before-delivery");
+  assertEquals(assignment.previousContinuations?.[0].recovery?.successorContinuationId, "cont-2");
+  assertEquals(assignment.previousContinuations?.[0].allowanceReservation?.releasedAt, now);
+  assertEquals(retried.pendingQuestions[0].answer?.text, "Yes, continue.");
+  assertEquals(retried.continuationRecoveryDecisions?.length, 1);
 });

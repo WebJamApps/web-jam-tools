@@ -11,7 +11,11 @@ import {
 } from "../src/director/dispatch.ts";
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import type { RunScope } from "../src/director/record.ts";
+import {
+  activeAssignment,
+  findFinalContinuationRecovery,
+  type RunScope,
+} from "../src/director/record.ts";
 import {
   createPrHistoryReader,
   openPrHistory,
@@ -31,6 +35,7 @@ import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { pullRequestScopeFor } from "../src/director/pull_request_invocation.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
+import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   attestCodexOverride,
   completeIssueRun,
@@ -46,7 +51,9 @@ import {
   workerStatus,
 } from "../src/director/run.ts";
 import {
+  type IssueContinuationRecoveryOptions,
   reconcileHeldAssignment,
+  recoverIssueContinuation,
   type RecoverySources,
   resumeAndReconcile,
 } from "../src/director/recovery.ts";
@@ -279,6 +286,7 @@ interface CommandOptions {
   continueAgy?: (
     input: Parameters<typeof import("../src/director/agy.ts").runAgyContinuation>[0],
   ) => Promise<AgyOutcome>;
+  continuationRecovery?: Partial<IssueContinuationRecoveryOptions>;
 }
 
 function issueNumber(value: string): number {
@@ -338,6 +346,7 @@ export async function directorCommand(
       "resume-claude",
       "resume-agy",
       "prepare-codex-continuation",
+      "recover-issue-continuation",
     ].includes(command)
   ) {
     const marker = rest.indexOf("--minimums");
@@ -1380,6 +1389,137 @@ export async function directorCommand(
       repair: options.stoppedRepairDependencies ?? options.externalObservationDependencies?.repair,
     });
   }
+  if (command === "recover-issue-continuation" && rest.length >= 3) {
+    const [targetRunId, targetKey, targetContinuationId, ...flags] = rest;
+    let retryPrompt: string | undefined;
+    let tracePath: string | undefined;
+    for (let index = 0; index < flags.length; index++) {
+      const flag = flags[index];
+      if (flag === "--retry") {
+        if (retryPrompt !== undefined || index + 1 >= flags.length) {
+          throw new Error("--retry requires instructions");
+        }
+        retryPrompt = flags[++index];
+      } else if (flag === "--trace") {
+        if (tracePath !== undefined || index + 1 >= flags.length) {
+          throw new Error("--trace requires a file path");
+        }
+        tracePath = flags[++index];
+      } else {
+        throw new Error(`Unknown recover-issue-continuation option: ${flag}`);
+      }
+    }
+    let trace: unknown = options.continuationRecovery?.trace;
+    if (tracePath !== undefined) {
+      try {
+        trace = JSON.parse(await Deno.readTextFile(tracePath));
+      } catch {
+        throw new Error("The supplied launch trace file could not be read as JSON");
+      }
+    }
+    const execute = async () => {
+      const dir = passDirectorOptions();
+      let checkPlan = options.continuationRecovery?.checkPlan ?? options.checkRecoveryPlan;
+      if (retryPrompt !== undefined && !checkPlan) {
+        if (!discovery || !readPlan || !queueSource) {
+          throw new Error("Retrying a refused continuation requires fresh plan and queue evidence");
+        }
+        const alreadyRecovered = async () => {
+          const current = await readRun(targetRunId, dir);
+          return Boolean(
+            "record" in current &&
+              findFinalContinuationRecovery(current.record, targetKey, targetContinuationId),
+          );
+        };
+        let queue: Awaited<ReturnType<typeof refreshReviewQueue>> | undefined;
+        for (let attempt = 0; attempt < 2 && !await alreadyRecovered(); attempt += 1) {
+          try {
+            queue = await refreshReviewQueue(targetRunId, queueSource, undefined, dir);
+            break;
+          } catch (error) {
+            if (
+              !(error instanceof DirectorRefusal) ||
+              error.message !== "Tracked PRs or queue state changed during refresh"
+            ) throw error;
+            if (await alreadyRecovered()) break;
+            if (attempt === 1) throw error;
+          }
+        }
+        const home = dir.env?.("HOME") ?? Deno.env.get("HOME");
+        const pickup = options.pickup ??
+          (home
+            ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
+            : undefined);
+        checkPlan = queue
+          ? liveRecoveryPlan(
+            targetRunId,
+            discovery,
+            readPlan,
+            queue,
+            liveCapacity,
+            dir,
+            pickup
+              ? async (assignment) => {
+                const decision = await assessedStaleSource(targetRunId, pickup, dir).assess(
+                  assignment.repository,
+                  assignment.number,
+                );
+                return JSON.stringify(decision.request.worker) ===
+                  JSON.stringify(assignment.worker);
+              }
+              : undefined,
+            async (assignment) => {
+              const source = options.discoverySource ?? githubDiscovery();
+              const ref = { repo: assignment.repository, number: assignment.number };
+              const [issue, blockers] = await Promise.all([
+                source.issue(ref),
+                source.blockers(ref),
+              ]);
+              const states = await Promise.all(blockers.map((blocker) => source.issue(blocker)));
+              return {
+                issue,
+                clear: states.every((blocker, idx) =>
+                  issueKey(blocker.ref) === issueKey(blockers[idx]) && blocker.state === "closed"
+                ),
+              };
+            },
+          )
+          : () => Promise.resolve(false);
+      }
+      return await recoverIssueContinuation(targetRunId, targetKey, targetContinuationId, {
+        ...options.continuationRecovery,
+        director: dir,
+        ...(trace !== undefined ? { trace } : {}),
+        ...(retryPrompt !== undefined ? { retryPrompt } : {}),
+        ...(checkPlan ? { checkPlan } : {}),
+        ...(options.verifyAgyWorktree ? { verifyWorktree: options.verifyAgyWorktree } : {}),
+        ...(options.fingerprint ? { fingerprint: options.fingerprint } : {}),
+        agyDelivery: {
+          director: dir,
+          agyClaudeUsage: options.agyClaudeUsage,
+          capacity: (allowance) => liveCapacity(allowance),
+          isIdle: options.isAgyIdle,
+          verifySession: options.verifyAgySession,
+          verifyWorktree: options.verifyAgyWorktree,
+          launch: options.continueAgy,
+          fingerprint: options.fingerprint,
+          ...options.continuationRecovery?.agyDelivery,
+        },
+        claudeDelivery: {
+          director: dir,
+          launch: options.launch,
+          isIdle: options.isIdle,
+          verifySession: options.verifySession,
+          verifyWorktree: options.verifyAgyWorktree,
+          fingerprint: options.fingerprint,
+          ultracodeEvidence: options.ultracodeEvidence,
+          capacity: () => liveCapacity("claude-code"),
+          ...options.continuationRecovery?.claudeDelivery,
+        },
+      });
+    };
+    return retryPrompt !== undefined ? await withPlanningPass(execute) : await execute();
+  }
   if (command === "review-obstacle" && rest.length === 3) {
     return await recordObstacleReview(rest[0], rest[1], rest[2], options.director);
   }
@@ -2024,6 +2164,7 @@ export async function directorCommand(
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
     "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | read-codex-continuation <run-id> <assignment> <continuation-id> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-external-continuation <run-id> <assignment> <continuation-id>",
+    "recover-issue-continuation <run-id> <assignment> <continuation-id> [--retry <instructions>] [--trace <trace-file>] [--minimums JSON]",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;

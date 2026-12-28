@@ -249,6 +249,7 @@ export async function runAgyContinuation(input: {
   model: string;
   cwd: string;
   prompt: string;
+  launchToken?: string;
 }): Promise<AgyOutcome> {
   if (!supportedNewLaunch("agy", input.model)) {
     return { evidence: { notStarted: true }, turn: "failed" };
@@ -268,6 +269,7 @@ export async function runAgyContinuation(input: {
         input.prompt,
       ],
       cwd: input.cwd,
+      ...(input.launchToken ? { env: { DIRECTOR_RESUME_TOKEN: input.launchToken } } : {}),
       stdin: "null",
       stdout: "piped",
       stderr: "piped",

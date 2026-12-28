@@ -224,6 +224,20 @@ cannot establish delivery. An aborted turn can prove receipt while leaving the r
 Recheck the current checkout and target independently before advancing. A receipt never authorizes
 publication. Keep Claude Code and agy on their own external receipt commands.
 
+For an interrupted issue continuation (including an Antigravity or Claude Code worker whose
+continuation was refused before provider entry, interrupted around delivery, or saved by an older
+installation), follow "Resuming an issue worker", "When an agent pauses" and "Recovery after
+interruptions" in the linked design. Run
+`recover-issue-continuation <run-id> <assignment-key> <continuation-id> [--retry <instructions>] [--trace <trace-file>] [--minimums JSON]`.
+Director checks the exact attempt under the ownership and run locks, keeps the original attempt and
+its finding, restores the prior stopped turn (and reserves at most one successor when `--retry` is
+supplied after rechecking the plan, scope, permissions, unchanged checkout, worker availability,
+terminal capacity and allowances) only when pre-delivery refusal is proved, reconnects or records a
+verified delivered turn without resending the prompt, and preserves the claim and checkout when
+delivery remains possible or evidence conflicts. Older attempts saved without a launcher receipt
+cannot prove pre-delivery refusal from legacy rollout traces: `--trace <trace-file>` validates
+supplied trace diagnostics only and keeps the hold in place.
+
 When a stopped issue worker needs its checkout recorded or its post-turn fingerprint refreshed, run
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
 worktree, verifies its repository, branch, worker identity and stopped state, and records its

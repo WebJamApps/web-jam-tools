@@ -241,7 +241,7 @@ if [ "${1:-}" = "--director-transfer" ]; then
 fi
 
 # A resumed Director turn uses the saved worktree and conversation directly. The
-# guard verifies the coordinator, reservation, session evidence and current directory.
+# guard verifies the coordinator, nested route, reservation, session evidence and current directory.
 if [ "${1:-}" = "--director-resume" ]; then
   if [ "$#" -ne 7 ]; then
     echo "ERROR: Invalid Director continuation arguments." >&2
@@ -250,8 +250,8 @@ if [ "${1:-}" = "--director-resume" ]; then
   director_run="$2" director_key="$3" director_continuation="$4" director_session="$5" director_model="$6" director_prompt="$7"
   AGY_MODELS="$director_model"
   FORCED_PR_AUTHOR="$(pr_author_for_model "$director_model")"
-  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=bash,/bin/bash,deno,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
-    "$director_run" "$director_key" "$director_continuation" "$director_session" "$director_model"; then
+  if ! deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-write="$HOME/.local/state/web-jam-tools/director" --allow-run=bash,/bin/bash,deno,git,pgrep,tmux "$SCRIPT_DIR/../src/director/agy_resume_guard.ts" \
+    "$director_run" "$director_key" "$director_continuation" "$director_session" "$director_model" "$director_prompt"; then
     echo "ERROR: Director continuation evidence could not be verified." >&2
     exit 1
   fi
