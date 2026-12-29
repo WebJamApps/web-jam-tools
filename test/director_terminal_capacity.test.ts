@@ -3074,6 +3074,28 @@ Deno.test("partial release keeps the pending review once across a successor and 
   assertEquals([earlierLive.counts.codex, earlierLive.minimums.codex], [1, 0.12]);
 });
 
+Deno.test("a retired claim with no reservation counts only when live activity contradicts retirement", async () => {
+  const run = heldRun(undefined);
+  const assignment = run.assignments[0];
+  assignment.status = "intended";
+  const handoff = assignment.handoffs[0];
+  delete handoff.outcome;
+  handoff.launchRetiredAt = AFTER;
+  const read = (externalJobs: ExternalLocalJob[] = []) =>
+    readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [run],
+      nativeListing: {},
+      externalJobs,
+    });
+  assertEquals((await read()).counts["agy-gemini"], 0);
+  const live = await read([{ id: "pid:retired", tool: "agy", handoffId: handoff.id }]);
+  assertEquals([live.counts["agy-gemini"], live.unsized["agy-gemini"]], [1, 1]);
+  delete handoff.launchRetiredAt;
+  const unknown = await read();
+  assertEquals([unknown.counts["agy-gemini"], unknown.unsized["agy-gemini"]], [1, 1]);
+});
+
 Deno.test("an estimate for Claude Code needs its windows even with nothing else reserved", () => {
   const fit = (
     allowance: "claude-code" | "codex",

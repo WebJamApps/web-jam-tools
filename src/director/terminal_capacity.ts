@@ -2439,7 +2439,8 @@ export async function continuationNeeds(
     return [
       allowance,
       total ?? (held.some((item) => item.allowance === allowance) ||
-          heldReview?.allowances.includes(allowance)
+          (heldReview?.allowances.includes(allowance) &&
+            reservation.minimums?.[allowance] !== undefined)
         ? "unknown"
         : undefined),
     ];
@@ -2508,16 +2509,18 @@ export function activeAllowanceReservations(
     for (const assignment of run.assignments) {
       if (excludedReservation(run, assignment, exclude)) continue;
       const seen = seenMap.get(activityKey(run, assignment));
-      const commitments = isActive(assignment)
+      const commitments = isActive(assignment) && (!launchRetired(assignment) || !!seen?.size)
         ? withOneReview(attemptsCommitments(run, assignment, seen))
         : [];
       if (commitments.length) held.set(assignment, commitments);
-      const priorReservations = assignmentAttempts(assignment).map(({ reservation }) =>
-        reservation
+      const continuation = assignment.continuation;
+      const attempted = continuation?.outcome?.status === "observed" &&
+        continuation.outcome.attempted;
+      // A verified later turn replaces the inferred review estimate. An unstarted turn cannot do so.
+      const earlier = continuation && !attempted ? continuation.heldReservation : undefined;
+      const priorReservations = [earlier ?? latestReservation(assignment)].filter(
+        (item): item is AllowanceReservation => item !== undefined,
       );
-      if (assignment.continuation?.heldReservation) {
-        priorReservations.push(assignment.continuation.heldReservation);
-      }
       for (const reservation of priorReservations) {
         if (exclude && pullRequestKey(assignment) === lower(exclude.key)) continue;
         const share = pendingReviewShare(runs, run, assignment, reservation);

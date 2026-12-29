@@ -623,6 +623,8 @@ async function reserveTerminalAndAllowance(input: {
   currentCapacity?: "all";
 
   verifyFallbackBalances?: boolean;
+  /** Only a verified retry may replace the exact reservation it retired. */
+  allowRetired?: boolean;
   /** The assignment being continued, which may already hold a share, such as a pending review. */
   continuing?: Assignment;
   exclude?: {
@@ -650,7 +652,10 @@ async function reserveTerminalAndAllowance(input: {
   };
   if (input.exclude?.onlyIntended) {
     const claimed = activeAssignment(input.record, input.exclude.key)?.handoffs.at(-1);
-    if (claimed && reservationReleased(claimed.allowanceReservation)) {
+    const saved = claimed?.allowanceReservation;
+    const retiredRetry = input.allowRetired && saved?.releasedAt !== undefined &&
+      !saved.releases?.length && claimed?.launchRetiredAt === saved.releasedAt;
+    if (claimed && reservationReleased(saved) && !retiredRetry) {
       throw new DirectorRefusal("conflict", "The saved allowance reservation was already released");
     }
     if (
@@ -820,6 +825,17 @@ async function reserveTerminalAndAllowance(input: {
           ? needed.get(allowance)
           : allowanceReservation.minimums?.[allowance];
         if (requiredNeed === "unknown") {
+          const proposed = allowanceReservation.minimums?.[allowance];
+          if (
+            proposed !== undefined && remaining?.length &&
+            remaining.some((amount) => amount - active.minimums[allowance] + 1e-9 < proposed)
+          ) {
+            throw new DirectorRefusal(
+              "conflict",
+              `Insufficient ${allowance} capacity for this launch`,
+              "allowance",
+            );
+          }
           throw new DirectorRefusal(
             "unreadable",
             `Cannot size this assignment's own outstanding ${allowance} reservation`,
@@ -1619,7 +1635,10 @@ export function releaseRecoveryHold(
         reconciledHandoff.coordinatorGeneration !== undefined &&
         !reconciledHandoff.outcome && !reconciledHandoff.started && !reconciledHandoff.launchRefusal
       ) {
+        const validClaim = reconciledHandoff.allowanceReservation &&
+          reconciledHandoff.allowanceClaim === spellClaim(record, reconciled, reconciledHandoff);
         reconciledHandoff.coordinatorGeneration = record.coordinator.generation;
+        if (validClaim) bindClaim(record, key);
       }
       return record;
     },
@@ -3704,9 +3723,9 @@ function requireSameClaim(
   const needed = assignmentAllowances(assignment, routedReviewer(record, assignment)) ?? [];
   if (!needed.length) return;
   const held = handoff.allowanceReservation;
-  const released = held?.releasedAt !== undefined;
-  const retiredRetry = allowRetired && released && handoff.launchRetiredAt !== undefined &&
-    held.releasedAt === handoff.launchRetiredAt;
+  const released = reservationReleased(held);
+  const retiredRetry = allowRetired && held?.releasedAt !== undefined && !held.releases?.length &&
+    handoff.launchRetiredAt !== undefined && held.releasedAt === handoff.launchRetiredAt;
   if (
     !held || (released && !retiredRetry) ||
     handoff.allowanceClaim !== spellClaim(record, assignment, handoff) ||
@@ -5695,8 +5714,11 @@ export function advanceTransferIntent(
       return await withFileLock(runPaths(runId, options).lock, async () => {
         await requireSameOwner(identity, call, options);
         const record = await readOwned(runId, identity, options, call);
-        const next = advanceTransfer(record, id, from, to);
-        const intent = next.transferIntents!.find((item) => item.id === id)!;
+        let next = structuredClone(record);
+        const intent = next.transferIntents?.find((item) => item.id === id);
+        if (!intent || intent.status !== from) {
+          throw new DirectorRefusal("conflict", "Transfer transition is not current");
+        }
         requireRecovered(record, intent.assignment);
         const assignment = activeAssignment(record, intent.assignment)!;
         if (
@@ -5741,6 +5763,7 @@ export function advanceTransferIntent(
           usePlanBudget: record.scope.kind !== "prs",
           reviewerOverride: intent.reviewer,
           currentCapacity: intent.repairReassignment ? "all" : undefined,
+          allowRetired: from === "verified" && to === "launching",
           // The transfer's own assessment sizes it, not the run's plan for other work.
           requestMinimums: sizing?.minimums ??
             assignment.handoffs.at(-1)?.allowanceReservation?.minimums,
@@ -5774,6 +5797,8 @@ export function advanceTransferIntent(
           bindClaim(target, intent.assignment);
         };
         reserve(next);
+        // A verified retry must first renew its exact retired reservation, then transition.
+        next = advanceTransfer(next, id, from, to);
         const apply = await edit?.prepare();
         await current();
         if (apply) {
