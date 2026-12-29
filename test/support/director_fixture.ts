@@ -198,6 +198,8 @@ export async function withDirectorFixture(
           : {}),
         readPullRequest: (repository, number) =>
           Promise.resolve(openPullRequest(repository, number)),
+        // Simulated workers have no real provider transcript or local process to inspect.
+        inspectAllowanceWorker: () => Promise.resolve({ worker: "stopped", worktree: "unknown" }),
         lockWaitMs: 5_000,
         ...extra,
       };

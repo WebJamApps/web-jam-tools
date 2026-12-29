@@ -31,7 +31,9 @@ import {
 import {
   claimAssignment,
   claimContinuation,
+  reconcileWorkerAllowances,
   recordAgyWorkerStart,
+  recordContinuation,
   recordOutcome,
   recordRoutingIntent,
   refreshPullRequestRun,
@@ -3619,7 +3621,8 @@ Deno.test("a continuation needs room for an earlier attempt that is still runnin
     assertEquals(await attempt(explicit, 0.15, named), [[0.05, 0], [0.15, 0]]);
     const older = followed(undefined);
     await assertRejects(() => attempt(older, 0.9, named), Error, "own outstanding agy-gemini");
-    assertEquals(await attempt(older, REQUEST), [[0, 0], [0.1, 0]]);
+    // With the worker stopped, only the unsized independent review still needs room.
+    await assertRejects(() => attempt(older, REQUEST), Error, "own outstanding codex");
   }));
 
 Deno.test("a replaced continuation keeps the reservation inferred for it", async () => {
@@ -4045,3 +4048,153 @@ Deno.test("uncertain follow-up occupies its own terminal and an unknown origin s
   delete c.outcome;
   assertEquals(await occupied(second), 1);
 });
+
+Deno.test("worker exit and repeat pickup release only the exact worker share across providers", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    for (
+      const [worker, allowance] of [
+        [NEON, "agy-gemini"],
+        [
+          { tool: "claude-code", model: "claude-opus-4-6", effort: "high", ultracode: false },
+          "claude-code",
+        ],
+        [TERRA, "codex"],
+      ] as const
+    ) {
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        inspectAllowanceWorker: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+        readNativeListing: () => Promise.resolve({ "/root": "running" }),
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const reviewer = allowance === "codex" ? "agy-gemini" : "codex";
+      const { assignments } = heldRun(reservation({ [allowance]: 0.15, [reviewer]: 0.12 }), worker);
+      const item = assignments[0];
+      item.issueReviewer = allowance === "codex" ? "Neon" : "Astra";
+      item.worktree = fixture.root;
+      const recoveryHolds = [OTHER_KEY.toLowerCase()];
+      await saveRecord({ ...run, assignments, recoveryHolds }, options);
+      const exit = () =>
+        recordOutcome(run.runId, OTHER_KEY, "handoff-1", {
+          sessionRef: "worker-1",
+          reportedModel: worker.model,
+          observedEffort: "high",
+          turnStatus: "finished",
+        }, options);
+      const saved = await exit();
+      await assertRejects(exit);
+      const releases = saved.assignments[0].handoffs[0].allowanceReservation?.releases;
+      assertEquals(
+        releases?.map((r) => [r.allowance, r.amount, r.roles, r.basis, r.decidedBy.sessionId]),
+        [[allowance, 0.15, ["worker"], "turn-ended", SESSION_A]],
+      );
+      for (let i = 0; i < 2; i++) {
+        await reconcileWorkerAllowances(run.runId, { ...options });
+        const read = await readRun(run.runId, options);
+        assert("record" in read);
+        assertEquals(read.record.assignments, saved.assignments);
+        assertEquals(read.record.assignments[0].worktree, fixture.root);
+        assertEquals(read.record.recoveryHolds, recoveryHolds);
+        const totals = activeAllowanceReservations([read.record]);
+        assertEquals([totals.counts[allowance], totals.minimums[reviewer]], [0, 0.12]);
+      }
+    }
+  }));
+
+Deno.test("unknown or conflicting activity holds a stopped turn until its new owner verifies it", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    const saved = endOriginal(heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 })));
+    const owned = takeOver(
+      { ...run, assignments: saved.assignments, coordinator: saved.coordinator },
+      run.coordinator,
+      AFTER,
+    );
+    await saveRecord(owned, options);
+    const read = async () => {
+      const current = await readRun(run.runId, options);
+      assert("record" in current);
+      return current.record;
+    };
+    for (
+      const readExternalJobs of [
+        () => Promise.reject(new Error("unreadable")),
+        () => Promise.resolve([{ id: "live", tool: "agy" as const, sessionRef: "conversation-1" }]),
+      ]
+    ) {
+      await reconcileWorkerAllowances(run.runId, { ...options, readExternalJobs });
+      const held = await read();
+      assertEquals(held.assignments[0].handoffs[0].allowanceReservation?.releases, undefined);
+      assertEquals(activeAllowanceReservations([held]).minimums["agy-gemini"], 0.15);
+    }
+    await Promise.all([
+      reconcileWorkerAllowances(run.runId, options),
+      reconcileWorkerAllowances(run.runId, options),
+    ]);
+    const decision = (await read()).assignments[0].handoffs[0].allowanceReservation?.releases;
+    assertEquals(decision?.map((r) => r.decidedBy), [{
+      sessionId: SESSION_A,
+      coordinatorGeneration: owned.coordinator.generation,
+    }]);
+  }));
+
+Deno.test("pickup racing a successor cannot spend or release its fresh reservation", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [1], codex: [1] }),
+      allowanceMinimums: { "agy-gemini": 0.1, codex: 0.05 },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const { assignments } = endOriginal(heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 })));
+    await saveRecord({ ...run, assignments }, options);
+    const pickup = reconcileWorkerAllowances(run.runId, {
+      ...options,
+      inspectAllowanceWorker: async () => {
+        entered.resolve();
+        await resume.promise;
+        return { worker: "stopped", worktree: "unknown" };
+      },
+    });
+    await Promise.race([entered.promise, pickup]);
+    const successor = claimContinuation(run.runId, OTHER_KEY, options);
+    resume.resolve();
+    const [, { continuationId }] = await Promise.all([pickup, successor]);
+    await reconcileWorkerAllowances(run.runId, {
+      ...options,
+      readExternalJobs: () => Promise.resolve([{ id: "live", continuationId, tool: "agy" }]),
+    });
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const attempt = saved.record.assignments[0];
+    assertEquals(attempt.handoffs[0].allowanceReservation?.releases?.length, 1);
+    assertEquals(attempt.continuation?.allowanceReservation?.releases, undefined);
+    const before = activeAllowanceReservations([saved.record]);
+    assertEquals([before.minimums["agy-gemini"], before.minimums.codex], [0.1, 0.12]);
+    const result = await recordContinuation(
+      run.runId,
+      OTHER_KEY,
+      continuationId,
+      {
+        sessionRef: "conversation-1",
+        reportedModel: NEON.model,
+        turnStatus: "finished",
+      },
+      true,
+      true,
+      undefined,
+      undefined,
+      options,
+    );
+    assertEquals(
+      result.assignments[0].continuation?.allowanceReservation?.releases?.map((r) => r.amount),
+      [0.1],
+    );
+    const after = activeAllowanceReservations([result]);
+    assertEquals([after.counts["agy-gemini"], after.minimums.codex], [0, 0.12]);
+  }));

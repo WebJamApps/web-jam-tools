@@ -1336,8 +1336,7 @@ Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle 
     assertEquals(plan3.find((r) => r.key === `${repo.toLowerCase()}#2359`)?.status, "active");
     assertEquals(plan3.find((r) => r.key === `${repo.toLowerCase()}#2358`)?.status, "waiting");
 
-    // Both finished repairs still hold 0.1 for their Astra reviews. Of 0.35, that leaves 0.15, which
-    // is enough for just 1 job at a minimum of 0.1 -> 1 Astra slot.
+    // Two pending repair reviews retain 0.2. Only one additional review fits at 0.35.
     codexRemaining = [0.35];
     const plan1Reviewer = await directorCommand(["plan", epicRun.runId], makePlanOpts()) as Array<{
       key: string;
@@ -1488,8 +1487,8 @@ Deno.test("When another Director owns the work: Two Directors trial with finishe
     await fixture.invocation(SESSION_B, "work on the Director epic");
     const opts1 = fixture.options(SESSION_A, {
       readTerminalOrigin: () => Promise.resolve(term1),
-      // The finished repair still waits for Astra, so other Codex work must know that share's size.
-      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+      allowanceMinimums: { codex: 0.1 },
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
     });
     const opts2 = fixture.options(SESSION_B, { readTerminalOrigin: () => Promise.resolve(term2) });
 

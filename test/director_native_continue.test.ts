@@ -750,7 +750,9 @@ async function setupRepairWorkerRead(
 ): Promise<RepairReadFixture> {
   await fx.session(parentSession);
   await fx.invocation(parentSession, "prs web-jam-tools");
+  // Repair and review share Codex. Allow room for the indivisible earlier estimate.
   const coordinatorOptions = fx.options(parentSession, {
+    allowanceMinimums: { codex: 0.1 },
     readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
   });
   const repo = "WebJamApps/web-jam-tools";
