@@ -12,6 +12,8 @@ import {
 } from "./support/director_fixture.ts";
 import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import { installAlertFixture } from "./support/codex_alert_fixture.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { resumeRun } from "../src/director/run.ts";
 
 const exercisePrRun = (launchMode: "single" | "pair") =>
   withDirectorFixture(async (fx) => {
@@ -682,8 +684,29 @@ for (
         await Deno.writeTextFile(
           join(bin, tool),
           `#!/bin/sh\nif [ -f '${calls}' ]; then echo '${tool}' >> '${calls}'; fi\nexit 1\n`,
+          { mode: 0o755 },
         );
       }
+      // Resolve every provider on the coordinator's PATH, then execute only its absolute fixture
+      // path with a restricted PATH, so a broken stub cannot launch a host provider.
+      await Deno.writeTextFile(calls, "");
+      const coordinatorPath = `${bin}:${Deno.env.get("PATH") ?? ""}`;
+      for (const tool of ["claude", "agy", "codex"]) {
+        const resolved = await new Deno.Command("/bin/sh", {
+          args: ["-c", 'command -v "$1"', "probe", tool],
+          clearEnv: true,
+          env: { PATH: coordinatorPath },
+        }).output();
+        assertEquals(resolved.code, 0);
+        assertEquals(new TextDecoder().decode(resolved.stdout).trim(), join(bin, tool));
+        const invoked = await new Deno.Command(join(bin, tool), {
+          clearEnv: true,
+          env: { PATH: bin },
+        }).output();
+        assertEquals(invoked.code, 1);
+      }
+      assertEquals(await Deno.readTextFile(calls), "claude\nagy\ncodex\n");
+      await Deno.writeTextFile(calls, "");
       // The coordinator is a local Deno executable; PATH providers remain logging stubs.
       const fake = join(fx.root, "coordinator", "codex");
       await Deno.mkdir(join(fx.root, "coordinator"));
@@ -692,7 +715,7 @@ for (
       const env = {
         ...fx.env(SESSION_A),
         CODEX_HOME: codexHome,
-        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+        PATH: coordinatorPath,
         DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
       };
       const started = await new Deno.Command("setsid", {
@@ -1056,6 +1079,114 @@ for (
             after.assignments.filter((a) => a.skill === "fix-pr").flatMap((a) => a.handoffs).length,
             1,
           );
+          if (scope === "epic") {
+            // Set up Claude ownership in the disposable run; recovery below uses the installed
+            // command and Claude's real process and transcript verification.
+            await withFileLock(runPaths(run.runId, store).lock, async () => {
+              if (scenario.endsWith("with an older reservation")) {
+                delete original.repairCheckouts![0].linkedIssues;
+              }
+              await saveRecord(original, store);
+            }, store);
+            const session = crypto.randomUUID();
+            const claude = new ClaudeSession(fx, session);
+            await claude.start(`resume ${run.runId}`);
+            const takeover = await resumeRun(run.runId, claude.options({ ...store }));
+            assert(takeover.kind === "resumed");
+            assertEquals(takeover.record.coordinator.tool, "claude-code");
+            const fakeClaude = join(fx.root, "coordinator", "claude");
+            await Deno.symlink(await Deno.realPath(Deno.execPath()), fakeClaude);
+            const claudeParent = fromFileUrl(
+              new URL("./support/director_claude_entry_parent.ts", import.meta.url),
+            );
+            const claudeEnv = {
+              ...env,
+              CODEX_THREAD_ID: "",
+              CLAUDE_CODE_SESSION_ID: session,
+              CLAUDECODE: "1",
+            };
+            const spawned = await new Deno.Command("setsid", {
+              args: ["-f", fakeClaude, "run", "-A", claudeParent, root, fx.root],
+              cwd: root,
+              clearEnv: true,
+              env: claudeEnv,
+              stdin: "null",
+              stdout: "null",
+              stderr: "null",
+            }).output();
+            assertEquals(spawned.code, 0);
+            const waitFor = async (path: string) => {
+              for (let i = 0; i < 300; i++) {
+                try {
+                  return await Deno.readTextFile(path);
+                } catch (error) {
+                  if (!(error instanceof Deno.errors.NotFound)) throw error;
+                  await new Promise((resolve) => setTimeout(resolve, 100));
+                }
+              }
+              throw new Error(`Claude fixture did not write ${path}`);
+            };
+            try {
+              await waitFor(join(fx.root, "claude-ready"));
+              let sequence = 0;
+              const executeClaude = async (args: string[]) => {
+                const quote = (s: string) => `'${s.replaceAll("'", `'"'"'`)}'`;
+                const command = [
+                  Deno.execPath(),
+                  "task",
+                  "--config",
+                  join(root, "deno.json"),
+                  "director",
+                  ...args,
+                ].map(quote).join(" ");
+                await claude.call(command);
+                const index = sequence++;
+                await Deno.writeTextFile(
+                  join(fx.root, `claude-request-${index}.json`),
+                  JSON.stringify({ command }),
+                );
+                const result = JSON.parse(
+                  await waitFor(join(fx.root, `claude-result-${index}.json`)),
+                );
+                assertEquals(result.code, 0, `${args[0]}: ${result.stderr}`);
+                return JSON.parse(result.stdout);
+              };
+              await executeClaude(["queue", run.runId]);
+              await Deno.writeTextFile(calls, "");
+              const recoveredByClaude = await executeClaude([
+                "reconcile-repair-checkout",
+                run.runId,
+                reserved.claimId,
+              ]);
+              assertEquals(recoveredByClaude.baseTip, tip);
+              assertEquals(
+                (await executeClaude([
+                  "reconcile-repair-checkout",
+                  run.runId,
+                  recoveredByClaude.claimId,
+                ])).claimId,
+                recoveredByClaude.claimId,
+              );
+              const claudeRecovered = await read();
+              assertEquals(claudeRecovered.assignments, takeover.record.assignments);
+              assertEquals(claudeRecovered.repairCheckouts?.map((c) => c.status), [
+                "cancelled",
+                "created",
+              ]);
+              assertEquals(claudeRecovered.repairCheckouts?.map((c) => c.linkedIssues), [
+                scenario.endsWith("with an older reservation") ? undefined : links,
+                links,
+              ]);
+              assertEquals(
+                (await Deno.readTextFile(calls)).split("\n").filter((line) =>
+                  /^(codex|claude|agy)( |$)/.test(line)
+                ),
+                [],
+              );
+            } finally {
+              await Deno.writeTextFile(join(fx.root, "claude-stop"), "");
+            }
+          }
         }
       } finally {
         const store = { stateDir: join(home, ".local/state/web-jam-tools/director") };
