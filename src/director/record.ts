@@ -413,6 +413,7 @@ export interface ContinuationRecord {
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
   allowanceClaim?: string;
+  /** What the worker held before this continuation, which counts again if it is never sent. */
   heldReservation?: AllowanceReservation;
   priorTurnStatus: "finished" | "blocked";
   priorPrompted: boolean;

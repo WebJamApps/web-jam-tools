@@ -1109,6 +1109,23 @@ Deno.test("recordNativeRead stores only references and fingerprints once and rej
   record = beginContinuation(record, KEY, "cont-1", NOW, {
     allowanceReservation: { allowances: ["codex"], reservedAt: NOW },
   });
+  const evidenceRecord = structuredClone(record);
+  const continuation = evidenceRecord.assignments[0].continuation!;
+  continuation.allowanceClaim = "claim-1";
+  continuation.heldReservation = { allowances: ["codex"], reservedAt: NOW };
+  evidenceRecord.assignments[0].previousContinuations = [structuredClone(continuation)];
+  assertEquals(parseRunRecord(structuredClone(evidenceRecord), RUN_ID), evidenceRecord);
+  for (const field of ["continuation", "previousContinuations"] as const) {
+    const bad = structuredClone(evidenceRecord);
+    const item = field === "continuation"
+      ? bad.assignments[0].continuation!
+      : bad.assignments[0].previousContinuations![0];
+    (item as unknown as Record<string, unknown>).allowanceClaim = 42;
+    assertThrows(() => parseRunRecord(bad, RUN_ID));
+    (item as unknown as Record<string, unknown>).allowanceClaim = "claim-1";
+    (item as unknown as Record<string, unknown>).heldReservation = { allowances: [] };
+    assertThrows(() => parseRunRecord(bad, RUN_ID));
+  }
   const native = {
     path: `/root/director_${"a".repeat(32)}`,
     coordinatorSessionId: SESSION_A,

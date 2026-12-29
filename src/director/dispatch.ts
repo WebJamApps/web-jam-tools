@@ -579,7 +579,8 @@ export async function dispatchClaude(
     outcome = await (options.launch ?? runClaudeTurn)({
       ...turn,
       // The identifier lets the process listing match this worker before its session is known.
-      prompt: `/work-issue ${repoName}#${request.number}\n\nDirector handoff: ${claim.handoffId}\n\n${turn.prompt}\n\n${REPORT_WORK}`,
+      prompt:
+        `/work-issue ${repoName}#${request.number}\n\nDirector handoff: ${claim.handoffId}\n\n${turn.prompt}\n\n${REPORT_WORK}`,
     });
   } catch {
     // It may have started before the failure: retain ownership until checked.
@@ -1727,7 +1728,11 @@ async function deliverAgyContinuation(
     const home = env("HOME");
     if (!home) throw new Error("HOME is unset");
     const composedPrompt = await continuationInstructions(
-      assignment, continuationId, prompt, options.repairTarget, repair,
+      assignment,
+      continuationId,
+      prompt,
+      options.repairTarget,
+      repair,
     );
     const needIssueReceipt = !repair && assignment.skill === "work-issue" &&
       (!options.launch || options.receipt !== undefined || options.requireReceipt === true);

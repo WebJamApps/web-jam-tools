@@ -40,6 +40,7 @@ import {
 } from "../src/director/terminal_capacity.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
+import { REPORT_WORK } from "../src/director/inventory_record.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -557,6 +558,11 @@ Deno.test("Claude handoff claims ownership before launch and records observed se
         assert(input.prompt.startsWith("/work-issue web-jam-tools#2355"));
         const saved = await readRun(run.runId, director);
         assert("record" in saved);
+        const handoff = activeAssignment(saved.record, "WebJamApps/web-jam-tools#2355")
+          ?.handoffs.at(-1);
+        assert(handoff);
+        assert(input.prompt.includes(`Director handoff: ${handoff.id}`));
+        assert(input.prompt.includes(REPORT_WORK));
         assertEquals(
           activeAssignment(saved.record, "WebJamApps/web-jam-tools#2355")?.status,
           "intended",
