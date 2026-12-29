@@ -2,7 +2,7 @@ import { assertFalse, assertStringIncludes } from "@std/assert";
 
 Deno.test("reviewer selection points to the tier design, without a stale local matrix", async () => {
   const text = (await Deno.readTextFile("skills/pr-review/SKILL.md")).replace(/\s+/g, " ");
-  assertStringIncludes(text, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(text, "model-tier-order-1.31.0.md");
   assertStringIncludes(text, "How the order is used");
   assertStringIncludes(text, "A direct named invocation by Josh authorizes the current reviewer");
   assertStringIncludes(
@@ -31,7 +31,7 @@ Deno.test("fix-pr takes the version rule from the review design", async () => {
   const text = (await Deno.readTextFile("skills/fix-pr/SKILL.md")).replace(/\s+/g, " ");
   assertStringIncludes(
     text,
-    "under “The version check” in `~/Dropbox/web-jam-llms/Token_Savings/pr-review-self-posting-design-2026-08-22.md`",
+    "under “The version check” in `~/WebJamApps/web-jam-tools/publications/pr-review-2.13.0.md`",
   );
   assertFalse(text.includes("rule kept in `skills/pr-review/SKILL.md`"));
 });

@@ -19,8 +19,8 @@ draft state and footer cannot be overridden. The PR writes the issue line accord
 "How a pull request names its issue" (`Closes #N`, `Part of #N (local step after merge)`, `Part of #N`, an Epic child's `Closes #N` with `Part of #<Epic>`, or no line), and sets the issue's Workflow Status to `In review` when opened. Use `--base <parent-branch>` for stacked PRs where the
 head branch is based on another PR's branch instead of dev.
 
-Post-merge manual steps are governed by the "Manual Steps & Runbooks" section of the canonical design
-document at `/home/joshua/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`.
+Post-merge manual steps are governed by the "Manual Steps and Runbooks" section of the canonical design
+document at `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`.
 A `Josh` issue and a runbook are for repeatable operations setup and extensive manual testing; a simple or
 one-time local step after merge is acceptance criteria on the agent's issue, passing `--local-step` so the PR
 names it `Part of #N (local step after merge)` and sets Workflow Status to `Merged, needs local step` on merge.
@@ -274,8 +274,8 @@ These rules moved here word for word from `docs/cross-ai-rules.md`; they apply o
   tracking issue remains OPEN until the final repository's PR is merged.
 
 - **A PR FOR A HOOK ISSUE NEVER CLOSES THE ISSUE.** Replaced by the canonical design document
-  `/home/joshua/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`
-  (revision 2.14.0) in the sections "Manual Steps & Runbooks" and "How a pull request names its issue".
+  `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`
+  (revision 2.14.0) in the sections "Manual Steps and Runbooks" and "How a pull request names its issue".
   Hooks, skills and scripts are links into the canonical clone and close on merge once dev is pulled,
   unless an installer write or laptop step is required, in which case the PR passes `--local-step`
   (`Part of #N (local step after merge)`).

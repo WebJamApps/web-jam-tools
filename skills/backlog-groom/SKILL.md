@@ -105,7 +105,7 @@ The level each issue carries, checked against the spread with a focus milestone 
 - **Focus Argument:** Takes `focus <milestone>` in the call (`/backlog-groom focus gig-outreach`, and `$backlog-groom focus gig-outreach` on Codex) and passes it to the ranking for that run only.
 - **One Batch per Repository:** Proposed Priority moves are shown as one batch for each repository.
 - **Where Rules Live (No Restatement):** The skill does not restate the level tests, the shares or the ranking:
-  - what each Priority level means is in "Priority Levels" in `~/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md` (the design-issue and file-issue design);
+  - what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md` (the design-issue and file-issue design);
   - the shares, the ranking, and the focus are in "The Priority check" in `~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md` (the backlog-groom design).
 - **Model Judgment on Two Facts & Small-Repo Input Contract:** The model doing the run judges the two facts no GitHub field records:
   1. something live is broken, exposed or losing data;

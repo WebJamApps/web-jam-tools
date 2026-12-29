@@ -131,7 +131,7 @@ Design section: "What happens when Josh types it".
       ```
 
    Inside it, rebase onto `origin/dev`, settle conflicts, bump the version again under “The version
-   check” in `~/Dropbox/web-jam-llms/Token_Savings/pr-review-self-posting-design-2026-08-22.md`,
+   check” in `~/WebJamApps/web-jam-tools/publications/pr-review-2.13.0.md`,
    repair formatting, lint and tests, answer every Must Fix item, and
    apply every actionable Suggestion. A Suggestion that cannot be applied safely within scope stays
    unchanged, and the comment records it with the reason.
