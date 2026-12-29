@@ -1,5 +1,11 @@
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
-import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import {
@@ -9,6 +15,7 @@ import {
   observeContinuation,
   type OperationalBlocker,
   operationalBlockersFor,
+  parseRunRecord,
   RECORD_SCHEMA,
   recordHandoffOutcome,
   recordLaunchRefusal,
@@ -20,8 +27,10 @@ import type {
   OperationalBlockerObservationInput,
   OperationalBlockerSource,
 } from "../src/director/run.ts";
+import { defaultOperationalBlockerSource } from "../src/director/run.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { SESSION_A, SESSION_B, snapshot, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -1461,6 +1470,7 @@ Deno.test("operational blocker default source enforces evidence, current attempt
         }],
         reviewQueue: {
           refreshedAt: NOW,
+          limit: 4,
           issueLinks: [{
             issues: [{ repo: AFFECTED_REPO, number: 11 }],
             repository: AFFECTED_REPO,
@@ -1560,6 +1570,26 @@ Deno.test("operational blocker default source enforces evidence, current attempt
           reason: "Verified stale base tip prevents this checkout from progressing",
         },
       }) as OperationalBlocker;
+    const refresh = (history = history41, closed = false) =>
+      refreshReviewQueue(
+        run.runId,
+        {
+          issueHistory: history,
+          inspect: async (repository, number) => ({
+            pullRequest: {
+              ...await basePullRequests.read(repository, number),
+              state: closed ? "closed" as const : "open" as const,
+            },
+            currentBaseTip: NEW_BASE,
+            activeAuthor: false,
+            repairInProgress: false,
+            repairAccess: "allowed",
+            ownerRuns: [],
+          }),
+        },
+        undefined,
+        directorA,
+      );
     const expectUnchanged = async (attempt: () => Promise<unknown>, reason: string) => {
       const before = await snapshot(fx.stateDir);
       await assertRejects(attempt, DirectorRefusal, reason);
@@ -1669,10 +1699,32 @@ Deno.test("operational blocker default source enforces evidence, current attempt
     assertEquals(turn.observation.ref, "continuation:turn-2:pr_worktree_progress.baseTip");
     const finished = structuredClone(failed);
     finished.assignments[0].continuation!.outcome!.turnStatus = "finished";
+    finished.assignments[0].continuation!.outcome!.observableChange = true;
     await saveRecord(finished, directorA);
     const latest = await challengeFor("continuation");
     assertEquals(latest.observation.ref, turn.observation.ref);
     assert(latest.digest !== turn.digest);
+    const later = beginContinuation(finished, key, "turn-3", NOW);
+    await saveRecord(later, directorA);
+    await expectUnchanged(() => challengeFor("continuation"), "does not match current attempt");
+    const laterSkipped = observeContinuation(
+      later,
+      key,
+      "turn-3",
+      { notStarted: true },
+      true,
+      undefined,
+      NOW,
+    );
+    await saveRecord(laterSkipped, directorA);
+    const priorTurn = await challengeFor("continuation");
+    assertEquals(priorTurn.observation.ref, latest.observation.ref);
+    assert(priorTurn.digest !== latest.digest);
+    await expectUnchanged(() => attest("continuation", latest.digest), "evidence changed");
+    assertEquals(
+      (await attest("continuation", priorTurn.digest)).observation,
+      priorTurn.observation,
+    );
     const changed = structuredClone(failed);
     changed.assignments[0].continuation!.outcome!.observableChange = true;
     await saveRecord(changed, directorA);
@@ -1705,6 +1757,99 @@ Deno.test("operational blocker default source enforces evidence, current attempt
     assertEquals(saved.observation.ref, fresh.observation.ref);
     assertEquals(saved.assignment, undefined);
     assertEquals(saved.pullRequest?.number, 41);
+
+    // Queue refresh may advance only the target base; both original claims remain inspectable.
+    await seedRun((rec) => addRepair(rec, "h-refresh"));
+    await refresh();
+    const repairAfterRefresh = await challengeFor("repair");
+    assertEquals(
+      repairAfterRefresh.observation.ref,
+      "handoff:h-refresh:pr_worktree_progress.baseTip",
+    );
+    const refreshedRun = await readRun(run.runId, directorA);
+    assert("record" in refreshedRun);
+    assertEquals(
+      (refreshedRun.record.reviewQueue as { issueLinks: Array<{ unverified?: boolean }> })
+        .issueLinks[0].unverified,
+      true,
+    );
+    const defaultSource = defaultOperationalBlockerSource({
+      discoveryIssue: makeDiscovery().issue,
+      pullRequests: basePullRequests,
+      issueHistory: history41,
+      prWorktree: prWorktreeSource,
+    });
+    const { verifyIssuePrLink: _verify, ...withoutLinkVerification } = defaultSource;
+    await expectUnchanged(() =>
+      directorCommand(["challenge-operational-blocker", ...repairArgs], {
+        director: directorA,
+        operationalBlockerSource: withoutLinkVerification,
+      }), "requires live verification");
+    await expectUnchanged(
+      () =>
+        challengeFor("repair", {
+          ...sources,
+          issueHistory: makeHistory([{ number: 41, body: "Closes #11" }, {
+            number: 42,
+            body: "Closes #11",
+          }]),
+        }),
+      "issue link changed",
+    );
+    await expectUnchanged(
+      () =>
+        challengeFor("repair", {
+          ...sources,
+          issueHistory: () => ({ read: () => Promise.reject(new Error("unreadable")) }),
+        }),
+      "cannot be verified",
+    );
+    await expectUnchanged(
+      () =>
+        challengeFor("repair", {
+          ...sources,
+          pullRequests: {
+            ...basePullRequests,
+            read: async (repository, number) => ({
+              ...await basePullRequests.read(repository, number),
+              head: NEW_HEAD,
+            }),
+          },
+        }),
+      "source head changed",
+    );
+    await attest("repair", repairAfterRefresh.digest);
+
+    await seedRun((rec) => {
+      rec.repairCheckouts![0].status = "created";
+      rec.repairCheckouts![0].draft = true;
+      return rec;
+    });
+    await refresh();
+    const checkoutAfterRefresh = await challengeFor("checkout");
+    const savedAfterRefresh = await attest("checkout", checkoutAfterRefresh.digest);
+    assertEquals(savedAfterRefresh.observation.ref, checkoutAfterRefresh.observation.ref);
+    await refresh(makeHistory([]), true);
+    const afterClosure = await readRun(run.runId, directorA);
+    assert("record" in afterClosure);
+    assertEquals(
+      (afterClosure.record.reviewQueue as { issueLinks?: unknown[] }).issueLinks ?? [],
+      [],
+    );
+    assertEquals(operationalBlockersFor(afterClosure.record), [savedAfterRefresh]);
+    const unrelated = structuredClone(afterClosure.record);
+    unrelated.operationalBlockers![0].checkoutLink!.link.issues = [{
+      repo: AFFECTED_REPO,
+      number: 12,
+    }];
+    assertThrows(() => parseRunRecord(unrelated, run.runId), Error, "checkoutLink");
+    const noLongerSelected = structuredClone(afterClosure.record);
+    noLongerSelected.selectedIssueRefs = [];
+    noLongerSelected.issues = [];
+    await saveRecord(noLongerSelected, directorA);
+    const reloaded = await readRun(run.runId, directorA);
+    assert("record" in reloaded);
+    assertEquals(operationalBlockersFor(reloaded.record), [savedAfterRefresh]);
 
     // 1a. Intended handoff with no outcome + changed baseTip must NOT become pr_worktree_progress.baseTip.
     await seedRun((rec) => addRepair(rec, "h-intended", false));

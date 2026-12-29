@@ -73,6 +73,7 @@ import {
   hasBlockingQuestion,
   hasPendingWriteForPr,
   isRunTrackedIssue,
+  latestAttemptedContinuation,
   launchRoutingIntent,
   type NativeContinuationRead,
   type NativeDelivery,
@@ -158,7 +159,6 @@ import {
   savedLink,
   stillSelected,
   verifyIssueLink,
-  verifyLinkedAction,
 } from "./issue_pr_links.ts";
 import {
   matchingPullRequests,
@@ -5664,8 +5664,11 @@ function resolveCurrentOperationalAttempt(
     }
     const saved = savedLink(record, resolvedPr.repository, resolvedPr.number);
     if (
-      !saved || saved.unverified || !targetAssignment.prAction ||
-      !matchesLink(record, resolvedPr.repository, resolvedPr.number, targetAssignment.prAction) ||
+      !saved || !targetAssignment.prAction ||
+      !matchesLink(record, resolvedPr.repository, resolvedPr.number, {
+        ...targetAssignment.prAction,
+        baseTip: saved.baseTip,
+      }) ||
       !stillSelected(record, saved) ||
       !saved.issues.some((item) => issueKey(item) === issueLower)
     ) {
@@ -5797,7 +5800,9 @@ export function defaultOperationalBlockerSource(deps: {
     async verifyIssuePrLink(ctx) {
       const assignment = resolveAssignment(ctx);
       if (assignment?.targetKind === "pr") {
-        await verifyLinkedAction(ctx.record, assignment, readHistory());
+        const link = savedLink(ctx.record, assignment.repository, assignment.number);
+        if (!link) throw new Error("The original issue link is no longer current");
+        await verifyIssueLink(ctx.record, link, readHistory());
         return;
       }
       if (ctx.pullRequest) {
@@ -5864,7 +5869,10 @@ export function defaultOperationalBlockerSource(deps: {
         const checkout = ctx.checkout;
         if (
           !checkout || checkout.status !== "created" || !checkout.digest ||
-          !matchesLink(ctx.record, checkout.repository, checkout.number, checkout) ||
+          !matchesLink(ctx.record, checkout.repository, checkout.number, {
+            ...checkout,
+            baseTip: savedLink(ctx.record, checkout.repository, checkout.number)?.baseTip ?? "",
+          }) ||
           ctx.record.assignments.some((item) =>
             isActiveForPr(item, checkout.repository, checkout.number)
           )
@@ -5888,7 +5896,7 @@ export function defaultOperationalBlockerSource(deps: {
         claim = claims[0];
         check = "pr_worktree_progress.baseTip";
         if (ctx.operation === "continuation") {
-          const turn = assignment.continuation;
+          const turn = latestAttemptedContinuation(assignment);
           if (
             turn?.outcome?.status !== "observed" || !turn.outcome.attempted ||
             (turn.outcome.turnStatus !== "failed" && turn.outcome.turnStatus !== "finished")
@@ -5934,7 +5942,8 @@ export function defaultOperationalBlockerSource(deps: {
       const digest = await invocationDigest(JSON.stringify({
         assignment: assignment?.key,
         handoffId: handoff?.id,
-        continuation: assignment?.continuation,
+        continuation: assignment ? latestAttemptedContinuation(assignment) : undefined,
+        latestContinuation: assignment?.continuation,
         operation: ctx.operation,
         check,
         target,
@@ -5984,6 +5993,19 @@ async function evaluateOperationalBlockerChallenge(
     }
   }
   const resolved = resolveCurrentOperationalAttempt(record, canonicalIssue, request);
+  const claimBase = resolved.kind === "checkout"
+    ? resolved.checkout.baseTip
+    : resolved.assignment.prAction?.baseTip;
+  if (
+    resolved.link &&
+    (resolved.link.unverified || (claimBase && claimBase !== resolved.link.baseTip)) &&
+    !source.verifyIssuePrLink
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The changed issue-to-PR link requires live verification",
+    );
+  }
   const resolvedAssignment = resolved.kind === "assignment" ? resolved.assignmentKey : undefined;
   const resolvedHandoffId = resolved.kind === "assignment" ? resolved.handoffId : undefined;
   const resolvedPr = resolved.pullRequest;
@@ -6382,6 +6404,24 @@ export function attestOperationalBlocker(
           id: crypto.randomUUID(),
           issue: challenge.issue,
           ...(challenge.pullRequest ? { pullRequest: challenge.pullRequest } : {}),
+          ...(challenge.operation === "checkout"
+            ? (() => {
+              const attempt = resolveCurrentOperationalAttempt(
+                latestRecord,
+                challenge.issue,
+                request,
+              );
+              if (attempt.kind !== "checkout") {
+                throw new DirectorRefusal("conflict", "Checkout changed");
+              }
+              return {
+                checkoutLink: {
+                  checkoutId: attempt.checkout.id,
+                  link: structuredClone(attempt.link),
+                },
+              };
+            })()
+            : {}),
           ...(challenge.assignment !== undefined ? { assignment: challenge.assignment } : {}),
           ...(challenge.handoffId !== undefined ? { handoffId: challenge.handoffId } : {}),
           operation: challenge.operation,
