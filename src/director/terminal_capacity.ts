@@ -1980,7 +1980,9 @@ async function surveyTerminalJobs(
         assignment.continuation?.outcome?.status === "uncertain";
 
       // Whichever of several processes is the worker, one of them says that it still spends.
-      if (nativeStatus === "running" || matchingIndices.length) observedAssignments.add(attemptKey(run, assignment));
+      if (nativeStatus === "running" || matchingIndices.length) {
+        observedAssignments.add(attemptKey(run, assignment));
+      }
       const contradictedByLiveProcess = nativeStatus === "running" || externalMatchesRunning;
       const verifiedFinished = !contradictedByLiveProcess && (launchRetired(assignment) ||
         (!pendingLaunch && !uncertain && verifiedTurn !== undefined));
@@ -2277,9 +2279,17 @@ function pendingReviewShare(
   reservation = latestReservation(assignment),
 ): ReviewCommitment & { heir?: Assignment } | undefined {
   const { skill, worker, prAction } = assignment;
+  const releasedWorker = reservation?.releases?.filter((item) => item.roles.includes("worker"));
+  const endedAt = reservation?.releasedAt ?? releasedWorker?.at(-1)?.releasedAt;
+  const outcome = assignment.handoffs.at(-1)?.outcome;
+  const finishedCodex = worker.tool === "codex" && assignment.status === "dispatched" &&
+    !!worker.sessionRef && outcome?.sessionRef === worker.sessionRef &&
+    outcome.reportedModel === worker.model && outcome.turnStatus !== undefined &&
+    !!(routedReviewer(run, assignment) ?? prAction?.reviewer ?? assignment.issueReviewer);
   if (
-    skill === "pr-review" || run.status === "complete" || !reservation?.releasedAt ||
-    (assignment.status === "completed" && !pullRequestKey(assignment))
+    skill === "pr-review" || run.status === "complete" || !endedAt || !reservation ||
+    (!pullRequestKey(assignment) && !finishedCodex) ||
+    ["intended", "failed", "released"].includes(assignment.status)
   ) return;
   // Discovery keeps only open, selected issues here, and Director reviews nothing outside them.
   const issues = skill === "fix-pr" ? prAction?.linkedIssues ?? [] : [assignment.key];
@@ -2287,7 +2297,7 @@ function pendingReviewShare(
     lower(assignmentKey(repo, number))
   );
   if (selected && issues.length && !issues.some((key) => selected.includes(lower(key)))) return;
-  const since = Date.parse(reservation.releasedAt);
+  const since = Date.parse(endedAt);
   if (reviewSettled(runs, assignment, since)) return;
   const later = successors(runs, assignment, since);
   if (later.some(({ status }) => status === "completed")) return;
@@ -2299,10 +2309,16 @@ function pendingReviewShare(
     : skill === "fix-pr"
     ? reviewerAllowances(prAction?.reviewer, prAction?.reviewerTool)
     : reviewerAllowances(assignment.issueReviewer);
-  if (named.length) return { ...share, allowances: named };
-  // Work without a recorded reviewer is reviewed on Codex, as `assignmentAllowances` assumes too.
+  // An explicit release of a reviewer share is authoritative. A worker-only release leaves it held.
+  const releasedReviewer = new Set(
+    reservation.releases?.filter((item) => item.roles.includes("reviewer")).map((item) =>
+      item.allowance
+    ),
+  );
   const others = reservation.allowances.filter((name) => name !== own);
-  return { ...share, allowances: others.length ? others : ["codex"] };
+  const allowances = (named.length ? named : others.length ? others : ["codex" as const])
+    .filter((name) => !releasedReviewer.has(name));
+  return allowances.length ? { ...share, allowances } : undefined;
 }
 
 /**
@@ -2406,6 +2422,14 @@ export async function continuationNeeds(
       false,
     ),
   ]);
+  let heldReview: ReviewCommitment | undefined;
+  for (const { reservation: earlier } of assignmentAttempts(assignment)) {
+    const review = pendingReviewShare(input.runs, run, assignment, earlier);
+    if (review && !review.heir) {
+      ensureReviewShare(next, review);
+      heldReview = review;
+    }
+  }
   return new Map(reservation.allowances.map((allowance) => {
     const amounts = next.filter((item) => item.allowance === allowance).map((item) => item.amount);
     const total = amounts.reduce<number | undefined>(
@@ -2414,7 +2438,10 @@ export async function continuationNeeds(
     );
     return [
       allowance,
-      total ?? (held.some((item) => item.allowance === allowance) ? "unknown" : undefined),
+      total ?? (held.some((item) => item.allowance === allowance) ||
+          heldReview?.allowances.includes(allowance)
+        ? "unknown"
+        : undefined),
     ];
   }));
 }
@@ -2443,12 +2470,24 @@ function ensureReviewShare(items: Commitment[], share: ReviewCommitment): void {
     const existing = items.filter((item) => item.allowance === allowance);
     const required = share.minimums?.[allowance];
     if (existing.some((item) => item.amount === undefined)) continue;
-    if (required === undefined) {
-      items.push({ allowance, reviewerOnly: true });
+    if (!existing.length) {
+      items.push({
+        allowance,
+        ...(required === undefined ? {} : { amount: required }),
+        reviewerOnly: true,
+      });
       continue;
     }
-    const held = existing.reduce((sum, item) => sum + (item.amount ?? 0), 0);
-    if (required > held) items.push({ allowance, amount: required - held, reviewerOnly: true });
+    const covered = existing.reduce((sum, item) => sum + (item.amount ?? 0), 0);
+    const target = existing.find((item) => item.reviewerOnly) ?? existing[0];
+    if (required === undefined) delete target.amount;
+    else if (required > covered) {
+      const others = existing.filter((item) => item !== target).reduce(
+        (sum, item) => sum + (item.amount ?? 0),
+        0,
+      );
+      target.amount = required - others;
+    }
   }
 }
 
@@ -2464,7 +2503,7 @@ export function activeAllowanceReservations(
   const seenMap = normalizeObserved(observed);
   const counts = allowanceTotals(), minimums = allowanceTotals(), unsized = allowanceTotals();
   const held = new Map<Assignment, Commitment[]>();
-  const handedOver: [Assignment, ReviewCommitment][] = [];
+  const handedOver: [Assignment, Assignment, ReviewCommitment][] = [];
   for (const run of runs) {
     for (const assignment of run.assignments) {
       if (excludedReservation(run, assignment, exclude)) continue;
@@ -2473,11 +2512,17 @@ export function activeAllowanceReservations(
         ? withOneReview(attemptsCommitments(run, assignment, seen))
         : [];
       if (commitments.length) held.set(assignment, commitments);
-      for (const { reservation } of assignmentAttempts(assignment)) {
+      const priorReservations = assignmentAttempts(assignment).map(({ reservation }) =>
+        reservation
+      );
+      if (assignment.continuation?.heldReservation) {
+        priorReservations.push(assignment.continuation.heldReservation);
+      }
+      for (const reservation of priorReservations) {
         if (exclude && pullRequestKey(assignment) === lower(exclude.key)) continue;
         const share = pendingReviewShare(runs, run, assignment, reservation);
         if (!share) continue;
-        if (share.heir) handedOver.push([share.heir, share]);
+        if (share.heir) handedOver.push([assignment, share.heir, share]);
         else {
           const own = held.get(assignment) ?? [];
           ensureReviewShare(own, share);
@@ -2486,9 +2531,17 @@ export function activeAllowanceReservations(
       }
     }
   }
-  for (const [heir, share] of handedOver) {
+  for (const [prior, heir, share] of handedOver) {
     const own = held.get(heir);
-    if (own) ensureReviewShare(own, share);
+    if (!own) continue;
+    ensureReviewShare(own, share);
+    const previous = held.get(prior);
+    if (previous) {
+      held.set(
+        prior,
+        previous.filter((item) => !item.reviewerOnly || !share.allowances.includes(item.allowance)),
+      );
+    }
   }
   for (const commitments of held.values()) {
     for (const { allowance, amount } of commitments) {

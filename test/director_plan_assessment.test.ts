@@ -2176,7 +2176,7 @@ Deno.test("planning and fallback read another Director's reservations the same w
           run.runId,
           key,
           plan,
-          (name) => Promise.resolve(name === "claude-code" ? "exhausted" : "available"),
+          (name) => Promise.resolve({ status: name === "claude-code" ? "exhausted" : "available" }),
           director,
         );
         return [

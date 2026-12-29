@@ -3040,6 +3040,40 @@ Deno.test("released amounts contribute nothing while every other commitment stay
   }
 });
 
+Deno.test("partial release keeps the pending review once across a successor and a live earlier attempt", async () => {
+  const original = reservation({ "agy-gemini": 0.15, codex: 0.12 });
+  const continuation = reservation({ "agy-gemini": 0.1, codex: 0.05 });
+  const prior = proceed(
+    endOriginal(release(heldRun(original), ["agy-gemini"]), AFTER),
+    "continuation-1",
+    continuation,
+    AFTER,
+  );
+  prior.assignments[0].pullRequest = { number: 71 };
+  const review = heldRun(reservation({ codex: 0.08 }), TERRA, "pr-review");
+  review.runId = `${OTHER_RUN}-review`;
+  Object.assign(review.assignments[0], {
+    key: `pr:${EPIC_SCOPE.repository}#71`,
+    targetKind: "pr",
+    number: 71,
+    pullRequest: { number: 71 },
+  });
+  review.assignments[0].handoffs[0].intendedAt = AFTER;
+  const read = (externalJobs: ExternalLocalJob[] = []) =>
+    readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [prior, review],
+      nativeListing: {},
+      externalJobs,
+    });
+  const idle = await read();
+  assertEquals([idle.counts["agy-gemini"], idle.minimums["agy-gemini"]], [1, 0.1]);
+  assertEquals([idle.counts.codex, idle.minimums.codex], [1, 0.12]);
+  const earlierLive = await read([{ id: "pid:earlier", tool: "agy", handoffId: "handoff-1" }]);
+  assertEquals([earlierLive.counts["agy-gemini"], earlierLive.minimums["agy-gemini"]], [2, 0.25]);
+  assertEquals([earlierLive.counts.codex, earlierLive.minimums.codex], [1, 0.12]);
+});
+
 Deno.test("an estimate for Claude Code needs its windows even with nothing else reserved", () => {
   const fit = (
     allowance: "claude-code" | "codex",

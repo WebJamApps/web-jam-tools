@@ -769,7 +769,12 @@ async function reserveTerminalAndAllowance(input: {
       };
       const active = await readLaunchReservations(input.record, input.options, reservationReading);
       const needed = input.continuing
-        ? await continuationNeeds(reservationReading, input.record, input.continuing, allowanceReservation)
+        ? await continuationNeeds(
+          reservationReading,
+          input.record,
+          input.continuing,
+          allowanceReservation,
+        )
         : undefined;
       /**
        * Judge provider windows and operator reports together, by the rules that every tool uses. A
@@ -811,9 +816,14 @@ async function reserveTerminalAndAllowance(input: {
       const unsized: DirectorAllowance[] = [];
       for (const allowance of allowanceReservation.allowances) {
         const remaining = balances[allowance];
-        const requiredNeed = needed ? needed.get(allowance) : allowanceReservation.minimums?.[allowance];
+        const requiredNeed = needed
+          ? needed.get(allowance)
+          : allowanceReservation.minimums?.[allowance];
         if (requiredNeed === "unknown") {
-          throw new DirectorRefusal("unreadable", `Cannot size this assignment's own outstanding ${allowance} reservation`);
+          throw new DirectorRefusal(
+            "unreadable",
+            `Cannot size this assignment's own outstanding ${allowance} reservation`,
+          );
         }
         const required = requiredNeed;
         if (allowance === "claude-code" && required && !remaining?.length) {

@@ -1322,10 +1322,12 @@ Deno.test("stale coordinator generation after takeover A -> B -> A is refused in
           runA.runId,
           `${repo.toLowerCase()}#2355`,
           (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
-          cap,
+          async (name) => ({ status: await cap(name) }),
           dirA,
           pending,
         ),
+      recheck: (report, record) =>
+        currentRoutingCapacity(report, record, async (name) => ({ status: await cap(name) })),
       readIssue: () => Promise.resolve(structuredClone(issue)),
       editLabels: (_r, _n, remove, add) => {
         issue.labels = [...issue.labels.filter((l) => l !== remove), add];
@@ -1507,10 +1509,12 @@ Deno.test("fallback launch refuses when exact pending handoff is already running
             runA.runId,
             `${repo.toLowerCase()}#2355`,
             (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
-            cap,
+            async (name) => ({ status: await cap(name) }),
             dirA,
             pending,
           ),
+        recheck: (report, record) =>
+          currentRoutingCapacity(report, record, async (name) => ({ status: await cap(name) })),
         readIssue: () => Promise.resolve(structuredClone(issue)),
         editLabels: (_r, _n, remove, add) => {
           issue.labels = [...issue.labels.filter((l) => l !== remove), add];
@@ -1687,10 +1691,12 @@ Deno.test("fallback launch refuses when exact pending handoff is already running
             runA.runId,
             `${repo.toLowerCase()}#2355`,
             (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
-            cap,
+            async (name) => ({ status: await cap(name) }),
             dirA,
             pending,
           ),
+        recheck: (report, record) =>
+          currentRoutingCapacity(report, record, async (name) => ({ status: await cap(name) })),
         readIssue: () => Promise.resolve(structuredClone(issue)),
         editLabels: (_r, _n, remove, add) => {
           issue.labels = [...issue.labels.filter((l) => l !== remove), add];
