@@ -6,7 +6,7 @@ import type { RecoverySources } from "./recovery.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { codexExecStopped, startedByCodexExec } from "./codex_exec.ts";
-import { codexTurnStatus } from "./codex_turn.ts";
+import { codexTurnEvidence } from "./codex_turn.ts";
 import { inspectNativeIssueTurn } from "./native_continue.ts";
 import { agyCheckoutIdle, agyWorkerIdle } from "./terminal_capacity.ts";
 import { completedAgyEvidence } from "./completed_agy.ts";
@@ -32,9 +32,11 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
     const turns = observed.text.split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((
       row,
     ) => row.type === "turn_context");
+    const terminal = codexTurnEvidence(observed.text);
+    const receipt = assignment.continuation?.native?.delivery;
     if (
       observed.threadId !== session || turns.at(-1)?.payload?.effort !== assignment.worker.effort ||
-      codexTurnStatus(observed.text) === "unknown"
+      terminal.status === "unknown" || (receipt && receipt.turnId !== terminal.turnId)
     ) throw new Error("Codex worker turn is not terminal");
     return true;
   }

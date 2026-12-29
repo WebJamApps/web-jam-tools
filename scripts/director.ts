@@ -468,7 +468,12 @@ export async function directorCommand(
 ): Promise<unknown> {
   const [command, ...rest] = args;
   if ((command === "status" || command === "observe-workers") && rest.length === 1) {
-    if (command === "observe-workers") await reconcileWorkerNotices(rest[0], options.director);
+    if (command === "observe-workers") {
+      await reconcileWorkerNotices(rest[0], {
+        ...options.director,
+        inspectAllowanceWorker: options.recoveryInspect ?? options.director?.inspectAllowanceWorker,
+      });
+    }
     const inspect = command === "observe-workers"
       ? options.recoveryInspect ?? localRecoverySource(options.director)
       : undefined;

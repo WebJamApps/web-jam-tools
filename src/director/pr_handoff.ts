@@ -27,6 +27,7 @@ import {
   finishVerifiedPrAssignment,
   LaunchEvidenceRefusal,
   prCheckouts,
+  reconcileWorkerAllowances,
   reconcileWorkerNotices,
   recordAgyPrStart,
   recordClaudePrStart,
@@ -666,6 +667,7 @@ export async function preparePrHandoff(
   source: PrHandoffSource,
   options: DirectorOptions = {},
 ): Promise<{ key: string; handoffId: string; taskName: string; prompt: string }> {
+  await reconcileWorkerAllowances(runId, options);
   const run = await readRun(runId, options);
   if (!("record" in run)) throw new DirectorRefusal("unreadable", "The run cannot be read");
   if (!target.worktree.startsWith("/") || !target.instructions.trim() || target.worker.sessionRef) {

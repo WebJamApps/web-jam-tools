@@ -2374,6 +2374,27 @@ async function surveyTerminalJobs(
   return { report, observed };
 }
 
+/** Check the same identities used by the final capacity decision, including ambiguous jobs. */
+export async function readAttemptActivity(
+  run: RunRecord,
+  assignment: Assignment,
+  options: DirectorOptions,
+) {
+  const coordinatorSessionId = run.coordinator.sessionId;
+  const currentTerminal = (await resolveTerminalOriginDetail(options)).origin;
+  const { observed } = await surveyTerminalJobs({
+    runs: [run],
+    coordinatorSessionId,
+    currentTerminal,
+    externalJobs: await readExternalLocalJobs(currentTerminal, options),
+    nativeListing: assignment.worker.tool === "codex"
+      ? await readCoordinatorNativeListing(coordinatorSessionId, options)
+      : {},
+  });
+  const seen = observed.get(activityKey(run, assignment));
+  return (id?: string) => seen?.has(UNATTRIBUTED) || seen?.has(id ?? ORIGINAL_ATTEMPT);
+}
+
 interface Commitment {
   allowance: DirectorAllowance;
   amount?: number;
@@ -2629,8 +2650,8 @@ function attemptCommitments(
     let outstanding: boolean;
     if (reservation.releasedAt !== undefined) outstanding = contradicts(reservation.releasedAt);
     else if (release) outstanding = roles.includes("worker") && contradicts(release.releasedAt);
-    else if (ended && !running) {
-      outstanding = reservationReleased(reservation) && roles.includes("reviewer");
+    else if (ended && !running && !reservation.activityUnverified) {
+      outstanding = roles.includes("reviewer");
     } else outstanding = true;
     if (!outstanding) continue;
     const amount = reservation.minimums?.[allowance];
@@ -2713,7 +2734,17 @@ export async function continuationNeeds(
     }
   }
   return new Map(reservation.allowances.map((allowance) => {
-    const amounts = next.filter((item) => item.allowance === allowance).map((item) => item.amount);
+    const commitments = next.filter((item) => item.allowance === allowance);
+    // A continuation with the very same unsized review adds no second demand on that
+    // allowance. Keep it unsized for every competing assignment. An unknown worker or
+    // a proposed estimate that would hide the unknown cost still blocks the launch.
+    if (
+      commitments.length === 1 && commitments[0].reviewerOnly &&
+      reservation.minimums?.[allowance] === undefined && commitments[0].amount === undefined
+    ) {
+      return [allowance, undefined];
+    }
+    const amounts = commitments.map((item) => item.amount);
     const total = amounts.reduce<number | undefined>(
       (sum, amount) => sum === undefined || amount === undefined ? undefined : sum + amount,
       0,
