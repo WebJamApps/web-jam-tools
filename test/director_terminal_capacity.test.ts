@@ -3343,3 +3343,25 @@ Deno.test("verifyPendingClaimNotRunning refuses exact running native or external
       await Deno.remove(checkout, { recursive: true }).catch(() => {});
     }
   }));
+
+Deno.test("uncertain follow-up occupies its own terminal and an unknown origin stays charged", async () => {
+  const run = continuedRun(reservation({ codex: 0.1 }), undefined);
+  const a = run.assignments[0], c = a.continuation!;
+  const first = { kind: "tty" as const, id: "tty:/dev/pts/21", tty: "/dev/pts/21" };
+  const second = { kind: "tty" as const, id: "tty:/dev/pts/22", tty: "/dev/pts/22" };
+  a.handoffs[0].terminalOrigin = first;
+  c.terminalOrigin = second;
+  c.outcome = { status: "uncertain", attempted: true, reason: "No receipt", recordedAt: AFTER };
+  const occupied = async (currentTerminal: typeof first) =>
+    (await countTerminalLiveJobs({
+      runs: [run],
+      coordinatorSessionId: SESSION_A,
+      currentTerminal,
+      nativeListing: {},
+    })).occupied;
+  assertEquals([await occupied(first), await occupied(second)], [0, 1]);
+  delete c.terminalOrigin;
+  assertEquals([await occupied(first), await occupied(second)], [1, 1]);
+  delete c.outcome;
+  assertEquals(await occupied(second), 1);
+});
