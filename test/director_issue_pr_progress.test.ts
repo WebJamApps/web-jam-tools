@@ -1,4 +1,5 @@
 import { worktreeFingerprint } from "../src/director/progress.ts";
+import { checkoutIdle } from "../src/director/checkout_publication.ts";
 import type { DraftSources } from "../src/director/issue_draft.ts";
 import type { WorkInventory } from "../src/director/inventory_record.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
@@ -233,6 +234,73 @@ Deno.test("issue draft publication follows executed commits and later updates to
   );
 });
 
+Deno.test("issue publication skips only unambiguous commit previews and accepts --closes", () => {
+  const url = "https://github.com/" + repo + "/pull/7";
+  const commit = {
+    command: "git commit -m '--dry-run'",
+    output: `[${branch} ${"a".repeat(9)}] change`,
+  };
+  const publish = (args: string) => ({
+    command: `scripts/create-draft-pr.sh ${args} --author worker`,
+    output: `Draft PR opened: ${url}`,
+  });
+  for (
+    const preview of [
+      "git commit --dry-run",
+      "git -C /tmp/fixture -c core.quotepath=false commit -m change --dry-run",
+      "git --no-pager commit --short",
+      "git commit --porcelain",
+    ]
+  ) {
+    for (const closes of ["--closes", "--closes 2355"]) {
+      const log = sessionHistory([
+        { command: preview, output: "preview" },
+        commit,
+        publish(closes),
+      ]);
+      assertEquals(issuePublication(log, SESSION_B, workerModel, branch, url), ["a".repeat(9)]);
+    }
+  }
+  for (
+    const command of [
+      "git commit -m '--dry-run'",
+      "git commit --message=--dry-run",
+      "git commit -- --dry-run",
+      "git commit --dry-run --no-dry-run",
+      "git commit --porcelain=v1",
+      "git commit --unknown value --dry-run",
+    ]
+  ) {
+    assertThrows(
+      () =>
+        issuePublication(
+          sessionHistory([{ command, output: "" }, commit, publish("--closes")]),
+          SESSION_B,
+          workerModel,
+          branch,
+          url,
+        ),
+      Error,
+      "exactly one commit receipt",
+    );
+  }
+  assertThrows(
+    () =>
+      issuePublication(
+        sessionHistory([commit, {
+          ...publish("--closes 2355"),
+          output: "Draft PR opened: " + url + "0",
+        }]),
+        SESSION_B,
+        workerModel,
+        branch,
+        url,
+      ),
+    Error,
+    "requested URL or action",
+  );
+});
+
 Deno.test("issue draft publication refuses missing receipts, fake output and a second URL", () => {
   const url = "https://github.com/" + repo + "/pull/7";
   const otherUrl = "https://github.com/" + repo + "/pull/8";
@@ -438,6 +506,7 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
       },
     });
     const sources: DraftSources = {
+      checkoutIdle: () => Promise.resolve(true),
       checkout: {
         stopped: () => Promise.resolve(stopped),
         inspect: () => Promise.resolve({ path, digest: recorded }),
@@ -483,6 +552,33 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
       }
     }
     assertEquals(await inspect(), "verified");
+    sources.checkoutIdle = () => Promise.resolve(false);
+    await assertRejects(inspect, Error, "active writer or is unreadable");
+    sources.checkoutIdle = () => Promise.reject(new Error("probe unreadable"));
+    await assertRejects(inspect, Error, "probe unreadable");
+    // Open the unchanged index only at the final check, after both inspections.
+    // If lsof cannot inspect this host, its false result is itself a hold.
+    const probeAvailable = await checkoutIdle(path);
+    let probeCount = 0;
+    let writer: Deno.FsFile | undefined;
+    sources.checkoutIdle = async (checkout) => {
+      if (++probeCount < 4) return true;
+      writer = await Deno.open(path + "/.git/index", { write: true });
+      return await checkoutIdle(checkout);
+    };
+    try {
+      await assertRejects(inspect, Error, "active writer or is unreadable");
+    } finally {
+      writer?.close();
+    }
+    assertEquals(probeCount, 4);
+    sources.checkoutIdle = async (checkout) => {
+      if (++probeCount % 4 !== 0) return true;
+      return await checkoutIdle(checkout);
+    };
+    if (probeAvailable) assertEquals(await inspect(), "verified");
+    else await assertRejects(inspect, Error, "active writer or is unreadable");
+    sources.checkoutIdle = () => Promise.resolve(true);
     tip = pr.baseRefOid = candidate.base = "c".repeat(40);
     assertEquals(await inspect(), "target-changed");
     pr.mergeable = "CONFLICTING";

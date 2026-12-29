@@ -3,6 +3,7 @@
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
+import { checkoutIdle } from "./checkout_publication.ts";
 import { issuePublication } from "./draft_publication.ts";
 import { patchStates } from "./inventory_record.ts";
 import { githubIssuePrSource, type IssuePrSource, references } from "./issue_pr_progress.ts";
@@ -23,6 +24,7 @@ import type { DirectorOptions } from "./run.ts";
 
 export interface DraftSources {
   checkout: IssueWorktreeSource;
+  checkoutIdle?: typeof checkoutIdle;
   pr: IssuePrSource;
   attribution: PrAttributionSource;
   open(repository: string): Promise<PullRequest[]>;
@@ -78,6 +80,9 @@ async function checkLocal(a: Assignment, source: DraftSources) {
   }
   const { path, digest } = await source.checkout.inspect(a);
   if (path !== a.worktree) throw new Error("Issue checkout changed");
+  if (!await (source.checkoutIdle ?? checkoutIdle)(path)) {
+    throw new Error("Issue checkout may have an active writer or is unreadable");
+  }
   // A saved inventory may include changes no longer present in Git. Never
   // assume that an older inventory was published just because HEAD matches.
   if ("inventory" in a && a.inventory !== undefined) {
@@ -253,6 +258,9 @@ export async function checkIssueDraft(
     JSON.stringify(activeAssignment(final, key)) !== JSON.stringify(a) ||
     !await source.pr.stopped(a)
   ) throw new Error("Issue draft evidence changed during inspection");
+  if (!await (source.checkoutIdle ?? checkoutIdle)(a.worktree!)) {
+    throw new Error("Issue checkout may have an active writer or is unreadable");
+  }
   const { turn: _turn, ...result } = second;
   return result;
 }

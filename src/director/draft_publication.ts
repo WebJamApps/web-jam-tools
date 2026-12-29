@@ -109,6 +109,13 @@ const HELPER_VALUES =
   /^--(?:author|base|issue|title|summary|test-plan|test-evidence|screenshots|no-close-reason|(?:summary|test-plan|test-evidence|no-close-reason)-file)$/;
 const HELPER_FLAGS = /^--(?:local-step|part-of|no-close|update)$/;
 
+function helperCloses(argv: readonly string[], i: number): number {
+  return argv[i] === "--closes" && argv[i + 1] !== undefined &&
+      !argv[i + 1].startsWith("--")
+    ? i + 1
+    : i;
+}
+
 /**
  * The task that `deno task` runs, with the arguments that follow it. `runs` is false when an option
  * is not known to leave the task running, such as one that only prints help.
@@ -210,6 +217,7 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
   if (named(argv, DRAFT_HELPER)) {
     for (let i = named([argv[0]], DRAFT_HELPER) ? 1 : 2; i < argv.length; i++) {
       if (HELPER_VALUES.test(argv[i])) i++;
+      else if (argv[i] === "--closes") i = helperCloses(argv, i);
       else if (!HELPER_FLAGS.test(argv[i])) return undefined;
     }
     return { folder, aims: true };
@@ -368,7 +376,7 @@ export function releasedBy(
   return found;
 }
 
-function gitSubcommand(argv: readonly string[]): string | undefined {
+function gitSubcommandIndex(argv: readonly string[]): number | undefined {
   if (!named(argv, "git")) return undefined;
   let i = 1;
   while (i < argv.length) {
@@ -400,9 +408,75 @@ function gitSubcommand(argv: readonly string[]): string | undefined {
       ].includes(word)
     ) i++;
     else if (word.startsWith("-")) return undefined;
-    else return word;
+    else return i;
   }
   return undefined;
+}
+
+function gitSubcommand(argv: readonly string[]): string | undefined {
+  const i = gitSubcommandIndex(argv);
+  return i === undefined ? undefined : argv[i];
+}
+
+/** Ignore only previews whose options can be parsed without guessing values. */
+function commitPreview(argv: readonly string[]): boolean {
+  const index = gitSubcommandIndex(argv);
+  if (index === undefined || argv[index] !== "commit") return false;
+  let preview = false;
+  for (let i = index + 1; i < argv.length; i++) {
+    const word = argv[i];
+    if (word === "--") break;
+    if (["--dry-run", "--short", "--porcelain"].includes(word)) preview = true;
+    else if (
+      [
+        "-m",
+        "-F",
+        "-C",
+        "-c",
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--author",
+        "--date",
+        "--template",
+        "-t",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+      ].includes(word)
+    ) {
+      if (++i >= argv.length) return false;
+    } else if (
+      /^(?:-m|-F|-C|-c|-t).+/.test(word) ||
+      /^--(?:message|file|reuse-message|reedit-message|author|date|template|cleanup|trailer|pathspec-from-file)=/
+        .test(word)
+    ) {
+      continue;
+    } else if (
+      [
+        "-a",
+        "--all",
+        "--amend",
+        "--allow-empty",
+        "--allow-empty-message",
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-s",
+        "--signoff",
+        "--no-verify",
+        "--no-edit",
+        "--only",
+        "-o",
+        "--include",
+        "-i",
+      ].includes(word)
+    ) continue;
+    else return false;
+  }
+  return preview;
 }
 
 function draftAction(argv: readonly string[]): { kind: "draft"; update: boolean } | undefined {
@@ -416,7 +490,8 @@ function draftAction(argv: readonly string[]): { kind: "draft"; update: boolean 
     if (HELPER_VALUES.test(word)) {
       if (i + 1 >= argv.length) return undefined;
       i++;
-    } else if (word === "--update") update = true;
+    } else if (word === "--closes") i = helperCloses(argv, i);
+    else if (word === "--update") update = true;
     else if (HELPER_FLAGS.test(word)) continue;
     else return undefined;
   }
@@ -437,8 +512,9 @@ function publicationAction(
   }
   const actions: PublicationAction[] = [];
   for (const command of parsed) {
-    if (gitSubcommand(command.argv) === "commit") actions.push({ kind: "commit" });
-    else {
+    if (gitSubcommand(command.argv) === "commit") {
+      if (!commitPreview(command.argv)) actions.push({ kind: "commit" });
+    } else {
       const draft = draftAction(command.argv);
       if (draft) actions.push(draft);
     }
