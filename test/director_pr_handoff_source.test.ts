@@ -1,3 +1,4 @@
+import { publicationQueue } from "./support/completed_agy.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { challengeCodexOverride } from "../src/director/codex_reservation_override.ts";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
@@ -12,9 +13,11 @@ import { invocationDigest } from "../src/director/invocation.ts";
 import {
   attestCodexOverride,
   claimAssignment,
+  consumeAgyPrLaunch,
   recordOutcome,
   refreshPullRequestRun,
   startRun,
+  updateRun,
 } from "../src/director/run.ts";
 import { captureReviewPost, saveReviewPost } from "../src/director/review_post.ts";
 import type { ReviewEvidence } from "../src/director/review_decision.ts";
@@ -27,6 +30,14 @@ import {
   SESSION_B,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+import {
+  balance,
+  NEON,
+  OTHER_RUN,
+  REQUEST,
+  RESERVATION_CASES,
+  sized,
+} from "./support/director_reservation_fixture.ts";
 
 Deno.test("base advancement uses the old and new tips and rejects unrelated history", async () => {
   const oldTip = "a".repeat(40), newTip = "b".repeat(40);
@@ -1168,4 +1179,223 @@ Deno.test("Helium can bring a branch up to date and a coding worker outside that
       const selection = await source.select(repo, 15, worker, "fix-pr");
       assertEquals([selection.action, selection.eligible], ["repair-base", eligible], worker.model);
     }
+  }));
+
+Deno.test("expired hook allows a single repair handoff and refuses a conflict before delivery", async () => {
+  for (const conflict of [false, true]) {
+    await withDirectorFixture(async (fx) => {
+      const { reserve, queue, runId, options, pr, pulls, pathToRepair, digest, log } =
+        await publicationQueue(fx);
+      await reserve();
+      const target = {
+        repository: pr.repository,
+        number: 7,
+        skill: "fix-pr" as const,
+        worktree: pathToRepair,
+        worker: { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" as const },
+        instructions: "Update the branch",
+      };
+      const source = () => {
+        const handoff = githubPrHandoffSource(runId, options, {
+          queue: queue(),
+          pullRequests: pulls,
+        });
+        handoff.select = () =>
+          Promise.resolve({
+            eligible: true,
+            workerSettingsVerified: true,
+            contributors: ["Neon", "Terra"],
+            model: target.worker.model,
+            skill: target.skill,
+            action: "repair-base",
+            reviewer: "Astra",
+            reason: "Independent review",
+          });
+        handoff.checkout = async () => {
+          if (conflict) await Deno.writeTextFile(log, "{bad");
+          return digest;
+        };
+        return handoff;
+      };
+      const deliver = () => preparePrHandoff(runId, target, source(), options);
+      if (conflict) await assertRejects(deliver);
+      else {
+        assertEquals((await deliver()).key, "pr:" + pr.repository + "#7");
+        await assertRejects(deliver);
+      }
+      const saved = await readRun(runId, options);
+      if (!("record" in saved)) throw new Error("unreadable");
+      assertEquals(
+        saved.record.assignments.filter((a) => a.status === "intended").length,
+        conflict ? 0 : 1,
+      );
+      assertEquals(saved.record.repairCheckouts?.length, 1);
+      assertEquals(saved.record.repairCheckouts?.[0].status, conflict ? "created" : "consumed");
+      assertEquals(saved.record.approvals, []);
+    });
+  }
+});
+Deno.test("installed review selection reads live balances against another Director's reservations", () =>
+  withDirectorFixture(async (fixture) => {
+    // No injected capacity or balances: the real reader calls this stand-in for `agy usage`.
+    const bin = `${fixture.root}/bin`, usage = `${fixture.root}/usage`;
+    await Deno.mkdir(bin);
+    await Deno.writeTextFile(`${bin}/agy`, `#!/bin/sh\ncat '${usage}'\n`, { mode: 0o755 });
+    const now = new Date("2026-12-20T12:00:00Z");
+    const report = async (remaining: number) => {
+      const buckets = ["weekly", "5h"].map((window) => ({
+        window,
+        remaining_fraction: remaining,
+        reset_time: "2026-12-20T16:00:00Z",
+      }));
+      await Deno.writeTextFile(
+        usage,
+        JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: ["Gemini Models", "Claude and GPT models"].map((name) => ({ name, buckets })),
+            },
+          },
+        }),
+      );
+    };
+    await fixture.session(SESSION_A);
+    await fixture.invocation(SESSION_A, "prs web-jam-tools");
+    const env = {
+      ...fixture.env(SESSION_A),
+      PATH: `${bin}:${Deno.env.get("PATH") ?? "/usr/bin:/bin"}`,
+    } as Record<string, string>;
+    const director = fixture.options(SESSION_A, { env: (name) => env[name], now: () => now });
+    const repo = EPIC_SCOPE.repository, head = "a".repeat(40), base = "b".repeat(40);
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
+    const pr = {
+      repository: repo,
+      number: 7,
+      title: "PR 7",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      headBranch: "fix/pr-7",
+      head,
+      base,
+      baseBranch: "dev",
+    };
+    const prs = {
+      open: () => Promise.resolve([pr]),
+      read: () => Promise.resolve(pr),
+      baseTip: () => Promise.resolve(base),
+    };
+    await refreshPullRequestRun(run.runId, prs, director);
+    const ref = { repo, number: 7 };
+    const attribution = {
+      read: () =>
+        Promise.resolve({
+          ref,
+          head,
+          baseTip: base,
+          body: "Work\n\n🤖 Work by Codex — GPT-6.1 Terra",
+          commits: [head],
+          comments: [],
+        }),
+      label: () => Promise.resolve("Terra"),
+    };
+    const challenge = await challengePrAttribution(run.runId, ref, director, attribution);
+    await attestPrAttribution(
+      run.runId,
+      ref,
+      {
+        digest: challenge.digest,
+        contributors: [{ commit: head, source: "body", model: "Terra" }],
+      },
+      director,
+      attribution,
+    );
+    const queue = {
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr,
+          currentBaseTip: base,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: { head, baseTip: base, state: "current" as const },
+          version: { head, baseTip: base, state: "not-applicable" as const },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head,
+            baseTip: base,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+    };
+    const source = githubPrHandoffSource(run.runId, director, {
+      attribution,
+      pullRequests: prs,
+      queue,
+      native: () => Promise.resolve([]),
+      ranks: () => Promise.resolve({ terra: 1, neon: 2, astra: 5 }),
+      fingerprint: () => Promise.resolve("c".repeat(64)),
+      command: () => Promise.resolve(`https://github.com/${repo}.git`),
+    });
+    const eligible = async () => (await source.select(repo, 7, NEON, "pr-review", false)).eligible;
+    await Deno.mkdir(runPaths(OTHER_RUN, director).dir, { recursive: true });
+    await saveRecord(RESERVATION_CASES[0].run(), director);
+    await report(0.9);
+    // Without an estimate for this review, the shared total cannot be checked.
+    assertEquals(await eligible(), false);
+    const allowance = "agy-gemini" as const;
+    await updateRun(
+      run.runId,
+      (record) => ({ ...record, planJudgments: { minimums: { [allowance]: REQUEST } } }),
+      director,
+    );
+    for (const item of RESERVATION_CASES) {
+      await saveRecord(item.run(), director);
+      await report(balance(item, allowance, REQUEST));
+      assertEquals(await eligible(), sized(item, allowance), item.name);
+      await report(balance(item, allowance, REQUEST - 0.001));
+      assertEquals(await eligible(), false, item.name);
+    }
+    // The prepared review keeps its own reservation until launch, and cannot launch once released.
+    await saveRecord(RESERVATION_CASES[1].run(), director);
+    await report(REQUEST);
+    const prepared = await preparePrHandoff(
+      run.runId,
+      {
+        repository: repo,
+        number: 7,
+        skill: "pr-review",
+        worker: NEON,
+        worktree: "/tmp/fixture",
+        instructions: "Review independently.",
+      },
+      source,
+      director,
+    );
+    const saved = await readRun(run.runId, director);
+    if (!("record" in saved)) throw new Error("missing run");
+    const assignment = saved.record.assignments[0];
+    const kept = structuredClone(saved.record);
+    assignment.handoffs[0].allowanceReservation!.releasedAt = now.toISOString();
+    await saveRecord(saved.record, director);
+    const launch = () =>
+      consumeAgyPrLaunch(
+        run.runId,
+        prepared.key,
+        prepared.handoffId,
+        NEON.model,
+        assignment.prAction!,
+        director,
+      );
+    await assertRejects(launch, Error, "already released");
+    await saveRecord(kept, director);
+    await launch();
   }));

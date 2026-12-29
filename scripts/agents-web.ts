@@ -62,7 +62,11 @@ async function main(): Promise<number> {
         onListen: ({ hostname, port }) =>
           console.log(`agents-web: listening on http://${hostname}:${port}/`),
       },
-      createHandler({ token: startup.token, tmux: tmuxRunner(socket) }),
+      createHandler({
+        inputDir: `${home}/.config/agent-alerts`,
+        token: startup.token,
+        tmux: tmuxRunner(socket),
+      }),
     );
   } catch (err) {
     await claim.release();

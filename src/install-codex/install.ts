@@ -1,5 +1,5 @@
 import { dirname, fromFileUrl, join, resolve } from "@std/path";
-import { updateConfig } from "./config.ts";
+import { alertSource, object, updateConfig } from "./config.ts";
 import { readHookRegistrations } from "./hooks.ts";
 
 export interface InstallOptions {
@@ -31,6 +31,36 @@ function directory(path: string): void {
   if (info && !info.isDirectory) throw new Error(`refusing non-directory ${path}`);
 }
 
+/** The separate hooks.json remains untouched, but a second alert source must not be hidden. */
+function checkOtherPermissionHooks(path: string): void {
+  if (!stat(path)) return;
+  let data: unknown;
+  try {
+    data = JSON.parse(Deno.readTextFileSync(path));
+  } catch {
+    throw new Error(`cannot inspect permission hooks in ${path}`);
+  }
+  if (!object(data) || (data.hooks !== undefined && !object(data.hooks))) {
+    throw new Error(`cannot inspect permission hooks in ${path}`);
+  }
+  const event = object(data.hooks) ? data.hooks.PermissionRequest : undefined;
+  if (event === undefined) return;
+  if (!Array.isArray(event)) throw new Error(`cannot inspect permission hooks in ${path}`);
+  for (const group of event) {
+    if (!object(group) || !Array.isArray(group.hooks)) {
+      throw new Error(`cannot inspect permission hooks in ${path}`);
+    }
+    for (const handler of group.hooks) {
+      if (!object(handler) || typeof handler.command !== "string") {
+        throw new Error(`cannot inspect permission hooks in ${path}`);
+      }
+      if (alertSource(handler.command)) {
+        throw new Error(`conflicting Codex permission alert source in ${path}`);
+      }
+    }
+  }
+}
+
 function writeFile(path: string, contents: string): void {
   Deno.mkdirSync(dirname(path), { recursive: true });
   const temporary = Deno.makeTempFileSync({ dir: dirname(path), prefix: ".install-codex-" });
@@ -60,11 +90,36 @@ export function installCodex(options: InstallOptions): number {
         const name = command.slice(command.lastIndexOf("/") + 1, -1);
         const path = join(home, ".claude/hooks", name);
         try {
-          if (!Deno.statSync(path).isFile) throw new Error("not a file");
+          const installed = Deno.statSync(path);
+          if (!installed.isFile) throw new Error("not a file");
+          if (name === "codex-permission-alert.sh") {
+            const source = join(sourceRepo, "hooks", name);
+            if (
+              !((installed.mode ?? 0) & 0o111) ||
+              Deno.readTextFileSync(path) !== Deno.readTextFileSync(source)
+            ) {
+              throw new Error("installed permission handler differs or is not executable");
+            }
+          }
         } catch {
-          missingHooks.push(`missing hook ${path}; run scripts/install-hooks.sh first`);
+          missingHooks.push(
+            `missing hook ${path} or installed script changed; run scripts/install-hooks.sh first`,
+          );
         }
       }
+    }
+    const alertPath = join(home, ".claude/hooks/agent-alert.sh");
+    try {
+      const alert = Deno.statSync(alertPath);
+      if (
+        !alert.isFile || !((alert.mode ?? 0) & 0o111) ||
+        Deno.readTextFileSync(alertPath) !==
+          Deno.readTextFileSync(join(sourceRepo, "scripts/agent-alert.sh"))
+      ) throw new Error("installed alert sender differs or is not executable");
+    } catch {
+      missingHooks.push(
+        `missing hook ${alertPath} or installed script changed; run scripts/install-hooks.sh first`,
+      );
     }
     const rulesSource = join(sourceRepo, "codex/rules/web-jam-tools.rules");
     let rules: string;
@@ -74,6 +129,7 @@ export function installCodex(options: InstallOptions): number {
       throw new Error(`missing or unreadable rules file ${rulesSource}`);
     }
     const codex = join(home, ".codex");
+    checkOtherPermissionHooks(join(codex, "hooks.json"));
     const configPath = join(codex, "config.toml");
     const rulesPath = join(codex, "rules/web-jam-tools.rules");
     for (const path of [codex, dirname(rulesPath), join(codex, "skills")]) directory(path);

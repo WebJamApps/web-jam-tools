@@ -5,10 +5,12 @@ import {
   activeAssignment,
   assignmentAllowances,
   assignmentKey,
+  blocksAssignmentQuestion,
   hasBlockingQuestion,
   observedRepairWorkerSession,
   type RunRecord,
   type VerifiedRepairTarget,
+  verifiedWorktreeTurn,
   workerRestriction,
   type WorkerTool,
 } from "./record.ts";
@@ -23,6 +25,12 @@ export interface RepairIdentity {
   workerSession: string;
   /** Permit an observed started Claude/agy PR worker before its first turn ends. */
   allowStartedPrWorker?: boolean;
+  /**
+   * Read-only verification only: permit checking a repair while this exact pending question is
+   * still open so Director can verify which request Josh answered. Never waives any other
+   * applicable question, worker restriction or publication permission check.
+   */
+  allowOpenQuestionId?: string;
 }
 
 export interface RepairTarget {
@@ -75,10 +83,15 @@ export function verifyRepairAssignment(
     throw new Error("The repair assignment is held for recovery reconciliation");
   }
   const assignment = activeAssignment(run, key);
-  if (
-    assignment && (workerRestriction(assignment) ||
-      hasBlockingQuestion(run, key, assignmentAllowances(assignment)))
-  ) {
+  const openQuestionBlocks = assignment
+    ? (identity.allowOpenQuestionId !== undefined
+      ? run.pendingQuestions.some((question) =>
+        question.id !== identity.allowOpenQuestionId &&
+        blocksAssignmentQuestion(question, key, assignmentAllowances(assignment))
+      )
+      : hasBlockingQuestion(run, key, assignmentAllowances(assignment)))
+    : false;
+  if (assignment && (workerRestriction(assignment) || openQuestionBlocks)) {
     throw new Error("The repair action needs its original permission check");
   }
   const observedSession = observedRepairWorkerSession(
@@ -155,6 +168,7 @@ export function verifyBoundRepairTarget(
 ): void {
   verifyRepairAssignment(run, target, {
     ...identity,
+    allowOpenQuestionId: undefined,
     coordinatorGeneration: identity.coordinatorGeneration ?? run.coordinator.generation,
   });
   const key = assignmentKey(target.repository, target.assignmentNumber, target.assignmentKind);
@@ -206,7 +220,12 @@ export function verifyBoundRepairTarget(
     !sha(bound.head) || !sha(bound.reportedBase) || !sha(bound.baseTip) || !sha(bound.localHead) ||
     bound.head !== live.head || bound.reportedBase !== live.reportedBase ||
     bound.baseTip !== live.baseTip || bound.localHead !== live.localHead ||
-    (bound.localHead !== bound.head && reassignedRepairHead(run, assignment) !== bound.localHead)
+    (bound.localHead !== bound.head &&
+      reassignedRepairHead(run, assignment) !== bound.localHead &&
+      !(assignment.continuation?.outcome?.attempted &&
+        assignment.worktreeObservedTurn === "continuation:" + assignment.continuation.id &&
+        verifiedWorktreeTurn(assignment) === assignment.worktreeObservedTurn &&
+        assignment.handoffs.at(-1)?.verifiedTarget === bound))
   ) {
     throw new Error("The verified target commit evidence does not match live refs");
   }

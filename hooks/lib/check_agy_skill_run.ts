@@ -14,6 +14,8 @@
 
 import { basename, dirname, join } from "node:path";
 
+import { humanTurns, readAgentMessages, UncertainAuthorship } from "./agent_messages.ts";
+
 export const INSTALLED_SCRIPT_PATH = "/home/joshua/.claude/hooks/agy-skill-run.sh";
 export const SCRIPT_DENY_TARGET = ".claude/hooks/agy-skill-run.sh";
 
@@ -621,7 +623,7 @@ export function isHelperCreationResult(
 export type SkillRunCheckResult =
   | { outcome: "open" }
   | { outcome: "not_open" }
-  | { outcome: "cannot_tell" };
+  | { outcome: "cannot_tell"; reason?: string };
 
 /**
  * Decides whether a skill run is open, following helper agent links up to 3 steps up.
@@ -631,6 +633,7 @@ export function isSkillRunOpen(
   conversationId: string | undefined,
   _pluginSkills?: Set<string>,
   _userSkills?: Set<string>,
+  home?: string,
 ): SkillRunCheckResult {
   if (!transcriptPath || typeof transcriptPath !== "string") {
     return { outcome: "cannot_tell" };
@@ -699,8 +702,20 @@ export function isSkillRunOpen(
     }
 
     if (transcriptData.userMessages.length > 0) {
-      const isOpen = evaluateUserMessages(transcriptData.userMessages);
-      return { outcome: isOpen ? "open" : "not_open" };
+      try {
+        const history = readAgentMessages(
+          { tool: "agy", session: currentId },
+          transcriptData.rawText,
+          home,
+        );
+        const requests = humanTurns(history).map((t) => t.text);
+        return { outcome: evaluateUserMessages(requests) ? "open" : "not_open" };
+      } catch (error) {
+        if (error instanceof UncertainAuthorship) {
+          return { outcome: "cannot_tell", reason: error.message };
+        }
+        throw error;
+      }
     }
 
     // Starting conversation holds nothing Josh typed.
@@ -725,6 +740,7 @@ export function handlePreToolUse(
   payload: unknown,
   _pluginSkills?: Set<string>,
   _userSkills?: Set<string>,
+  home?: string,
 ): HookResult {
   try {
     const p = payload as {
@@ -754,7 +770,16 @@ export function handlePreToolUse(
     const transcriptPath = typeof p?.transcriptPath === "string" ? p.transcriptPath : undefined;
     const conversationId = typeof p?.conversationId === "string" ? p.conversationId : undefined;
     const modelName = typeof p?.modelName === "string" ? p.modelName : undefined;
-    const checkResult = isSkillRunOpen(transcriptPath, conversationId);
+    const checkResult = isSkillRunOpen(
+      transcriptPath,
+      conversationId,
+      _pluginSkills,
+      _userSkills,
+      home,
+    );
+    if (checkResult.outcome === "cannot_tell" && checkResult.reason) {
+      return { decision: "allow", reason: checkResult.reason };
+    }
 
     if (checkResult.outcome === "open") {
       return {

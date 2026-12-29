@@ -8,7 +8,9 @@
  * queue and GitHub stay untouched. Worker sessions — anything not started by a person in the tool's
  * terminal — cannot coordinate.
  */
+import { basename } from "@std/path";
 import {
+  type CodexIdentity,
   isAgySession,
   readAuthorRoster,
   readCodexIdentity,
@@ -121,12 +123,50 @@ export function sameWorkerTurn(a: CodexWorkerIdentity, b: CodexWorkerIdentity): 
     a.turnId === b.turnId && sameCallerPair(a, b);
 }
 
+export interface NestedProcessInfo {
+  pid: number;
+  parent: number;
+  name: string;
+  startTime?: string;
+  exe?: string;
+  scriptPath?: string;
+  denoCommand?: "run" | "task";
+  denoTaskConfig?: string;
+  denoTaskName?: string;
+  wrapperMode?: string;
+  wrapperBinding?: { runId: string; key: string; continuationId: string };
+  directorSubcommand?: string;
+}
+
+export interface NestedProcessChain {
+  chain: NestedProcessInfo[];
+  verifiedPair?: string;
+}
+
+export interface NestedRouteExpectation {
+  kind: "agy-resume";
+  wrapperScript: string;
+  directorScript: string;
+  denoConfig: string;
+  launcherPid: number;
+  launcherStartTime: string;
+  runId: string;
+  key: string;
+  continuationId: string;
+  /** Optional fixture seam returning the structured process chain (nearest first). */
+  readProcessChain?: () => Promise<NestedProcessInfo[] | NestedProcessChain>;
+}
+
 export interface CoordinatorCheckOptions extends RunningModelOptions {
   permitted?: readonly string[];
   /** Supplies process names nearest first; used by isolated process fixtures. */
   readCallerAncestry?: () => Promise<string[]>;
+  /** Only the installed PR guard sets this, after reading the private launch pipe. */
+  readPrLauncher?: () => Promise<PrLauncher | undefined>;
   /** Supplies this command's Claude Code shell, then others launched with it; used by fixtures. */
   readCallShells?: () => Promise<CallShell[]>;
+  /** Verifies the exact nested installed launch route instead of direct caller names. */
+  nestedRoute?: NestedRouteExpectation;
 }
 
 export function parseCallerStatus(status: string): { name: string; parent: number } {
@@ -136,34 +176,58 @@ export function parseCallerStatus(status: string): { name: string; parent: numbe
   return { name, parent: Number(parent) };
 }
 
-/** Read process names and verify a possible pair without arguments or environment values. */
-async function callerAncestry(): Promise<{ names: string[]; verifiedPair?: string }> {
-  // Deno prohibits reading procfs without --allow-all, even with --allow-read=/proc. This
-  // fixed script reads Name/PPid and compares file identities using Bash builtins; it never
-  // reads process arguments or environments.
-  const script = `read_status() {
+interface PrLauncher {
+  wrapper: number;
+  pid: number;
+  parent: number;
+}
+
+export function parseProcStatStartTime(stat: string): string {
+  const close = stat.lastIndexOf(")");
+  if (close < 0) throw new Error("Incomplete process stat");
+  const fields = stat.slice(close + 1).trim().split(/\s+/);
+  // Field 3 (state) is index 0; field 22 (starttime) is index 19.
+  const startTime = fields[19];
+  if (!startTime || !/^[0-9]+$/.test(startTime)) {
+    throw new Error("Incomplete process start time");
+  }
+  return startTime;
+}
+
+/** Read this live Deno process's PID and procfs start time to bind a reserved nested launch. */
+export async function readSelfProcessIdentity(): Promise<{ pid: number; startTime: string }> {
+  const script = `cat "/proc/$PPID/stat"`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await new Deno.Command("/bin/bash", {
+      args: ["-c", script],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (result.success) {
+      const stat = new TextDecoder().decode(result.stdout).trim();
+      return { pid: Deno.pid, startTime: parseProcStatStartTime(stat) };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("Current process identity cannot be read");
+}
+
+const READ_STATUS_SH = `read_status() {
   local snapshot
   name=; parent=
   snapshot=$(<"/proc/$1/status") || return 1
   while IFS= read -r line; do
     case "$line" in Name:*) name=\${line#Name:};; PPid:*) parent=\${line#PPid:};; esac
   done <<< "$snapshot"
-  [[ -n "$name" && "$parent" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || return 1
   name=\${name#"\${name%%[![:space:]]*}"}
-}
-pid=$PPID; skip=1; count=0; codex_count=0
-while (( pid > 1 )); do
-  (( count += 1 )); (( count <= 65 )) || exit 1
-  read_status "$pid" || exit 1
-  if (( skip )); then skip=0; else
-    printf 'Name:%s\\nPPid:%s\\n\\n' "$name" "$parent"
-    if [[ "$name" == codex ]]; then
-      (( codex_count += 1 )); codex_pids[$codex_count]=$pid; codex_parents[$codex_count]=$((parent))
-    fi
-  fi
-  pid=$((parent))
-done
-if (( codex_count == 2 )); then
+  name=\${name%"\${name##*[![:space:]]}"}
+  parent=\${parent#"\${parent%%[![:space:]]*}"}
+  parent=\${parent%"\${parent##*[![:space:]]}"}
+  [[ -n "$name" && "$parent" =~ ^[0-9]+$ ]] || return 1
+}`;
+
+const CODEX_PAIR_CHECK_SH = `if (( codex_count == 2 )); then
   near=\${codex_pids[1]}; far=\${codex_pids[2]}
   server="$HOME/.codex/packages/app-server-daemon/current/bin/codex"
   client="$HOME/.codex/packages/standalone/current/bin/codex"
@@ -177,9 +241,323 @@ if (( codex_count == 2 )); then
   }
   if check_pair && check_pair; then printf 'VERIFIED_PAIR:%s:%s\\n' "$near" "$far"; fi
 fi`;
+
+/** Read structured ancestor program metadata for the nested route without emitting prompts or env. */
+export async function readNestedProcessChain(): Promise<NestedProcessChain> {
+  const script = `${READ_STATUS_SH}
+resolve_for_pid() {
+  local target="$1" p="$2"
+  [ -n "$target" ] || return 1
+  if [[ "$target" != /* ]]; then
+    local pcwd
+    pcwd=$(readlink -f "/proc/$p/cwd" 2>/dev/null || true)
+    [ -n "$pcwd" ] || return 1
+    target="$pcwd/$target"
+  fi
+  readlink -f "$target" 2>/dev/null || true
+}
+clean_field() {
+  local v="$1"
+  [[ "$v" != *$'\\t'* && "$v" != *$'\\n'* && "$v" != *$'\\r'* ]] && printf '%s' "$v"
+}
+pid=$PPID; skip=1; count=0; codex_count=0
+while (( pid > 1 )); do
+  (( count += 1 )); (( count <= 65 )) || exit 1
+  read_status "$pid" || exit 1
+  if (( skip )); then
+    skip=0
+    pid=$((parent))
+    continue
+  fi
+  if [[ "$name" == codex ]]; then
+    (( codex_count += 1 )); codex_pids[$codex_count]=$pid; codex_parents[$codex_count]=$((parent))
+  fi
+  stat_line=$(< "/proc/$pid/stat") || exit 1
+  after=\${stat_line##*') '}
+  read -r -a stat_fields <<< "$after"
+  start_time="\${stat_fields[19]:-}"
+  exe=$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)
+  script_path=; deno_cmd=; task_cfg=; task_name=; wrap_mode=; wrap_run=; wrap_key=; wrap_cont=; dir_sub=
+  if [ -r "/proc/$pid/cmdline" ]; then
+    argv=()
+    while IFS= read -r -d '' a; do argv+=("$a"); done < "/proc/$pid/cmdline" || true
+    if [ "$name" = "bash" ] || [ "$name" = "sh" ]; then
+      if [ "\${#argv[@]}" -ge 2 ] && [[ "\${argv[1]}" != -* ]]; then
+        cand=$(resolve_for_pid "\${argv[1]}" "$pid")
+        [ -f "$cand" ] && script_path="$cand"
+        if [ "\${argv[2]:-}" = "--director-resume" ] && [ "\${#argv[@]}" -ge 6 ]; then
+          wrap_mode="--director-resume"
+          wrap_run=$(clean_field "\${argv[3]}")
+          wrap_key=$(clean_field "\${argv[4]}")
+          wrap_cont=$(clean_field "\${argv[5]}")
+        fi
+      fi
+    elif [ "$name" = "deno" ]; then
+      if [ "\${argv[1]:-}" = "run" ]; then
+        deno_cmd="run"
+        idx=2
+        while [ "$idx" -lt "\${#argv[@]}" ]; do
+          arg="\${argv[$idx]}"
+          case "$arg" in
+            --) idx=$((idx + 1)); break ;;
+            --config|-c|--import-map|--lock|--env-file|--preload|--location|--cert|--ext|--seed|--permission-set|-P|--v8-flags)
+              idx=$((idx + 2)); continue ;;
+            -*)
+              idx=$((idx + 1)); continue ;;
+            *)
+              break ;;
+          esac
+        done
+        if [ "$idx" -lt "\${#argv[@]}" ]; then
+          cand=$(resolve_for_pid "\${argv[$idx]}" "$pid")
+          [ -f "$cand" ] && script_path="$cand"
+          next_idx=$((idx + 1))
+          if [ "$next_idx" -lt "\${#argv[@]}" ] && [[ "\${argv[$next_idx]}" =~ ^[a-z0-9-]+$ ]]; then
+            dir_sub="\${argv[$next_idx]}"
+          fi
+        fi
+      elif [ "\${argv[1]:-}" = "task" ]; then
+        deno_cmd="task"
+        idx=2
+        task_cwd=
+        while [ "$idx" -lt "\${#argv[@]}" ]; do
+          arg="\${argv[$idx]}"
+          case "$arg" in
+            --) idx=$((idx + 1)); break ;;
+            --config|-c)
+              next_idx=$((idx + 1))
+              [ "$next_idx" -lt "\${#argv[@]}" ] && task_cfg=$(resolve_for_pid "\${argv[$next_idx]}" "$pid")
+              idx=$((idx + 2)); continue ;;
+            --config=*)
+              task_cfg=$(resolve_for_pid "\${arg#--config=}" "$pid")
+              idx=$((idx + 1)); continue ;;
+            -c=*)
+              task_cfg=$(resolve_for_pid "\${arg#-c=}" "$pid")
+              idx=$((idx + 1)); continue ;;
+            --cwd)
+              next_idx=$((idx + 1))
+              [ "$next_idx" -lt "\${#argv[@]}" ] && task_cwd=$(resolve_for_pid "\${argv[$next_idx]}" "$pid")
+              idx=$((idx + 2)); continue ;;
+            --cwd=*)
+              task_cwd=$(resolve_for_pid "\${arg#--cwd=}" "$pid")
+              idx=$((idx + 1)); continue ;;
+            -*)
+              idx=$((idx + 1)); continue ;;
+            *)
+              if [[ "$arg" =~ ^[A-Za-z0-9:_-]+$ ]]; then task_name="$arg"; fi
+              break ;;
+          esac
+        done
+        if [ -z "$task_cfg" ]; then
+          base_dir="\${task_cwd:-}"
+          if [ -z "$base_dir" ]; then
+            base_dir=$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)
+          fi
+          if [ -n "$base_dir" ] && [ -f "$base_dir/deno.json" ]; then
+            task_cfg=$(readlink -f "$base_dir/deno.json" 2>/dev/null || true)
+          fi
+        fi
+      fi
+    fi
+  fi
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
+    "$pid" "$parent" "$name" "$start_time" "$(clean_field "$exe")" "$(clean_field "$script_path")" \
+    "$deno_cmd" "$(clean_field "$task_cfg")" "$task_name" "$wrap_mode" "$wrap_run" "$wrap_key" \
+    "$wrap_cont" "$dir_sub"
+  pid=$((parent))
+done
+${CODEX_PAIR_CHECK_SH}`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await new Deno.Command("/bin/bash", {
+      args: ["-c", script],
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (result.success) {
+      const lines = new TextDecoder().decode(result.stdout).split("\n").filter(Boolean);
+      let verifiedPair: string | undefined;
+      const last = lines.at(-1);
+      if (last && /^VERIFIED_PAIR:(\d+):(\d+)$/.test(last)) {
+        verifiedPair = lines.pop();
+      }
+      const chain: NestedProcessInfo[] = lines.map((line) => {
+        const [
+          pidText,
+          parentText,
+          name,
+          startTime,
+          exe,
+          scriptPath,
+          denoCmd,
+          taskCfg,
+          taskName,
+          wrapMode,
+          wrapRun,
+          wrapKey,
+          wrapCont,
+          dirSub,
+        ] = line.split("\t");
+        const pid = Number(pidText);
+        const parent = Number(parentText);
+        if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(parent) || !name) {
+          throw new Error("Malformed process ancestry entry");
+        }
+        return {
+          pid,
+          parent,
+          name,
+          ...(startTime ? { startTime } : {}),
+          ...(exe ? { exe } : {}),
+          ...(scriptPath ? { scriptPath } : {}),
+          ...(denoCmd === "run" || denoCmd === "task" ? { denoCommand: denoCmd } : {}),
+          ...(taskCfg ? { denoTaskConfig: taskCfg } : {}),
+          ...(taskName ? { denoTaskName: taskName } : {}),
+          ...(wrapMode ? { wrapperMode: wrapMode } : {}),
+          ...(wrapRun && wrapKey && wrapCont
+            ? { wrapperBinding: { runId: wrapRun, key: wrapKey, continuationId: wrapCont } }
+            : {}),
+          ...(dirSub ? { directorSubcommand: dirSub } : {}),
+        };
+      });
+      return { chain, ...(verifiedPair ? { verifiedPair } : {}) };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("The nested calling ancestry cannot be read");
+}
+
+/** Verify the exact installed nested launch route (wrapper -> Director -> Deno task -> Codex). */
+export function verifyNestedRouteChain(
+  chain: NestedProcessInfo[],
+  route: NestedRouteExpectation,
+  verifiedPair?: string,
+): string | undefined {
+  const reject = (): never => {
+    throw new DirectorRefusal(
+      "ineligible",
+      "The nested Director launch route could not be verified",
+    );
+  };
+  if (chain.length < 3) reject();
+  const codexIndices = chain.flatMap((entry, index) => entry.name === "codex" ? [index] : []);
+  let paired = false;
+  if (codexIndices.length === 1) {
+    if (verifiedPair !== undefined) reject();
+  } else if (codexIndices.length === 2) {
+    const match = verifiedPair ? /^VERIFIED_PAIR:(\d+):(\d+)$/.exec(verifiedPair) : null;
+    if (!match || codexIndices[1] !== codexIndices[0] + 1) reject();
+    const near = chain[codexIndices[0]];
+    const far = chain[codexIndices[1]];
+    if (
+      near.pid !== Number(match![1]) || far.pid !== Number(match![2]) ||
+      near.parent !== far.pid
+    ) reject();
+    paired = true;
+  } else {
+    reject();
+  }
+  const codexIndex = codexIndices[0];
+  if (codexIndex < 2) reject();
+  for (let i = 0; i < codexIndex; i++) {
+    if (chain[i].parent !== chain[i + 1].pid) reject();
+  }
+  // Hop 0: the installed handle-agy-tasks.sh wrapper invoked for this exact reserved continuation.
+  const wrapper = chain[0];
+  if (
+    wrapper.name !== "bash" ||
+    (wrapper.exe !== undefined && basename(wrapper.exe) !== "bash") ||
+    wrapper.scriptPath !== route.wrapperScript ||
+    wrapper.wrapperMode !== "--director-resume" ||
+    wrapper.wrapperBinding?.runId !== route.runId ||
+    wrapper.wrapperBinding?.key !== route.key ||
+    wrapper.wrapperBinding?.continuationId !== route.continuationId
+  ) reject();
+  // Hop 1: the exact live Director process bound to this reserved attempt.
+  const director = chain[1];
+  if (
+    director.name !== "deno" ||
+    (director.exe !== undefined && basename(director.exe) !== "deno") ||
+    director.pid !== route.launcherPid ||
+    director.startTime !== route.launcherStartTime ||
+    director.denoCommand !== "run" ||
+    director.scriptPath !== route.directorScript ||
+    !director.directorSubcommand ||
+    !["resume-agy", "deliver-repair-target", "recover-issue-continuation"].includes(
+      director.directorSubcommand,
+    )
+  ) reject();
+  // Hops 2..codex: optional installed `deno task director` plus direct Codex shell(s) only.
+  const above = chain.slice(2, codexIndex);
+  let shells = above;
+  if (above[0]?.name === "deno") {
+    const task = above[0];
+    if (
+      (task.exe !== undefined && basename(task.exe) !== "deno") ||
+      task.denoCommand !== "task" ||
+      task.denoTaskName !== "director" ||
+      task.denoTaskConfig !== route.denoConfig
+    ) reject();
+    shells = above.slice(1);
+  }
+  if (
+    shells.length > 2 ||
+    shells.some((entry) =>
+      !["bash", "sh"].includes(entry.name) ||
+      (entry.exe !== undefined && !["bash", "sh", "dash"].includes(basename(entry.exe)))
+    ) ||
+    shells.some((entry, i) => i > 0 && entry.name === shells[i - 1].name)
+  ) reject();
+  return paired ? verifiedPair : undefined;
+}
+
+/** Verify the wrapper, launcher and possible Codex pair in the same ancestry walk. */
+async function callerAncestry(
+  launcher?: PrLauncher,
+): Promise<{ names: string[]; verifiedPair?: string }> {
+  // Deno prohibits reading procfs without --allow-all, even with --allow-read=/proc. This
+  // fixed script reads Name/PPid and compares file identities using Bash builtins; it never
+  // reads process arguments or environments.
+  const script = `${READ_STATUS_SH}
+pid=$PPID; skip=1; count=0; codex_count=0
+while (( pid > 1 )); do
+  (( count += 1 )); (( count <= 65 )) || exit 1
+  read_status "$pid" || exit 1
+  if (( $# )); then
+    case "$count" in
+      1) [[ $((parent)) == "$1" ]] || exit 1 ;;
+      2) [[ "$pid" == "$1" && $((parent)) == "$2" && "$name" == bash &&
+            "/proc/$pid/exe" -ef /bin/bash && "/proc/$pid/cwd" -ef . &&
+            "/proc/$pid/fd/255" -ef "$HOME/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh" ]] || exit 1 ;;
+      3) [[ "$pid" == "$2" && $((parent)) == "$3" && "$name" == deno &&
+            "/proc/$pid/exe" -ef "/proc/$PPID/exe" ]] || exit 1 ;;
+      4) [[ "$pid" == "$3" && "/proc/$pid/exe" -ef "/proc/$PPID/exe" ]] || exit 1 ;;
+    esac
+  fi
+  if (( skip )); then skip=0; else
+    printf 'Name:%s\\nPPid:%s\\n\\n' "$name" "$parent"
+    if [[ "$name" == codex ]]; then
+      (( codex_count += 1 )); codex_pids[$codex_count]=$pid; codex_parents[$codex_count]=$((parent))
+    fi
+  fi
+  pid=$((parent))
+done
+(( $# == 0 || count >= 4 )) || exit 1
+${CODEX_PAIR_CHECK_SH}`;
   // A vanished process is a refusal, never a retry that could accept a different chain.
   const result = await new Deno.Command("/bin/bash", {
-    args: ["-c", script],
+    args: [
+      "-c",
+      script,
+      "director-ancestry",
+      ...launcher
+        ? [
+          String(launcher.wrapper),
+          String(launcher.pid),
+          String(launcher.parent),
+        ]
+        : [],
+    ],
     stdout: "piped",
     stderr: "null",
   }).output();
@@ -205,10 +583,32 @@ async function verifyCaller(
   options: CoordinatorCheckOptions,
   scripted = false,
 ): Promise<string | undefined> {
+  if (options.nestedRoute) {
+    let chain: NestedProcessInfo[];
+    let verifiedPair: string | undefined;
+    try {
+      const read = await (options.nestedRoute.readProcessChain ?? readNestedProcessChain)();
+      if (Array.isArray(read)) {
+        chain = read;
+      } else {
+        chain = read.chain;
+        verifiedPair = read.verifiedPair;
+      }
+    } catch {
+      throw new DirectorRefusal("missing", "The nested calling process ancestry cannot be read");
+    }
+    return verifyNestedRouteChain(chain, options.nestedRoute, verifiedPair);
+  }
   let names: string[];
   let verifiedPair: string | undefined;
   try {
-    if (options.readCallerAncestry) names = await options.readCallerAncestry();
+    if (options.readPrLauncher) {
+      const launcher = await options.readPrLauncher();
+      if (!launcher) throw new Error("Missing launch binding");
+      ({ names, verifiedPair } = await callerAncestry(launcher));
+      // Keep the direct caller checks above the two verified wrapper and launcher processes.
+      names = names.slice(2);
+    } else if (options.readCallerAncestry) names = await options.readCallerAncestry();
     else ({ names, verifiedPair } = await callerAncestry());
   } catch {
     throw new DirectorRefusal("missing", "The calling process ancestry cannot be read");
@@ -506,6 +906,22 @@ export async function verifyCodexWorker(
   } catch (error) {
     throw classify(error, "worker");
   }
+  return rememberCaller({
+    ...codexWorkerSpawn(identity),
+    sessionId: identity.threadId,
+    model: identity.model,
+    rosterName: identity.rosterName,
+    author: identity.author,
+    effort: identity.effort,
+    turnId: identity.turnId,
+    completedTurns: identity.completedTurns,
+    sessionPath: identity.sessionPath,
+    sessionText: identity.sessionText,
+  }, callerPair);
+}
+
+/** Validate historical worker metadata without treating the observer as that worker. */
+export function codexWorkerSpawn(identity: CodexIdentity) {
   const meta = identity.sessionMeta;
   if (isHumanStartedCodexMeta(meta)) {
     throw new DirectorRefusal(
@@ -547,17 +963,5 @@ export async function verifyCodexWorker(
       `Session ${identity.threadId} lacks valid Codex worker spawn metadata`,
     );
   }
-  return rememberCaller({
-    sessionId: identity.threadId,
-    parentSessionId,
-    agentPath,
-    model: identity.model,
-    rosterName: identity.rosterName,
-    author: identity.author,
-    effort: identity.effort,
-    turnId: identity.turnId,
-    completedTurns: identity.completedTurns,
-    sessionPath: identity.sessionPath,
-    sessionText: identity.sessionText,
-  }, callerPair);
+  return { parentSessionId, agentPath };
 }

@@ -780,7 +780,12 @@ async function withTempWorktree(
     `${mainRepo}/src/session-load/limits.json`,
   );
   for (
-    const sub of ["src/memory-index", "src/prune-local-permission-allows", "src/design-issue"]
+    const sub of [
+      "src/memory-index",
+      "src/prune-local-permission-allows",
+      "src/design-issue",
+      "src/agent-message",
+    ]
   ) {
     await Deno.mkdir(`${mainRepo}/${sub}`, { recursive: true });
     for (const entry of Deno.readDirSync(`${REPO_ROOT}${sub}`)) {
@@ -1286,6 +1291,14 @@ Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift an
     `${REPO_ROOT}git-hooks`,
   ];
   try {
+    const claudeAlert = [{
+      matcher: "permission_prompt",
+      hooks: [{ type: "command", command: "$HOME/.claude/hooks/agent-alert.sh claude prompt" }],
+    }];
+    await Deno.writeTextFile(
+      settingsPath,
+      JSON.stringify({ hooks: { Notification: claudeAlert } }),
+    );
     const installRes = await run("bash", args, env);
     assertEquals(installRes.code, 0, installRes.stdout + installRes.stderr);
 
@@ -1299,6 +1312,13 @@ Deno.test("install-hooks.sh --check preserves the fixture on agreement, drift an
     const matching = await verify();
     assertEquals(matching.code, 0, matching.stdout + matching.stderr);
     assertStringIncludes(matching.stdout, "check passed (no drift)");
+    assertEquals(JSON.parse(await Deno.readTextFile(settingsPath)).hooks.Notification, claudeAlert);
+    const agy = JSON.parse(await Deno.readTextFile(`${directory}/hooks.json`));
+    assert(
+      agy.hooks.PreToolUse.some((group: { hooks: { command: string }[] }) =>
+        group.hooks.some((hook) => hook.command === "$HOME/.claude/hooks/agy-prompt-watch.sh")
+      ),
+    );
 
     const beforeStandalone = snapshotInstallation(directory);
     const standalone = await run("bash", [
@@ -1410,6 +1430,23 @@ Deno.test("install-hooks.sh --check from a review worktree verifies primary-chec
       // Install from the primary checkout into the default live locations under HOME.
       const installRes = await run("bash", [`${mainRepo}/scripts/install-hooks.sh`], env);
       assertEquals(installRes.code, 0, installRes.stdout + installRes.stderr);
+
+      const gate = "opus-delegation-gate.sh";
+      const installed = `${home}/.claude/hooks/${gate}`;
+      assert((await Deno.lstat(installed)).isSymlink);
+      assertEquals(await Deno.realPath(installed), `${mainRepo}/hooks/${gate}`);
+      const agy = JSON.parse(await Deno.readTextFile(`${home}/.gemini/config/hooks.json`));
+      const commands = agy.hooks.PreToolUse.flatMap(
+        (entry: { matcher: string; hooks: { command: string }[] }) =>
+          entry.hooks.filter((h) => h.command.endsWith("/" + gate))
+            .map((h) => [entry.matcher, h.command]),
+      );
+      assertEquals(commands, [[
+        ".*",
+        `$HOME/.claude/hooks/agy-hook-shim.sh PreToolUse ${
+          btoa("Bash|Write|Edit|NotebookEdit")
+        } $HOME/.claude/hooks/${gate}`,
+      ]]);
 
       const verifyFromWorktree = async () => {
         const before = snapshotInstallation(home);
@@ -3740,3 +3777,42 @@ Deno.test(
     }
   },
 );
+
+Deno.test("install creates private message evidence once and refuses lost or damaged history", async () => {
+  const home = await Deno.makeTempDir();
+  const dir = home + "/.claude/state/agent-messages";
+  const path = dir + "/sent.jsonl";
+  const install = () =>
+    run("bash", [
+      INSTALL_SCRIPT,
+      "--hooks-dir",
+      home + "/.claude/hooks",
+      "--settings-path",
+      home + "/.claude/settings.json",
+    ], { HOME: home });
+  try {
+    const before = Date.now();
+    const result = await install();
+    assertEquals(result.code, 0, result.stderr);
+    const original = await Deno.readTextFile(path);
+    assert(JSON.parse(original).coverageStart >= before);
+    for (
+      const [name, mode] of [[dir, 0o700], [path, 0o600], [dir + "/sent.lock", 0o600]] as const
+    ) {
+      assertEquals((await Deno.stat(name)).mode! & 0o777, mode);
+    }
+    assertEquals((await install()).code, 0);
+    assertEquals(await Deno.readTextFile(path), original);
+    for (const damage of ["", original + "{}\n", "wrong", null]) {
+      if (damage === null) await Deno.remove(path);
+      else await Deno.writeTextFile(path, damage);
+      const refused = await install();
+      assert(refused.code !== 0);
+      assertStringIncludes(refused.stderr, path);
+      if (damage === null) assert(!await pathExists(path));
+      else assertEquals(await Deno.readTextFile(path), damage);
+    }
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});

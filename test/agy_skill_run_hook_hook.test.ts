@@ -1,3 +1,10 @@
+import {
+  approval,
+  historyFixture,
+  hookTestHome,
+  linkDelivery,
+  row,
+} from "./fixtures/agent_messages.ts";
 // test/agy_skill_run_hook.test.ts — web-jam-tools#1319
 //
 // Comprehensive unit and end-to-end integration tests for:
@@ -14,20 +21,30 @@
 import { assert, assertEquals } from "@std/assert";
 import { dirname, join } from "node:path";
 import {
+  withAgyIdentityFixture,
+  writeAgyHelperTranscript,
+  writeAgyHumanTranscript,
+} from "./support/agy_identity_fixture.ts";
+import {
   containsInstalledScriptPath,
   evaluateMessage,
   evaluateUserMessages,
   findParentConversation,
-  handlePreToolUse,
+  handlePreToolUse as handle,
   type HookResult,
   INSTALLED_SCRIPT_PATH,
   isHelperCreationMessage,
   isHelperCreationResult,
-  isSkillRunOpen,
+  isSkillRunOpen as check,
   readTranscript,
   rewriteCommand,
 } from "../hooks/lib/check_agy_skill_run.ts";
 
+const home = hookTestHome();
+const isSkillRunOpen = (...args: Parameters<typeof check>) =>
+  check(args[0], args[1], args[2], args[3], home);
+const handlePreToolUse = (...args: Parameters<typeof handle>) =>
+  handle(args[0], args[1], args[2], home);
 const REPO_ROOT = new URL("..", import.meta.url).pathname;
 const HOOK_SCRIPT_PATH = `${REPO_ROOT}hooks/agy-skill-run-hook.sh`;
 
@@ -292,17 +309,13 @@ Deno.test("Helper agent: holds nothing Josh typed, message folder names starting
     await Deno.mkdir(parentDir, { recursive: true });
     const parentTranscript = join(parentDir, "transcript.jsonl");
     const parentContent = [
-      JSON.stringify({
-        type: "USER_INPUT",
-        source: "USER_EXPLICIT",
-        content: "/work-issue web-jam-tools#1304",
-      }),
+      JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)),
       JSON.stringify({
         type: "GENERIC",
         content: `Created the following subagents:\n{"conversationId": "${helperId}"}`,
       }),
     ].join("\n");
-    await Deno.writeTextFile(parentTranscript, parentContent);
+    await Deno.writeTextFile(parentTranscript, parentContent + "\n");
 
     // Setup helper directory
     const helperLogs = join(tmpDir, helperId, ".system_generated", "logs");
@@ -334,6 +347,17 @@ Deno.test("Helper agent: holds nothing Josh typed, message folder names starting
 
     const res = isSkillRunOpen(helperTranscript, helperId, MOCK_PLUGIN_SKILLS, MOCK_USER_SKILLS);
     assertEquals(res.outcome, "open");
+    using history = historyFixture("agy");
+    const link = linkDelivery("agy", parentId, parentTranscript, "/work-issue web-jam-tools#1304");
+    history.save([link]);
+    const verifyParent = () =>
+      check(helperTranscript, helperId, MOCK_PLUGIN_SKILLS, MOCK_USER_SKILLS, history.home);
+    assertEquals(verifyParent().outcome, "not_open");
+    history.save([{ ...link, link: undefined, outcome: "pending" }]);
+    const uncertain = verifyParent();
+    assert(
+      uncertain.outcome === "cannot_tell" && uncertain.reason?.includes("Cannot tell who sent"),
+    );
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
@@ -425,7 +449,7 @@ Deno.test("Helper agent: ordinary inter-agent message (send_message) without inv
           type: "GENERIC",
           content: `Created the following subagents:\n{"conversationId": "${helperId}"}`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     // Setup helper with ordinary send_message
@@ -491,7 +515,7 @@ Deno.test("Helper agent: incidental prose mention of helper ID in parent transcr
           type: "PLANNER_RESPONSE",
           content: `I will check conversation ${helperId} for updates later.`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     // Setup helper with valid invoke_subagent message pointing to parent
@@ -558,7 +582,7 @@ Deno.test("Helper agent: competing message senders claiming different parent IDs
             type: "GENERIC",
             content: `Created the following subagents:\n{"conversationId": "${helperId}"}`,
           }),
-        ].join("\n"),
+        ].join("\n") + "\n",
       );
     }
 
@@ -623,7 +647,7 @@ Deno.test("Helper agent: message with mismatched recipient -> not open", async (
           type: "GENERIC",
           content: `Created the following subagents:\n{"conversationId": "${helperId}"}`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     const helperLogs = join(tmpDir, helperId, ".system_generated", "logs");
@@ -740,7 +764,7 @@ Deno.test("Helper agent: unrelated JSON/status response containing helper ID in 
           type: "GENERIC",
           content: `Status lookup returned {"conversationId":"${helperId}"}`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     // Child inbox has creation metadata
@@ -811,7 +835,7 @@ Deno.test("Helper agent: assistant example containing helper ID in parent transc
           content:
             `For example, you could see:\nCreated the following subagents:\n{"conversationId": "${helperId}"}`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     // Child inbox has creation metadata
@@ -881,7 +905,7 @@ Deno.test("Helper agent: creation message without recipient property -> not open
           type: "GENERIC",
           content: `Created the following subagents:\n{"conversationId": "${helperId}"}`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     // Setup child inbox with message missing recipient property
@@ -961,7 +985,7 @@ Deno.test("Helper agent: creation message with non-string recipient -> not open"
           type: "GENERIC",
           content: `Created the following subagents:\n{"conversationId": "${helperId}"}`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     // Setup child inbox with message with non-string recipient
@@ -1040,11 +1064,7 @@ Deno.test("Helper agent: four steps up to the conversation Josh typed in -> not 
 
       let content = "";
       if (i === 0) {
-        content = JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "/work-issue web-jam-tools#1304",
-        }) + "\n";
+        content = JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)) + "\n";
       } else {
         content = JSON.stringify({ type: "PLANNER_RESPONSE", content: "Helper step" }) + "\n";
       }
@@ -1125,14 +1145,11 @@ Deno.test("Conversation record: fails open when a line is not valid JSON", async
 Deno.test("handlePreToolUse: commands and hook answers closed cases", async () => {
   const tmpDir = await Deno.makeTempDir({ prefix: "agy-cmd-test-" });
   try {
-    const openTranscript = join(tmpDir, "open_transcript.jsonl");
+    await Deno.mkdir(join(tmpDir, "brain", "fixture"), { recursive: true });
+    const openTranscript = join(tmpDir, "brain", "fixture", "open_transcript.jsonl");
     await Deno.writeTextFile(
       openTranscript,
-      JSON.stringify({
-        type: "USER_INPUT",
-        source: "USER_EXPLICIT",
-        content: "/work-issue web-jam-tools#1304",
-      }) + "\n",
+      JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)) + "\n",
     );
 
     const closedTranscript = join(tmpDir, "closed_transcript.jsonl");
@@ -1316,7 +1333,7 @@ async function runHookScript(
 }> {
   const cmd = new Deno.Command("bash", {
     args: [HOOK_SCRIPT_PATH],
-    env,
+    env: { HOME: home, ...env },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -1348,14 +1365,11 @@ Deno.test("E2E hooks/agy-skill-run-hook.sh: rewrites open command and exits 0", 
       "# work-issue skill\n",
     );
 
-    const tPath = join(tmpDir, "transcript.jsonl");
+    await Deno.mkdir(join(tmpDir, "brain", "fixture"), { recursive: true });
+    const tPath = join(tmpDir, "brain", "fixture", "transcript.jsonl");
     await Deno.writeTextFile(
       tPath,
-      JSON.stringify({
-        type: "USER_INPUT",
-        source: "USER_EXPLICIT",
-        content: "/work-issue web-jam-tools#1304",
-      }) + "\n",
+      JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)) + "\n",
     );
 
     const payload = {
@@ -1405,16 +1419,12 @@ Deno.test("E2E hooks/agy-skill-run-hook.sh: rewrites helper subagent command whe
     await Deno.writeTextFile(
       parentTranscript,
       [
-        JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "/work-issue web-jam-tools#1304",
-        }),
+        JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)),
         JSON.stringify({
           type: "GENERIC",
           content: `Created the following subagents:\n{"conversationId": "${helperId}"}`,
         }),
-      ].join("\n"),
+      ].join("\n") + "\n",
     );
 
     // Setup helper directory
@@ -1556,7 +1566,7 @@ Deno.test("Helper agent with captured helper input format: handlePreToolUse rewr
     await Deno.writeTextFile(
       parentTranscript,
       [
-        JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "/pr-review" }),
+        JSON.stringify(row("agy", "/pr-review", approval, 0)),
         makeAuthenticCreationResult(childId),
       ].join("\n") + "\n",
     );
@@ -1605,7 +1615,7 @@ Deno.test("Helper of a helper with captured helper input format: 2 steps up rewr
     await Deno.writeTextFile(
       join(conv0Logs, "transcript.jsonl"),
       [
-        JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "/pr-review" }),
+        JSON.stringify(row("agy", "/pr-review", approval, 0)),
         makeAuthenticCreationResult(conv1Id),
       ].join("\n") + "\n",
     );
@@ -1672,11 +1682,7 @@ Deno.test("Helper of a helper with captured helper input format: rewrites pwd wh
     await Deno.writeTextFile(
       join(conv0Logs, "transcript.jsonl"),
       [
-        JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "please fix this PR and leave a comment",
-        }),
+        JSON.stringify(row("agy", "please fix this PR and leave a comment", approval, 0)),
         makeAuthenticCreationResult(conv1Id),
       ].join("\n") + "\n",
     );
@@ -1807,11 +1813,7 @@ Deno.test("Helper ancestry with captured helper input format: 3 steps up is open
 
       let content: string;
       if (i === 0) {
-        content = JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "/work-issue web-jam-tools#1304",
-        }) + "\n";
+        content = JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)) + "\n";
       } else {
         content = CAPTURED_CHILD_LAUNCH_ENTRY + "\n";
       }
@@ -1907,11 +1909,7 @@ Deno.test("E2E hooks/agy-skill-run-hook.sh: rewrites helper subagent command wit
     await Deno.writeTextFile(
       join(parentLogs, "transcript.jsonl"),
       [
-        JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "/work-issue web-jam-tools#1304",
-        }),
+        JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)),
         makeAuthenticCreationResult(helperId),
       ].join("\n") + "\n",
     );
@@ -2488,7 +2486,7 @@ Deno.test("Full-handler regression: helper launch prompt /pr-review + parent lat
     await Deno.writeTextFile(
       join(parentLogs, "transcript.jsonl"),
       [
-        JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "/pr-review" }),
+        JSON.stringify(row("agy", "/pr-review", approval, 0)),
         makeAuthenticCreationResult(helperId),
       ].join("\n") + "\n",
     );
@@ -2771,11 +2769,9 @@ Deno.test("Full-handler preservation: legitimate top-level conversation with no 
     const transcriptPath = join(logsDir, "transcript.jsonl");
     await Deno.writeTextFile(
       transcriptPath,
-      JSON.stringify({
-        type: "USER_INPUT",
-        source: "USER_EXPLICIT",
-        content: "/pr-review https://github.com/WebJamApps/web-jam-tools/pull/1323",
-      }) + "\n",
+      JSON.stringify(
+        row("agy", "/pr-review https://github.com/WebJamApps/web-jam-tools/pull/1323", approval, 0),
+      ) + "\n",
     );
 
     const isRunOpen = isSkillRunOpen(
@@ -2813,11 +2809,9 @@ Deno.test("Full-handler preservation: legitimate top-level conversation with emp
     const transcriptPath = join(logsDir, "transcript.jsonl");
     await Deno.writeTextFile(
       transcriptPath,
-      JSON.stringify({
-        type: "USER_INPUT",
-        source: "USER_EXPLICIT",
-        content: "/pr-review https://github.com/WebJamApps/web-jam-tools/pull/1323",
-      }) + "\n",
+      JSON.stringify(
+        row("agy", "/pr-review https://github.com/WebJamApps/web-jam-tools/pull/1323", approval, 0),
+      ) + "\n",
     );
 
     const isRunOpen = isSkillRunOpen(
@@ -2980,11 +2974,7 @@ Deno.test("handlePreToolUse: includes modelName flag when modelName is in payloa
     const transcriptPath = join(logsDir, "transcript.jsonl");
     await Deno.writeTextFile(
       transcriptPath,
-      JSON.stringify({
-        type: "USER_INPUT",
-        source: "USER_EXPLICIT",
-        content: "/work-issue web-jam-tools#1304",
-      }) + "\n",
+      JSON.stringify(row("agy", "/work-issue web-jam-tools#1304", approval, 0)) + "\n",
     );
 
     const payload = {
@@ -3016,7 +3006,16 @@ async function createTopLevelTranscript(
   const logsDir = join(tmpDir, convId, ".system_generated", "logs");
   await Deno.mkdir(logsDir, { recursive: true });
   const tPath = join(logsDir, "transcript.jsonl");
-  await Deno.writeTextFile(tPath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  await Deno.writeTextFile(
+    tPath,
+    entries.map((e, i) =>
+      JSON.stringify(
+        e.type === "USER_INPUT" && e.source === "USER_EXPLICIT"
+          ? row("agy", String(e.content), approval, i)
+          : e,
+      )
+    ).join("\n") + "\n",
+  );
   return tPath;
 }
 
@@ -3129,11 +3128,7 @@ Deno.test("Design table case 5: helper with message folder naming starter and st
     await Deno.writeTextFile(
       join(tmpDir, starterId, ".system_generated", "logs", "transcript.jsonl"),
       [
-        JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "check tests",
-        }),
+        JSON.stringify(row("agy", "check tests", approval, 0)),
         makeAuthenticCreationResult(helperId),
       ].join("\n") + "\n",
     );
@@ -3170,11 +3165,7 @@ Deno.test("Design table case 6: helper whose starter record does not list it -> 
     await Deno.mkdir(join(tmpDir, starterId, ".system_generated", "logs"), { recursive: true });
     await Deno.writeTextFile(
       join(tmpDir, starterId, ".system_generated", "logs", "transcript.jsonl"),
-      JSON.stringify({
-        type: "USER_INPUT",
-        source: "USER_EXPLICIT",
-        content: "check tests",
-      }) + "\n",
+      JSON.stringify(row("agy", "check tests", approval, 0)) + "\n",
     );
     const helperLogs = join(tmpDir, helperId, ".system_generated", "logs");
     const helperMsgs = join(tmpDir, helperId, ".system_generated", "messages");
@@ -3207,7 +3198,7 @@ Deno.test("Design table case 7: helper four steps below starter -> allow, no rew
       const logsDir = join(tmpDir, id, ".system_generated", "logs");
       await Deno.mkdir(logsDir, { recursive: true });
       let lines = i === 0
-        ? JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "run tests" }) +
+        ? JSON.stringify(row("agy", "run tests", approval, 0)) +
           "\n"
         : CAPTURED_CHILD_LAUNCH_ENTRY + "\n";
       if (i < convs.length - 1) {
@@ -3492,11 +3483,7 @@ Deno.test("Design table rev 1.16.0 swarm case 1: swarm worker with valid creatio
     await Deno.writeTextFile(
       join(starterLogs, "transcript.jsonl"),
       [
-        JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "/design-issue web-jam-tools#1683",
-        }),
+        JSON.stringify(row("agy", "/design-issue web-jam-tools#1683", approval, 0)),
         makeSwarmCreationResult(workerId),
       ].join("\n") + "\n",
     );
@@ -3560,11 +3547,7 @@ Deno.test("Design table rev 1.16.0 swarm case 2: swarm worker whose starter reco
     await Deno.writeTextFile(
       join(starterLogs, "transcript.jsonl"),
       [
-        JSON.stringify({
-          type: "USER_INPUT",
-          source: "USER_EXPLICIT",
-          content: "run tests",
-        }),
+        JSON.stringify(row("agy", "run tests", approval, 0)),
         makeSwarmCreationResult("different-worker-id"),
       ].join("\n") + "\n",
     );
@@ -3609,11 +3592,7 @@ Deno.test("Design table rev 1.16.0 swarm case 3: swarm creation message with mis
       await Deno.writeTextFile(
         join(starterLogs, "transcript.jsonl"),
         [
-          JSON.stringify({
-            type: "USER_INPUT",
-            source: "USER_EXPLICIT",
-            content: "run tests",
-          }),
+          JSON.stringify(row("agy", "run tests", approval, 0)),
           makeSwarmCreationResult(workerId),
         ].join("\n") + "\n",
       );
@@ -3652,7 +3631,7 @@ Deno.test("Design table rev 1.16.0 swarm case 4: swarm worker 3 steps below star
       const logsDir = join(tmpDir, id, ".system_generated", "logs");
       await Deno.mkdir(logsDir, { recursive: true });
       let lines = i === 0
-        ? JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "run tests" }) +
+        ? JSON.stringify(row("agy", "run tests", approval, 0)) +
           "\n"
         : CAPTURED_CHILD_LAUNCH_ENTRY + "\n";
       if (i < convs.length - 1) {
@@ -3694,4 +3673,72 @@ Deno.test("Design table rev 1.16.0 swarm case 4: swarm worker 3 steps below star
   } finally {
     await Deno.remove(tmpDir, { recursive: true });
   }
+});
+
+Deno.test("handlePreToolUse passes identity flags matching published private identity records for human and helper conversations", async () => {
+  await withAgyIdentityFixture(async (fx) => {
+    const humanTranscript = await writeAgyHumanTranscript(fx.root, "conv-human-id");
+    assert(
+      (await fx.publish({
+        conversationId: "conv-human-id",
+        modelName: "gemini-4-carbon-high",
+        transcriptPath: humanTranscript,
+      })).ok,
+    );
+    const humanRes = handlePreToolUse({
+      toolCall: { name: "run_command", args: { CommandLine: "echo ok" } },
+      conversationId: "conv-human-id",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath: humanTranscript,
+    });
+    assertEquals(humanRes.decision, "allow");
+    assertEquals(
+      humanRes.overwrite?.CommandLine,
+      `${INSTALLED_SCRIPT_PATH} --conversation-id 'conv-human-id' --model-name 'gemini-4-carbon-high' --transcript-path '${humanTranscript}' 'echo ok'`,
+    );
+    const humanVerified = await fx.verify({
+      conversationId: "conv-human-id",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath: humanTranscript,
+    });
+    assert(humanVerified.ok, humanVerified.ok ? "" : humanVerified.reason);
+
+    const { parentTranscriptPath, helperTranscriptPath } = await writeAgyHelperTranscript(
+      fx.root,
+      "conv-parent-id",
+      "conv-helper-id",
+    );
+    assert(
+      (await fx.publish({
+        conversationId: "conv-parent-id",
+        modelName: "gemini-4-neon-high",
+        transcriptPath: parentTranscriptPath,
+      })).ok,
+    );
+    assert(
+      (await fx.publish({
+        conversationId: "conv-helper-id",
+        modelName: "gemini-4-hydrogen-high",
+        transcriptPath: helperTranscriptPath,
+      })).ok,
+    );
+
+    const helperRes = handlePreToolUse({
+      toolCall: { name: "run_command", args: { CommandLine: "echo helper" } },
+      conversationId: "conv-helper-id",
+      modelName: "gemini-4-hydrogen-high",
+      transcriptPath: helperTranscriptPath,
+    });
+    assertEquals(helperRes.decision, "allow");
+    assertEquals(
+      helperRes.overwrite?.CommandLine,
+      `${INSTALLED_SCRIPT_PATH} --conversation-id 'conv-helper-id' --model-name 'gemini-4-hydrogen-high' --transcript-path '${helperTranscriptPath}' 'echo helper'`,
+    );
+    const helperVerified = await fx.verify({
+      conversationId: "conv-helper-id",
+      modelName: "gemini-4-hydrogen-high",
+      transcriptPath: helperTranscriptPath,
+    });
+    assert(helperVerified.ok, helperVerified.ok ? "" : helperVerified.reason);
+  });
 });

@@ -1,4 +1,4 @@
-/** Validate agy permission evidence before the installer adds its one allow entry. */
+/** Validate agy permission evidence before the installer changes its allow list. */
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -42,7 +42,9 @@ async function readSettings(path: string): Promise<Record<string, unknown>> {
 
 export async function run(args: string[]): Promise<void> {
   if (args[0] === "parse-cli") {
-    console.log(parsePermissionOutput(await new Response(Deno.stdin.readable).text()).join("\n"));
+    console.log(
+      JSON.stringify(parsePermissionOutput(await new Response(Deno.stdin.readable).text())),
+    );
     return;
   }
   if (args[0] !== "read-settings" && args[0] !== "add-allow") throw new Error("Unknown operation");
@@ -51,16 +53,21 @@ export async function run(args: string[]): Promise<void> {
   const permissions = (settings.permissions ?? {}) as Record<string, unknown>;
   const allow = (permissions.allow ?? []) as string[];
   if (args[0] === "read-settings") {
-    console.log(allow.join("\n"));
+    console.log(JSON.stringify(allow));
   } else {
-    const entry = args[2];
-    if (!entry) throw new Error("Allow entry is required");
-    if (!allow.includes(entry)) {
-      settings.permissions = { ...permissions, allow: [...allow, entry] };
+    const entries = args.slice(2);
+    if (!entries.length || entries.some((entry) => !entry)) {
+      throw new Error("Allow entry is required");
+    }
+    const missing = [...new Set(entries)].filter((entry) => !allow.includes(entry));
+    if (missing.length) {
+      settings.permissions = { ...permissions, allow: [...allow, ...missing] };
       const slash = path.lastIndexOf("/");
       await Deno.mkdir(slash < 0 ? "." : path.slice(0, slash) || "/", { recursive: true });
       await Deno.writeTextFile(path, JSON.stringify(settings, null, 2) + "\n");
-      console.log("agy settings.json: added allow-list entry " + entry);
+      for (const entry of missing) {
+        console.log("agy settings.json: added allow-list entry " + entry);
+      }
     }
   }
 }

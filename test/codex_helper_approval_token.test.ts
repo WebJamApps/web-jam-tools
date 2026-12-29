@@ -1019,6 +1019,8 @@ Deno.test("Installed Sol-to-Terra probe exercises registered Codex hook, createI
         );
       }
     }
+    const { installAlertFixture } = await import("./support/codex_alert_fixture.ts");
+    await installAlertFixture(repoRoot, home);
     assertEquals(installCodex({ home, repo: repoRoot }), 0);
 
     const codexConfigRaw = await Deno.readTextFile(path.join(home, ".codex/config.toml"));

@@ -28,10 +28,10 @@ Deno.test("work-issue: $work-issue on Codex with no issue named states no workli
     "do not attempt to read `haiku-issues.md` or `flash-issues.md`",
   );
 
-  // Resolution steps branch
+  // Resolution steps point back to the one per-surface list above instead of restating it
   assertStringIncludes(
     text,
-    "When running under **Codex**, there is no worklist: stop and answer that there is no Codex worklist file and ask Josh to name an issue directly (`$work-issue <Repo>#<number>`), per this Epic's design decision that Codex has no to-do file",
+    "### Resolution steps\n\n1. Read the worklist for your surface.",
   );
 });
 

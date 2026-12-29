@@ -1,5 +1,17 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
+import { verifyRepairCheckout } from "../../src/director/repair_checkout.ts";
+import type { DirectorOptions } from "../../src/director/run.ts";
+
+/** Simulate an idle editor without relying on host process visibility.
+ * Reverify the real checkout and its saved digest on each inspection. */
+export function idleRepairCheckout(repo: string, number: number, head: string) {
+  return async (path: string, digest: string, director: DirectorOptions) => {
+    assertEquals(path, `/tmp/fix-pr-${number}`);
+    assertEquals(await verifyRepairCheckout(repo, number, path, head, director), digest);
+    return head;
+  };
+}
 
 export async function runRealGit(cwd: string, args: string[]): Promise<string> {
   const result = await new Deno.Command("git", {

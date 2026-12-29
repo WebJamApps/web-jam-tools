@@ -13,8 +13,11 @@
 //      proof the issue's acceptance criteria ask for: a hook that decides to
 //      block actually blocks on Antigravity.
 
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { join } from "@std/path";
+import { identityDirForRecordPath, verifyAgyIdentity } from "../hooks/lib/agy_identity.ts";
 import { buildWorkerEnv } from "../src/coverage-check/run.ts";
+import { withAgyIdentityFixture } from "./support/agy_identity_fixture.ts";
 import {
   AGY_UNTRANSLATED,
   buildToolInput,
@@ -2332,4 +2335,75 @@ Deno.test("shim: an XHigh session passes the model guard while unrelated guards 
     { WORKFLOW_SWITCH_PATH: "/dev/null" },
   );
   assertEquals(launch.decision, "deny", launch.stdout + launch.stderr);
+});
+
+Deno.test("shim identity publication: writes verified private record only on PreToolUse agy-model-guard.sh", async () => {
+  await withAgyIdentityFixture(async (fx) => {
+    const transcriptPath = join(fx.root, "conv-shim.jsonl");
+    const payload = agyRunCommand("ls -la", {
+      conversationId: "conv-shim",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath,
+    });
+    const env = {
+      HOME: fx.home,
+      AGY_HOOK_RECORD_PATH: fx.recordPath,
+      WORKFLOW_SWITCH_PATH: "/dev/null",
+    };
+
+    const nonModel = await runShim("PreToolUse", "Bash", "block-secret-dumps.sh", payload, env);
+    assertEquals(nonModel.decision, "allow", nonModel.stdout + nonModel.stderr);
+    await assertRejects(() => Deno.lstat(fx.identityDir), Deno.errors.NotFound);
+
+    const postModel = await runShim("PostToolUse", ".*", "agy-model-guard.sh", payload, env);
+    assertEquals(postModel.stdout.trim(), "{}", postModel.stdout + postModel.stderr);
+    await assertRejects(() => Deno.lstat(fx.identityDir), Deno.errors.NotFound);
+
+    const preModel = await runShim("PreToolUse", ".*", "agy-model-guard.sh", payload, env);
+    assertEquals(preModel.decision, "allow", preModel.stdout + preModel.stderr);
+
+    const dirStat = await Deno.lstat(fx.identityDir);
+    assert(dirStat.isDirectory && !dirStat.isSymlink);
+    assertEquals((dirStat.mode ?? 0) & 0o777, 0o700);
+
+    const idPath = join(fx.identityDir, "conv-shim.json");
+    const fileStat = await Deno.lstat(idPath);
+    assert(fileStat.isFile && !fileStat.isSymlink);
+    assertEquals((fileStat.mode ?? 0) & 0o777, 0o600);
+
+    const verified = await verifyAgyIdentity({
+      recordPath: fx.recordPath,
+      conversationId: "conv-shim",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath,
+      env: () => undefined,
+    });
+    assert(verified.ok, verified.ok ? "" : verified.reason);
+  });
+});
+
+Deno.test("shim identity publication: AGY_HOOK_RECORD_PATH=off creates neither log nor .identities dir", async () => {
+  await withAgyIdentityFixture(async (fx) => {
+    const offRecord = join(fx.root, "off.jsonl");
+    const payload = agyRunCommand("ls", {
+      conversationId: "conv-off",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath: join(fx.root, "conv-off.jsonl"),
+    });
+    const res = await runShim("PreToolUse", ".*", "agy-model-guard.sh", payload, {
+      HOME: fx.home,
+      AGY_HOOK_RECORD_PATH: "off",
+      WORKFLOW_SWITCH_PATH: "/dev/null",
+    });
+    assertEquals(res.decision, "allow", res.stdout + res.stderr);
+    await assertRejects(() => Deno.lstat(offRecord), Deno.errors.NotFound);
+    await assertRejects(
+      () => Deno.lstat(identityDirForRecordPath(offRecord)),
+      Deno.errors.NotFound,
+    );
+    await assertRejects(
+      () => Deno.lstat(join(fx.home, ".claude/state/agy-identities")),
+      Deno.errors.NotFound,
+    );
+  });
 });

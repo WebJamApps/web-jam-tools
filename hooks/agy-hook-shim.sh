@@ -28,4 +28,4 @@ exec "$HOOK_DIR/lib/run_hook.sh" \
   --name "$TARGET_NAME" \
   --event "$EVENT" \
   --timeout 20s \
-  deno run --no-config --allow-read --allow-run --allow-env --allow-write "$HOOK_DIR/lib/agy_hook_shim.ts" "$@"
+  deno run --no-config --allow-read --allow-run --allow-env --allow-write --allow-sys=uid "$HOOK_DIR/lib/agy_hook_shim.ts" "$@"

@@ -3,7 +3,6 @@
  * session, printing one JSON line with its result. `churn` saves until it is killed and
  * `hold-lock` holds the run's lock until it is killed.
  */
-import { join } from "@std/path";
 import type { HandoffRequest } from "../../src/director/record.ts";
 import { claimAssignment, resumeRun, updateRun } from "../../src/director/run.ts";
 import { runPaths, withFileLock } from "../../src/director/store.ts";
@@ -13,6 +12,7 @@ export interface DriverInput {
   action: "claim" | "resume" | "churn" | "hold-lock";
   stateDir: string;
   codexHome: string;
+  home: string;
   threadId: string;
   runId: string;
   request?: HandoffRequest;
@@ -22,7 +22,7 @@ export interface DriverInput {
 
 const input = JSON.parse(Deno.args[0]) as DriverInput;
 const env: Record<string, string> = {
-  HOME: join(input.stateDir, "home"),
+  HOME: input.home,
   CODEX_HOME: input.codexHome,
   CODEX_THREAD_ID: input.threadId,
 };

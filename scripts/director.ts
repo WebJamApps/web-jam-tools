@@ -19,7 +19,13 @@ import {
 } from "../src/director/codex_worker.ts";
 import { githubExistingWorkWithHistory, githubReadiness } from "../src/director/readiness.ts";
 import type { ReadinessSource } from "../src/director/readiness.ts";
-import type { RunScope } from "../src/director/record.ts";
+import {
+  activeAssignment,
+  findFinalContinuationRecovery,
+  OPERATIONAL_BLOCKER_STEPS,
+  type OperationalBlockerStep,
+  type RunScope,
+} from "../src/director/record.ts";
 import {
   createPrHistoryReader,
   openPrHistory,
@@ -40,22 +46,31 @@ import { githubDiscovery } from "../src/director/discovery_github.ts";
 import { pullRequestScopeFor } from "../src/director/pull_request_invocation.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
+import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   attestCodexOverride,
+  attestOperationalBlocker,
+  challengeOperationalBlocker,
   completeIssueRun,
   completePrRun,
+  defaultOperationalBlockerSource,
   type DirectorOptions,
+  type OperationalBlockerRequest,
+  type OperationalBlockerSource,
   prepareMonitorWait,
   reconcileWorkerNotices,
   recordAnswer,
   recordObstacleReview,
   refreshPullRequestRun,
+  requestRepairForcePush,
   requestWorkerDecision,
   startOrResumeRun,
   workerStatus,
 } from "../src/director/run.ts";
 import {
+  type IssueContinuationRecoveryOptions,
   reconcileHeldAssignment,
+  recoverIssueContinuation,
   type RecoverySources,
   resumeAndReconcile,
 } from "../src/director/recovery.ts";
@@ -131,7 +146,17 @@ import {
   reconcileRepairCheckout,
   type RepairCheckoutDependencies,
 } from "../src/director/repair_checkout.ts";
-import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
+import {
+  type InventorySource,
+  inventoryWork,
+  registerPatch,
+  retirePatch,
+} from "../src/director/inventory.ts";
+import {
+  localPrWorktreeSource,
+  observePrWorktree,
+  type PrWorktreeSource,
+} from "../src/director/pr_worktree_progress.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
@@ -247,6 +272,7 @@ interface CommandOptions {
   readPlanEvidence?: () => Promise<PlanEvidence>;
   planSource?: PlanSource;
   issuePrSource?: IssuePrSource;
+  inventorySource?: InventorySource;
   issueWorktreeSource?: IssueWorktreeSource;
   prAttributionSource?: PrAttributionSource;
   handoverSource?: HandoverSource;
@@ -255,6 +281,8 @@ interface CommandOptions {
   prWorktreeSource?: PrWorktreeSource;
   stoppedRepairDependencies?: import("../src/director/stopped_repair.ts").StoppedRepairDependencies;
   externalObservationDependencies?: ExternalObservationDependencies;
+  operationalBlockerSource?: OperationalBlockerSource;
+  issueHistory?: () => import("../src/director/pr_history.ts").PrHistoryReader;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
   resolveRepairTarget?: typeof resolveTargetCli;
@@ -297,6 +325,7 @@ interface CommandOptions {
   continueAgy?: (
     input: Parameters<typeof import("../src/director/agy.ts").runAgyContinuation>[0],
   ) => Promise<AgyOutcome>;
+  continuationRecovery?: Partial<IssueContinuationRecoveryOptions>;
 }
 
 function issueNumber(value: string): number {
@@ -304,6 +333,72 @@ function issueNumber(value: string): number {
   const number = Number(value);
   if (!Number.isSafeInteger(number)) throw new Error("Issue number is too large");
   return number;
+}
+
+function parseOperationalBlockerArgs(rest: string[]): {
+  runId: string;
+  request: OperationalBlockerRequest;
+} {
+  if (rest.length < 6) {
+    throw new Error(
+      "Usage: challenge-operational-blocker|attest-operational-blocker <run-id> <issue-repo> <issue> <operation> <candidate-repo> <candidate-issue> [<candidate-repo> <candidate-issue> ...] [--pr <pr-repo> <pr-number>] [--assignment <key>] [--handoff <handoff-id>]",
+    );
+  }
+  const [runId, issueRepo, issueText, opText, ...tail] = rest;
+  const affectedNumber = issueNumber(issueText);
+  if (!OPERATIONAL_BLOCKER_STEPS.includes(opText as OperationalBlockerStep)) {
+    throw new Error(`Unsupported operational blocker step: ${opText}`);
+  }
+  const operation = opText as OperationalBlockerStep;
+  let pullRequest: { repository: string; number: number } | undefined;
+  let assignment: string | undefined;
+  let handoffId: string | undefined;
+  const positionals: string[] = [];
+  for (let i = 0; i < tail.length; i++) {
+    const token = tail[i];
+    if (token === "--pr") {
+      if (pullRequest || i + 2 >= tail.length) throw new Error("Invalid --pr option");
+      pullRequest = { repository: tail[i + 1], number: issueNumber(tail[i + 2]) };
+      i += 2;
+      continue;
+    }
+    if (token === "--assignment") {
+      if (assignment !== undefined || i + 1 >= tail.length) {
+        throw new Error("Invalid --assignment option");
+      }
+      assignment = tail[++i];
+      continue;
+    }
+    if (token === "--handoff") {
+      if (handoffId !== undefined || i + 1 >= tail.length) {
+        throw new Error("Invalid --handoff option");
+      }
+      handoffId = tail[++i];
+      continue;
+    }
+    if (token.startsWith("--")) {
+      throw new Error(`Unsupported operational blocker option: ${token}`);
+    }
+    positionals.push(token);
+  }
+  if (positionals.length < 2 || positionals.length % 2 !== 0) {
+    throw new Error("Candidate tooling issues must be supplied as <repo> <issue> pairs");
+  }
+  const candidates = [];
+  for (let i = 0; i < positionals.length; i += 2) {
+    candidates.push({ repo: positionals[i], number: issueNumber(positionals[i + 1]) });
+  }
+  return {
+    runId,
+    request: {
+      issue: `${issueRepo}#${affectedNumber}`,
+      operation,
+      ...(pullRequest ? { pullRequest } : {}),
+      ...(assignment !== undefined ? { assignment } : {}),
+      ...(handoffId !== undefined ? { handoffId } : {}),
+      candidates,
+    },
+  };
 }
 
 function selectEffort(token: string | undefined, supported: string[]) {
@@ -338,9 +433,72 @@ export async function directorCommand(
   if (command === "ask" && rest.length === 3) {
     return await requestWorkerDecision(rest[0], rest[1], rest[2], options.director);
   }
-  if (command === "answer" && rest.length === 4) {
+  if (command === "ask" && rest.length >= 3 && rest[2] === "--force-push") {
+    const [runId, assignment, , ...flags] = rest;
+    const allowed = [
+      "--handoff",
+      "--target",
+      "--repo-dir",
+      "--expected-local",
+      "--expected-remote",
+      "--expected-base",
+      "--checks-file",
+      "--reason",
+      "--outstanding-ci",
+    ] as const;
+    const values: Partial<Record<(typeof allowed)[number], string>> = {};
+    for (let i = 0; i < flags.length; i++) {
+      const flag = flags[i] as (typeof allowed)[number];
+      if (!allowed.includes(flag) || values[flag] !== undefined) {
+        throw new Error(`Unsupported or repeated ask --force-push argument: ${flags[i]}`);
+      }
+      const value = flags[++i];
+      if (!value || value.startsWith("--")) throw new Error(`${flag} needs a value`);
+      values[flag] = value;
+    }
+    const required = [
+      "--handoff",
+      "--target",
+      "--repo-dir",
+      "--expected-local",
+      "--expected-remote",
+      "--expected-base",
+      "--checks-file",
+      "--reason",
+    ] as const;
+    if (required.some((flag) => !values[flag])) {
+      throw new Error("All prepared repair force-push fields are required");
+    }
+    return await requestRepairForcePush(
+      runId,
+      assignment,
+      {
+        handoffId: values["--handoff"]!,
+        target: values["--target"]!,
+        repoDir: values["--repo-dir"]!,
+        localCommit: values["--expected-local"]!,
+        remoteCommit: values["--expected-remote"]!,
+        baseCommit: values["--expected-base"]!,
+        checksFile: values["--checks-file"]!,
+        reason: values["--reason"]!,
+        ...(values["--outstanding-ci"] ? { outstandingCi: values["--outstanding-ci"] } : {}),
+      },
+      options.director,
+    );
+  }
+  if (
+    command === "answer" &&
+    (rest.length === 4 || (rest.length === 6 && rest[4] === "--checks-file"))
+  ) {
     const [id, assignment, question, reply] = rest;
-    const saved = await recordAnswer(id, question, reply, options.director, assignment);
+    const checksFile = rest.length === 6 ? rest[5] : undefined;
+    if (checksFile !== undefined && (!checksFile.trim() || checksFile.startsWith("--"))) {
+      throw new Error("--checks-file needs a value");
+    }
+    const answerOptions = checksFile
+      ? { ...options.director, repairChecksFile: checksFile }
+      : options.director;
+    const saved = await recordAnswer(id, question, reply, answerOptions, assignment);
     return saved.pendingQuestions.find((entry) => entry.id === question);
   }
   const nativeReceipt = {
@@ -357,6 +515,7 @@ export async function directorCommand(
       "resume-codex",
       "resume-agy",
       "prepare-codex-continuation",
+      "recover-issue-continuation",
     ].includes(command)
   ) {
     const marker = rest.indexOf("--minimums");
@@ -418,6 +577,28 @@ export async function directorCommand(
   }
   if (command === "attest-codex-override" && rest.length === 1) {
     return await attestCodexOverride(runId, options.assessmentInput, options.director);
+  }
+  if (
+    command === "challenge-operational-blocker" || command === "attest-operational-blocker"
+  ) {
+    const { runId: blockerRunId, request } = parseOperationalBlockerArgs(rest);
+    const source = options.operationalBlockerSource ?? defaultOperationalBlockerSource({
+      discoveryIssue: options.discoverySource?.issue,
+      pullRequests: options.pullRequests,
+      issueHistory: options.issueHistory ?? options.prHandoffSource?.issueHistory ??
+        options.queueSource?.issueHistory,
+      prWorktree: options.prWorktreeSource ?? localPrWorktreeSource(options.director),
+    });
+    if (command === "challenge-operational-blocker") {
+      return await challengeOperationalBlocker(blockerRunId, request, options.director, source);
+    }
+    return await attestOperationalBlocker(
+      blockerRunId,
+      request,
+      options.assessmentInput,
+      options.director,
+      source,
+    );
   }
   if (command === "challenge-limit" && (rest.length === 2 || rest.length === 3)) {
     return await challengeOperatorLimit(
@@ -1104,6 +1285,7 @@ export async function directorCommand(
       const prQueueSource = options.queueSource ??
         (options.prHandoffSource
           ? {
+            stoppedHandoffs: () => options.prHandoffSource!,
             ...(options.prHandoffSource.pullRequests
               ? { pullRequests: options.prHandoffSource.pullRequests }
               : {}),
@@ -1118,6 +1300,25 @@ export async function directorCommand(
         const queue = options.checkRecoveryPlan
           ? undefined
           : await refreshReviewQueue(rest[0], prQueueSource!, undefined, dir);
+        // Refresh can settle a dispatched attempt under the owning locks. Do not
+        // subsequently try to clear that attempt as an unstarted launch.
+        if (queue && savedForRecovery && "record" in savedForRecovery) {
+          const key = rest[1].toLowerCase();
+          const prior = savedForRecovery.record.assignments.find((a) =>
+            a.status === "dispatched" && a.key.toLowerCase() === key
+          );
+          if (
+            prior && savedForRecovery.record.recoveryHolds?.some((h) => h.toLowerCase() === key)
+          ) {
+            const { record } = await requireOwnedRun(rest[0], dir);
+            const last = record.assignments.findLast((a) => a.key.toLowerCase() === key);
+            if (
+              last && last.handoffs.at(-1)?.id === prior.handoffs.at(-1)?.id &&
+              ["released", "completed", "failed"].includes(last.status) &&
+              !record.recoveryHolds?.some((h) => h.toLowerCase() === key)
+            ) return record;
+          }
+        }
         const prSource = options.prHandoffSource ??
           githubPrHandoffSource(rest[0], dir, {
             attribution: options.prAttributionSource,
@@ -1207,7 +1408,9 @@ export async function directorCommand(
     );
     return await withPlanningPass(() =>
       reconcileHeldAssignment(rest[0], rest[1], {
-        inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+        nativeReceipt,
+        inspect: options.recoveryInspect ??
+          localRecoverySource(options.director, { fingerprint: options.fingerprint }),
         checkPlan: options.checkRecoveryPlan ?? (async (record, key) => {
           const transfer = record.transferIntents?.find((item) =>
             item.assignment.toLowerCase() === key.toLowerCase() &&
@@ -1352,7 +1555,8 @@ export async function directorCommand(
             ...githubQueueSource(id, options.director, options.pullRequests),
             issueHistory: () => activePass?.history ?? openPrHistory(),
           }),
-          inspect: options.recoveryInspect ?? localRecoverySource(options.director),
+          inspect: options.recoveryInspect ??
+            localRecoverySource(options.director, { fingerprint: options.fingerprint }),
         };
       }, options.director)
     );
@@ -1431,6 +1635,137 @@ export async function directorCommand(
       repair: options.stoppedRepairDependencies ?? options.externalObservationDependencies?.repair,
     });
   }
+  if (command === "recover-issue-continuation" && rest.length >= 3) {
+    const [targetRunId, targetKey, targetContinuationId, ...flags] = rest;
+    let retryPrompt: string | undefined;
+    let tracePath: string | undefined;
+    for (let index = 0; index < flags.length; index++) {
+      const flag = flags[index];
+      if (flag === "--retry") {
+        if (retryPrompt !== undefined || index + 1 >= flags.length) {
+          throw new Error("--retry requires instructions");
+        }
+        retryPrompt = flags[++index];
+      } else if (flag === "--trace") {
+        if (tracePath !== undefined || index + 1 >= flags.length) {
+          throw new Error("--trace requires a file path");
+        }
+        tracePath = flags[++index];
+      } else {
+        throw new Error(`Unknown recover-issue-continuation option: ${flag}`);
+      }
+    }
+    let trace: unknown = options.continuationRecovery?.trace;
+    if (tracePath !== undefined) {
+      try {
+        trace = JSON.parse(await Deno.readTextFile(tracePath));
+      } catch {
+        throw new Error("The supplied launch trace file could not be read as JSON");
+      }
+    }
+    const execute = async () => {
+      const dir = passDirectorOptions();
+      let checkPlan = options.continuationRecovery?.checkPlan ?? options.checkRecoveryPlan;
+      if (retryPrompt !== undefined && !checkPlan) {
+        if (!discovery || !readPlan || !queueSource) {
+          throw new Error("Retrying a refused continuation requires fresh plan and queue evidence");
+        }
+        const alreadyRecovered = async () => {
+          const current = await readRun(targetRunId, dir);
+          return Boolean(
+            "record" in current &&
+              findFinalContinuationRecovery(current.record, targetKey, targetContinuationId),
+          );
+        };
+        let queue: Awaited<ReturnType<typeof refreshReviewQueue>> | undefined;
+        for (let attempt = 0; attempt < 2 && !await alreadyRecovered(); attempt += 1) {
+          try {
+            queue = await refreshReviewQueue(targetRunId, queueSource, undefined, dir);
+            break;
+          } catch (error) {
+            if (
+              !(error instanceof DirectorRefusal) ||
+              error.message !== "Tracked PRs or queue state changed during refresh"
+            ) throw error;
+            if (await alreadyRecovered()) break;
+            if (attempt === 1) throw error;
+          }
+        }
+        const home = dir.env?.("HOME") ?? Deno.env.get("HOME");
+        const pickup = options.pickup ??
+          (home
+            ? githubPickup(home, () => Promise.reject(new Error("capacity is not used by triage")))
+            : undefined);
+        checkPlan = queue
+          ? liveRecoveryPlan(
+            targetRunId,
+            discovery,
+            readPlan,
+            queue,
+            liveCapacity,
+            dir,
+            pickup
+              ? async (assignment) => {
+                const decision = await assessedStaleSource(targetRunId, pickup, dir).assess(
+                  assignment.repository,
+                  assignment.number,
+                );
+                return JSON.stringify(decision.request.worker) ===
+                  JSON.stringify(assignment.worker);
+              }
+              : undefined,
+            async (assignment) => {
+              const source = options.discoverySource ?? githubDiscovery();
+              const ref = { repo: assignment.repository, number: assignment.number };
+              const [issue, blockers] = await Promise.all([
+                source.issue(ref),
+                source.blockers(ref),
+              ]);
+              const states = await Promise.all(blockers.map((blocker) => source.issue(blocker)));
+              return {
+                issue,
+                clear: states.every((blocker, idx) =>
+                  issueKey(blocker.ref) === issueKey(blockers[idx]) && blocker.state === "closed"
+                ),
+              };
+            },
+          )
+          : () => Promise.resolve(false);
+      }
+      return await recoverIssueContinuation(targetRunId, targetKey, targetContinuationId, {
+        ...options.continuationRecovery,
+        director: dir,
+        ...(trace !== undefined ? { trace } : {}),
+        ...(retryPrompt !== undefined ? { retryPrompt } : {}),
+        ...(checkPlan ? { checkPlan } : {}),
+        ...(options.verifyAgyWorktree ? { verifyWorktree: options.verifyAgyWorktree } : {}),
+        ...(options.fingerprint ? { fingerprint: options.fingerprint } : {}),
+        agyDelivery: {
+          director: dir,
+          agyClaudeUsage: options.agyClaudeUsage,
+          capacity: (allowance) => liveCapacity(allowance),
+          isIdle: options.isAgyIdle,
+          verifySession: options.verifyAgySession,
+          verifyWorktree: options.verifyAgyWorktree,
+          launch: options.continueAgy,
+          fingerprint: options.fingerprint,
+          ...options.continuationRecovery?.agyDelivery,
+        },
+        claudeDelivery: {
+          director: dir,
+          launch: options.launch,
+          isIdle: options.isIdle,
+          verifySession: options.verifySession,
+          verifyWorktree: options.verifyAgyWorktree,
+          fingerprint: options.fingerprint,
+          ultracodeEvidence: options.ultracodeEvidence,
+          capacity: () => liveCapacity("claude-code"),
+          ...options.continuationRecovery?.claudeDelivery,
+        },
+      });
+    };
+    return retryPrompt !== undefined ? await withPlanningPass(execute) : await execute();
+  }
   if (command === "review-obstacle" && rest.length === 3) {
     return await recordObstacleReview(rest[0], rest[1], rest[2], options.director);
   }
@@ -1445,6 +1780,25 @@ export async function directorCommand(
       issueNumber(rest[2]),
       options.director,
       options.issuePrSource,
+    );
+  }
+  if (command === "register-patch" && rest.length === 4) {
+    return await registerPatch(rest[0], rest[1], rest[2], rest[3], options.director);
+  }
+  if (
+    command === "retire-patch" && rest.length === 5 &&
+    (rest[4] === "applied" || rest[4] === "discarded")
+  ) {
+    return await retirePatch(rest[0], rest[1], rest[2], rest[3], rest[4], options.director);
+  }
+  if (command === "inventory-work" && rest.length === 3) {
+    return await inventoryWork(
+      rest[0],
+      rest[1],
+      rest[2],
+      options.assessmentInput,
+      options.director,
+      options.inventorySource,
     );
   }
   if (command === "observe-issue-worktree" && rest.length === 2) {
@@ -1761,7 +2115,7 @@ export async function directorCommand(
         runId,
         options.director,
         options.pullRequests,
-        localRecoverySource(options.director),
+        options.recoveryInspect ?? localRecoverySource(options.director),
         true,
         undefined,
         undefined,
@@ -1772,7 +2126,7 @@ export async function directorCommand(
       rest[1],
       source,
       options.director,
-      options.repairCheckoutDependencies,
+      { ...options.repairCheckoutDependencies, discover: discovery },
     );
   }
   if (command === "prepare-repair-checkout" && rest.length === 3) {
@@ -1795,7 +2149,7 @@ export async function directorCommand(
       options.repairCheckoutDependencies,
     );
   }
-  if (command === "launch-pr" && rest.length === 4) {
+  if ((command === "launch-pr" || command === "recheck-pr") && rest.length === 4) {
     const prHandoffSource = options.prHandoffSource ??
       githubPrHandoffSource(runId, options.director, {
         attribution: options.prAttributionSource,
@@ -1806,6 +2160,7 @@ export async function directorCommand(
       launchClaude: options.launch,
       launchAgy: options.launchPrAgy,
       launchCodex: options.launchCodex,
+      recheckOnly: command === "recheck-pr",
       claudeBusy: options.claudeBusy,
     });
   }
@@ -2057,7 +2412,7 @@ export async function directorCommand(
   const usage = [
     "Usage: director resume [run-id] | resume-claude|resume-agy|resume-codex <run-id> <assignment> <instructions> [--minimums JSON]",
     "prepare-wait|monitor <run-id>",
-    "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | answer <run-id> <assignment> <question-id> <reply-id>",
+    "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>] | answer <run-id> <assignment> <question-id> <reply-id> [--checks-file <file>]",
     "watch-limit <run-id>",
     "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
     "find-epics | discover <run-id>",
@@ -2082,6 +2437,8 @@ export async function directorCommand(
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
     "challenge-codex-override <run-id>",
     'attest-codex-override <run-id> (stdin: {"digest":"...","acceptExistingCodexReservations":true})',
+    "challenge-operational-blocker <run-id> <issue-repo> <issue> <operation> <candidate-repo> <candidate-issue> [<candidate-repo> <candidate-issue> ...] [--pr <pr-repo> <pr-number>] [--assignment <key>] [--handoff <handoff-id>]",
+    'attest-operational-blocker <same arguments> (stdin: {"digest":"...","matches":[{"repo":"...","number":17}],"reason":"..."})',
     "challenge-limit <run-id> <allowance> [<message-id>]",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true[,"resetUntil":"...","timeZone":"...","messageId":"...","interveningDigest":"...","noSupersedingCorrection":true]})',
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
@@ -2096,14 +2453,18 @@ export async function directorCommand(
     "prepare-repair-checkout <run-id> <repo> <pr> [--minimums JSON]",
     "reconcile-repair-checkout <run-id> <claim-id>",
     "observe-pr-worktree <run-id> <assignment>",
+    "register-patch <run-id> <assignment> <handoff-id> <patch-path>",
+    "retire-patch <run-id> <assignment> <handoff-id> <patch-path> <applied|discarded>",
+    'inventory-work <run-id> <assignment> <handoff-id> (stdin: {"files":["src/example.ts"],"patches":["review.patch"]})',
     "prepare-direct-review <run-id> <repo> <pr> <repo-dir> <instructions> [--minimums JSON]",
-    "launch-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
+    "launch-pr|recheck-pr <run-id> <assignment> <handoff-id> <prepared-prompt> | resolve-repair|deliver-repair-target <run-id> <assignment> <handoff-id> | finish-pr <run-id> <assignment> <handoff-id>",
     "dispatch-agy <run-id> <repo> <issue> <repo-dir> <model> [effort]",
     "approve-urgent-epic <run-id> <repo> <issue>",
     "dispatch-claude|handoff-codex <run-id> <repo> <issue> <repo-dir> <model> [effort] <instructions> [on|off]",
     "observe-codex <run-id> <assignment> <handoff-id> <session-id>",
     "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | read-codex-continuation <run-id> <assignment> <continuation-id> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-external-continuation <run-id> <assignment> <continuation-id>",
+    "recover-issue-continuation <run-id> <assignment> <continuation-id> [--retry <instructions>] [--trace <trace-file>] [--minimums JSON]",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;
@@ -2184,9 +2545,11 @@ if (import.meta.main) {
     let assessmentInput: unknown;
     if (
       [
+        "inventory-work",
         "attest-epic",
         "attest-limit",
         "attest-codex-override",
+        "attest-operational-blocker",
         "correct-limit",
         "attest-availability",
         "attest-closed",

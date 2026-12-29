@@ -1,4 +1,5 @@
 /** Structured Antigravity turns run only through the credential-scrubbing task wrapper. */
+import { REPORT_WORK } from "./inventory_record.ts";
 import type { HandoffEvidence } from "./record.ts";
 import { ALLOWED_AGY_MODELS } from "../../hooks/lib/check_agy_model.ts";
 import { REFUSAL_REASONS } from "./identity.ts";
@@ -11,6 +12,8 @@ const GUARD_REFUSAL = new RegExp(
   })\\)\\.$`,
   "m",
 );
+/** A diagnostic only. A provider can also exit with this status. */
+export const PR_CALLER_REFUSED = 77;
 
 export interface AgyOutcome {
   evidence: HandoffEvidence;
@@ -18,6 +21,7 @@ export interface AgyOutcome {
   worktree?: string;
   followUp?: "ask-obstacle";
   progressUnavailable?: boolean;
+  launchRefusal?: string;
   /** Why the wrapper refused to start anything, as one short word. */
   refusal?: string;
 }
@@ -168,7 +172,7 @@ export async function runAgyTurn(
   try {
     child = new Deno.Command("bash", {
       args: [wrapper, "--director-turn", "--no-land", `${repo}#${number}`],
-      env: { AGY_MODELS: model },
+      env: { AGY_MODELS: model, DIRECTOR_WORK_REPORT: REPORT_WORK },
       stdin: "null",
       stdout: "piped",
       stderr: "piped",
@@ -185,6 +189,7 @@ export async function runAgyPrAction(input: {
   runId: string;
   key: string;
   handoffId: string;
+  challenge?: string;
   model: string;
   cwd: string;
   prompt: string;
@@ -196,7 +201,7 @@ export async function runAgyPrAction(input: {
   const wrapper = `${input.home}/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`;
   let child: Deno.ChildProcess;
   try {
-    child = new Deno.Command("bash", {
+    child = new Deno.Command("/bin/bash", {
       args: [
         wrapper,
         "--director-pr-action",
@@ -207,12 +212,20 @@ export async function runAgyPrAction(input: {
         input.prompt,
       ],
       cwd: input.cwd,
-      stdin: "null",
+      stdin: input.challenge ? "piped" : "null",
       stdout: "piped",
       stderr: "piped",
     }).spawn();
   } catch {
     return { evidence: { notStarted: true }, turn: "failed" };
+  }
+  if (input.challenge) {
+    const writer = child.stdin.getWriter();
+    // Preflight can close the pipe early. Always reap the wrapper and check the saved record.
+    try {
+      await writer.write(new TextEncoder().encode(input.challenge));
+    } catch { /* The guard cannot use an incomplete challenge. */ }
+    await writer.close().catch(() => {});
   }
   return await collectAgyTurn(child, undefined, input.onStart);
 }
@@ -275,6 +288,7 @@ export async function runAgyContinuation(input: {
   model: string;
   cwd: string;
   prompt: string;
+  launchToken?: string;
 }): Promise<AgyOutcome> {
   if (!supportedNewLaunch("agy", input.model)) {
     return { evidence: { notStarted: true }, turn: "failed" };
@@ -294,6 +308,7 @@ export async function runAgyContinuation(input: {
         input.prompt,
       ],
       cwd: input.cwd,
+      ...(input.launchToken ? { env: { DIRECTOR_RESUME_TOKEN: input.launchToken } } : {}),
       stdin: "null",
       stdout: "piped",
       stderr: "piped",

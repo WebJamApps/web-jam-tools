@@ -1,6 +1,8 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import {
   addHandoffIntent,
+  addPendingQuestion,
+  answerQuestion,
   newRunRecord,
   parseRunRecord,
   recordHandoffOutcome,
@@ -565,4 +567,133 @@ Deno.test("bound repair target rejects every single-field mismatch and conflicti
   assertThrows(() =>
     setVerifiedRepairTarget(gen2Saved, "pr:WebJamApps/tools#123", target.handoffId, bound)
   );
+});
+
+Deno.test("allowOpenQuestionId permits only read-only matching of that single open question", () => {
+  const local = "a".repeat(40), remote = "b".repeat(40), base = "c".repeat(40);
+  const baseRecord = newRunRecord({
+    runId: "20261227T000000Z-12345678",
+    scope: { kind: "urgent", repository: "WebJamApps/JaMmusic", goal: "urgent" },
+    coordinator: { sessionId: identity.coordinatorSession, author: "Codex — GPT-6.3 Astra" },
+    now,
+  });
+  const ready = setAssignmentProgress(
+    recordHandoffOutcome(
+      addHandoffIntent(
+        baseRecord,
+        {
+          repository: "WebJamApps/JaMmusic",
+          number: 1576,
+          skill: "fix-pr",
+          worker: { tool: "codex", model: "gpt-6.1-terra" },
+        },
+        "handoff-1576",
+        now,
+      ),
+      "WebJamApps/JaMmusic#1576",
+      "handoff-1576",
+      { reportedModel: "gpt-6.1-terra", sessionRef: identity.workerSession },
+      now,
+    ),
+    "WebJamApps/JaMmusic#1576",
+    "handoff-1576",
+    { pullRequest: { number: 1576 } },
+  );
+  const repairTarget = {
+    repository: "WebJamApps/JaMmusic",
+    assignmentNumber: 1576,
+    pullRequest: 1576,
+    handoffId: "handoff-1576",
+  };
+  const withBound = addPendingQuestion(ready, {
+    id: "q-fp",
+    assignment: "WebJamApps/JaMmusic#1576",
+    from: "coordinator",
+    text: "Prepared force push",
+    repairPush: {
+      runId: ready.runId,
+      coordinatorSessionId: identity.coordinatorSession,
+      coordinatorGeneration: 1,
+      assignment: "WebJamApps/JaMmusic#1576",
+      handoffId: "handoff-1576",
+      repository: "WebJamApps/JaMmusic",
+      pullRequest: 1576,
+      branch: "repair",
+      localCommit: local,
+      remoteCommit: remote,
+      baseCommit: base,
+    },
+    askedAt: now,
+  });
+  // Round-trip validation of repairPush binding and rejection of damaged short SHAs.
+  assertEquals(
+    parseRunRecord(JSON.parse(JSON.stringify(withBound)), withBound.runId).pendingQuestions[0]
+      .repairPush?.localCommit,
+    local,
+  );
+  const shortSha = structuredClone(withBound);
+  shortSha.pendingQuestions[0].repairPush!.localCommit = "88d1ae7e";
+  assertThrows(() => parseRunRecord(shortSha, shortSha.runId));
+
+  // Ordinary repair check (without allowOpenQuestionId) blocks while q-fp is open.
+  assertThrows(
+    () => verifyRepairAssignment(withBound, repairTarget, identity),
+    Error,
+    "original permission check",
+  );
+  // Read-only verification with allowOpenQuestionId passes only for q-fp itself.
+  verifyRepairAssignment(withBound, repairTarget, { ...identity, allowOpenQuestionId: "q-fp" });
+  assertThrows(
+    () =>
+      verifyRepairAssignment(withBound, repairTarget, {
+        ...identity,
+        allowOpenQuestionId: "other-id",
+      }),
+    Error,
+    "original permission check",
+  );
+
+  // Another applicable unanswered question (same assignment or run-wide) still blocks even with allowOpenQuestionId.
+  const withRunWide = addPendingQuestion(withBound, {
+    id: "q-other",
+    from: "coordinator",
+    text: "Unrelated run-wide decision?",
+    askedAt: now,
+  });
+  assertThrows(
+    () =>
+      verifyRepairAssignment(withRunWide, repairTarget, {
+        ...identity,
+        allowOpenQuestionId: "q-fp",
+      }),
+    Error,
+    "original permission check",
+  );
+  // An unrelated pending question on a DIFFERENT assignment does not block this repair.
+  const withOtherAssignment = addPendingQuestion(withBound, {
+    id: "q-other-assignment",
+    assignment: "WebJamApps/JaMmusic#9999",
+    from: "coordinator",
+    text: "Other assignment decision?",
+    askedAt: now,
+  });
+  verifyRepairAssignment(withOtherAssignment, repairTarget, {
+    ...identity,
+    allowOpenQuestionId: "q-fp",
+  });
+
+  // Once q-fp is answered, ordinary check passes unless another applicable question remains open.
+  const answered = answerQuestion(withRunWide, "q-fp", "force push WebJamApps/JaMmusic#1576", now);
+  assertThrows(
+    () => verifyRepairAssignment(answered, repairTarget, identity),
+    Error,
+    "original permission check",
+  );
+  const answeredOnly = answerQuestion(
+    withOtherAssignment,
+    "q-fp",
+    "force push WebJamApps/JaMmusic#1576",
+    now,
+  );
+  verifyRepairAssignment(answeredOnly, repairTarget, identity);
 });

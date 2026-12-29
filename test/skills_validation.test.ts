@@ -172,7 +172,7 @@ Deno.test("every text span removed from a shortened skill description appears wo
       'filter by +- 2 months gig spacing, trigger venue-mining when density is sparse, generate voice-rule-compliant pitches, record Gate 1 venue-set approval, hold Gate 2 draft copy review loop and record fingerprints (--record-gate2), dispatch approved batches (--send --confirm-drafts), and track venue replies (--replies). Triggered by /book-gig <weekend> [location], "book gig", or "book gigs".',
     ],
     "delegate": [
-      'Does NOT decide which tier a task belongs to (that routing table lives in docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".',
+      'Does NOT decide which tier a task belongs to (that routing table lives in ~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".',
     ],
     "draft-pr": [
       '(`Closes #N` by default; `Part of #N (local step after merge)` with `--local-step` for post-merge local installer or laptop steps; `Part of #N` with `--part-of` for partial PRs or standing run-log/epic issues). Use this to finish ANY coding task in a WebJamApps repo across Claude Code, agy, or Codex instead of calling `gh pr create` directly. Triggered when the user says "open a PR", "draft PR", "finish the task", or when you\'ve completed a coding task on a feature branch.',
@@ -193,7 +193,7 @@ Deno.test("every text span removed from a shortened skill description appears wo
       "Cross-agent memory hygiene audit. Scans every memory surface across all of Josh's agents (Claude Code per-project + shared memory, global and per-repo CLAUDE.md/AGENTS.md, cross-AI rules doc/task queues, bridge-log, hooks.json, and brain scratch files) for staleness, dangling [[links]], index↔file drift, and entries whose tracked issue/PR has closed. The read-only scan runs on a subagent (Haiku on Claude Code; inherit on agy); findings are reported as separate action/flag tables and the skill WAITS for Josh's explicit approval before executing any fix. Edits ONLY the files in the surfaces table — never code. Triggered when Josh types /memory-cleanup or says \"clean up memory\".",
     ],
     "venue-mining": [
-      'Three seed modes — metro (seedless sweep), artist (harvest every venue an artist played), venue (verify/enrich one venue, incl. refreshing a DB record). Propose→Josh-approves→create via POST /venue (requires street address for every venue); auto-flip outreachEligible only on a viable booking/general email from a published source (venue site, Google Maps/Business listing, swept publication) — a probed/invented domain flips it only when the page identifies itself as that venue (D-49); NEVER pitches, NEVER scrapes Facebook. Metro registry lives in sources.yaml next to this file; sweep history, cooldowns, publications, coverage areas and exclude keywords live in the backend sweep-history API. Triggered by /venue-mining <metro|artist|venue> <name>, or Josh saying "mine venues", "venue sweep", "find venues in <metro>".',
+      'Three seed modes — metro (seedless sweep), artist (harvest every venue an artist played), venue (verify/enrich one venue, incl. refreshing a DB record). Propose→Josh-approves→create via POST /venue (requires street address for every venue); auto-flip outreachEligible only on a viable booking/general email from a published source (venue site, Google Maps/Business listing, swept publication) — a probed/invented domain requires self-identification per D-49 in the gig-outreach design; NEVER pitches, NEVER scrapes Facebook. Metro registry lives in sources.yaml next to this file; sweep history, cooldowns, publications, coverage areas and exclude keywords live in the backend sweep-history API. Triggered by /venue-mining <metro|artist|venue> <name>, or Josh saying "mine venues", "venue sweep", "find venues in <metro>".',
     ],
     "work-issue": [
       'Start a model-labeled coding task under Claude Code, Antigravity, or Codex. Use when the user types /work-issue <Repo>#<issue-num> (named mode; $work-issue on Codex), or /work-issue with no argument (auto-pick mode, reads ~/Dropbox/web-jam-llms/haiku-issues.md under Claude Code to resolve the next actionable issue; under Antigravity or Codex it stops and asks Josh to name an issue), or says "work-issue", "next", "next task", or "start the next task". An Epic resolves to its startable children for Josh to choose from rather than being implemented directly. Before any code is written, checks the issue against the requirements document it cites and stops to report if the two disagree. Fetches the target GitHub issue, sets up a fresh git branch off dev, and implements it in that repo.',
@@ -1289,7 +1289,7 @@ Deno.test("skills/design-issue/SKILL.md contains Design Tiers and Delegation Rul
 });
 
 // web-jam-tools#1337 runs the same three-surface check for fix-pr.
-for (const skill of ["design-issue", "fix-pr", "director"]) {
+for (const skill of ["design-issue", "file-issue", "pr-review", "fix-pr", "director"]) {
   const surfaces = skill === "director"
     ? "Claude Code and Codex with agy workers only"
     : "Claude Code, agy, and Codex";
@@ -1297,8 +1297,8 @@ for (const skill of ["design-issue", "fix-pr", "director"]) {
     const root = new URL("../", import.meta.url).pathname;
     const tempDir = await Deno.makeTempDir({ prefix: `${skill.replace("-", "_")}_symlink_test_` });
     try {
-      const fixtureCanonical = join(tempDir, "canonical-clone");
       const tempHome = join(tempDir, "home");
+      const fixtureCanonical = join(tempHome, "WebJamApps/web-jam-tools");
 
       await Deno.mkdir(join(fixtureCanonical, `skills/${skill}`), { recursive: true });
       await Deno.copyFile(
@@ -1336,6 +1336,18 @@ for (const skill of ["design-issue", "fix-pr", "director"]) {
           await Deno.writeTextFile(join(tempHome, ".claude/hooks", name), "#!/bin/sh\nexit 0\n");
         }
       }
+
+      await Deno.mkdir(join(fixtureCanonical, "hooks"), { recursive: true });
+      await Deno.copyFile(
+        join(root, "hooks/codex-permission-alert.sh"),
+        join(fixtureCanonical, "hooks/codex-permission-alert.sh"),
+      );
+      await Deno.copyFile(
+        join(root, "scripts/agent-alert.sh"),
+        join(fixtureCanonical, "scripts/agent-alert.sh"),
+      );
+      const { installAlertFixture } = await import("./support/codex_alert_fixture.ts");
+      await installAlertFixture(fixtureCanonical, tempHome);
 
       const code = installCodex({ home: tempHome, repo: fixtureCanonical });
       assertEquals(code, 0, "installCodex should succeed");
@@ -1377,6 +1389,39 @@ for (const skill of ["design-issue", "fix-pr", "director"]) {
         await Deno.realPath(join(fixtureCanonical, `skills/${skill}`)),
         "Codex skill must resolve into fixture canonical clone",
       );
+
+      const publications = skill === "pr-review"
+        ? ["pr-review-2.13.0.md", "model-tier-order-1.31.0.md"]
+        : skill === "design-issue" || skill === "file-issue"
+        ? ["design-issue-2.55.0.md"]
+        : [];
+      if (publications.length) {
+        await Deno.mkdir(join(fixtureCanonical, "publications"));
+        for (const file of publications) {
+          const dest = join(fixtureCanonical, "publications", file);
+          await Deno.copyFile(join(root, "publications", file), dest);
+        }
+        for (const link of [claudeSymlink, agySymlink, codexSymlink]) {
+          const installed = await Deno.readTextFile(join(link, "SKILL.md"));
+          const source = installed.match(/^Requirements: `(~\/[^`\n]+)`/m)?.[1];
+          assertExists(source, link);
+          assertEquals(source, `~/WebJamApps/web-jam-tools/publications/${publications[0]}`);
+          for (const file of publications) {
+            const path = `WebJamApps/web-jam-tools/publications/${file}`;
+            assertStringIncludes(installed, "~/" + path);
+            assertEquals(
+              await Deno.realPath(join(tempHome, path)),
+              join(fixtureCanonical, "publications", file),
+            );
+            assertStringIncludes(
+              installed,
+              `https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/${file}`,
+            );
+          }
+          if (skill === "pr-review") assertFalse(installed.includes("Dropbox"), link);
+          else assertFalse(installed.includes("design-issue-file-issue-design"), link);
+        }
+      }
     } finally {
       try {
         await Deno.remove(tempDir, { recursive: true });
@@ -1590,10 +1635,65 @@ Deno.test("skills/work-issue/SKILL.md contains external-only deliverables workfl
     text,
     "Output the completed deliverable path, validation logs, and verification evidence directly in the chat session for human review and issue closure.",
   );
+  // The label read-back, its stop condition and the Workflow Status commands stay
+  // inline: they are step commands and a stop point, not restated prose.
+  assertStringIncludes(
+    text,
+    "gh issue view <num> --repo WebJamApps/<Repo> --json labels --jq '[.labels[].name]'",
+  );
+  assertStringIncludes(
+    text,
+    "STOP if the working model's label is missing or another model label remains",
+  );
+  assertStringIncludes(
+    text,
+    "`--add-label` for the working model's own label if absent",
+  );
+  assertStringIncludes(text, "deno task design:lint-runbook <path>");
+  assertStringIncludes(text, "deno task design:lint-doc <path>");
+  assertStringIncludes(text, "still decides eligibility");
+  assertStringIncludes(
+    text,
+    "Before starting, set Workflow Status to `In progress`",
+  );
+  assertStringIncludes(
+    text,
+    "giving the deliverable path, what it covers, the checks run and their results, and what is not verified or not done",
+  );
+  assertStringIncludes(
+    text,
+    "media work requires a model capable of ingesting its files",
+  );
+  assertStringIncludes(text, "IFSSO_kgDOBSWASg");
+  assertStringIncludes(text, "IFSSO_kgDOBSWASw");
+  assertStringIncludes(text, "updateIssueFieldValue");
+  assertStringIncludes(
+    text,
+    '.issue_field_values[] | select(.issue_field_name == "Workflow Status") | .single_select_option.name',
+  );
   assertStringIncludes(
     text,
     "**Mixed deliverables:** If an issue modifies *both* external files (e.g. Dropbox docs) *and* tracked repository files (e.g. code, tests, configs), it continues to follow the standard git worktree branch, test, and PR creation workflow.",
   );
+});
+
+Deno.test("skills/work-issue/SKILL.md keeps the unmet-blocker and Codex author stop gates inline", async () => {
+  const text = await Deno.readTextFile(`${SKILLS_DIR}work-issue/SKILL.md`);
+
+  assertStringIncludes(text, "an un-met one also means **blocked**");
+  assertStringIncludes(
+    text,
+    "Never pass a raw API slug or substitute another model if the probe refuses it.",
+  );
+  assertStringIncludes(
+    text,
+    'then runs Blocked-drift and Design-sync pre-checks and step 1 of "## Steps".',
+  );
+  assertStringIncludes(text, "`~/WebJamApps/web-jam-tools/docs/cross-ai-rules.md`");
+  assertStringIncludes(text, "[draft-pr](~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md)");
+  assertFalse(text.includes("`docs/cross-ai-rules.md`"));
+  assertFalse(text.includes("](../draft-pr/SKILL.md)"));
+  assertStringIncludes(text, "(numbered becomes `- [x]`)");
 });
 
 // --- Tier-order pin (web-jam-tools#922) ---
@@ -1609,7 +1709,7 @@ Deno.test("skills/work-issue/SKILL.md contains external-only deliverables workfl
 
 Deno.test("pr-review uses the tier design for reviewer selection", async () => {
   const text = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(text, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(text, "model-tier-order-1.31.0.md");
   assertStringIncludes(text.replace(/\s+/g, " "), "How the order is used");
 });
 
@@ -1623,35 +1723,76 @@ Deno.test("work-issue uses lane eligibility and recorded working-model tracking"
   assertFalse(text.includes("Gemini 3.8 Flash (High)"));
 });
 
-Deno.test("skills/delegate/SKILL.md escalates coding to Sol or Sonnet and design to Opus", async () => {
-  const text = await Deno.readTextFile("skills/delegate/SKILL.md");
-
+Deno.test("delegate points to current routing and complete procedural templates", async () => {
+  const skill = await Deno.readTextFile("skills/delegate/SKILL.md");
+  const reference = await Deno.readTextFile("docs/skills/delegate.md");
   assertStringIncludes(
-    text,
-    "Delegate logic- and safety-heavy coding to `Sol` or `Sonnet`, and open-ended design to `Opus`.",
+    skill,
+    "~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
   );
-  assertStringIncludes(
-    text,
-    "Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
-  );
-  assertStringIncludes(text, "`Astra` is kept for REAPER recording.");
-  assertFalse(
-    text.includes("`Sonnet` is **not** a rung above `Flash`"),
-    "the superseded sentence denying Sonnet a rung above Flash must be gone",
-  );
+  for (
+    const section of [
+      "The tier order",
+      "How the order is used",
+      "Triage: which label an issue gets",
+      "Models on hold",
+      "Starting helpers",
+    ]
+  ) {
+    assertStringIncludes(skill, section);
+  }
+  assertStringIncludes(skill, "If that path cannot be read, STOP and name it");
+  assertStringIncludes(skill, "~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md");
+  assertStringIncludes(skill, "Opus coding and Josh’s choice of Fable");
+  assertStringIncludes(skill, "Subagents and the work queue");
+  assertStringIncludes(skill, "if that path cannot be read, STOP and name it");
+  assertStringIncludes(skill, "~/WebJamApps/web-jam-tools/docs/skills/delegate.md");
+  for (
+    const section of [
+      "Thin Haiku agy dispatch",
+      "Haiku — mechanical / gh / research",
+      "Sonnet — ordinary contained coding",
+      "Opus — complex coding / multi-file judgment",
+    ]
+  ) {
+    assertStringIncludes(skill, section);
+    assert(reference.split("\n").includes(`## ${section}`), `missing exact heading: ${section}`);
+  }
+  assertStringIncludes(skill, "if unreadable, STOP and name the path");
+  assertStringIncludes(skill, "For ambiguous mechanical work, STOP and report the ambiguity");
+  assertStringIncludes(skill, "--headless [--no-land]");
+  assertStringIncludes(skill, "create-draft-pr.sh --update");
+  assertStringIncludes(skill, "never open a second checkpoint PR");
+  for (
+    const opening of [
+      "You are a thin dispatch runner.",
+      "You are doing mechanical work in the <repo> repo at ~/WebJamApps/<repo>.",
+      "You are doing ordinary coding work in the <repo> repo at ~/WebJamApps/<repo>.",
+      "You are doing complex/multi-file coding work in the <repo> repo at ~/WebJamApps/<repo>.",
+    ]
+  ) assertStringIncludes(reference, opening);
+  assertStringIncludes(skill, "~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md");
+  assertStringIncludes(skill, "~/WebJamApps/web-jam-tools/skills/pr-review/SKILL.md");
+  assertEquals(skill.split("~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md").length - 1, 2);
+  assertStringIncludes(skill, "§ FE/BE COUPLING");
+  assertStringIncludes(skill, "### Mandatory (code-change dispatches): Dispatch checkpoint");
+  assertStringIncludes(skill, "**Step completed** → tick its box");
+  assertStringIncludes(skill, "**Decision or blocker** → append one line");
+  assertStringIncludes(skill, "--summary-file");
+  assertStringIncludes(skill, '--author "Claude Code — Sonnet 5.5"');
+  assertStringIncludes(skill, '--author "Claude Code — Opus 4.8"');
 });
 
-// --- Tier-order pin across playbook and delegate (web-jam-tools#1134) ---
+// --- Historical tier-order pin in the playbook (web-jam-tools#1134) ---
 //
 // The tier order across all seven model labels is:
 // Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus (Sol, Astra, and Sonnet share a rung).
-// Stated in docs/ai-team-playbook.md and skills/delegate/SKILL.md.
-// Must fail on any other tier-order line in those two files.
+// Stated in docs/ai-team-playbook.md; delegate points to the current design.
+// Must fail on any other tier-order line in that file.
 
 const EXPECTED_TIER_ORDER = "Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus";
 const TIER_ORDER_FILES = [
   "docs/ai-team-playbook.md",
-  "skills/delegate/SKILL.md",
 ];
 
 function assertTierOrder(text: string, file: string): void {
@@ -1668,7 +1809,7 @@ function assertTierOrder(text: string, file: string): void {
 }
 
 Deno.test(
-  "tier order across docs/ai-team-playbook.md and skills/delegate/SKILL.md states Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
+  "playbook tier-order pin states Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
   async () => {
     for (const file of TIER_ORDER_FILES) {
       const text = await Deno.readTextFile(file);
@@ -2272,7 +2413,7 @@ export function assertBacklogGroomRules(text: string): void {
   // 9. Does not restate the level tests, the shares or the ranking
   assertStringIncludes(
     text,
-    'what each Priority level means is in "Priority Levels" in `~/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`',
+    'what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`',
     "skills/backlog-groom/SKILL.md must point to Priority Levels in design-issue and file-issue design",
   );
   assertStringIncludes(
@@ -2680,11 +2821,33 @@ const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
   ],
   ["throwaway cleanup", "branch -D fix-pr/<number>"],
   ["unpushed commits check", "rev-list origin/<branch>..fix-pr/<number>"],
-  ["unreadable unpushed check", "cannot be read, stop and report the error."],
   [
-    "unpushed commits guard",
-    "stop, leaving the worktree and the branch exactly as they are.",
+    "unreadable unpushed check",
+    "If that command fails or its output cannot be read, stop and report the error.",
   ],
+  ["default continuation", "Continue by default without asking again."],
+  ["saved commit preservation", "Keep every commit and skip item 6."],
+  [
+    "remote commit check",
+    'git log --reverse --no-merges --cherry-pick --right-only --oneline "fix-pr/<number>...origin/<branch>" "^origin/dev"',
+  ],
+  [
+    "unreadable remote history",
+    "If this command fails or its output cannot be read, stop and report the error.",
+  ],
+  [
+    "remote commit preservation",
+    "If it lists commits, cherry-pick each listed commit onto the saved branch in order, resolving conflicts without dropping another session's changes.",
+  ],
+  [
+    "remote merge commit check",
+    'git log --merges --oneline "fix-pr/<number>..origin/<branch>" "^origin/dev"',
+  ],
+  [
+    "explicit discard",
+    "Discard saved commits only if Josh explicitly asks to start fresh for this pull request.",
+  ],
+  ["unreadable commit log", "If the log fails or cannot be read, stop and report the error."],
   ["actionable Suggestions", "apply every actionable Suggestion."],
   [
     "CI build for the head commit",
@@ -2820,14 +2983,43 @@ Deno.test("fix-pr checks registrations after fetch and before protecting unpushe
   }
 });
 
-Deno.test("fix-pr rule check fails when the unpushed commits guard is dropped (web-jam-tools#1998)", () => {
-  const unguarded = FIX_PR_TEXT.replace(
-    /stop, leaving the worktree and the branch exactly as they are\./,
-    "",
-  );
-  assert(unguarded !== FIX_PR_TEXT, "fixture must actually drop the guard");
-  assertThrows(() => assertFixPrSkillRules(unguarded), Error, "unpushed commits guard");
-});
+for (
+  const [rule, original, replacement] of [
+    [
+      "default continuation",
+      "Continue by default without asking again.",
+      "Ask Josh before resuming.",
+    ],
+    ["explicit discard", "only if Josh explicitly asks to start fresh", "by default"],
+    [
+      "remote commit check",
+      'git log --reverse --no-merges --cherry-pick --right-only --oneline "fix-pr/<number>...origin/<branch>" "^origin/dev"',
+      "git log --oneline fix-pr/<number>..origin/<branch>",
+    ],
+    [
+      "unreadable remote history",
+      "If this command fails or its output cannot be read, stop and report the error.",
+      "If this command fails, continue.",
+    ],
+    [
+      "remote commit preservation",
+      "cherry-pick each listed commit onto the saved branch in order",
+      "rebase onto origin/dev",
+    ],
+    [
+      "remote merge commit check",
+      'git log --merges --oneline "fix-pr/<number>..origin/<branch>" "^origin/dev"',
+      "git log --merges --oneline fix-pr/<number>..origin/<branch>",
+    ],
+  ]
+) {
+  Deno.test(`fix-pr rejects a change to the ${rule} rule for saved commits`, () => {
+    const skill = FIX_PR_TEXT.replace(/\s+/g, " ");
+    const changed = skill.replace(original, replacement);
+    assert(changed !== skill, `fixture must change the ${rule} rule`);
+    assertThrows(() => assertFixPrSkillRules(changed), Error, rule);
+  });
+}
 
 Deno.test("fix-pr rule check fails when the review findings helper or fail-closed guard is dropped (web-jam-tools#2024)", () => {
   const withoutHelper = FIX_PR_TEXT.replace(

@@ -1,14 +1,17 @@
 /** Provenance-checked direct human messages from the coordinator's own session. */
+import { humanTurns, readAgentMessages } from "../../hooks/lib/agent_messages.ts";
+import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import {
   type CodexSkillCall,
   codexSkillCall,
-  isHumanStartedCodexMeta,
+  readCodexSession,
 } from "../../hooks/lib/codex_session_reader.ts";
 import {
-  isUserTurnBoundary,
-  type TranscriptEntry,
-} from "../../hooks/lib/select_transcript_entry.ts";
-import { readCodexSession } from "../shared/codex_running_model.ts";
+  claudeHumanText,
+  codexInput,
+  hasValidHumanSessionMeta,
+  type HumanMessage,
+} from "../agent-message/prompts.ts";
 import {
   callingReply,
   type ClaudeRecord,
@@ -23,16 +26,8 @@ import {
   PERMITTED_COORDINATORS,
 } from "./identity.ts";
 
-export interface HumanMessage {
-  text: string;
-  messageId: string;
-  timestamp: string;
-  /** Claude Code only: whether the tool itself recorded this as a skill command that Josh ran. */
-  command?: boolean;
-  /** Claude Code only: whether Josh sent this before the current command was called. */
-  beforeCall?: boolean;
-}
-
+export type { HumanMessage } from "../agent-message/prompts.ts";
+export { hasValidHumanSessionMeta } from "../agent-message/prompts.ts";
 /** One message of a coordinator's conversation: what Josh sent, or what he was shown. */
 export type ConversationMessage = { josh: HumanMessage } | ShownText;
 
@@ -99,55 +94,8 @@ function codexConversation(rollout: string, acting = false): ConversationMessage
         turn: turns.open,
       });
     }
-    if (
-      entry.type === "response_item" && p && typeof p === "object" && !Array.isArray(p) &&
-      (p as Record<string, unknown>).type === "message" &&
-      (p as Record<string, unknown>).role === "user"
-    ) {
-      const meta = (p as Record<string, unknown>).internal_chat_message_metadata_passthrough;
-      if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
-        throw new Error("The user message provenance is missing");
-      }
-      const kinds = (meta as Record<string, unknown>).content_item_kinds;
-      if (
-        !Array.isArray(kinds) || !kinds.length || kinds.some((kind) => typeof kind !== "string")
-      ) {
-        throw new Error("The user message provenance is ambiguous");
-      }
-      if (kinds.length === 1 && kinds[0] === "user.text") {
-        const payload = p as Record<string, unknown>;
-        const content = payload.content;
-        if (
-          !Array.isArray(content) || !content.length || content.some((part) =>
-            !part || typeof part !== "object" || part.type !== "input_text" ||
-            typeof part.text !== "string"
-          ) || typeof payload.id !== "string" || !payload.id.trim() ||
-          typeof entry.timestamp !== "string" ||
-          !Number.isFinite(Date.parse(entry.timestamp))
-        ) {
-          throw new Error("The human request cannot be read");
-        }
-        messages.push({
-          josh: {
-            text: content.map((part) =>
-              part.text
-            ).join("\n"),
-            messageId: payload.id,
-            timestamp: entry.timestamp,
-          },
-        });
-      } else if (
-        !kinds.every((kind) =>
-          [
-            "agents_md.instructions",
-            "environments.environment_context",
-            "skills.selected_skill_instructions",
-          ].includes(kind)
-        )
-      ) {
-        throw new Error("The user message provenance is ambiguous");
-      }
-    }
+    const user = codexInput(entry);
+    if (user) messages.push({ josh: user });
   }
   if (acting && !isCoordinatorModel(turns.modelOf(turns.open))) {
     throw new Error("The current Codex turn does not name one coordinator model");
@@ -158,52 +106,6 @@ function codexConversation(rollout: string, acting = false): ConversationMessage
     const coordinator = shown.coordinator && isCoordinatorModel(turns.modelOf(turn));
     return { ...shown, coordinator };
   });
-}
-
-/** How Claude Code stores a typed skill command. The skill's own text is a separate row. */
-const CLAUDE_COMMAND =
-  /^<command-message>([^<]*)<\/command-message>\s*<command-name>\/([^<\s]+)<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?\s*$/;
-
-function claudeText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (
-    !Array.isArray(content) || !content.length ||
-    content.some((part) =>
-      !part || typeof part !== "object" ||
-      !(part.type === "image" || (part.type === "text" && typeof part.text === "string"))
-    )
-  ) throw new Error("The human request cannot be read");
-  return content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
-}
-
-/** What Josh sent in one row, or null for a row that carries no human authority. */
-function claudeHumanText(
-  row: TranscriptEntry,
-  sessionId: string,
-): { text: string; command: boolean } | null {
-  const attachment = row.attachment as Record<string, unknown> | undefined;
-  // A message sent while Claude is working is stored as an attachment.
-  const queued = row.type === "attachment" && attachment?.type === "queued_command" &&
-      attachment.commandMode === "prompt"
-    ? attachment
-    : undefined;
-  if (!queued && (row.type !== "user" || !isUserTurnBoundary(row))) return null;
-  const origin = (queued ?? row).origin as { kind?: unknown } | null | undefined;
-  if (
-    origin?.kind !== "human" || row.isMeta === true || row.isSidechain === true ||
-    row.entrypoint !== "cli" ||
-    // Branching or replaying a session copies messages that were sent to a different one.
-    row.sessionId !== sessionId || row.forkedFrom !== undefined
-  ) return null;
-  const text = claudeText(queued ? queued.prompt : row.message?.content);
-  // Only Claude Code's own rows leave out how the text was entered. Typed or pasted text that
-  // looks like a command, stored or not, stays ordinary text.
-  if (queued || row.promptSource !== undefined || !text.startsWith("<command-")) {
-    return { text, command: false };
-  }
-  const command = CLAUDE_COMMAND.exec(text);
-  if (!command || command[1] !== command[2]) throw new Error("The human request cannot be read");
-  return { text: `/${command[2]} ${command[3] ?? ""}`.trim(), command: true };
 }
 
 /** Read what Josh sent to the main conversation. A withdrawn message carries no authority. */
@@ -245,56 +147,186 @@ function claudeConversation(record: ClaudeRecord, call?: ListedCall): Conversati
   });
 }
 
-/** Whether a Codex record holds exactly this session, started by Josh. */
-export function hasValidHumanSessionMeta(text: string, sessionId: string): boolean {
-  const metas: Record<string, unknown>[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return false;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const row = parsed as Record<string, unknown>;
-    if (row.type === "session_meta") {
-      if (!row.payload || typeof row.payload !== "object" || Array.isArray(row.payload)) {
-        return false;
-      }
-      metas.push(row.payload as Record<string, unknown>);
-    }
-  }
-  return metas.length === 1 && metas[0].id === sessionId && isHumanStartedCodexMeta(metas[0]);
-}
-
 /**
  * Read one coordinator session's conversation from the tool that held it. With `acting`, the
  * Codex turn in progress must also name one coordinator model.
  */
 export async function readConversation(
   session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
-  options: { env?: (name: string) => string | undefined; acting?: boolean } = {},
+  options: {
+    env?: (name: string) => string | undefined;
+    acting?: boolean;
+    readCodex?: typeof readCodexSession;
+    recordingRefusal?: boolean;
+  } = {},
 ): Promise<ConversationMessage[]> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
-  if (session.tool === "claude-code") {
-    return claudeConversation(await readClaudeRecord(session.sessionId, env), session.call);
+  const { sessionId } = session;
+  const tool = session.tool === "claude-code" ? "claude" : "codex";
+  let raw: string;
+  let messages: ConversationMessage[];
+  if (tool === "claude") {
+    const record = await readClaudeRecord(sessionId, env);
+    raw = record.raw;
+    messages = claudeConversation(record, session.call);
+  } else {
+    const { text, threadId } = await (options.readCodex ?? readCodexSession)({
+      env: (name) => name === "CODEX_THREAD_ID" ? sessionId : env(name),
+    });
+    if (threadId !== sessionId || !hasValidHumanSessionMeta(text, sessionId)) {
+      throw new Error("The Codex session's own record cannot be verified");
+    }
+    raw = text;
+    messages = codexConversation(text, options.acting);
   }
-  const { text } = await readCodexSession({
-    env: (name) => name === "CODEX_THREAD_ID" ? session.sessionId : env(name),
+  const byId = new Map(sentByJosh(messages).map((m) => [m.messageId, m]));
+  const history = readAgentMessages({ tool, session: sessionId }, raw, env("HOME") ?? "");
+  const verified = humanTurns(history, (turn, later) => {
+    // Recording that no worker started grants nothing. A bare number cannot be an
+    // invocation or stop. All other uncertainties still prevent even this write.
+    if (options.recordingRefusal && turn.text.trim() === "1") return true;
+    // Only an independent invocation can replace a possible command or stop. A second
+    // answer may resolve a bare numbered reply, never an uncertain invocation.
+    return later.some(({ ref }) => {
+      const message = byId.get(ref);
+      if (!message) return false;
+      const call = skillCallIn(message);
+      return call?.name.split(":").at(-1) === "director" ||
+        (turn.text.trim() === "1" &&
+          (message.text.trim() === "1" || callsOff(message.text)));
+    });
   });
-  if (!hasValidHumanSessionMeta(text, session.sessionId)) {
-    throw new Error("The Codex session's own record cannot be verified");
-  }
-  return codexConversation(text, options.acting);
+  const ids = new Set(verified.map((turn) => turn.ref));
+  return messages.filter((m) => !("josh" in m) || ids.has(m.josh.messageId));
 }
 
 /** Read only what Josh sent to one coordinator session. */
 export async function readHumanMessages(
   session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
-  options: { env?: (name: string) => string | undefined } = {},
+  options: {
+    env?: (name: string) => string | undefined;
+    recordingRefusal?: boolean;
+    readCodex?: typeof readCodexSession;
+    readConversation?: typeof readConversation;
+  } = {},
 ): Promise<HumanMessage[]> {
-  return sentByJosh(await readConversation(session, options));
+  return sentByJosh(await (options.readConversation ?? readConversation)(session, options));
+}
+
+interface AgyHistoryRow {
+  conversationId?: unknown;
+  timestamp?: unknown;
+  text?: unknown;
+}
+
+function matchesAgyHistory(
+  history: readonly AgyHistoryRow[],
+  sessionId: string,
+  text: string,
+  sentAt: number,
+  isFirstMessage: boolean,
+): boolean {
+  const exact = history.filter((row) =>
+    row.conversationId === sessionId && row.text === text &&
+    typeof row.timestamp === "string" &&
+    Math.abs(Date.parse(row.timestamp) - sentAt) <= 5_000
+  );
+  if (exact.length === 1) return true;
+  if (exact.length > 1 || !isFirstMessage) return false;
+  const first = history.filter((row) =>
+    (row.conversationId === undefined || row.conversationId === null) &&
+    row.text === text && typeof row.timestamp === "string" &&
+    Math.abs(Date.parse(row.timestamp) - sentAt) <= 5_000
+  );
+  return first.length === 1;
+}
+
+/**
+ * Read one Antigravity coordinator conversation from its transcript, typed history and shared
+ * agent-message ledger. Used by disposable Antigravity host fixtures while host installation
+ * remains in web-jam-tools#2584.
+ */
+export function readAgyConversation(
+  sessionId: string,
+  raw: string,
+  home: string,
+  options: { historyRaw?: string } = {},
+): ConversationMessage[] {
+  if (!raw || !raw.endsWith("\n")) {
+    throw new Error("The Antigravity conversation record is incomplete");
+  }
+  const historyRows: AgyHistoryRow[] = [];
+  if (options.historyRaw !== undefined) {
+    for (const line of options.historyRaw.split("\n")) {
+      if (!line.trim()) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        throw new Error("The Antigravity typed history is unreadable");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Invalid Antigravity typed history entry");
+      }
+      historyRows.push(parsed as AgyHistoryRow);
+    }
+  }
+  const messages: ConversationMessage[] = [];
+  let userCount = 0;
+  for (const line of raw.slice(0, -1).split("\n")) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      throw new Error("The Antigravity conversation record is unreadable");
+    }
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("Invalid Antigravity conversation entry");
+    }
+    const row = value as Record<string, unknown>;
+    if (
+      (row.conversationId !== undefined && row.conversationId !== sessionId) ||
+      (row.conversation_id !== undefined && row.conversation_id !== sessionId) ||
+      row.parentConversationId !== undefined
+    ) {
+      throw new Error("Foreign or nested Antigravity conversation");
+    }
+    if (row.type === "PLANNER_RESPONSE" && row.source === "MODEL") {
+      const content = typeof row.content === "string" ? row.content : "";
+      const sentAt = Date.parse(String(row.created_at ?? row.timestamp));
+      const coordinator = row.status === "DONE" &&
+        typeof row.model === "string" && agyModelLabel(row.model) === "Neon";
+      messages.push({ shown: content, sentAt, coordinator });
+    } else if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
+      const match = typeof row.content === "string" &&
+        /^<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>(?:\n|$)/.exec(row.content);
+      const step = row.step_index;
+      const timestamp = typeof row.created_at === "string" ? row.created_at : "";
+      const sentAt = Date.parse(timestamp);
+      if (!match || !Number.isSafeInteger(step) || Number(step) < 0 || !Number.isFinite(sentAt)) {
+        throw new Error("Invalid Antigravity user input step");
+      }
+      const isFirst = userCount++ === 0;
+      if (
+        options.historyRaw !== undefined &&
+        !matchesAgyHistory(historyRows, sessionId, match[1], sentAt, isFirst)
+      ) {
+        continue;
+      }
+      messages.push({
+        josh: {
+          text: match[1],
+          messageId: String(step),
+          timestamp,
+        },
+      });
+    }
+  }
+  const history = readAgentMessages({ tool: "agy", session: sessionId }, raw, home);
+  const verified = humanTurns(history);
+  const ids = new Set(verified.map((turn) => turn.ref));
+  return messages.filter((message) => !("josh" in message) || ids.has(message.josh.messageId));
 }
 
 /** The skill call that one message makes, or null for ordinary text. */
@@ -305,7 +337,7 @@ export function skillCallIn(message: HumanMessage): CodexSkillCall | null {
 const BEFORE_STOP =
   "^(?:(?:yes|no|ok(?:ay)?|actually|sorry|so|and|but|then|just|please|(?:can|could|would|will) you)\\b[\\s,:]*)*";
 const STOPS = new RegExp(
-  `${BEFORE_STOP}(?:cancel|stop|pause|abort|halt|do not continue|don['’]t continue)\\b`,
+  `${BEFORE_STOP}(?:cancel|stop|pause|abort|halt|(?:do not|don['’]t) (?:continue|start this worker))\\b`,
   "i",
 );
 /** A later clause that is only a stop. "Stop using mocks" there is about something else. */

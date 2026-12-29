@@ -1,3 +1,5 @@
+import { availableUsage as display, fullWeek, installClaudeUsage } from "./support/claude_usage.ts";
+import { emptyHistory } from "./fixtures/agent_messages.ts";
 import { assert, assertEquals, assertObjectMatch, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { parseClaudeUsage, readClaudeCapacity } from "../src/director/claude_capacity.ts";
@@ -14,23 +16,11 @@ import { toolCapacity } from "../src/director/tool_capacity.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 
-const display = `Current session · 2x
-████████┃               ▌                          17% used
-Resets 2:30am (America/New_York) · 51m of 5h
-
-Current week (all models) · 2x
-█▌                      ▌                  ┃       3% used
-Resets Dec 22, 7pm (America/New_York) · day 7 of 7
-
-Skills                  % of usage
-Usage credits are off · /usage-credits to turn them on
-←/→ to switch · esc to close`;
-const available = { status: "available" as const, remaining: [0.83, 0.97] };
+const available = { status: "available", remaining: [0.83, 0.97] };
 const unknown = { status: "unknown" as const, remaining: [] };
+const exhausted = { status: "exhausted", remaining: [1, 0] };
 /** A moment at which both windows of `display` still have to reset. */
 const SHOWN = new Date("2026-12-20T05:00:00Z");
-
-/** The reset line of a window that resets in some minutes, written as Claude Code writes it. */
 function resets(minutes: number, dated: boolean): string {
   const reset = new Date(Date.now() + minutes * 60_000);
   const [hour, minute] = [reset.getUTCHours(), `${reset.getUTCMinutes()}`.padStart(2, "0")];
@@ -38,11 +28,45 @@ function resets(minutes: number, dated: boolean): string {
   const day = dated ? `${month} ${reset.getUTCDate()}, ` : "";
   return `${day}${hour % 12 || 12}:${minute}${hour < 12 ? "am" : "pm"} (UTC)`;
 }
-
-/** The display with windows that reset after the test, unless it asks for something else. */
 const current = (session = resets(60, false), week = resets(2 * 1_440, true)) =>
   display.replace("2:30am (America/New_York)", session)
     .replace("Dec 22, 7pm (America/New_York)", week);
+const bothResets = fullWeek.replace("0% used", "0% used\nResets 2:30am (America/New_York)");
+
+Deno.test("only a full all-models week can explain an unused session with no reset", () => {
+  assertObjectMatch(parseClaudeUsage(fullWeek), exhausted);
+  assertObjectMatch(parseClaudeUsage(fullWeek.replace(/█.+100%/, "100%")), exhausted);
+  assertObjectMatch(parseClaudeUsage(fullWeek.replace("0% used", "┃   0% used\n   ")), exhausted);
+  assertObjectMatch(parseClaudeUsage(bothResets), exhausted);
+  for (const usage of ["99% used", "101% used", "100% left", "100.0% used"]) {
+    assertEquals(parseClaudeUsage(fullWeek.replace("100% used", usage)), unknown);
+  }
+  for (
+    const warning of [
+      "Refreshing usage…",
+      "Failed to refresh",
+      "Cached",
+      "Sign in",
+      "Trust this folder?",
+    ]
+  ) {
+    assertEquals(parseClaudeUsage(fullWeek + "\n" + warning), unknown);
+  }
+  for (
+    const bad of [
+      fullWeek.replace("0% used", "1% used"),
+      fullWeek.replace("0% used", "0% used\nResets unknown"),
+      fullWeek.replace(/Resets .+/, ""),
+      fullWeek.replace("all models", "Opus only"),
+      fullWeek + "\nCurrent session",
+      fullWeek.replace("Current session\n0% used\n", "").replace(
+        "esc",
+        "Current session\n0% used\nesc",
+      ),
+      fullWeek.replace("esc to close", ""),
+    ]
+  ) assertEquals(parseClaudeUsage(bad), unknown);
+});
 
 Deno.test("Claude /usage requires two unambiguous completed windows and ignores local activity", () => {
   assertEquals(parseClaudeUsage(display, SHOWN), {
@@ -267,30 +291,9 @@ esac`,
 Deno.test("Claude display is isolated, refreshed between passes and rechecked under the claim lock", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
-    const bin = fx.root + "/bin";
-    await Deno.mkdir(bin);
     const env = fx.env(SESSION_A);
-    env.PATH = bin;
-    env.HOME = fx.root;
-    await Deno.writeTextFile(
-      bin + "/tmux",
-      `#!/bin/sh
-set -eu
-test "$1" = -S && test "$3" = -f && test "$4" = /dev/null || exit 3
-test -z "\${TMUX-}\${DIRECTOR_TEST_PRIVATE-}" || exit 4
-case "$5" in
-  new-session)
-    test "\${14}" = /usr/bin/timeout && test "\${16}" = 15s || exit 5
-    test "\${17}" = claude && test "\${18}" = --safe-mode && test "\${19}" = /usage || exit 5
-    printf 'start\\n' >> "$HOME/calls"
-    ;;
-  capture-pane) /bin/cat "$HOME/screen" ;;
-  kill-server) printf 'stop\\n' >> "$HOME/calls" ;;
-  *) exit 6 ;;
-esac`,
-    );
-    await Deno.chmod(bin + "/tmux", 0o700);
-    await Deno.writeTextFile(fx.root + "/screen", current());
+    emptyHistory(env.HOME);
+    await installClaudeUsage(env, display);
     const director = fx.options(SESSION_A, {
       claudeCapacityCache: {},
       readCodexAccount: () => Promise.resolve(undefined),
@@ -300,8 +303,8 @@ esac`,
     assertObjectMatch(await directorCommand(["claude-usage"], { director }) as object, available);
     assertObjectMatch((await planningCapacities(run.runId, director))["claude-code"], available);
     assertEquals(await toolCapacity(run.runId, "claude-code", director), "available");
-    assertEquals(await Deno.readTextFile(fx.root + "/calls"), "start\nstop\n");
-    await Deno.writeTextFile(fx.root + "/screen", current().replace("3% used", "96% used"));
+    assertEquals(await Deno.readTextFile(env.HOME + "/calls"), "start\nstop\n");
+    await Deno.writeTextFile(env.HOME + "/screen", display.replace("3% used", "96% used"));
     const request = {
       repository: EPIC_SCOPE.repository,
       number: 2355,
@@ -318,25 +321,86 @@ esac`,
       Error,
       "Insufficient claude-code capacity in the weekly window: 4% remaining",
     );
-    await Deno.writeTextFile(fx.root + "/screen", current().replace("17% used", "95% used"));
+    await Deno.writeTextFile(env.HOME + "/screen", display.replace("17% used", "95% used"));
     await assertRejects(
       () => claimAssignment(run.runId, request, director),
       Error,
       "Insufficient claude-code capacity in the 5h window: 5% remaining",
     );
-    await Deno.writeTextFile(fx.root + "/screen", current().replace("17% used", "100% used"));
+    await Deno.writeTextFile(env.HOME + "/screen", display.replace("17% used", "100% used"));
     assertEquals(
       await toolCapacity(run.runId, "claude-code", { ...director, claudeCapacityCache: {} }),
       "exhausted",
     );
-    await Deno.writeTextFile(fx.root + "/screen", "Trust this folder?");
+    await Deno.writeTextFile(env.HOME + "/screen", fullWeek);
+    await assertRejects(
+      () => claimAssignment(run.runId, request, director),
+      Error,
+      "The claude-code allowance is unavailable",
+    );
+    const fresh = { ...director, claudeCapacityCache: {} };
+    assertEquals(await directorCommand(["claude-usage"], { director: fresh }), exhausted);
+    assertEquals((await planningCapacities(run.runId, fresh))["claude-code"], exhausted);
+    assertEquals(await toolCapacity(run.runId, "claude-code", fresh), "exhausted");
+    await Deno.writeTextFile(env.HOME + "/screen", display);
+    assertEquals(await readClaudeCapacity({ env: director.env }), available);
+    await Deno.writeTextFile(env.HOME + "/screen", "Trust this folder?");
     await assertRejects(
       () => claimAssignment(run.runId, request, director),
       Error,
       "Fresh Claude Code",
     );
-    assertEquals(await Deno.readTextFile(fx.root + "/calls"), "start\nstop\n".repeat(5));
+    assertEquals(await Deno.readTextFile(env.HOME + "/calls"), "start\nstop\n".repeat(8));
     assertEquals(await readClaudeCapacity({ env: () => undefined }), unknown);
+  }));
+
+Deno.test("Claude usage requires consecutive matching evidence before the display disappears", () =>
+  withDirectorFixture(async (fx) => {
+    const frames = [
+      fullWeek,
+      bothResets,
+      fullWeek,
+      fullWeek.replace("7pm", "8pm"),
+      fullWeek,
+      fullWeek.replace("Current session", "Current session · 2x"),
+      fullWeek,
+      fullWeek.replace("esc to close", "Esc to close"),
+      fullWeek,
+      fullWeek.replace("100%", "99%"),
+      fullWeek,
+    ];
+    for (const [index, frame] of frames.entries()) {
+      await Deno.writeTextFile(fx.root + "/frame" + index, frame);
+    }
+    await Deno.writeTextFile(
+      fx.root + "/tmux",
+      `#!/bin/sh
+case "$5" in
+  new-session) echo 0 > "$HOME/index" ;;
+  capture-pane)
+    read -r i < "$HOME/index"
+    echo $((i+1)) > "$HOME/index"
+    /bin/cat "$HOME/frame$i" ;;
+esac`,
+      { mode: 0o700 },
+    );
+    const read = () =>
+      readClaudeCapacity({
+        env: (name) => name === "HOME" || name === "PATH" ? fx.root : undefined,
+      });
+    assertEquals(await read(), unknown);
+    const captures = async () => Number(await Deno.readTextFile(fx.root + "/index"));
+    assertEquals(await captures(), frames.length + 1);
+
+    // Keep alternating the two closest readings for longer than the probe deadline.
+    for (let i = 0; i < 20; i++) {
+      await Deno.writeTextFile(
+        fx.root + "/frame" + i,
+        i % 2 ? fullWeek.replace("100%", "99%") : fullWeek,
+      );
+    }
+    assertEquals(await read(), unknown);
+    assert(await captures() > 3);
   }));
 
 Deno.test("Opus waits on the actual shortfall and a negative total estimate cannot authorize pickup", () =>

@@ -7,13 +7,41 @@ import {
   inspectSentinelFile,
   parseWorkerCount,
   partitionTestFiles,
+  readWorkerOutput,
   runCoverageWorkers,
   SENTINEL_CONTENT,
+  workerProgressReporter,
   WORKFLOW_SWITCH_TEST_LOG_PATH,
   WORKFLOW_SWITCH_TEST_PATH,
 } from "../src/coverage-check/run.ts";
 
 const REPO_ROOT = new URL("../", import.meta.url).pathname;
+
+Deno.test("worker progress follows output without exposing contents or masking a stall", async () => {
+  let time = 0;
+  const messages: string[] = [];
+  const progress = workerProgressReporter(() => messages.push("worker made progress"), () => time);
+  const stream = new TransformStream<Uint8Array>();
+  const writer = stream.writable.getWriter();
+  const result = readWorkerOutput(stream.readable, progress);
+  const bytes = new TextEncoder().encode("private € diagnostic");
+
+  time = 29_999;
+  await writer.write(bytes.slice(0, 9));
+  assertEquals(messages, []);
+  time = 30_000;
+  await writer.write(bytes.slice(9, 10));
+  assertEquals(messages, ["worker made progress"]);
+  time = 120_000; // No bytes arrive: elapsed time alone must not generate output.
+  await Promise.resolve();
+  assertEquals(messages, ["worker made progress"]);
+  await writer.write(new Uint8Array());
+  assertEquals(messages, ["worker made progress"]);
+  await writer.write(bytes.slice(10));
+  assertEquals(messages, ["worker made progress", "worker made progress"]);
+  await writer.close();
+  assertEquals(await result, "private € diagnostic");
+});
 
 Deno.test("Case 1: partitionTestFiles balances all discovered test/ files across 4 workers with top 4 heavy files separate", async () => {
   const files = await discoverTestFiles(join(REPO_ROOT, "test"));
@@ -259,4 +287,64 @@ Deno.test("Case 5 & Case 6: coverage-check.sh enforces 90% threshold on merged d
     passRes.stdout,
     "[coverage] OK: all-files line coverage 91.0% >= 90% threshold",
   );
+});
+
+Deno.test("runCoverageWorkers and inspectSentinelFile fail closed on sentinel .identities writes without leaking file contents", async () => {
+  const dir = await Deno.makeTempDir();
+  const secretMarker = "SECRET_IDENTITY_CONTENT_MARKER";
+  try {
+    const errLines: string[] = [];
+    const code = await runCoverageWorkers({
+      env: { COVERAGE_WORKERS: "2" },
+      covDir: dir,
+      files: ["test/id-file.test.ts", "test/id-empty.test.ts"],
+      executeWorker: async (args, workerEnv) => {
+        const identityDir = `${workerEnv.AGY_HOOK_RECORD_PATH}.identities`;
+        await Deno.mkdir(identityDir, { recursive: true, mode: 0o700 });
+        if (args.some((a) => a.includes("id-file.test.ts"))) {
+          await Deno.writeTextFile(
+            join(identityDir, "conv-secret.json"),
+            JSON.stringify({ secret: secretMarker }),
+            { mode: 0o600 },
+          );
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      stdout: () => {},
+      stderr: (line) => errLines.push(line),
+    });
+
+    assertEquals(code, 1);
+    const errText = errLines.join("\n");
+    assertStringIncludes(
+      errText,
+      "[coverage] FAIL: worker 1 wrote to its sentinel identity directory: empty directory created",
+    );
+    assertStringIncludes(
+      errText,
+      "[coverage] FAIL: worker 2 wrote to its sentinel identity directory: conv-secret.json",
+    );
+    assert(!errText.includes(secretMarker), "identity file contents must never be printed");
+
+    const fileSentinel = join(dir, "direct-file.jsonl");
+    await Deno.writeTextFile(fileSentinel, SENTINEL_CONTENT);
+    await Deno.mkdir(`${fileSentinel}.identities`, { recursive: true, mode: 0o700 });
+    await Deno.writeTextFile(
+      join(`${fileSentinel}.identities`, "alpha.json"),
+      JSON.stringify({ secret: secretMarker }),
+      { mode: 0o600 },
+    );
+    assertEquals(await inspectSentinelFile(fileSentinel, 4), [
+      "[coverage] FAIL: worker 4 wrote to its sentinel identity directory: alpha.json",
+    ]);
+
+    const emptySentinel = join(dir, "direct-empty.jsonl");
+    await Deno.writeTextFile(emptySentinel, SENTINEL_CONTENT);
+    await Deno.mkdir(`${emptySentinel}.identities`, { recursive: true, mode: 0o700 });
+    assertEquals(await inspectSentinelFile(emptySentinel, 5), [
+      "[coverage] FAIL: worker 5 wrote to its sentinel identity directory: empty directory created",
+    ]);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
 });

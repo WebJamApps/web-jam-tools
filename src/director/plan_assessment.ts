@@ -1,5 +1,5 @@
 /** Bind planning judgments to freshly inspected issue and existing-work evidence. */
-import { codexOverride, launchReservations } from "./codex_reservation_override.ts";
+import { codexOverride, readLaunchReservations } from "./codex_reservation_override.ts";
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { join } from "@std/path";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
@@ -25,7 +25,6 @@ import { readAgyBalances } from "./quota.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
-  activeAllowanceReservations,
   type AllowanceFitEvaluation,
   codexWindowLabel,
   countTerminalLiveJobs,
@@ -34,7 +33,9 @@ import {
   nativeWorkersToListing,
   type PendingReservationRef,
   readExternalLocalJobs,
+  readReservedAllowances,
   resolveTerminalOriginDetail,
+  verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "./terminal_capacity.ts";
 import {
@@ -481,8 +482,12 @@ export async function challengePlan(
     externalJobs,
     budget: DIRECTOR_TERMINAL_LIMIT,
   });
-  const activeReservations =
-    activeAllowanceReservations(runRecords, undefined, terminalCapacity.observed).counts;
+  const activeReservations = (await readReservedAllowances({
+    coordinatorSessionId: identity.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
+  })).counts;
   const liveNativeCount =
     Object.entries(nativeListing).filter(([name, status]) =>
       name !== "/root" && (status === "running" || status === "idle")
@@ -834,6 +839,13 @@ export async function readAssessedPlan(
         );
       }
     }
+    await verifyPendingClaimNotRunning({
+      runs: runRecords,
+      exclude,
+      coordinatorSessionId: record.coordinator.sessionId,
+      nativeListing,
+      externalJobs,
+    });
   }
   const terminalReport = await countTerminalLiveJobs({
     currentTerminal,
@@ -845,13 +857,13 @@ export async function readAssessedPlan(
     budget: saved.places,
     exclude,
   });
-  const reserved = await launchReservations(
-    record,
-    options,
-    runRecords,
+  const reserved = await readLaunchReservations(record, options, {
+    coordinatorSessionId: record.coordinator.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
     exclude,
-    terminalReport.observed,
-  );
+  });
   let codexLabels = current.capacities.codex.windowLabels;
   if (!codexLabels && !source.capacities && current.capacities.codex.remaining.length > 0) {
     try {

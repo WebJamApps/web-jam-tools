@@ -57,7 +57,7 @@ CHECK_MODE=0
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   CHECK_MODE=1
   for name in SESSION_START_HOOKS SESSION_END_HOOKS STOP_HOOKS SUBAGENT_START_HOOKS \
-    SUBAGENT_STOP_HOOKS USER_PROMPT_SUBMIT_HOOKS PRE_TOOL_USE_HOOKS CODEX_ONLY_PRE_TOOL_USE_HOOKS \
+    SUBAGENT_STOP_HOOKS USER_PROMPT_SUBMIT_HOOKS CODEX_PERMISSION_REQUEST_HOOKS PRE_TOOL_USE_HOOKS CODEX_ONLY_PRE_TOOL_USE_HOOKS \
     POST_TOOL_USE_HOOKS AGY_ONLY_PRE_TOOL_USE_HOOKS AGY_ONLY_PRE_INVOCATION_HOOKS; do
     if ! registrations="$(read_registration_array "$name")"; then
       echo "error: cannot read $name from $REPO_DIR/scripts/install-hooks.sh" >&2
@@ -431,6 +431,11 @@ AGY_SKILL_RUN_DEST="$HOOKS_DEST/agy-skill-run.sh"
 # shellcheck disable=SC2016
 AGY_SKILL_RUN_HOOK_COMMAND='$HOME/.claude/hooks/agy-skill-run-hook.sh'
 AGY_SKILL_RUN_ALLOW_ENTRY="command(/home/joshua/.claude/hooks/agy-skill-run.sh)"
+AGY_MANAGED_ALLOW_ENTRIES=(
+  "$AGY_SKILL_RUN_ALLOW_ENTRY"
+  "write_file($HOME/Dropbox/web-jam-llms)"
+  "write_file($HOME/WebJamApps)"
+)
 
 # Read versioned permissions as data, including rules that name protected paths.
 install_config_file="$(checkout_path "$reviewed_repo_real" "$REPO_DIR/scripts/install-hooks-config.json")"
@@ -754,7 +759,7 @@ record_check_status() {
 declare -A direct_hooks=([agy-hook-shim.sh]=1 [codex-reaper-startup-check.sh]=1)
 for entry in "${SESSION_START_HOOKS[@]}" "${SESSION_END_HOOKS[@]}" "${STOP_HOOKS[@]}" \
   "${SUBAGENT_START_HOOKS[@]}" "${SUBAGENT_STOP_HOOKS[@]}" "${USER_PROMPT_SUBMIT_HOOKS[@]}" \
-  "${PRE_TOOL_USE_HOOKS[@]}" "${CODEX_ONLY_PRE_TOOL_USE_HOOKS[@]}" "${POST_TOOL_USE_HOOKS[@]}" \
+  "${PRE_TOOL_USE_HOOKS[@]}" "${CODEX_ONLY_PRE_TOOL_USE_HOOKS[@]}" "${CODEX_PERMISSION_REQUEST_HOOKS[@]}" "${POST_TOOL_USE_HOOKS[@]}" \
   "${AGY_ONLY_PRE_INVOCATION_HOOKS[@]}"; do
   direct_hooks["${entry##*::}"]=1
 done
@@ -917,10 +922,12 @@ if [ "$agy_perm_status" -ne 0 ]; then
   echo "error: cannot read agy permissions from $AGY_SETTINGS_PATH" >&2
   READ_FAILURE=1
 else
-  if ! printf '%s\n' "$agy_perm_out" | grep -Fx "$AGY_SKILL_RUN_ALLOW_ENTRY" >/dev/null 2>&1; then
-    echo "drift: agy allow-list entry $AGY_SKILL_RUN_ALLOW_ENTRY is missing" >&2
-    DRIFT=1
-  fi
+  for entry in "${AGY_MANAGED_ALLOW_ENTRIES[@]}"; do
+    if ! jq -e --arg entry "$entry" 'index($entry) != null' <<< "$agy_perm_out" >/dev/null; then
+      echo "drift: agy allow-list entry $entry is missing" >&2
+      DRIFT=1
+    fi
+  done
 fi
 
 agents_md_status=0

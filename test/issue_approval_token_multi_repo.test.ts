@@ -1,3 +1,4 @@
+import { claudeRows, emptyHistory, json } from "./fixtures/agent_messages.ts";
 // issue_approval_token_multi_repo.test.ts — web-jam-tools#1858 "scripts/write_issue_approval_token:
 // one approval token covers every repository of an approved plan".
 //
@@ -46,17 +47,24 @@ interface Run {
 
 /** Runs the real writer CLI, authorized by a fixture transcript opening with /design-issue. */
 async function runWriter(dir: string, args: string[], tokenPath: string): Promise<Run> {
+  emptyHistory(dir);
   const transcript = `${dir}/transcript.jsonl`;
   await Deno.writeTextFile(
     transcript,
-    JSON.stringify({ type: "user", message: { role: "user", content: "/design-issue plan it" } }) +
-      "\n",
+    json(
+      ...claudeRows("test-conv", [{
+        type: "user",
+        origin: { kind: "human" },
+        message: { role: "user", content: "/design-issue plan it" },
+      }]),
+    ),
   );
   const output = await new Deno.Command(Deno.execPath(), {
     args: ["run", "--allow-env", "--allow-read", "--allow-write", WRITER, ...args],
     env: {
       ...Deno.env.toObject(),
       ISSUE_APPROVAL_TOKEN_PATH: tokenPath,
+      HOME: dir,
       WRITE_ISSUE_APPROVAL_TOKEN_TEST_TRANSCRIPT_PATH: transcript,
       WRITE_ISSUE_APPROVAL_TOKEN_TEST_CONVERSATION_ID: "test-conv",
     },

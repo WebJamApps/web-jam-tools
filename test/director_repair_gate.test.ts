@@ -122,3 +122,73 @@ Deno.test("unreadable, stale, changed and nonterminal evidence fails closed", as
   );
   eq(confirms, 0);
 });
+
+Deno.test("recorded force-push answer must match session, reply ID and timestamp before and after prompt", async () => {
+  const matching: RepairPushSnapshot = {
+    ...snapshot,
+    recordedAnswer: { ...event },
+  };
+  let prompts = 0, pushes = 0;
+  eq(
+    await guardedDirectorPush(prepared, true, {
+      ...authority,
+      snapshot: () => Promise.resolve({ ...matching }),
+      isTerminal: () => true,
+      confirm: () => {
+        prompts++;
+        return true;
+      },
+      push: () => {
+        pushes++;
+        return Promise.resolve(0);
+      },
+    }),
+    0,
+  );
+  eq([prompts, pushes], [1, 1]);
+
+  // Mismatch in reply ID, session or timestamp refuses before displaying the terminal prompt.
+  for (
+    const bad of [
+      { ...event, messageId: "human-2" },
+      { ...event, sessionId: "other" },
+      { ...event, timestamp: "2026-12-18T00:05:00Z" },
+    ]
+  ) {
+    let seen = 0, pushed = 0;
+    await rejected(() =>
+      guardedDirectorPush(prepared, true, {
+        ...authority,
+        snapshot: () => Promise.resolve({ ...snapshot, recordedAnswer: bad }),
+        isTerminal: () => true,
+        confirm: () => {
+          seen++;
+          return true;
+        },
+        push: () => {
+          pushed++;
+          return Promise.resolve(0);
+        },
+      })
+    );
+    eq([seen, pushed], [0, 0]);
+  }
+
+  // If the current human message changes while waiting for terminal confirmation, abort without pushing.
+  let reads = 0, afterPromptPushes = 0;
+  await rejected(() =>
+    guardedDirectorPush(prepared, true, {
+      ...authority,
+      humanRequest: () =>
+        Promise.resolve(++reads === 1 ? event : { ...event, messageId: "human-later" }),
+      snapshot: () => Promise.resolve({ ...matching }),
+      isTerminal: () => true,
+      confirm: () => true,
+      push: () => {
+        afterPromptPushes++;
+        return Promise.resolve(0);
+      },
+    })
+  );
+  eq(afterPromptPushes, 0);
+});

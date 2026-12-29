@@ -10,12 +10,14 @@ import { directorCommand } from "../scripts/director.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   nativeContinuationNotice,
-  observeNativeContinuation,
   prepareNativeContinuation,
   readCommand,
   readNativeContinuationInstruction,
 } from "../src/director/native_continue.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import type { RunRecord } from "../src/director/record.ts";
 import {
   advanceRepairCheckout,
   claimAssignment,
@@ -26,7 +28,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
-import { publishRecord, readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { newRunId, publishRecord, readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   ASTRA_AUTHOR,
   ASTRA_MODEL,
@@ -38,22 +40,70 @@ import {
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 
-for (const outcome of ["finished", "failed"] as const) {
-  Deno.test(`native continuation binds the exact saved worker, prompt and ${outcome} terminal turn`, () =>
+for (
+  const mode of [
+    "preparation",
+    "finished",
+    "failed",
+    "resumed",
+    "second-takeover",
+    "legacy-literal",
+    "legacy-opaque",
+    "raw-instruction",
+    "interrupted",
+    "opaque",
+    "lost-result",
+    "duplicate",
+    "earlier-edit",
+    "conflict",
+    "opaque-update",
+    "wrong-delivery-model",
+    "unmatched-update",
+    "changed-parent",
+    "wrong-worker",
+    "later-turn",
+    "outstanding",
+    "second-claim",
+    "late-write",
+    "failed-prior",
+    "missing-history",
+    "changed-generation",
+    "other-worker",
+    "lost-reservation",
+    "released-share-before-read",
+    "released-share-before-recovery",
+    "missing-reservation",
+    "changed-preparation",
+    "wrong-output",
+    "unrelated-hold",
+    "stale-listing",
+  ]
+) {
+  Deno.test(`native issue delivery and activity are independent (${mode})`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
+      const fixtures = {
+        readRoster: () => Promise.resolve(["GPT-6.3 Astra", "GPT-6.1 Terra", "Claude Opus"]),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+        allowanceMinimums: { codex: 0.1 },
+      };
       const balances: Record<string, number[]> = { codex: [0.9], "agy-gemini": [0.9, 0.9] };
       let late = 0, saves = 0;
       let saving: () => unknown = () => {};
-      const options = fx.options(SESSION_A, {
-        now: () => new Date(Date.now() + late),
-        readAllowanceBalances: () => Promise.resolve(balances),
-        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
-        beforeRename: async () => {
-          saves++;
-          await saving();
-        },
-      });
+      const options = fx.options(
+        SESSION_A,
+        mode === "preparation"
+          ? {
+            now: () => new Date(Date.now() + late),
+            readAllowanceBalances: () => Promise.resolve(balances),
+            allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+            beforeRename: async () => {
+              saves++;
+              await saving();
+            },
+          }
+          : fixtures,
+      );
       const run = await startRun(EPIC_SCOPE, options);
       const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
       const claim = await claimAssignment(run.runId, {
@@ -61,7 +111,7 @@ for (const outcome of ["finished", "failed"] as const) {
         number: 2355,
         skill: "work-issue",
         worker,
-        issueReviewer: "gemini-4-neon-high",
+        ...(mode === "preparation" ? { issueReviewer: "gemini-4-neon-high" } : {}),
       }, options);
       const task = await nativeTaskName(
         claim.handoffId,
@@ -159,263 +209,489 @@ for (const outcome of ["finished", "failed"] as const) {
         worktreeDigest: "a".repeat(64),
       }, options);
       let digest = "a".repeat(64);
-      const deps = {
-        verifyWorktree: () => Promise.resolve(true),
-        fingerprint: () => Promise.resolve(digest),
-      };
-      // The reviewer's evidence disappears while the continuation is being prepared.
-      const lapsing = {
-        ...deps,
-        fingerprint: () => {
-          delete balances["agy-gemini"];
-          return Promise.resolve(digest);
-        },
-      };
-      await assertRejects(
-        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, lapsing),
-        Error,
-        "Missing current agy-gemini capacity evidence",
-      );
-      balances["agy-gemini"] = [0.9, 0.9];
-      // So does the evidence for the worker's own allowance.
-      const exhausting = {
-        ...deps,
-        fingerprint: () => {
-          delete balances.codex;
-          return Promise.resolve(digest);
-        },
-      };
-      await assertRejects(
-        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, exhausting),
-        Error,
-        "Missing current codex capacity evidence",
-      );
-      balances.codex = [0.9];
-      // The evidence can also expire after it was read, while the worker and checkout are read again.
-      let prints = 0;
-      const expiring = {
-        ...deps,
-        fingerprint: async () => {
-          if (++prints === 2) {
-            late = 6 * 60_000;
-            await list();
-          }
-          return digest;
-        },
-      };
-      await assertRejects(
-        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, expiring),
-        Error,
-        "capacity evidence expired",
-      );
-      assertEquals(prints, 2);
-      late = 0;
-      await list();
-      // Its contents can stay the same while it stops being the saved checkout.
-      let looks = 0;
-      const switched = { ...deps, verifyWorktree: () => Promise.resolve(++looks < 2) };
-      await assertRejects(
-        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, switched),
-        Error,
-        "worktree cannot be verified",
-      );
-      assertEquals(looks, 2);
-      // Its contents change while the worker's session is read for the last time.
-      prints = 0;
-      const edited = {
-        ...deps,
-        fingerprint: () => Promise.resolve(++prints < 4 ? digest : "d".repeat(64)),
-      };
-      await assertRejects(
-        () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, edited),
-        Error,
-        "checkout changed during preparation",
-      );
-      assertEquals(prints, 4);
-      // Its evidence ends, or its contents change, while the notice is saved. Nothing is handed out.
-      let contents = digest;
-      const during: [() => unknown, string][] = [
-        [() => {
-          late = 6 * 60_000;
-          return list();
-        }, "capacity evidence expired"],
-        [() => contents = "d".repeat(64), "checkout changed during preparation"],
-      ];
-      for (const [happen, reason] of during) {
-        saves = 0;
-        // The claim is saved first, and the notice second.
-        saving = () => saves === 2 && happen();
-        const saved = { ...deps, fingerprint: () => Promise.resolve(contents) };
-        await assertRejects(
-          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, saved),
-          Error,
-          reason,
-        );
-        [late, contents, saving] = [0, digest, () => {}];
-        await list();
-        assertEquals(saves, 3);
-        const left = await readRun(run.runId, options);
-        assert("record" in left);
-        const { native, outcome } = left.record.assignments[0].continuation!;
-        assertEquals([native, outcome?.attempted], [undefined, false]);
-      }
-      // Another run starts to hold most of the reviewer's allowance during the last checks.
-      looks = 0;
-      const { runId } = run, other = `${runId.slice(0, -1)}${runId.endsWith("0") ? "1" : "0"}`;
-      const competing = {
-        ...deps,
-        verifyWorktree: async () => {
-          if (++looks < 2) return true;
-          const saved = await readRun(runId, options);
-          assert("record" in saved);
-          const next = structuredClone(saved.record), [work] = next.assignments;
-          next.runId = other;
-          Object.assign(work, { key: `${EPIC_SCOPE.repository}#2360`, number: 2360 });
-          delete work.continuation;
-          work.handoffs[0].allowanceReservation!.minimums = { codex: 0.1, "agy-gemini": 0.85 };
-          await publishRecord(next, options);
-          return true;
-        },
-      };
-      await assertRejects(
-        () => prepareNativeContinuation(runId, claim.key, "Too late.", options, competing),
-        Error,
-        "Insufficient agy-gemini",
-      );
-      await Deno.remove(runPaths(other, options).dir, { recursive: true });
-      // Whichever read first shows too little stops it, up to the last one before the work is sent.
-      let prepared: Awaited<ReturnType<typeof prepareNativeContinuation>> | undefined;
-      let reads = 0;
-      for (const enough of [0, 1, 2]) {
-        reads = 0;
-        const falling = {
-          ...options,
-          readAllowanceBalances: () =>
-            Promise.resolve({ ...balances, codex: [reads++ < enough ? 0.9 : 0.02] }),
+      if (mode === "preparation") {
+        const deps = {
+          verifyWorktree: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(digest),
         };
-        const prepare = () =>
-          prepareNativeContinuation(
-            run.runId,
-            claim.key,
-            "Continue the saved work.",
-            falling,
-            deps,
+        // The reviewer's evidence disappears while the continuation is being prepared.
+        const lapsing = {
+          ...deps,
+          fingerprint: () => {
+            delete balances["agy-gemini"];
+            return Promise.resolve(digest);
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, lapsing),
+          Error,
+          "Missing current agy-gemini capacity evidence",
+        );
+        balances["agy-gemini"] = [0.9, 0.9];
+        // So does the evidence for the worker's own allowance.
+        const exhausting = {
+          ...deps,
+          fingerprint: () => {
+            delete balances.codex;
+            return Promise.resolve(digest);
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, exhausting),
+          Error,
+          "Missing current codex capacity evidence",
+        );
+        balances.codex = [0.9];
+        // The evidence can also expire after it was read, while the worker and checkout are read again.
+        let prints = 0;
+        const expiring = {
+          ...deps,
+          fingerprint: async () => {
+            if (++prints === 2) {
+              late = 6 * 60_000;
+              await list();
+            }
+            return digest;
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, expiring),
+          Error,
+          "capacity evidence expired",
+        );
+        assertEquals(prints, 2);
+        late = 0;
+        await list();
+        // Its contents can stay the same while it stops being the saved checkout.
+        let looks = 0;
+        const switched = { ...deps, verifyWorktree: () => Promise.resolve(++looks < 2) };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, switched),
+          Error,
+          "worktree cannot be verified",
+        );
+        assertEquals(looks, 2);
+        // Its contents change while the worker's session is read for the last time.
+        prints = 0;
+        const edited = {
+          ...deps,
+          fingerprint: () => Promise.resolve(++prints < 4 ? digest : "d".repeat(64)),
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, edited),
+          Error,
+          "checkout changed during preparation",
+        );
+        assertEquals(prints, 4);
+        // Its evidence ends, or its contents change, while the notice is saved. Nothing is handed out.
+        let contents = digest;
+        const during: [() => unknown, string][] = [
+          [() => {
+            late = 6 * 60_000;
+            return list();
+          }, "capacity evidence expired"],
+          [() => contents = "d".repeat(64), "checkout changed during preparation"],
+        ];
+        for (const [happen, reason] of during) {
+          saves = 0;
+          // The claim is saved first, and the notice second.
+          saving = () => saves === 2 && happen();
+          const saved = { ...deps, fingerprint: () => Promise.resolve(contents) };
+          await assertRejects(
+            () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, saved),
+            Error,
+            reason,
           );
-        if (enough < 2) {
-          await assertRejects(prepare, Error, "Insufficient codex");
-          assertEquals(reads, enough + 1);
-        } else prepared = await prepare();
+          [late, contents, saving] = [0, digest, () => {}];
+          await list();
+          assertEquals(saves, 3);
+          const left = await readRun(run.runId, options);
+          assert("record" in left);
+          const { native, outcome } = left.record.assignments[0].continuation!;
+          assertEquals([native, outcome?.attempted], [undefined, false]);
+        }
+        // Another run starts to hold most of the reviewer's allowance during the last checks.
+        looks = 0;
+        const { runId } = run, other = `${runId.slice(0, -1)}${runId.endsWith("0") ? "1" : "0"}`;
+        const competing = {
+          ...deps,
+          verifyWorktree: async () => {
+            if (++looks < 2) return true;
+            const saved = await readRun(runId, options);
+            assert("record" in saved);
+            const next = structuredClone(saved.record), [work] = next.assignments;
+            next.runId = other;
+            Object.assign(work, { key: `${EPIC_SCOPE.repository}#2360`, number: 2360 });
+            delete work.continuation;
+            work.handoffs[0].allowanceReservation!.minimums = { codex: 0.1, "agy-gemini": 0.85 };
+            await publishRecord(next, options);
+            return true;
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(runId, claim.key, "Too late.", options, competing),
+          Error,
+          "Insufficient agy-gemini",
+        );
+        await Deno.remove(runPaths(other, options).dir, { recursive: true });
+        // Whichever read first shows too little stops it, up to the last one before the work is sent.
+        let prepared: Awaited<ReturnType<typeof prepareNativeContinuation>> | undefined;
+        let reads = 0;
+        for (const enough of [0, 1, 2]) {
+          reads = 0;
+          const falling = {
+            ...options,
+            readAllowanceBalances: () =>
+              Promise.resolve({ ...balances, codex: [reads++ < enough ? 0.9 : 0.02] }),
+          };
+          const prepare = () =>
+            prepareNativeContinuation(
+              run.runId,
+              claim.key,
+              "Continue the saved work.",
+              falling,
+              deps,
+            );
+          if (enough < 2) {
+            await assertRejects(prepare, Error, "Insufficient codex");
+            assertEquals(reads, enough + 1);
+          } else prepared = await prepare();
+        }
+        assert(prepared);
+        assertEquals([reads, prepared.target], [2, path]);
+        await assertRejects(() =>
+          prepareNativeContinuation(run.runId, claim.key, "duplicate", options, deps)
+        );
+        return;
       }
-      assert(prepared);
-      assertEquals([reads, prepared.target], [2, path]);
-      await assertRejects(() =>
-        prepareNativeContinuation(run.runId, claim.key, "duplicate", options, deps)
-      );
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
-      );
-      await append(SESSION_A, [
-        {
-          type: "response_item",
-          payload: {
-            type: "function_call",
-            namespace: "collaboration",
-            name: "followup_task",
+      const deps = {
+        verifyAgyWorktree: () => Promise.resolve(true),
+        fingerprint: () => Promise.resolve(digest),
+        toolCapacity: () => Promise.resolve("available" as const),
+      };
+      const key = claim.key, runId = run.runId;
+      const command = (args: string[], director = options) =>
+        directorCommand(args, { ...deps, director });
+      const prepare = () =>
+        command(["prepare-codex-continuation", runId, key, "Continue the saved work."]);
+      const prepared = await prepare() as Awaited<ReturnType<typeof prepareNativeContinuation>>;
+      const id = prepared.continuationId;
+      assertEquals(prepared.target, path);
+      await assertRejects(prepare);
+      const observe = () => command(["observe-codex-continuation", runId, key, id]);
+      await assertRejects(observe);
+      const state = async () => {
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        return saved.record;
+      };
+      const notify = async (call: string, message: string, follow = false) => {
+        await append(SESSION_A, [
+          {
+            type: "response_item",
+            payload: {
+              type: "function_call",
+              namespace: "collaboration",
+              name: follow ? "followup_task" : "send_message",
+              status: "completed",
+              call_id: call,
+              arguments: JSON.stringify({ target: path, message }),
+            },
+          },
+          {
+            type: "response_item",
+            payload: { type: "function_call_output", call_id: call, output: "" },
+          },
+        ]);
+        await append(SESSION_B, [
+          { type: "inter_agent_communication_metadata", payload: { trigger_turn: follow } },
+          {
+            type: "response_item",
+            payload: {
+              type: "agent_message",
+              author: "/root",
+              recipient: path,
+              internal_chat_message_metadata_passthrough: { turn_id: "second" },
+              content: [{ type: "input_text", text: "wrapper" }, {
+                type: "encrypted_content",
+                encrypted_content: message,
+              }],
+            },
+          },
+        ]);
+      };
+      const operation = (type: string, item: Record<string, unknown>) => ({
+        type: "event_msg",
+        payload: { type, thread_id: SESSION_B, turn_id: "second", item },
+      });
+      const edit = operation("item_completed", {
+        type: "FileChange",
+        id: "change",
+        status: "completed",
+      });
+      const legacy = mode.startsWith("legacy-");
+      await append(SESSION_A, [{
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          thread_id: SESSION_A,
+          item: {
+            type: "CommandExecution",
+            id: "prep",
             status: "completed",
-            call_id: "follow",
-            arguments: JSON.stringify({ target: path, message: prepared.prompt }),
+            exit_code: 0,
+            aggregated_output: JSON.stringify(
+              legacy ? { ...prepared, notice: undefined } : prepared,
+            ),
           },
         },
-        {
-          type: "response_item",
-          payload: {
-            type: "function_call_output",
-            call_id: "follow",
-            output: "",
-          },
-        },
-      ]);
-      await list();
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
-      );
+      }]);
       await append(SESSION_B, [event("second", "task_started"), {
         type: "turn_context",
         payload: { model: worker.model, effort: worker.effort, turn_id: "second" },
-      }, event("second", "task_complete")]);
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
+      }]);
+      const opaque = "gAAAAABr" + "b".repeat(90) + "==";
+      await notify(
+        "follow",
+        mode === "legacy-literal" || mode === "raw-instruction" ? prepared.prompt : opaque,
+        true,
       );
-      await append(SESSION_B, [
-        event("third", "task_started"),
-        {
-          type: "turn_context",
-          payload: { model: worker.model, effort: worker.effort, turn_id: "third" },
-        },
-        { type: "inter_agent_communication_metadata", payload: { trigger_turn: "follow" } },
-        {
-          type: "response_item",
-          payload: {
-            type: "agent_message",
-            author: "/root/other",
-            recipient: path,
-            internal_chat_message_metadata_passthrough: { turn_id: "third" },
-            content: [{ type: "input_text", text: "wrapper" }, {
-              type: "encrypted_content",
-              encrypted_content: prepared.prompt,
-            }],
+      await notify("update-1", "Status update one");
+      const read = () =>
+        command(["read-codex-continuation", runId, key, id], fx.options(SESSION_B, fixtures));
+      const releaseCodexShare = (record: RunRecord) => {
+        const reservation = record.assignments[0].continuation!.allowanceReservation!;
+        reservation.releases = [{
+          allowance: "codex",
+          roles: ["worker"],
+          amount: reservation.minimums?.codex,
+          releasedAt: new Date().toISOString(),
+          basis: "operator-accepted",
+          reason: "The operator released the worker share",
+          evidence: "preview:fixture",
+          authorization: "approval:fixture",
+          decidedBy: { sessionId: SESSION_A, coordinatorGeneration: record.coordinator.generation },
+        }];
+      };
+      if (mode === "released-share-before-read") {
+        const record = await state();
+        releaseCodexShare(record);
+        await saveRecord(record, options);
+        await assertRejects(read, Error, "The continuation reservation is no longer active");
+        assertEquals((await state()).assignments[0].continuation?.native?.read, undefined);
+        return;
+      }
+      if (!legacy && mode !== "opaque" && mode !== "raw-instruction") {
+        const result = await read();
+        await assertRejects(read);
+        if (mode === "earlier-edit") await append(SESSION_B, [edit]);
+        const execution = operation("item_completed", {
+          type: "CommandExecution",
+          id: "receipt",
+          status: "completed",
+          exit_code: 0,
+          command: ["/bin/bash", "-lc", readCommand(runId, key, id)],
+          aggregated_output: JSON.stringify(
+            mode === "wrong-output" ? { ...Object(result), instructions: "different" } : result,
+            null,
+            2,
+          ),
+        });
+        if (mode !== "lost-result") await append(SESSION_B, [execution]);
+        if (mode === "duplicate") await append(SESSION_B, [execution]);
+      }
+      // A distinct opaque update can match both histories without proving it was progress.
+      const update = mode === "opaque-update"
+        ? "gAAAAABr" + "c".repeat(90) + "=="
+        : "Status update two";
+      await notify("update-2", update, mode === "conflict");
+      if (mode === "outstanding") {
+        await append(SESSION_B, [
+          operation("item_started", { type: "CommandExecution", id: "save" }),
+        ]);
+      }
+      if (mode !== "earlier-edit") await append(SESSION_B, [edit]);
+      if (mode !== "interrupted" && mode !== "second-takeover") {
+        await append(SESSION_B, [
+          event("second", mode === "failed" ? "turn_aborted" : "task_complete"),
+        ]);
+      }
+      if (mode === "later-turn") {
+        await append(SESSION_B, [
+          event("third", "task_started"),
+          {
+            type: "turn_context",
+            payload: { model: worker.model, effort: worker.effort, turn_id: "third" },
           },
-        },
-        event("third", "task_complete"),
-      ]);
-      await assertRejects(
-        () =>
-          observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps),
-        Error,
-        "unverified",
-      );
-      await append(SESSION_B, [
-        event("fourth", "task_started"),
-        {
-          type: "turn_context",
-          payload: { model: worker.model, effort: worker.effort, turn_id: "fourth" },
-        },
-        { type: "inter_agent_communication_metadata", payload: { trigger_turn: "follow" } },
-        {
-          type: "response_item",
-          payload: {
-            type: "agent_message",
-            author: "/root",
-            recipient: path,
-            internal_chat_message_metadata_passthrough: { turn_id: "fourth" },
-            content: [{ type: "input_text", text: "wrapper" }, {
-              type: "encrypted_content",
-              encrypted_content: prepared.prompt,
-            }],
-          },
-        },
-        event("fourth", outcome === "finished" ? "task_complete" : "turn_aborted"),
-      ]);
-      if (outcome === "failed") await list({ failed: "failed" });
+          event("third", "task_complete"),
+        ]);
+      }
+      if (mode === "late-write") await append(SESSION_B, [edit]);
+      const replace = async (session: string, from: string, to: string) => {
+        const filename = fx.sessionPath(session);
+        const text = await Deno.readTextFile(filename);
+        assert(text.includes(from));
+        await Deno.writeTextFile(filename, text.replace(from, to));
+      };
+      if (mode === "changed-parent") await replace(SESSION_B, SESSION_A, SESSION_C);
+      if (mode === "wrong-delivery-model") await replace(SESSION_A, ASTRA_MODEL, worker.model);
+      if (mode === "failed-prior") await replace(SESSION_B, "task_complete", "turn_aborted");
+      if (mode === "wrong-worker") await replace(SESSION_B, SESSION_B, SESSION_C);
+      if (mode === "unmatched-update") {
+        await replace(SESSION_B, "Status update two", "Other instruction");
+      }
+      if (mode === "changed-preparation") {
+        await replace(SESSION_A, "Continue the saved work.", "Other instruction");
+      }
+      if (mode === "missing-history") await Deno.remove(fx.sessionPath(SESSION_A));
+      const before = await state();
+      const pending = before.assignments[0].continuation!;
+      if (legacy) delete pending.native!.noticeDigest;
+      if (mode === "second-claim") {
+        const rival = structuredClone(before.assignments[0]);
+        rival.key = `${EPIC_SCOPE.repository}#2356`;
+        rival.number = 2356;
+        rival.handoffs[0].id = crypto.randomUUID();
+        delete rival.continuation;
+        await saveRecord({ ...before, runId: newRunId(new Date()), assignments: [rival] }, options);
+      }
+      if (mode === "changed-generation") pending.coordinatorGeneration = 2;
+      if (mode === "unrelated-hold") before.recoveryHolds = [key.toLowerCase()];
+      if (mode === "lost-reservation") {
+        pending.allowanceReservation!.releasedAt = pending.intendedAt;
+      }
+      if (mode === "missing-reservation") delete pending.allowanceReservation;
+      if (mode === "released-share-before-recovery") releaseCodexShare(before);
+      await saveRecord(before, options);
       digest = "b".repeat(64);
-      await observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps);
-      const saved = await readRun(run.runId, options);
-      assert("record" in saved);
-      assertEquals(saved.record.assignments[0].continuation?.outcome?.observableChange, true);
-      assertEquals(saved.record.assignments[0].continuation?.outcome?.turnStatus, outcome);
-      assertEquals(saved.record.assignments[0].worktreeDigest, digest);
-      await assertRejects(() =>
-        observeNativeContinuation(run.runId, claim.key, prepared.continuationId, options, deps)
+      if (mode === "finished" || mode === "failed") {
+        await list(mode === "failed" ? { failed: "aborted" } : { completed: "done" });
+        const attempts = await Promise.allSettled([observe(), observe()]);
+        assertEquals(attempts.filter((a) => a.status === "fulfilled").length, 1);
+      } else {
+        await fx.session(SESSION_C);
+        await fx.invocation(SESSION_C, `resume ${runId}`);
+        const director = fx.options(SESSION_C, {
+          ...fixtures,
+          readNativeListing: () =>
+            mode === "stale-listing" ? Promise.reject(new Error("stale")) : Promise.resolve({
+              "/root": "running",
+              ...(mode === "other-worker" ? { [path]: "running" as const } : {}),
+            }),
+        });
+        const recovery = {
+          ...deps,
+          director,
+          discover: discoverWithLabels(["Terra"]),
+          queueSource: { inspect: () => Promise.reject(new Error("unexpected PR")) },
+          codexCapacity: () => Promise.resolve({ status: "available" as const }),
+          agyClaudeUsage: () => Promise.resolve({ status: "available" as const }),
+          reviewRanks: () => Promise.resolve({ terra: 1, astra: 2 }),
+          readPlanEvidence: () =>
+            Promise.resolve({
+              places: 1,
+              active: [],
+              manual: [],
+              choices: {},
+              contributors: {},
+              reviewerSlots: {},
+            }),
+          checkRecoveryPlan: () => Promise.resolve(true),
+        };
+        const report = await directorCommand(["resume", runId], recovery) as {
+          assignments: { worker: string; delivery: string }[];
+          record: RunRecord;
+        };
+        const status = report.assignments[0];
+        assertEquals(
+          status.delivery,
+          ["resumed", "legacy-literal"].includes(mode) ? "verified" : "unknown",
+        );
+        if (
+          [
+            "opaque",
+            "legacy-opaque",
+            "resumed",
+            "lost-result",
+            "earlier-edit",
+            "wrong-output",
+            "wrong-delivery-model",
+          ]
+            .includes(mode)
+        ) {
+          assertEquals(status.worker, "stopped");
+        }
+        if (
+          [
+            "outstanding",
+            "failed-prior",
+            "late-write",
+            "later-turn",
+            "changed-parent",
+            "interrupted",
+            "wrong-worker",
+            "missing-history",
+            "conflict",
+            "opaque-update",
+            "unmatched-update",
+            "other-worker",
+            "stale-listing",
+          ].includes(mode)
+        ) {
+          assertEquals(status.worker, "unknown");
+        }
+        const held = () => directorCommand(["reconcile-held", runId, key], recovery);
+        if (mode === "second-takeover") {
+          const claude = new ClaudeSession(fx, crypto.randomUUID());
+          await claude.start(`resume ${runId}`);
+          await append(SESSION_B, [event("second", "task_complete")]);
+          await directorCommand(["resume", runId], {
+            ...recovery,
+            director: claude.options(fixtures),
+          });
+          assertEquals((await state()).coordinator.generation, 3);
+          assertEquals((await state()).coordinator.tool, "claude-code");
+        } else if (mode === "interrupted") {
+          await append(SESSION_B, [event("second", "task_complete")]);
+          await held();
+        } else if (mode === "unrelated-hold") {
+          await held();
+        } else await assertRejects(held);
+        await assertRejects(observe);
+        assertFalse((await Deno.readTextFile(fx.sessionPath(SESSION_C))).includes("followup_task"));
+      }
+      const saved = await state();
+      const assignment = saved.assignments[0], continuation = assignment.continuation!;
+      const proven = [
+        "finished",
+        "failed",
+        "resumed",
+        "interrupted",
+        "second-takeover",
+        "legacy-literal",
+        "unrelated-hold",
+      ].includes(mode);
+      assertEquals(
+        continuation.native?.delivery?.resultRef,
+        proven ? legacy ? "prep" : "receipt" : undefined,
       );
+      assertEquals(
+        continuation.native?.delivery?.observedGeneration,
+        proven ? saved.coordinator.generation : undefined,
+      );
+      assertEquals(
+        continuation.outcome?.turnStatus,
+        proven ? mode === "failed" ? "failed" : "finished" : undefined,
+      );
+      assertEquals(continuation.outcome?.observableChange, proven ? true : undefined);
+      assertEquals(assignment.worktreeDigest, proven ? digest : "a".repeat(64));
+      assertEquals(
+        !!saved.recoveryHolds?.includes(key.toLowerCase()),
+        !proven || mode === "unrelated-hold",
+      );
+      assertEquals(assignment.status, "dispatched");
+      assertFalse(JSON.stringify(saved).includes(prepared.prompt));
+      if (!proven) assertEquals(continuation, pending);
     }));
 }
 

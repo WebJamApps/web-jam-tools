@@ -50,7 +50,7 @@ async function matchesRequest(a: Assignment, prompt: unknown) {
 
 /** Require the original command and its own structured, terminal refusal. Mixed content,
  * free-form explanations, human responses and outstanding tool calls remain unresolved. */
-async function claudeTurn(a: Assignment, env: Env, start: number, end: number) {
+async function claudeTurn(a: Assignment, env: Env, start: number, end: number, settle = false) {
   const session = a.worker.sessionRef!;
   const { rows } = await readClaudeRecord(session, env);
   const branch = currentBranch(rows);
@@ -97,6 +97,9 @@ async function claudeTurn(a: Assignment, env: Env, start: number, end: number) {
         row.type !== "user" || block.type !== "tool_result" ||
         typeof block.tool_use_id !== "string" || !calls.has(block.tool_use_id)
       ) return;
+      // The permission notice alone says nothing about earlier commands. An unobserved
+      // background process or ambiguous side effect precludes automatic retirement.
+      if (settle && block.is_error !== true) return;
       if (block.is_error === true) {
         const denied = typeof block.content === "string" &&
           /^Permission to use ([\w:-]+) has been denied because Claude Code is running in (?:don't ask|dontAsk) mode\.?$/
@@ -109,7 +112,7 @@ async function claudeTurn(a: Assignment, env: Env, start: number, end: number) {
     if (
       row.type === "assistant" && row.message?.stop_reason === "tool_deferred_unavailable" &&
       row === turn.at(-1) &&
-      calls.size === 1
+      calls.size === 1 && !settle
     ) {
       return row.uuid;
     }
@@ -162,6 +165,28 @@ async function agyTurn(a: Assignment, env: Env, start: number, end: number) {
     result?.source === "SYSTEM" && result.status === "DENIED" && result.type === "TOOL_RESULT" &&
     result.permission_mode === "request-review" && result.reason === "UNATTENDED" && !result.content
   ) return String(last);
+}
+
+/** Re-read the last turn, including activity since the notice was recorded. */
+export async function refusedBeforePosting(a: Assignment, env: Env = Deno.env.get) {
+  const notice = workerRestriction(a), handoff = a.handoffs.at(-1);
+  const outcome = handoff?.outcome;
+  if (
+    a.skill !== "pr-review" || a.status !== "dispatched" || !a.prAction ||
+    a.continuation || !a.worker.sessionRef || a.worker.tool === "codex" ||
+    !handoff || !notice || notice.turn !== `handoff:${handoff.id}` ||
+    outcome?.status !== "dispatched" || outcome.turnStatus !== "blocked" ||
+    outcome.sessionRef !== a.worker.sessionRef || outcome.reportedModel !== a.worker.model ||
+    handoff.started?.sessionRef !== a.worker.sessionRef ||
+    handoff.started.reportedModel !== a.worker.model ||
+    notice.recordedAt !== outcome.recordedAt
+  ) return false;
+  const start = Date.parse(handoff.intendedAt);
+  const end = Date.parse(notice.original?.askedAt ?? notice.recordedAt);
+  const turn = a.worker.tool === "claude-code"
+    ? await claudeTurn(a, env, start, end, true)
+    : await agyTurn(a, env, start, end);
+  return !!turn && (!notice.original || turn === notice.transcriptTurn);
 }
 
 async function verifiedNotice(run: RunRecord, question: PendingQuestion, env: Env) {

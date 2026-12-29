@@ -1,6 +1,8 @@
 /** Consume a reserved PR handoff only after rereading its target and checkout. */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
-import { verifyCoordinator } from "./identity.ts";
+import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
+import { PR_CALLER_REFUSED } from "./agy.ts";
 import { invocationDigest, readDirectorInvocation } from "./invocation.ts";
 import {
   activeAssignment,
@@ -8,9 +10,14 @@ import {
   hasBlockingQuestion,
   sameCoordinator,
 } from "./record.ts";
-import { consumeAgyPrLaunch, type DirectorOptions, recordPrLaunchRefusal } from "./run.ts";
+import {
+  consumeAgyPrLaunch,
+  type DirectorOptions,
+  LaunchEvidenceRefusal,
+  recordPrLaunchRefusal,
+} from "./run.ts";
 import { readRun } from "./store.ts";
-import { worktreeFingerprint } from "./progress.ts";
+import { readGitEvidence, worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -75,9 +82,13 @@ async function head(path: string): Promise<string> {
 }
 
 async function clean(path: string): Promise<boolean> {
+  const entries = await readGitEvidence(path, ["ls-files", "-v", "-z"]);
+  const names = new TextDecoder().decode(entries).split("\0");
+  if (names.pop() !== "" || names.some((entry) => !entry.startsWith("H "))) return false;
   const result = await new Deno.Command("git", {
     args: ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     cwd: path,
+    env: { GIT_OPTIONAL_LOCKS: "0" },
     stdin: "null",
     stdout: "piped",
     stderr: "null",
@@ -156,7 +167,14 @@ export async function verifyAndConsumeAgyPr(
 ): Promise<boolean> {
   if (!supportedNewLaunch("agy", model)) return false;
   const coordinator = await verifyCoordinator(options);
-  const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options);
+  let uncertain: UncertainAuthorship | undefined;
+  const call = await (options.readInvocation ?? readDirectorInvocation)(coordinator, options).catch(
+    (error) => {
+      if (!(error instanceof UncertainAuthorship)) throw error;
+      uncertain = error;
+      return readDirectorInvocation(coordinator, options, "record-refusal");
+    },
+  );
   const saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
@@ -195,6 +213,7 @@ export async function verifyAndConsumeAgyPr(
     }
     return false;
   };
+  if (uncertain) return await refuse(uncertain.message);
   try {
     if (handoff.terminalOrigin) {
       const resolved = await resolveTerminalOriginDetail(options);
@@ -250,41 +269,60 @@ export async function verifyAndConsumeAgyPr(
   }
   try {
     await consumeAgyPrLaunch(runId, key, handoffId, model, action, options, saved.record);
-  } catch {
+  } catch (error) {
+    if (error instanceof UncertainAuthorship || error instanceof LaunchEvidenceRefusal) {
+      return await refuse(error.message);
+    }
     return await refuse("Terminal or allowance reservation could not be verified before launch");
   }
   return true;
 }
 
+/** Only the reserved wrapper receives this one-use value on its private stdin pipe. */
+async function installedGuard(
+  runId: string,
+  key: string,
+  handoffId: string,
+): Promise<AgyPrGuardOptions> {
+  const bytes = new Uint8Array(37);
+  let used = 0;
+  while (used < bytes.length) {
+    const n = await Deno.stdin.read(bytes.subarray(used));
+    if (n === null) break;
+    used += n;
+  }
+  if (used !== 36) throw new Error("Missing Director launch challenge");
+  const digest = await invocationDigest(new TextDecoder().decode(bytes.subarray(0, used)));
+  const wrapper = Deno.ppid;
+  return {
+    recordRefusal: true,
+    readPrLauncher: async () => {
+      const saved = await readRun(runId);
+      if (!("record" in saved)) return undefined;
+      const item = activeAssignment(saved.record, key);
+      const handoff = item?.handoffs.at(-1), route = handoff?.agyPrRoute;
+      if (
+        !route || handoff.id !== handoffId || !item?.prAction || item.prAction.launchConsumed ||
+        handoff.launchRefusal || handoff.started || handoff.outcome ||
+        handoff.coordinatorGeneration !== saved.record.coordinator.generation ||
+        route.challengeDigest !== digest || Deno.ppid !== wrapper
+      ) return undefined;
+
+      return { wrapper, pid: route.pid, parent: route.parent };
+    },
+  };
+}
+
 if (import.meta.main) {
   try {
-    if (Deno.args.length === 7 && Deno.args[0] === "--refuse") {
-      if (
-        !await recordAgyPrRefusal(
-          Deno.args[2],
-          Deno.args[3],
-          Deno.args[4],
-          Deno.args[5],
-          Deno.args[6],
-          Deno.cwd(),
-          Deno.args[1],
-        )
-      ) Deno.exit(1);
-    } else if (
-      Deno.args.length !== 5 ||
-      !await verifyAndConsumeAgyPr(
-        Deno.args[0],
-        Deno.args[1],
-        Deno.args[2],
-        Deno.args[3],
-        Deno.args[4],
-        Deno.cwd(),
-        { recordRefusal: true },
-      )
-    ) {
+    if (Deno.args.length !== 5 || Deno.stdin.isTerminal()) Deno.exit(1);
+    const [runId, key, handoffId, model, prompt] = Deno.args;
+    const options = await installedGuard(runId, key, handoffId);
+    if (!await verifyAndConsumeAgyPr(runId, key, handoffId, model, prompt, Deno.cwd(), options)) {
       Deno.exit(1);
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof DirectorRefusal) Deno.exit(PR_CALLER_REFUSED);
     Deno.exit(1);
   }
 }

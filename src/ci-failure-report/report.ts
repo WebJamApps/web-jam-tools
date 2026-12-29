@@ -10,6 +10,8 @@
  * reports".
  */
 
+import { stripVTControlCharacters } from "node:util";
+import { allocate, type DiagnosticBlock, type Diagnostics, prepareDiagnostics } from "./limits.ts";
 import {
   findCredentialLiteral,
   FIXTURE_PRAGMA,
@@ -23,7 +25,7 @@ export const WITHHELD_FORMAT_UNVERIFIED =
   "(log text withheld: step output format could not be verified)";
 export const WITHHELD_SAFETY_FAILED = "(log text withheld: safety check failed)";
 export const PUBLIC_URL_UNAVAILABLE = "(public build URL unavailable)";
-export const EXCERPT_LINES = 30;
+export { EXCERPT_LINES } from "./limits.ts";
 export const CIRCLECI_V1 = "https://circleci.com/api/v1.1/project/github/WebJamApps";
 const REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
 
@@ -134,9 +136,13 @@ export function sanitizePublicBuildUrl(rawUrl: string | undefined | null): strin
   return null;
 }
 
+function normalizeLines(text: string): string {
+  return stripVTControlCharacters(text).replace(/\r\n?|[\u0085\u2028\u2029\v\f]/g, "\n");
+}
+
 /** Withhold signed URLs and credential-like content in a CI log before any of it is shown. */
 export function sanitizeLog(text: string): string {
-  const normalized = text.replace(/\r\n?/g, "\n")
+  const normalized = normalizeLines(text)
     .replace(PEM_BLOCK, WITHHELD)
     .replace(WRAPPED_CIRCLECI_PATH_SPLIT, WITHHELD_SIGNED_URL)
     .replace(WRAPPED_CIRCLECI_OUTPUT_URL, WITHHELD_SIGNED_URL)
@@ -186,15 +192,12 @@ export function assertSafeReportText(text: string): void {
 export interface ReportSafetyDeps {
   sanitize?: (text: string) => string;
   verifySafe?: (text: string) => void;
+  readBlocks?: (lines: readonly string[]) => DiagnosticBlock[];
 }
 
-export interface FailedStep {
+export interface FailedStep extends Diagnostics {
   step: string;
   exitCode: number | null;
-  /** The last lines of the step's output, already sanitized. */
-  excerpt: string[];
-  /** Fixed notice when log text is absent or withheld; never contains untrusted log content. */
-  withheldReason?: string;
 }
 
 export type CiReport =
@@ -204,6 +207,7 @@ export type CiReport =
     build: number;
     buildUrl: string;
     status: string;
+    machine?: string;
     failed: FailedStep[];
   };
 
@@ -221,10 +225,24 @@ interface BuildAction {
 }
 
 interface BuildDetail {
+  picard?: { resource_class?: { class?: unknown; cpu?: unknown; ram?: unknown } };
   build_num?: number;
   build_url?: string;
   status?: string;
   steps?: Array<{ name?: string; actions?: BuildAction[] }>;
+}
+
+function machineDescription(detail: BuildDetail): string | undefined {
+  const { class: name, cpu, ram } = detail.picard?.resource_class ?? {};
+  const parts = [];
+  if (
+    typeof name === "string" && /^[a-z][a-z0-9._+-]{0,31}$/.test(name) && sanitizeLog(name) === name
+  ) {
+    parts.push(name);
+  }
+  if (typeof cpu === "number" && Number.isFinite(cpu) && cpu > 0) parts.push(`${cpu} vCPUs`);
+  if (typeof ram === "number" && Number.isSafeInteger(ram) && ram > 0) parts.push(`${ram} MiB`);
+  return parts.length ? parts.join(", ") : undefined;
 }
 
 /** Returns only an HTTP status label or a fixed label — never raw URLs or exception text. */
@@ -234,9 +252,10 @@ function safeLookupErrorLabel(err: unknown): string {
   return m ? `HTTP ${m[1]}` : "network or parse error";
 }
 
-function sanitizeLabelField(value: string, fallback: string): string {
-  const cleaned = sanitizeLog(value).replace(/\n+/g, " ").trim();
+function sanitizeLabelField(value: unknown, fallback: string): string {
   try {
+    if (typeof value !== "string") return fallback;
+    const cleaned = sanitizeLog(value).replace(/\n+/g, " ").trim();
     assertSafeReportText(cleaned);
     return cleaned || fallback;
   } catch {
@@ -249,7 +268,7 @@ async function stepOutput(
   action: BuildAction,
   fetchJson: FetchJson,
   safetyDeps?: ReportSafetyDeps,
-): Promise<{ excerpt: string[]; withheldReason?: string }> {
+): Promise<Diagnostics> {
   if (!action.output_url) {
     return { excerpt: [], withheldReason: WITHHELD_NO_OUTPUT };
   }
@@ -270,20 +289,18 @@ async function stepOutput(
     return { excerpt: [], withheldReason: WITHHELD_FORMAT_UNVERIFIED };
   }
 
-  const rawText = (entries as Array<{ message: string }>).map((e) => e.message).join("");
-  if (rawText.trim() === "") {
-    return { excerpt: [], withheldReason: WITHHELD_NO_OUTPUT };
-  }
-
-  const sanitize = safetyDeps?.sanitize ?? sanitizeLog;
   const verifySafe = safetyDeps?.verifySafe ?? assertSafeReportText;
   try {
-    const sanitized = sanitize(rawText);
-    const lines = sanitized.replace(/\r\n?/g, "\n").split("\n");
+    const rawText = entries.map((e) => e.message).join("");
+    const sanitized = safetyDeps?.sanitize
+      ? safetyDeps.sanitize(normalizeLines(rawText))
+      : sanitizeLog(rawText);
+    verifySafe(sanitized);
+    const lines = sanitized.split("\n");
     while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
-    const excerpt = lines.slice(-EXCERPT_LINES);
-    verifySafe(excerpt.join("\n"));
-    return { excerpt };
+    if (!lines.length) return { excerpt: [], withheldReason: WITHHELD_NO_OUTPUT };
+    const blocks = safetyDeps?.readBlocks?.(lines) ?? [];
+    return checkedDiagnostics(prepareDiagnostics(lines, blocks));
   } catch {
     return { excerpt: [], withheldReason: WITHHELD_SAFETY_FAILED };
   }
@@ -338,6 +355,7 @@ export async function ciFailureReport(
   let detail: BuildDetail;
   try {
     detail = await fetchJson(`${base}/${newest.build_num}`) as BuildDetail;
+    if (!detail || typeof detail !== "object" || Array.isArray(detail)) throw new Error();
   } catch (err) {
     return {
       kind: "unknown",
@@ -350,10 +368,11 @@ export async function ciFailureReport(
       if (!action.failed) continue;
       const out = await stepOutput(action, fetchJson, safetyDeps);
       failed.push({
-        step: step.name ?? "(unnamed step)",
-        exitCode: typeof action.exit_code === "number" ? action.exit_code : null,
-        excerpt: out.excerpt,
-        ...(out.withheldReason ? { withheldReason: out.withheldReason } : {}),
+        step: sanitizeLabelField(step.name ?? "", "(unnamed step)"),
+        exitCode: typeof action.exit_code === "number" && Number.isFinite(action.exit_code)
+          ? action.exit_code
+          : null,
+        ...out,
       });
     }
   }
@@ -362,40 +381,74 @@ export async function ciFailureReport(
     build: newest.build_num,
     buildUrl: sanitizePublicBuildUrl(detail.build_url) ?? PUBLIC_URL_UNAVAILABLE,
     status: detail.status ?? "unknown",
+    ...(failed.length ? { machine: machineDescription(detail) } : {}),
     failed,
   };
 }
 
-function buildSafeReportLines(
-  report: Extract<CiReport, { kind: "read" }>,
-  forceWithheldAll: boolean,
-): string[] {
+type ReadReport = Extract<CiReport, { kind: "read" }>;
+const refused: Diagnostics = { excerpt: [], withheldReason: WITHHELD_SAFETY_FAILED };
+
+function verifyLines(lines: string[]) {
+  if (lines.some((line) => normalizeLines(line) !== line || line.includes("\n"))) {
+    throw new Error("Invalid diagnostic line");
+  }
+  assertSafeReportText(lines.join("\n"));
+}
+
+function checkedDiagnostics(step: Diagnostics): Diagnostics {
+  try {
+    if (step.withheldReason) return { excerpt: [], withheldReason: step.withheldReason };
+    verifyLines([step.setup ?? "", ...step.excerpt]);
+    for (const b of step.blocks ?? []) {
+      verifyLines([b.heading, b.error, b.location ?? "", ...b.details ?? []]);
+    }
+    return step;
+  } catch {
+    return refused;
+  }
+}
+
+function buildSafeReportLines(report: ReadReport, forceWithheldAll: boolean): string[] {
   const safeUrl = sanitizePublicBuildUrl(report.buildUrl) ?? PUBLIC_URL_UNAVAILABLE;
   const safeStatus = sanitizeLabelField(report.status, "unknown");
-  const lines = [`Build ${report.build} (${safeStatus}): ${safeUrl}`];
+  const header = `Build ${report.build} (${safeStatus}): ${safeUrl}`;
   if (!report.failed.length) {
-    lines.push(
+    return [
+      header,
       PASSED.has(report.status)
         ? "No step failed."
         : `No step has failed so far, but the build is ${safeStatus}: do not treat it as passing.`,
-    );
-    return lines;
+    ];
   }
-  for (const f of report.failed) {
-    const safeStep = sanitizeLabelField(f.step, "(unnamed step)");
-    lines.push("", `Failed step: ${safeStep} (exit ${f.exitCode ?? "unknown"})`);
-    if (forceWithheldAll) {
-      lines.push(`  ${WITHHELD_SAFETY_FAILED}`);
-    } else if (f.withheldReason) {
-      lines.push(`  ${f.withheldReason}`);
-    } else {
-      lines.push(
-        `Last ${f.excerpt.length} lines of its output, sanitized:`,
-        ...f.excerpt.map((l) => `  ${l}`),
-      );
+  const machine = report.machine ? ` — Machine: ${report.machine}` : "";
+  const actions = report.failed.map((step) =>
+    forceWithheldAll ? refused : checkedDiagnostics(step)
+  );
+  // A rejected selection returns its slots to the other actions. Each retry removes an action's data.
+  while (true) {
+    const { visible, selected, shown, summary } = allocate(actions);
+    let retry = false;
+    for (const item of selected) {
+      try {
+        verifyLines(item.lines);
+      } catch {
+        actions[item.action - 1] = refused;
+        retry = true;
+      }
     }
+    if (retry) continue;
+    const statuses = visible.map(({ setup, withheldReason }, index) => {
+      const { step, exitCode } = report.failed[index];
+      const name = sanitizeLabelField(step, "(unnamed step)");
+      const number = index + 1;
+      const status = `Failed step: ${name} (exit ${exitCode ?? "unknown"}) [action ${number}]`;
+      if (withheldReason) return `${status} ${withheldReason}`;
+      const tail = shown.has(number) ? ` (fallback lines shown: ${shown.get(number)})` : "";
+      return status + (setup ? ` ${setup}` : "") + tail;
+    });
+    return [header + machine, ...statuses, ...selected.flatMap((item) => item.lines), summary];
   }
-  return lines;
 }
 
 /** The report as text: the only form of CI output callers may quote. */
@@ -412,12 +465,16 @@ export function formatReport(report: CiReport, safetyDeps?: ReportSafetyDeps): s
     }
   }
 
-  const sanitize = safetyDeps?.sanitize ?? sanitizeLog;
-  try {
-    const candidate = sanitize(buildSafeReportLines(report, false).join("\n"));
-    verifySafe(candidate);
-    return candidate;
-  } catch {
-    return buildSafeReportLines(report, true).join("\n");
+  for (const withhold of [false, true]) {
+    try {
+      const lines = buildSafeReportLines(report, withhold);
+      verifyLines(lines);
+      const text = lines.join("\n");
+      safetyDeps?.verifySafe?.(text);
+      return text;
+    } catch {
+      // Rebuild from metadata only, then refuse even that if verification still fails.
+    }
   }
+  return WITHHELD_SAFETY_FAILED;
 }

@@ -1,9 +1,12 @@
-import { assert, assertEquals, assertFalse, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertFalse, assertRejects, assertThrows } from "@std/assert";
 import {
   activeAssignment,
   addApprovalRef,
   addHandoffIntent,
+  addOperationalBlocker,
   addPendingQuestion,
+  type AllowanceReleaseRequest,
+  type AllowanceRole,
   answerQuestion,
   approvalApplies,
   type ApprovalRef,
@@ -14,20 +17,44 @@ import {
   consumeApproval,
   endAssignment,
   type HandoffRequest,
+  isRunTrackedIssue,
   newRunRecord,
+  type OperationalBlocker,
+  operationalBlockersFor,
   parseRunRecord,
   recordHandoffOutcome,
   recordLaunchRefusal,
   recordNativeRead,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
+  releaseAllowanceShares,
   reportedTurn,
+  reservationRoles,
   type RunRecord,
+  supportedRepository,
   takeOver,
   unansweredQuestions,
   type WorkerRef,
 } from "../src/director/record.ts";
+import {
+  publishRecord,
+  readRun,
+  runPaths,
+  RunStoreError,
+  saveRecord,
+  serializeRecord,
+} from "../src/director/store.ts";
 import { ASTRA_AUTHOR, EPIC_SCOPE, SESSION_A, SESSION_B } from "./support/director_fixture.ts";
+import {
+  continuedRun,
+  heldRun,
+  NEON,
+  OTHER_KEY,
+  OTHER_RUN,
+  replacedContinuation,
+  reservation,
+  TERRA,
+} from "./support/director_reservation_fixture.ts";
 
 const RUN_ID = "20261218T090000Z-0123abcd";
 const NOW = "2026-12-18T09:00:00.000Z";
@@ -60,6 +87,28 @@ function intended(worker: WorkerRef = WORKERS.claude): RunRecord {
 function rule(fn: () => unknown, includes: string): void {
   assertThrows(fn, RecordRuleError, includes);
 }
+
+Deno.test("an assignment-only checkout must name the issues it reserved", () => {
+  const record = fresh();
+  const claim = {
+    id: crypto.randomUUID(),
+    repository: EPIC_SCOPE.repository,
+    number: 11,
+    head: "a".repeat(40),
+    baseBranch: "dev",
+    baseTip: "b".repeat(40),
+    status: "reserved",
+    path: "/tmp/fix-pr-11",
+    assignmentOnly: true,
+  };
+  const read = (fields: object) =>
+    parseRunRecord({ ...record, repairCheckouts: [{ ...claim, ...fields }] }, RUN_ID);
+  const linkedIssues = [KEY.toLowerCase()];
+  assertEquals(read({ linkedIssues }).repairCheckouts?.[0].linkedIssues, linkedIssues);
+  assertThrows(() => read({}), Error, "assignmentOnly");
+  assertThrows(() => read({ assignmentOnly: "true", linkedIssues }), Error, "assignmentOnly");
+  assertThrows(() => read({ linkedIssues: [] }), Error, "linkedIssues");
+});
 
 Deno.test("notice-aware runs fence older writers and never turn a worker stop into permission", () => {
   const blocked = recordHandoffOutcome(intended(), KEY, "handoff-1", {
@@ -1142,5 +1191,685 @@ Deno.test("recordNativeRead stores only references and fingerprints once and rej
     const bad = structuredClone(withRead);
     mutate(bad);
     assertThrows(() => parseRunRecord(bad, RUN_ID));
+  }
+});
+
+const SPLIT = () => reservation({ "agy-gemini": 0.15, codex: 0.12 });
+const held = () => heldRun(SPLIT());
+
+function releaseRequest(overrides: Partial<AllowanceReleaseRequest> = {}): AllowanceReleaseRequest {
+  return {
+    runId: OTHER_RUN,
+    coordinatorSessionId: SESSION_B,
+    coordinatorGeneration: 1,
+    key: OTHER_KEY,
+    handoffId: "handoff-1",
+    worker: NEON,
+    shares: [{ allowance: "agy-gemini", roles: ["worker"], amount: 0.15 }],
+    basis: "launch-refused",
+    reason: "The launcher refused before it started a worker",
+    evidence: "launch-receipt:1",
+    ...overrides,
+  };
+}
+
+Deno.test("releasing one share saves the decision, keeps the original evidence and leaves the rest", () => {
+  const before = held();
+  const after = releaseAllowanceShares(before, releaseRequest(), LATER);
+  const saved = after.assignments[0].handoffs[0].allowanceReservation;
+  assertEquals(saved, {
+    ...SPLIT(),
+    releases: [{
+      allowance: "agy-gemini",
+      roles: ["worker"],
+      amount: 0.15,
+      releasedAt: LATER,
+      basis: "launch-refused",
+      reason: "The launcher refused before it started a worker",
+      evidence: "launch-receipt:1",
+      decidedBy: { sessionId: SESSION_B, coordinatorGeneration: 1 },
+    }],
+  });
+  // Only the reservation changes: the work stays with its owner and stays uncertain.
+  const restored = structuredClone(after);
+  delete restored.assignments[0].handoffs[0].allowanceReservation!.releases;
+  assertEquals(restored, before);
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(after)), OTHER_RUN), after);
+  rule(() => releaseAllowanceShares(after, releaseRequest(), LATER), "already released");
+  const rest = releaseAllowanceShares(
+    after,
+    releaseRequest({ shares: [{ allowance: "codex", roles: ["reviewer"], amount: 0.12 }] }),
+    LATER,
+  );
+  assertEquals(
+    rest.assignments[0].handoffs[0].allowanceReservation?.releases?.map((item) => item.allowance),
+    ["agy-gemini", "codex"],
+  );
+});
+
+Deno.test("a release that does not match the current owner, attempt or amount changes nothing", () => {
+  const share = { allowance: "agy-gemini" as const, roles: ["worker" as const], amount: 0.15 };
+  const refused: Array<[string, Partial<AllowanceReleaseRequest>, string]> = [
+    ["another run", { runId: RUN_ID }, "current coordinator"],
+    ["another session", { coordinatorSessionId: SESSION_A }, "current coordinator"],
+    ["an earlier generation", { coordinatorGeneration: 2 }, "current coordinator"],
+    ["another assignment", { key: KEY }, "no longer holds"],
+    ["a replaced handoff", { handoffId: "handoff-0" }, "no longer holds"],
+    ["a missing continuation", { continuationId: "continuation-1" }, "continuation"],
+    ["another model", { worker: { ...NEON, model: "gemini-4-hydrogen-high" } }, "worker"],
+    ["another conversation", { worker: { ...NEON, sessionRef: "other" } }, "worker"],
+    ["another checkout", { worktree: "/tmp/other" }, "worker"],
+    ["no share", { shares: [] }, "selected share"],
+    ["a repeated share", { shares: [share, share] }, "already released"],
+    [
+      "an unreserved share",
+      { shares: [{ ...share, allowance: "claude-code" }] },
+      "not reserved",
+    ],
+    ["another amount", { shares: [{ ...share, amount: 0.14 }] }, "amount differs"],
+    ["an omitted amount", { shares: [{ allowance: "agy-gemini", roles: ["worker"] }] }, "amount"],
+    ["the wrong role", { shares: [{ ...share, roles: ["reviewer"] }] }, "covers the worker"],
+    ["a turn that never started", { basis: "turn-ended" }, "worker session"],
+    ["no operator authorization", { basis: "operator-accepted" }, "authorization"],
+    ["a borrowed authorization", { authorization: "approval:1" }, "authorization"],
+    ["no reason", { reason: " " }, "reason"],
+    ["no evidence", { evidence: "" }, "evidence"],
+  ];
+  for (const [name, change, message] of refused) {
+    const before = held(), copy = structuredClone(before);
+    assertThrows(
+      () => releaseAllowanceShares(before, releaseRequest(change), LATER),
+      RecordRuleError,
+      message,
+      name,
+    );
+    assertEquals(before, copy, name);
+  }
+  const taken = takeOver(held(), { sessionId: SESSION_A, author: ASTRA_AUTHOR }, LATER);
+  rule(() => releaseAllowanceShares(taken, releaseRequest(), LATER), "current coordinator");
+});
+
+Deno.test("a worker and reviewer on one allowance are released together or not at all", () => {
+  const shared = heldRun(reservation({ codex: 0.27 }), TERRA);
+  const ask = (roles: AllowanceRole[]) =>
+    releaseAllowanceShares(
+      shared,
+      releaseRequest({ worker: TERRA, shares: [{ allowance: "codex", roles, amount: 0.27 }] }),
+      LATER,
+    );
+  rule(() => ask(["worker"]), "worker and reviewer");
+  assertEquals(
+    ask(["reviewer", "worker"]).assignments[0].handoffs[0].allowanceReservation?.releases?.[0]
+      .roles,
+    ["worker", "reviewer"],
+  );
+  // A direct review has no later reviewer to keep.
+  const review = heldRun(reservation({ codex: 0.2 }), TERRA, "pr-review");
+  assertEquals(
+    reservationRoles(
+      review,
+      review.assignments[0],
+      "handoff-1",
+      reservation({ codex: 0.2 }),
+      "codex",
+    ),
+    ["worker"],
+  );
+});
+
+Deno.test("an original turn and its continuation are released separately", () => {
+  const session = { ...NEON, sessionRef: "conversation-1" };
+  const own = continuedRun(SPLIT(), reservation({ "agy-gemini": 0.1, codex: 0.05 }));
+  rule(
+    () =>
+      releaseAllowanceShares(
+        own,
+        releaseRequest({ worker: session, basis: "turn-ended" }),
+        LATER,
+      ),
+    "already released",
+  );
+  const after = releaseAllowanceShares(
+    own,
+    releaseRequest({
+      worker: session,
+      continuationId: "continuation-1",
+      shares: [{ allowance: "agy-gemini", roles: ["worker"], amount: 0.1 }],
+    }),
+    LATER,
+  );
+  assertEquals(after.assignments[0].handoffs, own.assignments[0].handoffs);
+  assertEquals(
+    after.assignments[0].continuation?.allowanceReservation?.releases?.[0].amount,
+    0.1,
+  );
+  // An older follow-up without its own reservation still spends the original's.
+  const inherited = continuedRun(SPLIT(), undefined);
+  delete inherited.assignments[0].handoffs[0].allowanceReservation!.releasedAt;
+  rule(
+    () =>
+      releaseAllowanceShares(
+        inherited,
+        releaseRequest({ worker: session, basis: "turn-ended" }),
+        LATER,
+      ),
+    "still depends",
+  );
+});
+
+Deno.test("the next continuation keeps the replaced one's release evidence", () => {
+  const saved = parseRunRecord(
+    JSON.parse(JSON.stringify(replacedContinuation())),
+    OTHER_RUN,
+  );
+  const assignment = saved.assignments[0];
+  assertEquals(assignment.continuation?.id, "continuation-2");
+  const [earlier] = assignment.settledContinuations!;
+  assertEquals([earlier.id, earlier.attempted], ["continuation-1", false]);
+  assertEquals(earlier.allowanceReservation.minimums, { "agy-gemini": 0.1, codex: 0.12 });
+  assertEquals(
+    earlier.allowanceReservation.releases?.map((item) => [item.allowance, item.amount]),
+    [
+      ["agy-gemini", 0.1],
+    ],
+  );
+  // Its pending review can still be settled, by naming that continuation.
+  const request = releaseRequest({
+    worker: { ...NEON, sessionRef: "conversation-1" },
+    continuationId: "continuation-1",
+    shares: [{ allowance: "codex", roles: ["reviewer"], amount: 0.12 }],
+  });
+  const after = releaseAllowanceShares(saved, request, LATER);
+  assertEquals(
+    after.assignments[0].settledContinuations![0].allowanceReservation.releases?.length,
+    2,
+  );
+  assertEquals(after.assignments[0].continuation, assignment.continuation);
+  rule(
+    () => releaseAllowanceShares(saved, { ...request, continuationId: "unknown" }, LATER),
+    "current continuation",
+  );
+  for (
+    const change of [
+      { id: "continuation-2" },
+      { attempted: "no" },
+      { allowanceReservation: undefined },
+    ]
+  ) {
+    const forged = structuredClone(saved);
+    Object.assign(forged.assignments[0].settledContinuations![0], change);
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN), Error, "settledContinuations");
+  }
+});
+
+Deno.test("a whole release needs a real time and cannot join separate releases", () => {
+  const partly = releaseAllowanceShares(held(), releaseRequest(), LATER);
+  for (
+    const [run, releasedAt] of [[held(), "invalid"], [partly, "invalid"], [partly, LATER]] as const
+  ) {
+    const forged = structuredClone(run);
+    forged.assignments[0].handoffs[0].allowanceReservation!.releasedAt = releasedAt;
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN), Error, "releasedAt");
+  }
+});
+
+Deno.test("a released reservation cannot start, continue or be copied to another attempt", () => {
+  const spent = releaseAllowanceShares(held(), releaseRequest(), LATER)
+    .assignments[0].handoffs[0].allowanceReservation!;
+  for (const used of [spent, { ...SPLIT(), releasedAt: LATER }]) {
+    rule(() => heldRun(used), "fresh allowance reservation");
+    rule(() => continuedRun(SPLIT(), used), "fresh allowance reservation");
+  }
+});
+
+Deno.test("a later end keeps the share an earlier release left reserved", () => {
+  const partly = releaseAllowanceShares(held(), releaseRequest(), LATER);
+  const ended = recordHandoffOutcome(partly, OTHER_KEY, "handoff-1", {
+    reportedModel: NEON.model,
+    sessionRef: "conversation-1",
+    turnStatus: "finished",
+  }, LATER);
+  const saved = ended.assignments[0].handoffs[0].allowanceReservation;
+  assertEquals([saved?.releasedAt, saved?.releases?.length], [undefined, 1]);
+});
+
+Deno.test("an unreadable release makes the whole record unreadable", () => {
+  const valid = releaseAllowanceShares(
+    held(),
+    releaseRequest({ basis: "operator-accepted", authorization: "approval:1" }),
+    LATER,
+  );
+  const changes: Array<(release: Record<string, unknown>) => void> = [
+    (item) => item.allowance = "claude-code",
+    (item) => item.amount = 0.1,
+    (item) => delete item.amount,
+    (item) => item.roles = [],
+    (item) => item.roles = ["worker", "worker"],
+    (item) => item.roles = ["owner"],
+    (item) => item.releasedAt = "yesterday",
+    (item) => item.basis = "guess",
+    (item) => item.reason = " ",
+    (item) => delete item.evidence,
+    (item) => delete item.decidedBy,
+    (item) => item.decidedBy = { sessionId: SESSION_B, coordinatorGeneration: 0 },
+    (item) => delete item.authorization,
+  ];
+  for (const change of changes) {
+    const forged = structuredClone(valid);
+    change(
+      forged.assignments[0].handoffs[0].allowanceReservation!.releases![0] as unknown as Record<
+        string,
+        unknown
+      >,
+    );
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN), Error, "releases", change.toString());
+  }
+  for (const releases of [[], {}, "all"]) {
+    const forged = structuredClone(valid) as unknown as {
+      assignments: Array<{ handoffs: Array<{ allowanceReservation: Record<string, unknown> }> }>;
+    };
+    forged.assignments[0].handoffs[0].allowanceReservation.releases = releases;
+    assertThrows(() => parseRunRecord(forged, OTHER_RUN));
+  }
+});
+
+Deno.test("operational blockers validate, survive takeover, reject private logs, and stay compatible with older records", () => {
+  const affectedIssue = "WebJamApps/web-jam-back#11";
+  const secondAffected = "WebJamApps/web-jam-back#12";
+  const toolingIssue = "WebJamApps/web-jam-tools#17";
+  const prKey = "pr:WebJamApps/web-jam-back#42";
+  const head = "a".repeat(40);
+  const baseTip = "b".repeat(40);
+  const toolRevision = "1".repeat(40);
+
+  // Older record from before this feature has no operationalBlockers field.
+  const older = fresh();
+  assertEquals(operationalBlockersFor(older), []);
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(older)), RUN_ID), older);
+  assertEquals(supportedRepository("webjamapps/WEB-JAM-TOOLS"), "WebJamApps/web-jam-tools");
+  assertEquals(supportedRepository("OtherOrg/web-jam-tools"), undefined);
+
+  const tracked: RunRecord = {
+    ...addHandoffIntent(
+      older,
+      {
+        repository: "WebJamApps/web-jam-back",
+        number: 42,
+        targetKind: "pr",
+        skill: "fix-pr",
+        worker: WORKERS.codex,
+        pullRequest: { number: 42 },
+        prAction: {
+          linkedIssues: [affectedIssue.toLowerCase()],
+          head,
+          baseBranch: "dev",
+          baseTip,
+          promptDigest: "c".repeat(64),
+          worktreeDigest: "d".repeat(64),
+          worktree: "/tmp/fix-pr-42",
+          action: "repair-base",
+          reviewer: "Astra",
+        },
+      },
+      "handoff-repair-1",
+      NOW,
+    ),
+    issues: [
+      { key: affectedIssue, status: "outstanding" },
+      { key: secondAffected, status: "outstanding" },
+      { key: "WebJamApps/web-jam-back#13", status: "completed" },
+    ],
+    dependencies: [
+      { issue: affectedIssue, blockedBy: "WebJamApps/web-jam-back#14" },
+    ],
+  };
+  assert(isRunTrackedIssue(tracked, affectedIssue));
+  assert(isRunTrackedIssue(tracked, "WebJamApps/web-jam-back#14"));
+  assertFalse(isRunTrackedIssue(tracked, "WebJamApps/web-jam-back#13"));
+  assertFalse(isRunTrackedIssue(tracked, "WebJamApps/web-jam-back#999"));
+  // An assignment alone must NOT qualify when issues, selectedIssueRefs, and dependencies are empty.
+  const assignmentOnly: RunRecord = {
+    ...tracked,
+    issues: [],
+    selectedIssueRefs: undefined,
+    dependencies: [],
+  };
+  assertFalse(isRunTrackedIssue(assignmentOnly, affectedIssue));
+
+  const validBlocker: OperationalBlocker = {
+    id: "ob-1",
+    issue: affectedIssue,
+    pullRequest: {
+      repository: "WebJamApps/web-jam-back",
+      number: 42,
+      head,
+      baseBranch: "dev",
+      baseTip,
+    },
+    assignment: prKey,
+    handoffId: "handoff-repair-1",
+    operation: "repair",
+    observation: {
+      ref: "handoff:handoff-repair-1",
+      check: "pr_worktree_progress.baseTip",
+      target: "a",
+      observedAt: NOW,
+      digest: "2".repeat(64),
+    },
+    toolRevision,
+    blockerIssue: toolingIssue,
+    reason: "pr_worktree_progress requires the prior baseTip even when it is an ancestor of dev",
+    judgmentDigest: "3".repeat(64),
+    coordinatorSessionId: SESSION_A,
+    coordinatorGeneration: 1,
+    lastCheckedAt: LATER,
+    nextStep: "follow-upstream",
+  };
+
+  const withBlocker = addOperationalBlocker(tracked, validBlocker);
+  assertEquals(operationalBlockersFor(withBlocker), [validBlocker]);
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(withBlocker)), RUN_ID), withBlocker);
+
+  // Two distinct affected tasks may share one upstream tooling issue with distinct observations.
+  const { pullRequest: _pr, assignment: _asgn, handoffId: _hid, ...baseBlocker } = validBlocker;
+  const sharedTooling = addOperationalBlocker(withBlocker, {
+    ...baseBlocker,
+    id: "ob-2",
+    issue: secondAffected,
+    observation: {
+      ...baseBlocker.observation,
+      ref: "handoff:handoff-repair-2",
+      digest: "6".repeat(64),
+    },
+    judgmentDigest: "7".repeat(64),
+  });
+  assertEquals(operationalBlockersFor(sharedTooling).length, 2);
+
+  // An independent failure (distinct check/observation) on the same issue is preserved.
+  const independentFailure = addOperationalBlocker(sharedTooling, {
+    ...baseBlocker,
+    id: "ob-3",
+    operation: "review",
+    observation: {
+      ...baseBlocker.observation,
+      ref: "handoff:handoff-review-1",
+      check: "review_post.guard",
+      digest: "8".repeat(64),
+    },
+    blockerIssue: "WebJamApps/web-jam-tools#19",
+    judgmentDigest: "9".repeat(64),
+  });
+  assertEquals(operationalBlockersFor(independentFailure).length, 3);
+
+  // Generation 1 operational blockers remain valid after takeover to generation 2.
+  const handedOff = takeOver(
+    independentFailure,
+    { sessionId: SESSION_B, author: ASTRA_AUTHOR },
+    LATER,
+  );
+  assertEquals(parseRunRecord(JSON.parse(JSON.stringify(handedOff)), RUN_ID), handedOff);
+
+  // Duplicate id, duplicate link, and contradictory second selection for the same evidence are refused.
+  rule(() => addOperationalBlocker(withBlocker, validBlocker), "already recorded");
+  rule(
+    () => addOperationalBlocker(withBlocker, { ...validBlocker, id: "ob-dup" }),
+    "already recorded",
+  );
+  rule(
+    () =>
+      addOperationalBlocker(withBlocker, {
+        ...validBlocker,
+        id: "ob-contradict-digest",
+        blockerIssue: "WebJamApps/web-jam-tools#18",
+      }),
+    "already recorded",
+  );
+  rule(
+    () =>
+      addOperationalBlocker(withBlocker, {
+        ...validBlocker,
+        id: "ob-contradict-obs",
+        blockerIssue: "WebJamApps/web-jam-tools#18",
+        judgmentDigest: "f".repeat(64),
+      }),
+    "already recorded",
+  );
+
+  // Stale owner/generation, PR-list scope, untracked/completed issue, mismatched operation, and superseded handoff fail.
+  rule(
+    () => addOperationalBlocker(handedOff, { ...validBlocker, id: "ob-stale" }),
+    "current run coordinator and generation",
+  );
+  rule(
+    () =>
+      addOperationalBlocker(
+        newRunRecord({
+          runId: RUN_ID,
+          scope: { kind: "prs", repository: "WebJamApps/web-jam-back", goal: "PRs" },
+          coordinator: { sessionId: SESSION_A, author: ASTRA_AUTHOR },
+          now: NOW,
+        }),
+        validBlocker,
+      ),
+    "pull request list",
+  );
+  rule(
+    () => addOperationalBlocker(tracked, { ...validBlocker, issue: "WebJamApps/web-jam-back#999" }),
+    "not an active selection",
+  );
+  rule(
+    () => addOperationalBlocker(tracked, { ...validBlocker, issue: "WebJamApps/web-jam-back#13" }),
+    "not an active selection",
+  );
+  rule(
+    () => addOperationalBlocker(tracked, { ...validBlocker, handoffId: "missing-handoff" }),
+    "does not belong",
+  );
+  rule(
+    () => addOperationalBlocker(tracked, { ...validBlocker, operation: "review" }),
+    "does not match current step",
+  );
+  const completedTracked = structuredClone(tracked);
+  completedTracked.assignments[0].status = "completed";
+  rule(
+    () => addOperationalBlocker(completedTracked, validBlocker),
+    "no longer a current stopped attempt",
+  );
+  rule(
+    () =>
+      addOperationalBlocker(tracked, {
+        ...validBlocker,
+        assignment: undefined,
+        handoffId: "handoff-repair-1",
+      }),
+    "requires its assignment",
+  );
+
+  // Tampered, raw-log-bearing, or reference-invalid persisted entries fail closed in parseRunRecord.
+  const corruptions: Array<(copy: RunRecord) => void> = [
+    (copy) => {
+      (copy.operationalBlockers![0] as unknown as Record<string, unknown>).rawLog = "full stderr";
+    },
+    (copy) => {
+      (copy.operationalBlockers![0] as unknown as Record<string, unknown>).workerMessage =
+        "use issue 17";
+    },
+    (copy) => {
+      (copy.operationalBlockers![0].observation as unknown as Record<string, unknown>).stdout =
+        "dump";
+    },
+    (copy) => {
+      (copy.operationalBlockers![0] as unknown as Record<string, unknown>).observation = null;
+    },
+    (copy) => {
+      copy.operationalBlockers![0].reason = "line1\nline2";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].blockerIssue = "OtherOrg/web-jam-tools#17";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].blockerIssue = affectedIssue;
+    },
+    (copy) => {
+      copy.operationalBlockers![0].issue = prKey;
+    },
+    (copy) => {
+      copy.operationalBlockers![0].toolRevision = "not-a-sha";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].observation.digest = "short";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].judgmentDigest = "short";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].coordinatorGeneration = 2;
+    },
+    (copy) => {
+      // Unknown coordinator session at current generation.
+      copy.operationalBlockers![0].coordinatorSessionId = "unknown-session";
+    },
+    (copy) => {
+      // Nonexistent handoff on reload.
+      copy.operationalBlockers![0].handoffId = "nonexistent-handoff";
+    },
+    (copy) => {
+      // Nonexistent assignment on reload.
+      copy.operationalBlockers![0].assignment = "pr:WebJamApps/web-jam-back#999";
+    },
+    (copy) => {
+      // Unrelated PR on reload (mismatched with assignment).
+      copy.operationalBlockers![0].pullRequest = {
+        repository: "WebJamApps/web-jam-back",
+        number: 999,
+      };
+    },
+    (copy) => {
+      // Unrelated PR on reload when assignment is omitted.
+      copy.operationalBlockers![0].assignment = undefined;
+      copy.operationalBlockers![0].handoffId = undefined;
+      copy.operationalBlockers![0].pullRequest = {
+        repository: "WebJamApps/web-jam-back",
+        number: 999,
+      };
+    },
+    (copy) => {
+      // Operation incompatible with referenced assignment skill on reload.
+      copy.operationalBlockers![0].operation = "review";
+    },
+    (copy) => {
+      // Contradictory active link reusing the same observation on reload.
+      copy.operationalBlockers!.push({
+        ...structuredClone(copy.operationalBlockers![0]),
+        id: "ob-contradict-reload",
+        blockerIssue: "WebJamApps/web-jam-tools#18",
+        judgmentDigest: "e".repeat(64),
+      });
+    },
+    (copy) => {
+      // Affected issue not in run's current or historical issues.
+      copy.operationalBlockers![0].assignment = undefined;
+      copy.operationalBlockers![0].handoffId = undefined;
+      copy.operationalBlockers![0].pullRequest = undefined;
+      copy.operationalBlockers![0].issue = "WebJamApps/web-jam-back#888";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].lastCheckedAt = "2026-12-18T08:00:00.000Z";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].nextStep = "retired";
+    },
+    (copy) => {
+      copy.operationalBlockers![0].returnOutcome = {
+        status: "retired",
+        checkedAt: LATER,
+        toolRevision,
+        reason: "fixed",
+      };
+    },
+    (copy) => {
+      copy.scope = { kind: "prs", repository: "WebJamApps/web-jam-back", goal: "PRs" };
+    },
+  ];
+  for (const corrupt of corruptions) {
+    const bad = structuredClone(withBlocker);
+    corrupt(bad);
+    assertThrows(() => parseRunRecord(bad, RUN_ID));
+  }
+
+  // Unknown coordinator session for a historical generation also fails reload after takeover.
+  const badHistoricalCoord = structuredClone(handedOff);
+  badHistoricalCoord.operationalBlockers![0].coordinatorSessionId = "forged-gen-1-session";
+  assertThrows(() => parseRunRecord(badHistoricalCoord, RUN_ID));
+
+  // Credential-shaped text inside operational blocker evidence is refused before saving.
+  const secretBlocker = structuredClone(withBlocker);
+  secretBlocker.operationalBlockers![0].reason = `token ghp_${"A".repeat(36)} leaked`;
+  rule(() => serializeRecord(secretBlocker), "credential-shaped");
+});
+
+Deno.test("older pre-feature records reload cleanly and interrupted operational-blocker saves keep the prior complete record", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "director-ob-store-" });
+  try {
+    const storeOptions = { stateDir: dir };
+    const preFeature: RunRecord = {
+      ...fresh(),
+      issues: [{ key: "WebJamApps/web-jam-back#11", status: "outstanding" }],
+    };
+    await publishRecord(preFeature, storeOptions);
+
+    // Reloading a pre-feature record without `operationalBlockers` succeeds with zero links.
+    const reloadedOld = await readRun(RUN_ID, storeOptions);
+    assert("record" in reloadedOld);
+    assertEquals("operationalBlockers" in reloadedOld.record, false);
+    assertEquals(operationalBlockersFor(reloadedOld.record), []);
+
+    // Add a verified operational blocker and simulate an interrupted save before rename.
+    const updated = addOperationalBlocker(reloadedOld.record, {
+      id: "ob-interrupted",
+      issue: "WebJamApps/web-jam-back#11",
+      operation: "repair",
+      observation: {
+        ref: "handoff:h-1",
+        check: "pr_worktree_progress.baseTip",
+        target: "a",
+        observedAt: NOW,
+        digest: "4".repeat(64),
+      },
+      toolRevision: "1".repeat(40),
+      blockerIssue: "WebJamApps/web-jam-tools#17",
+      reason: "Tool check rejects ancestor baseTip",
+      judgmentDigest: "5".repeat(64),
+      coordinatorSessionId: SESSION_A,
+      coordinatorGeneration: 1,
+      lastCheckedAt: LATER,
+      nextStep: "follow-upstream",
+    });
+
+    await assertRejects(
+      () =>
+        saveRecord(updated, {
+          ...storeOptions,
+          beforeRename: () => Promise.reject(new Error("simulated power loss")),
+        }),
+      RunStoreError,
+      "simulated power loss",
+    );
+    // Partial/unrenamed `state.tmp` is ignored; `state.json` still holds the intact older record.
+    const paths = runPaths(RUN_ID, storeOptions);
+    assert((await Deno.stat(paths.temp)).isFile);
+    const afterInterrupt = await readRun(RUN_ID, storeOptions);
+    assert("record" in afterInterrupt);
+    assertEquals(afterInterrupt.record, preFeature);
+    assertEquals(operationalBlockersFor(afterInterrupt.record), []);
+
+    // Completing the save atomically replaces `state.json` and survives reload.
+    await saveRecord(updated, storeOptions);
+    await assertRejects(() => Deno.stat(paths.temp), Deno.errors.NotFound);
+    const afterSave = await readRun(RUN_ID, storeOptions);
+    assert("record" in afterSave);
+    assertEquals(operationalBlockersFor(afterSave.record), updated.operationalBlockers);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
   }
 });

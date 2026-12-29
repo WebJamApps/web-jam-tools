@@ -69,6 +69,7 @@ import {
   stripGitGlobalOptions,
   stripHeredocs,
 } from "./normalize_command.ts";
+import { readGhApiCalls } from "./check_gh_api.ts";
 import { isGitPushDeletion } from "./check_irreversible_operations.ts";
 
 export interface CheckResult {
@@ -94,16 +95,50 @@ function unreadable(description: string): CheckResult {
   return { blocked: true, reason: "unreadable", description };
 }
 
-function hasToken(argv: string[], re: RegExp): boolean {
-  return argv.some((t) => re.test(t));
-}
+function checkApiOperations(command: string): CheckResult {
+  // 2) & 5) `gh api ...` — branch-protection writes, and the REST/GraphQL
+  //    merge endpoints (web-jam-tools#308 follow-up: these hit the same
+  //    underlying GitHub merge operations directly and bypass rule 1).
+  for (const { endpoint, methods, args } of readGhApiCalls(command)) {
+    // 2) Branch-protection writes via the API (PUT/DELETE/PATCH on
+    //    .../protection).
+    if (
+      /branches\/[^ ]*protection/.test(endpoint) &&
+      methods.some((method) => ["PUT", "DELETE", "PATCH"].includes(method))
+    ) {
+      return block("writing branch protection via 'gh api .../protection' is Josh's call.");
+    }
 
-/** True if `flag`/`value` appear back to back anywhere in argv, e.g. `-X PUT`. */
-function hasFlagValue(argv: string[], flags: string[], values: string[]): boolean {
-  for (let j = 0; j < argv.length - 1; j++) {
-    if (flags.includes(argv[j]) && values.includes(argv[j + 1])) return true;
+    // 5a) REST: PUT repos/{owner}/{repo}/pulls/{n}/merge — merge a pull request.
+    if (
+      /pulls\/[^ ]+\/merge(\?|$| |\/)/.test(endpoint) &&
+      methods.includes("PUT")
+    ) {
+      return block(
+        "'gh api ... pulls/N/merge' (PUT) — merging a PR via the REST API is Josh's decision.",
+      );
+    }
+
+    // 5b) REST: POST repos/{owner}/{repo}/merges — merge a branch.
+    if (/repos\/[^ ]+\/merges(\?|$| |\/)/.test(endpoint)) {
+      return block(
+        "'gh api ... repos/OWNER/REPO/merges' — merging a branch via the REST API is Josh's decision.",
+      );
+    }
+
+    // 5c) GraphQL: the mergePullRequest / mergeBranch mutations via
+    //     'gh api graphql'.
+    if (
+      endpoint === "graphql" &&
+      args.some((arg) => /merge(PullRequest|Branch)/.test(arg))
+    ) {
+      return block(
+        "'gh api graphql' merge mutation — merging via the GraphQL API is Josh's decision.",
+      );
+    }
   }
-  return false;
+
+  return ok();
 }
 
 const DANGEROUS_PUSH_FLAGS = new Set([
@@ -213,50 +248,6 @@ function checkSegment(argv: string[], depth: number): CheckResult {
     return block("'gh pr merge' — merging a PR is Josh's decision.");
   }
 
-  // 2) & 5) `gh api ...` — branch-protection writes, and the REST/GraphQL
-  //    merge endpoints (web-jam-tools#308 follow-up: these hit the same
-  //    underlying GitHub merge operations directly and bypass rule 1).
-  if (cmd0 === "gh" && rest[0] === "api") {
-    const apiArgs = rest.slice(1);
-
-    // 2) Branch-protection writes via the API (PUT/DELETE/PATCH on
-    //    .../protection).
-    if (
-      hasToken(apiArgs, /branches\/[^ ]*protection/) &&
-      hasFlagValue(apiArgs, ["-X", "--method"], ["PUT", "DELETE", "PATCH"])
-    ) {
-      return block("writing branch protection via 'gh api .../protection' is Josh's call.");
-    }
-
-    // 5a) REST: PUT repos/{owner}/{repo}/pulls/{n}/merge — merge a pull request.
-    if (
-      hasToken(apiArgs, /pulls\/[^ ]+\/merge(\?|$| |\/)/) &&
-      hasFlagValue(apiArgs, ["-X", "--method"], ["PUT"])
-    ) {
-      return block(
-        "'gh api ... pulls/N/merge' (PUT) — merging a PR via the REST API is Josh's decision.",
-      );
-    }
-
-    // 5b) REST: POST repos/{owner}/{repo}/merges — merge a branch.
-    if (hasToken(apiArgs, /repos\/[^ ]+\/merges(\?|$| |\/)/)) {
-      return block(
-        "'gh api ... repos/OWNER/REPO/merges' — merging a branch via the REST API is Josh's decision.",
-      );
-    }
-
-    // 5c) GraphQL: the mergePullRequest / mergeBranch mutations via
-    //     'gh api graphql'.
-    if (
-      apiArgs.includes("graphql") &&
-      hasToken(apiArgs, /merge(PullRequest|Branch)/)
-    ) {
-      return block(
-        "'gh api graphql' merge mutation — merging via the GraphQL API is Josh's decision.",
-      );
-    }
-  }
-
   // 3) Pushing to a protected branch (main/dev), force or not, however the
   //    destination is spelled (`+dev`, `HEAD:refs/heads/dev`, `heads/main`).
   //    Allows feature branches (e.g. 'git push -u origin claude/...').
@@ -322,6 +313,11 @@ export function checkDangerousGitDeploy(rawCmd: string, depth = 0): CheckResult 
   const { segments, unterminated } = parsed;
   if (unterminated) {
     return unreadable("unparseable command (unterminated quote or heredoc) — failing closed");
+  }
+
+  if (depth === 0) {
+    const api = checkApiOperations(rawCmd);
+    if (api.blocked) return api;
   }
 
   for (const seg of segments) {

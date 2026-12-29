@@ -14,7 +14,11 @@ import type { readCodexSession } from "../shared/codex_running_model.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { type RepairTarget, verifyRepairAssignment } from "./repair_authority.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
-import { humanMessages, latestHumanSkillCall, readHumanMessages } from "./human_messages.ts";
+import {
+  latestHumanSkillCall,
+  type readConversation,
+  readHumanMessages,
+} from "./human_messages.ts";
 import {
   invocationDigest,
   invocationMatchesScope,
@@ -26,9 +30,16 @@ import { verifyLinkedAction } from "./issue_pr_links.ts";
 export interface RepairContextOptions extends StoreOptions, CoordinatorCheckOptions {
   /** Injection is for isolated tests; production uses the recorded human session. */
   readSession?: typeof readCodexSession;
+  /** Injection for disposable host fixtures whose coordinator entry is not yet installed. */
+  readConversation?: typeof readConversation;
   realPath?: (path: string) => Promise<string>;
   /** Permit an observed started Claude/agy PR worker before its first turn ends. */
   allowStartedPrWorker?: boolean;
+  /**
+   * Read-only verification only: permit checking a repair while this exact pending question is
+   * still open so Director can verify which request Josh answered. Never set on publication.
+   */
+  allowOpenQuestionId?: string;
   /** Optional expected coordinator generation; refuses if ownership advanced. */
   expectedGeneration?: number;
   /** Optional expected observed worker session; refuses if a different session is active. */
@@ -70,13 +81,14 @@ export async function verifyDirectorRepair(
   if (env("WJT_UNATTENDED") === "1") {
     throw new Error("An unattended session cannot authorize a Director repair");
   }
-  const injected = await options.readSession?.({ env: options.env });
-  const messages = injected
-    ? humanMessages(injected.text)
-    : await readHumanMessages(identity, options);
+  const messages = await readHumanMessages(identity, {
+    env,
+    readCodex: options.readSession,
+    readConversation: options.readConversation,
+  });
   const call = latestHumanSkillCall(messages);
   if (
-    (injected && injected.threadId !== identity.sessionId) || !call || call.cancelled ||
+    !call || call.cancelled ||
     call.name.split(":").at(-1) !== "director"
   ) {
     throw new Error("The initiating human session has no active Director call");
@@ -134,6 +146,7 @@ export async function verifyDirectorRepair(
     workerTool: assignment.worker.tool,
     workerSession,
     allowStartedPrWorker: options.allowStartedPrWorker === true,
+    allowOpenQuestionId: options.allowOpenQuestionId,
   });
   const canonical = options.realPath ?? Deno.realPath;
   const canonicalRepoDir = await canonical(repoDir);

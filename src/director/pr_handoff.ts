@@ -8,15 +8,19 @@ import {
 } from "./codex_exec.ts";
 import { type LaunchCodex, resumeCodex, type ResumeCodexOptions } from "./codex_worker.ts";
 /** Prepare a review or repair against fresh PR evidence and reserve its exact target. */
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
 import { type LiveStarts, refreshForStart } from "./queue_run.ts";
 import { decideReview } from "./review_decision.ts";
+import { REPORT_WORK } from "./inventory_record.ts";
 import {
+  bindAgyPrLaunch,
   claimPullRequestAction,
   consumePrLaunch,
   type DirectorOptions,
   finishPrPreparation,
   finishVerifiedPrAssignment,
+  LaunchEvidenceRefusal,
   prCheckouts,
   reconcileWorkerNotices,
   recordAgyPrStart,
@@ -25,6 +29,8 @@ import {
   recordOutcomeAndQuestion,
   recordPrLaunchRefusal,
   refreshPullRequestRun,
+  refuseStaleReview,
+  releaseStoppedReviewer,
   settleUnusedLaunch,
 } from "./run.ts";
 import { requireOwnedRun } from "./authority.ts";
@@ -54,7 +60,7 @@ import {
 import { nativeTaskName } from "./native_handoff.ts";
 import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invocation.ts";
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
-import { type AgyOutcome, runAgyPrAction } from "./agy.ts";
+import { type AgyOutcome, PR_CALLER_REFUSED, runAgyPrAction } from "./agy.ts";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
@@ -63,6 +69,7 @@ import { isBranchName } from "./branch_target.ts";
 import { ConfirmedSource } from "./confirmed_source.ts";
 import {
   compareReadings,
+  hasRemoteActivitySinceAttempt,
   readPullRequest,
   reservedInspection,
   sameInspection,
@@ -71,10 +78,18 @@ import {
 } from "./pr_reading.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { openPrHistory } from "./pr_history.ts";
-import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
+import {
+  matchesLink,
+  savedLink,
+  stillSelected,
+  verifyIssueLink,
+  verifyLinkedAction,
+} from "./issue_pr_links.ts";
 import { hasPostedReviewForHead } from "./pr_handoff_source.ts";
 import { issueKey } from "./discovery.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
+import { refusedBeforePosting } from "./worker_notices.ts";
+import { signature } from "./pr_attribution.ts";
 import { verifyBoundRepairTarget } from "./repair_authority.ts";
 import {
   type DirectorBoundRepairTarget,
@@ -123,7 +138,16 @@ export interface PrHandoffSource extends QueueSource {
   /** Independently verify that the recorded worker has stopped. */
   stopped(assignment: import("./record.ts").Assignment, terminal?: true): Promise<boolean>;
   /** Complete review and ownership evidence for a stopped terminal handoff. */
-  terminalReviewUnposted?(assignment: import("./record.ts").Assignment): Promise<boolean>;
+  terminalReviewUnposted?(
+    assignment: import("./record.ts").Assignment,
+    refusedAuthor?: string,
+  ): Promise<boolean>;
+  /** Verify a separate signed post without treating it as this reservation's result. */
+  separateReview?(
+    assignment: RunRecord["assignments"][number],
+    findings: unknown,
+  ): Promise<boolean>;
+  historicalPost?(assignment: import("./record.ts").Assignment, author: string): Promise<boolean>;
   workerAuthor?: typeof verifiedWorkerAuthor;
   reviewed?: (
     assignment: import("./record.ts").Assignment,
@@ -148,6 +172,67 @@ export function independentSelection(worker: WorkerRef, selection: PrSelection):
   return selection.skill === "pr-review" ? same : !same;
 }
 
+/** Only the original posting evidence can release the attempt. */
+async function settleStoppedReview(
+  record: RunRecord,
+  assignment: RunRecord["assignments"][number],
+  source: PrHandoffSource,
+  options: DirectorOptions,
+) {
+  const { repository, number, prAction: action } = assignment;
+  const prs = source.pullRequests;
+  const link = savedLink(record, repository, number);
+  const posted = record.reviewPosts?.some((post) =>
+    post.handoffId === assignment.handoffs.at(-1)?.id && post.status === "posted"
+  );
+  if (
+    !prs || !action || action.directReview || action.sourceUnknown ||
+    !(posted ? source.historicalPost : source.terminalReviewUnposted) ||
+    !action.worktreeDigest || assignment.pullRequest?.number !== number ||
+    (action.linkedIssues && !matchesLink(record, repository, number, action)) ||
+    (!posted && !await refusedBeforePosting(assignment, options.env))
+  ) throw new DirectorRefusal("conflict", "The original posting refusal cannot be verified");
+  const confirmed = new ConfirmedSource(action.headBranch, link?.headBranch);
+  const read = async () => {
+    const pr = await confirmed.read(prs, repository, number);
+    if (
+      pr.repository.toLowerCase() !== repository.toLowerCase() || pr.number !== number ||
+      pr.headRepository?.toLowerCase() !== repository.toLowerCase() ||
+      !confirmed.confirms(pr.headBranch) || pr.baseBranch !== action.baseBranch ||
+      !["open", "closed", "merged"].includes(pr.state) || !/^[a-f0-9]{40}$/i.test(pr.head)
+    ) return;
+    const base = pr.state === "open" ? await prs.baseTip(repository, pr.baseBranch) : pr.base;
+    if (!/^[a-f0-9]{40}$/i.test(base)) return;
+    return { head: pr.head, state: pr.state, draft: pr.draft, base, reported: pr.base };
+  };
+  const before = await read();
+  if (!before) throw new DirectorRefusal("conflict", "The stopped review target changed");
+  if (
+    posted && before.state === "open" && before.head === action.head &&
+    before.base === action.baseTip
+  ) return false;
+  await releaseStoppedReviewer(record, assignment, async () => {
+    const author = await (source.workerAuthor ?? verifiedWorkerAuthor)(assignment.worker, options);
+    if (
+      !author || !await source.stopped(assignment) ||
+      !(posted
+        ? await source.historicalPost!(assignment, author)
+        : await source.terminalReviewUnposted!(assignment, author)) ||
+      JSON.stringify(await read()) !== JSON.stringify(before) ||
+      !await source.stopped(assignment) ||
+      (!posted && !await refusedBeforePosting(assignment, options.env))
+    ) return;
+    const next = before.state !== "open" || (link && !stillSelected(record, link))
+      ? "recheck linked issues without dispatch"
+      : `reassess ${before.head} against ${before.base}`;
+    const outcome = posted
+      ? "Verified superseded post for"
+      : "Stopped before posting the review of";
+    return `${outcome} ${action.head}. Next check: ${next}`;
+  }, options);
+  return true;
+}
+
 /** Finish a stopped turn only after its actual review or repair outcome can be read. */
 export async function finishPrHandoff(
   runId: string,
@@ -155,7 +240,8 @@ export async function finishPrHandoff(
   handoffId: string,
   source: PrHandoffSource,
   options: DirectorOptions = {},
-): Promise<{ status: "completed" | "failed" }> {
+  automatic = false,
+): Promise<{ status: "completed" | "failed" | "released" }> {
   await reconcileWorkerNotices(runId, options);
   const saved = await readRun(runId, options);
   const assignment = "record" in saved ? activeAssignment(saved.record, key) : undefined;
@@ -175,6 +261,18 @@ export async function finishPrHandoff(
       "conflict",
       "A pending question needs resolution before finishing this handoff",
     );
+  }
+  if (
+    "record" in saved && assignment.skill === "pr-review" &&
+    ((assignment.handoffs.at(-1)?.notices?.length &&
+      !saved.record.reviewPosts?.some((post) => post.handoffId === handoffId)) ||
+      (automatic && source.historicalPost &&
+        saved.record.reviewPosts?.some((post) =>
+          post.handoffId === handoffId && post.status === "posted"
+        ))) &&
+    await settleStoppedReview(saved.record, assignment, source, options)
+  ) {
+    return { status: "released" };
   }
   // Inspect ownership against the original issues even if discovery has moved on.
   const link = action.linkedIssues && "record" in saved
@@ -402,6 +500,20 @@ export async function finishPrHandoff(
       };
     }
   } else if (assignment.skill === "fix-pr") {
+    if (automatic) {
+      const comments = (item.review.findings as { comments?: { body: string }[] }).comments;
+      if (
+        !Array.isArray(comments) ||
+        comments.filter(({ body }) =>
+            signature(body, "Fixed") === author &&
+            [...body.matchAll(/(?<![\w-])[0-9a-f]{7,40}(?![\w-])/gi)].some(([oid]) =>
+              pr.head.startsWith(oid.toLowerCase())
+            )
+          ).length !== 1
+      ) {
+        throw new DirectorRefusal("conflict", "The signed repair comment has not been verified");
+      }
+    }
     if (!source.pullRequests || !assignment.worktree || !assignment.worktreeDigest) {
       throw new DirectorRefusal("unreadable", "A verified repair checkout is required");
     }
@@ -640,14 +752,15 @@ export async function preparePrHandoff(
   try {
     initial = await inspect();
   } catch (error) {
-    if (error instanceof DirectorRefusal) throw error;
+    if (error instanceof DirectorRefusal || error instanceof UncertainAuthorship) throw error;
     throw new DirectorRefusal("unreadable", "PR handoff evidence is unreadable");
   }
   const handoff = target.skill === "fix-pr"
     ? `Director run ${runId}, assignment ${key}, handoff ${handoffId}, PR ${target.repository}#${target.number}, reserved checkout ${target.worktree}. Wait for the coordinator to observe your actual session and model, verify this assignment with director:resolve-repair, and return the verified target before making any edits. Do not edit files, start another worker, ask Josh for a standalone command, or fall back to a standalone target call while waiting. The assigned worktree is already claimed and verified for this repair. Reuse it; do not remove, reset, recreate, or clean up the worktree or branch. After the coordinator returns the verified target for this handoff, prepare and check the repair and its signed fix comment there. Do not push. Return the exact local, remote and base commits, checks report and fix comment to the coordinator for the guarded Director push. Josh alone answers any force-push confirmation.`
     : `Director run ${runId}, assignment ${key}, handoff ${handoffId}. Perform the independent review. When posting through the guarded post-pr-review command, include --director-run ${runId} --director-handoff ${handoffId} --head-sha ${initial.item.pullRequest.head}. For a native worker, wait for the coordinator to observe your session before posting. Do not mark ready or merge.`;
   const prompt =
-    `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}`;
+    `${prefix}${target.skill} ${target.repository}#${target.number}\n\n${handoff}\n\n${target.instructions}` +
+    (target.skill === "fix-pr" ? "\n\n" + REPORT_WORK : "");
   const link = savedLink(run.record, target.repository, target.number);
   const consuming = target.skill === "fix-pr" &&
     prCheckouts(run.record, target.repository, target.number).some((claim) =>
@@ -676,7 +789,11 @@ export async function preparePrHandoff(
     ...(target.directReview ? { directReview: true as const } : {}),
   };
   // Selecting took time: what holds an older pull request back must still be true now.
-  const latest = await live?.reread(target.repository, target.number);
+  const latest = live
+    ? await live.reread(target.repository, target.number)
+    : initial.item.publicationDigests
+    ? await source.inspect(target.repository, target.number)
+    : undefined;
   if (latest && !sameInspection(initial.item, latest)) {
     throw new DirectorRefusal(
       "conflict",
@@ -719,9 +836,67 @@ export async function preparePrHandoff(
     return { key: claim.key, handoffId: claim.handoffId, taskName, prompt };
   } catch (error) {
     await finishPrPreparation(claim, true, options);
-    if (error instanceof DirectorRefusal) throw error;
+    if (error instanceof DirectorRefusal || error instanceof UncertainAuthorship) throw error;
     throw new DirectorRefusal("conflict", "PR evidence changed before the handoff");
   }
+}
+
+/** A base advance invalidates the pinned link. Read the live issue set without granting a launch. */
+async function refuseAdvancedReview(
+  record: RunRecord,
+  assignment: RunRecord["assignments"][number],
+  source: PrHandoffSource,
+  options: DirectorOptions,
+): Promise<AgyOutcome | undefined> {
+  const { repository, number, prAction: action, key } = assignment;
+  const link = savedLink(record, repository, number);
+  const handoff = assignment.handoffs.at(-1)!;
+  const { baseAdvanced, terminalReviewUnposted, issueHistory } = source;
+  if (
+    assignment.worker.tool !== "agy" || assignment.skill !== "pr-review" ||
+    assignment.pullRequest?.number !== number || !action?.linkedIssues?.length ||
+    !action.inspectionDigest || !action.headBranch || action.sourceUnknown || action.directReview ||
+    !link || !baseAdvanced || !terminalReviewUnposted || !issueHistory ||
+    !link.issues.every((issue) =>
+      record.selectedIssueRefs?.some((ref) => issueKey(ref) === issueKey(issue))
+    )
+  ) return;
+  const read = async () => {
+    await verifyLinkedAction(record, assignment, issueHistory());
+    const item = await source.inspect(repository, number, link.issues);
+    const { pullRequest: pr, currentBaseTip: tip, review } = item;
+    if (
+      !tip || tip === action.baseTip || pr.head !== action.head ||
+      pr.repository.toLowerCase() !== repository.toLowerCase() || pr.number !== number ||
+      pr.headRepository?.toLowerCase() !== repository.toLowerCase() ||
+      pr.headBranch !== action.headBranch || pr.baseBranch !== action.baseBranch ||
+      pr.draft !== link.draft || item.branch?.state !== "behind" ||
+      reviewQueue([item]).items[0].action !== "repair-base" ||
+      !review || review.head !== pr.head || review.baseTip !== tip ||
+      (review.baseBranch !== undefined && review.baseBranch !== action.baseBranch) ||
+      await source.checkout(repository, action.worktree, action.head, "pr-review") !==
+        action.worktreeDigest
+    ) return;
+    await baseAdvanced(repository, action.baseTip, tip);
+    return item;
+  };
+  const first = await read();
+  if (!first) return;
+  const findings = first.review!.findings;
+  const activity = hasRemoteActivitySinceAttempt(findings, handoff.intendedAt, action.head);
+  const note = activity ? " A separate signed review remains on the original head." : "";
+  const reason =
+    `Review refused before launch. ${action.baseBranch} advanced from ${action.baseTip} to ${first.currentBaseTip}.${note} Refresh the queue for branch repair.`;
+  await refuseStaleReview(record, key, handoff.id, reason, async (refused) => {
+    if (!await source.stopped(refused)) return false;
+    const latest = await read();
+    if (!latest || !sameInspection(first, latest)) return false;
+    const settled = activity
+      ? !!findings && await source.separateReview?.(assignment, findings) === true
+      : await terminalReviewUnposted(assignment);
+    return settled && await source.stopped(refused);
+  }, options);
+  return { evidence: { notStarted: true }, turn: "failed", launchRefusal: reason };
 }
 
 /** Recheck the prepared action and use the existing provider adapter exactly once. */
@@ -736,6 +911,7 @@ export async function launchPrHandoff(
     launchClaude?: typeof runClaudeTurn;
     launchAgy?: typeof runAgyPrAction;
     launchCodex?: LaunchCodex;
+    recheckOnly?: boolean;
     claudeBusy?: () => Promise<boolean>;
   } = {},
 ): Promise<ClaudeOutcome | AgyOutcome | CodexExecOutcome> {
@@ -746,6 +922,7 @@ export async function launchPrHandoff(
     !("record" in saved) || !assignment || !action || action.launchConsumed ||
     assignment.status !== "intended" ||
     assignment.handoffs.at(-1)?.id !== handoffId || assignment.handoffs.at(-1)?.launchRefusal ||
+    assignment.handoffs.at(-1)?.agyPrRoute ||
     !assignment.pullRequest ||
     !["fix-pr", "pr-review"].includes(assignment.skill) ||
     await invocationDigest(prompt) !== action.promptDigest ||
@@ -763,6 +940,37 @@ export async function launchPrHandoff(
     worker.tool === "codex" && (await verifyCoordinator(options.director)).tool !== "claude-code"
   ) {
     throw new DirectorRefusal("conflict", "Codex handoffs use the native agent tool");
+  }
+  // Record only verified pre-start failures; do not settle an uncertain Codex launch here.
+  const rememberRefusal = async (error: unknown): Promise<never> => {
+    if (
+      (error instanceof UncertainAuthorship || error instanceof LaunchEvidenceRefusal) &&
+      worker.tool !== "codex"
+    ) {
+      await recordPrLaunchRefusal(
+        runId,
+        key,
+        handoffId,
+        worker.tool,
+        error.message,
+        options.director,
+      )
+        .catch(() => {});
+    }
+    throw error;
+  };
+  const refused = async () => {
+    try {
+      return await refuseAdvancedReview(saved.record, assignment, source, options.director ?? {});
+    } catch (error) {
+      if (error instanceof DirectorRefusal) throw error;
+      throw new DirectorRefusal("unreadable", "The unused review evidence is unreadable");
+    }
+  };
+  if (options.recheckOnly) {
+    const result = await refused();
+    if (result) return result;
+    throw new DirectorRefusal("conflict", "No unused linked review with a verified base advance");
   }
   let question: PrSelection["question"];
   /** A refused Codex launch is saved as unused, so that the repair or review can be prepared again. */
@@ -796,6 +1004,19 @@ export async function launchPrHandoff(
     let fingerprint: string;
     try {
       item = await source.inspect(assignment.repository, assignment.number);
+    } catch {
+      if (!locked) {
+        const result = await refused();
+        if (result) return result;
+      }
+      throw new DirectorRefusal("unreadable", "Current PR inspection evidence is unreadable");
+    }
+    if (item.currentBaseTip !== action.baseTip && !locked) {
+      const result = await refused();
+      if (result) return result;
+      throw new DirectorRefusal("conflict", "The PR target changed");
+    }
+    try {
       selection = await source.select(
         assignment.repository,
         assignment.number,
@@ -811,7 +1032,11 @@ export async function launchPrHandoff(
         action.head,
         skill,
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof UncertainAuthorship || error instanceof LaunchEvidenceRefusal) {
+        if (locked) throw error;
+        return await rememberRefusal(error);
+      }
       throw new DirectorRefusal("unreadable", "Current PR handoff evidence is unreadable");
     }
     const decision = reviewQueue([item]).items[0];
@@ -840,7 +1065,8 @@ export async function launchPrHandoff(
     }
   };
   if (worker.tool === "codex") await requireOwnedRun(runId, options.director);
-  await requireTarget().catch(unused);
+  const refusal = await requireTarget().catch(unused);
+  if (refusal) return refusal;
   if (
     !supportedNewLaunch(worker.tool, worker.model) ||
     (worker.tool === "agy" && worker.effort !== "high")
@@ -879,7 +1105,9 @@ export async function launchPrHandoff(
           options.director,
           saved.record,
           {
-            target: () => requireTarget(true),
+            target: async () => {
+              await requireTarget(true);
+            },
             checkout: async () => {
               const digest = await source.checkout(
                 assignment.repository,
@@ -930,7 +1158,7 @@ export async function launchPrHandoff(
       action,
       options.director,
       saved.record,
-    );
+    ).catch(rememberRefusal);
     try {
       outcome = await (options.launchClaude ?? runClaudeTurn)({
         cwd: action.worktree,
@@ -958,14 +1186,25 @@ export async function launchPrHandoff(
   } else {
     const home = (options.director?.env ?? ((name) => Deno.env.get(name)))("HOME");
     if (!home) throw new DirectorRefusal("unreadable", "HOME is unavailable");
-    await finishPrPreparation(
-      { record: saved.record, key, handoffId },
-      false,
+    // Never pair a new launcher with another checkout's older guard.
+    if (
+      !options.launchAgy && await Deno.realPath(new URL("./agy_pr_guard.ts", import.meta.url)) !==
+        await Deno.realPath(`${home}/WebJamApps/web-jam-tools/src/director/agy_pr_guard.ts`)
+    ) {
+      throw new DirectorRefusal("conflict", "Run launch-pr from the installed Director checkout");
+    }
+    const challenge = crypto.randomUUID();
+    const bound = await bindAgyPrLaunch(
+      saved.record,
+      key,
+      handoffId,
+      await invocationDigest(challenge),
       options.director ?? {},
-    );
+    ).catch(rememberRefusal);
     try {
       outcome = await (options.launchAgy ?? runAgyPrAction)({
         home,
+        challenge,
         runId,
         key,
         handoffId,
@@ -1002,11 +1241,24 @@ export async function launchPrHandoff(
     const current = "record" in afterAgy ? activeAssignment(afterAgy.record, key) : undefined;
     const latest = current?.handoffs.at(-1);
     if (
-      current && latest?.id === handoffId && latest.launchRefusal &&
-      !current.prAction?.launchConsumed && !latest.started &&
+      current && latest?.id === handoffId && !current.prAction?.launchConsumed && !latest.started &&
       !outcome.evidence.sessionRef && !outcome.evidence.reportedModel
     ) {
-      return outcome;
+      if (latest.launchRefusal) return { ...outcome, launchRefusal: latest.launchRefusal.reason };
+      // Only the installed adapter guarantees that every provider entry consumes this binding.
+      // Wait for the wrapper's exit, then compare the entire unspent reservation under lock.
+      if (
+        !options.launchAgy &&
+        (outcome.evidence.exitCode !== undefined || outcome.evidence.notStarted)
+      ) {
+        const reason = outcome.evidence.notStarted
+          ? "The Antigravity PR wrapper could not start"
+          : outcome.evidence.exitCode === PR_CALLER_REFUSED
+          ? "The Antigravity PR guard could not verify the Director caller for this handoff"
+          : "The Antigravity PR wrapper stopped before the launch guard authorized provider entry";
+        await recordPrLaunchRefusal(runId, key, handoffId, "agy", reason, options.director, bound);
+        return { ...outcome, launchRefusal: reason };
+      }
     }
   }
   const evidence = {

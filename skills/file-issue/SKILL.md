@@ -10,6 +10,10 @@ metadata:
 
 **HARD GATE:** Do you have Josh's (or other human's) explicit approval to file THIS issue, in this session? If not, STOP and ask.
 
+Requirements: `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`.
+Read the relevant sections of this [shared design](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/design-issue-2.55.0.md)
+from the local checkout. If a section is missing, unreadable or conflicts with this skill, stop and tell Josh.
+
 ## Execution model
 
 This is mechanical-with-light-judgment (search for duplicates, write acceptance criteria that

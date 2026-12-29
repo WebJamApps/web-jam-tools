@@ -138,6 +138,14 @@ For a held issue worker, first refresh and attest the remaining plan, then run
 dependencies, allowance and stopped worker and checkout before releasing the hold. An uncertain
 external outcome or changed evidence remains held for investigation.
 
+When the target branch advances before a linked Antigravity review starts, `launch-pr` checks
+whether the unused review can return to the queue. If an earlier launch stopped at that check
+and the same coordinator still has the exact preparation, run
+`recheck-pr <run-id> <assignment> <handoff-id> <prepared-prompt>` from that preparation.
+This command cannot start a worker. After a verified refusal, refresh `queue <run-id>` for the
+current action. Keep a separately verified review with its original commit. It grants no approval
+for the new target. Preserve unresolved attempts under “Recovering a pull request” in the design.
+
 For a held pull request (in a repository PR queue or linked to an issue), run
 `reconcile-held <run-id> pr:<owner/repo>#<number>` without an issue plan. Director rereads the saved
 attempt, recorded pre-start launch refusal, worker process and checkout, live target branch
@@ -229,6 +237,30 @@ cannot establish delivery. An aborted turn can prove receipt while leaving the r
 Recheck the current checkout and target independently before advancing. A receipt never authorizes
 publication. Keep Claude Code, agy and Codex CLI workers on their own external receipt commands.
 
+For an interrupted issue continuation (including an Antigravity or Claude Code worker whose
+continuation was refused before provider entry, interrupted around delivery, or saved by an older
+installation), follow "Resuming an issue worker", "When an agent pauses" and "Recovery after
+interruptions" in the linked design. Run
+`recover-issue-continuation <run-id> <assignment-key> <continuation-id> [--retry <instructions>] [--trace <trace-file>] [--minimums JSON]`.
+Director checks the exact attempt under the ownership and run locks, keeps the original attempt and
+its finding, restores the prior stopped turn (and reserves at most one successor when `--retry` is
+supplied after rechecking the plan, scope, permissions, unchanged checkout, worker availability,
+terminal capacity and allowances) only when pre-delivery refusal is proved, reconnects or records a
+verified delivered turn without resending the prompt, and preserves the claim and checkout when
+delivery remains possible or evidence conflicts. Older attempts saved without a launcher receipt
+cannot prove pre-delivery refusal from legacy rollout traces: `--trace <trace-file>` validates
+supplied trace diagnostics only and keeps the hold in place.
+
+For “Publishing work in progress”, record each worker-reported patch with
+`register-patch <run-id> <assignment-key> <handoff-id> <path>` (including while the worker is
+running) and retire an applied or discarded patch with
+`retire-patch <run-id> <assignment-key> <handoff-id> <path> <applied|discarded>`. After observing
+the stopped issue or repair checkout, run `inventory-work <run-id> <assignment-key> <handoff-id>`
+with the worker’s scoped paths on stdin, for example
+`{"files":["src/example.ts"],"patches":["review.patch"]}`. Use checkout-relative names or an
+absolute patch path inside `<checkout>.patches/`. Keep the checkout if evidence is unavailable or
+the inventory is incomplete. An inventory grants no publication or cleanup rights.
+
 When a stopped issue worker needs its checkout recorded or its post-turn fingerprint refreshed, run
 `observe-issue-worktree <run-id> <assignment-key>`. Director finds the unique matching setup
 worktree, verifies its repository, branch, worker identity and stopped state, and records its
@@ -258,7 +290,7 @@ on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
 PR by sending `{"digest":"<challenge digest>","unknownCommits":["<full commit SHA>"]}` instead.
 
-For a standalone Claude Code or Codex draft in a repository PR run, its author hands it over with
+For a standalone draft in a PR queue or verified Epic or Urgent link, a Claude Code or Codex author hands it over with
 `release-draft`, as the draft-pr skill describes. Complete the contributor assessment above and
 refresh the queue. Director verifies the signed author of the latest commit, the published head and
 branch, the private release in the one registered checkout, and the author's own session record of
@@ -273,10 +305,13 @@ When the queue returns `notices`, pass each one on to Josh once and keep the res
 moving. Josh can hand over any standalone draft in his own words, and only he can for one from
 Antigravity. Run `challenge-draft-handover <run-id>`, compare his message with every listed draft
 and send `{"digest":"<challenge digest>","messageId":"<his message>","fits":[<PR number>]}` on
-stdin to `attest-draft-handover <run-id>`. List every draft that fits. If several or none do, ask
+stdin to `attest-draft-handover <run-id>`. For matching numbers across repositories use
+`"WebJamApps/<repo>#<number>"`. List every draft that fits. If several or none do, ask
 him which one he means. Never choose for him, and never count your own words or another agent's as
 his. Tell him what the command reports about unpublished work. If it stops, tell him what it found,
 leave the checkout and session alone and keep the draft held. A later commit needs his word again.
+Refresh the queue after handover. Verified independent findings on the current head can return
+the repair to its implementer. An outside review cannot approve the draft.
 
 A Claude Code coordinator can review directly only while Ultracode is off. When Director verifies
 that the coordinator is eligible to review directly in this session, use
@@ -467,6 +502,24 @@ merges cleanly. I recommend updating it first.” for a branch update. The share
 every earlier message as a work report, result or recommendation about the same decision. A second
 question, other instructions, changed target, unclear text or qualified reply requires confirmation.
 On success, continue without asking or alerting again, including on retry.
+
+For a prepared force push in an Epic or Urgent run (outside the repository PR-list rebase policy),
+follow “One command for a prepared repair” and “Approval for a force push” in the design. Do not
+use a numbered choice for force-push approval; run
+`ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>]`.
+If it returns `alreadyAuthorized: true`, keep Josh's existing valid instruction and go straight to
+the guarded push command. If `created: false` returns an answered question, preserve its decision
+and do not display or alert it again. For an unanswered saved question, reuse its original wording
+without another alert. If `created: true`, send the saved `question.text` unchanged,
+once, in its own message and alert Josh once (never substitute a notification or a
+shortened message). When Josh replies with the exact `force push <owner/repo>#<pr>` command (alone
+or after recognized progress updates) or refuses with `no`, record it once with
+`answer <run-id> <assignment> <question-id> <reply-id>` (pass `--checks-file <file>` if the check
+report is not at `/tmp/fix-pr-<number>-checks.json`). On a verified force-push command, go straight
+to the guarded push command without a second chat exchange so Josh can answer the separate personal
+terminal prompt, and alert him once when that terminal prompt is visible. On refusal, leave the
+repair local. Never convert a number into a force-push command, manufacture an answer, or reuse an
+earlier message once Josh has sent another reply.
 
 When confirmation is needed, send only the saved wording, a blank line and
 `Save this answer: "<his exact words>"?`. Save his words after he replies with just "yes". Otherwise

@@ -5,7 +5,14 @@
 // tmux is a fake that records every command, and token files live in a temporary home folder, so
 // no test touches the live `agents` session or ~/.config/agent-alerts.
 
-import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { inputLock } from "../src/agent-message/input.ts";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
 import {
   claimServer,
   createHandler,
@@ -24,13 +31,26 @@ const TOKEN = "0123456789abcdef".repeat(4);
 const BASE = "http://127.0.0.1:8787";
 const CLI = new URL("../scripts/agents-web.ts", import.meta.url).pathname;
 
-function fakeTmux(answer: (args: string[]) => TmuxResult = () => ok("")) {
+const fakeInputDir = Deno.makeTempDirSync({ prefix: "agents-web-test-" });
+addEventListener("unload", () => Deno.removeSync(fakeInputDir, { recursive: true }));
+
+function fakeTmux(
+  answer: (args: string[]) => TmuxResult = (args) =>
+    ok(args[0] === "list-windows" ? "claude\t42\t%1\t123\ncodex\t42\t%2\t124\n" : ""),
+) {
   const calls: string[][] = [];
   const tmux: Tmux = (args) => {
     calls.push(args);
     return Promise.resolve(answer(args));
   };
-  return { calls, handler: createHandler({ token: TOKEN, tmux }) };
+  return {
+    calls,
+    handler: createHandler({
+      token: TOKEN,
+      tmux,
+      inputDir: fakeInputDir,
+    }),
+  };
 }
 
 function ok(stdout: string): TmuxResult {
@@ -155,9 +175,9 @@ Deno.test("POST /api/send types the text literally, then Enter", async () => {
     post("/api/send", { tab: "claude", text: "yes option 1", submit: true }),
   );
   assertEquals(res.status, 200);
-  assertEquals(calls, [
-    ["send-keys", "-t", "=agents:=claude", "-l", "--", "yes option 1"],
-    ["send-keys", "-t", "=agents:=claude", "Enter"],
+  assertEquals(calls.filter((c) => c[0] === "send-keys"), [
+    ["send-keys", "-t", "%1", "-l", "--", "yes option 1"],
+    ["send-keys", "-t", "%1", "Enter"],
   ]);
 });
 
@@ -165,7 +185,14 @@ Deno.test("POST /api/send with C-c and submit false sends the literal text and n
   const { calls, handler } = fakeTmux();
   const res = await handler(post("/api/send", { tab: "claude", text: "C-c", submit: false }));
   assertEquals(res.status, 200);
-  assertEquals(calls, [["send-keys", "-t", "=agents:=claude", "-l", "--", "C-c"]]);
+  assertEquals(calls.filter((c) => c[0] === "send-keys"), [[
+    "send-keys",
+    "-t",
+    "%1",
+    "-l",
+    "--",
+    "C-c",
+  ]]);
 });
 
 Deno.test("refuses a POST without X-Requested-With: agents-web: 403, no tmux command", async () => {
@@ -181,7 +208,10 @@ Deno.test("POST /api/key sends each allowlisted key to the tab", async () => {
   for (const key of KEYS) {
     assertEquals((await handler(post("/api/key", { tab: "codex", key }))).status, 200, key);
   }
-  assertEquals(calls, KEYS.map((key) => ["send-keys", "-t", "=agents:=codex", key]));
+  assertEquals(
+    calls.filter((c) => c[0] === "send-keys"),
+    KEYS.map((key) => ["send-keys", "-t", "%2", key]),
+  );
 });
 
 Deno.test("refuses a key outside the allowlist: 400, no tmux command", async () => {
@@ -348,6 +378,7 @@ Deno.test("on a real tmux server, only the exact session and window are reached"
   const sock = `${dir}/sock`;
   const handler = createHandler({
     token: TOKEN,
+    inputDir: dir,
     tmux: tmuxRunner(tmuxSocketArgs(undefined, sock)),
   });
   const state = async () =>
@@ -647,5 +678,39 @@ Deno.test("deno task agents:web refuses to start when tailscale ip -4 fails", as
     const out = await startTask(home, path, ["--port", String(freePort())]).output();
     assertEquals(out.code, 1);
     assertStringIncludes(new TextDecoder().decode(out.stderr), "refusing to start: tailscale");
+  });
+});
+
+Deno.test("phone and agents exclude each other until Enter and check the original pane", async () => {
+  await withHome(async (inputDir) => {
+    const recipient = { server: 42, pane: 3 };
+    let pane = 3;
+    let change = false;
+    const sent: string[] = [];
+    const handler = createHandler({
+      token: TOKEN,
+      inputDir,
+      tmux: (args) => {
+        if (args[0] === "list-windows") return Promise.resolve(ok("agy\t42\t%" + pane + "\t88\n"));
+        assertEquals(args[2], "%3");
+        assertThrows(() => inputLock(inputDir, recipient), Error, "busy");
+        sent.push(args.at(-1)!);
+        if (change) pane++;
+        return Promise.resolve(ok(""));
+      },
+    });
+    const send = () => handler(post("/api/send", { tab: "agy", text: "draft" }));
+    {
+      using _agent = inputLock(inputDir, recipient);
+      assertEquals((await send()).status, 409);
+      assertEquals((await handler(post("/api/key", { tab: "agy", key: "1" }))).status, 409);
+      assertEquals(sent, []);
+    }
+    assertEquals((await send()).status, 200);
+    assertEquals(sent, ["draft", "Enter"]);
+    change = true;
+    assertEquals((await send()).status, 409);
+    assertEquals(sent, ["draft", "Enter", "draft"]);
+    assertEquals(await Deno.readTextFile(inputDir + "/input-42-3.lock"), "");
   });
 });

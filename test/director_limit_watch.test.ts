@@ -11,6 +11,7 @@ import {
 import { startOrResumeRun, startRun } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
+import { fullWeek, installClaudeUsage } from "./support/claude_usage.ts";
 import {
   type DirectorFixture,
   EPIC_SCOPE,
@@ -143,6 +144,33 @@ Deno.test("a Claude Code coordinator's limit is saved and shown once, across a r
       (await saved()).coordinatorAlerts?.map((alert) => [alert.observedAt, alert.resetAt]),
       [["2026-12-18T17:00:00.000Z", "2026-12-18T20:00:00.000Z"]],
     );
+  }));
+
+Deno.test("a full week confirms an ambiguous coordinator limit without inventing a reset", () =>
+  withDirectorFixture(async (fx) => {
+    const claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start("epic 2352");
+    const env = claude.env();
+    await installClaudeUsage(env, fullWeek);
+    const options = claude.options({ now: () => new Date("2026-12-29T12:00:00Z") }, env);
+    const run = await startRun(EPIC_SCOPE, options);
+    const at = "2026-12-29T17:00:00.000Z";
+    let polls = 0;
+    const result = await watchCoordinatorLimit(run.runId, {
+      ...options,
+      sleep: async () => {
+        if (++polls > 1) throw new Error("Expected the limit on the first poll");
+        await limited(claude, at, "Request rejected");
+      },
+      display: () => Promise.resolve(),
+    });
+    assertEquals(result, "recorded");
+    const saved = await readRun(run.runId, options);
+    if (!("record" in saved)) throw new Error("missing run");
+    assertEquals(saved.record.coordinatorAlerts?.map((a) => [a.observedAt, a.resetAt]), [[
+      at,
+      undefined,
+    ]]);
   }));
 
 Deno.test("only the limit that ended a Claude Code session's newest reply counts", () =>

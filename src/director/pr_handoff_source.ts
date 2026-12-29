@@ -1,5 +1,6 @@
 /** Production evidence for a guarded, independent PR review handoff. */
-import { launchReservations } from "./codex_reservation_override.ts";
+import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
+import { readLaunchReservations } from "./codex_reservation_override.ts";
 import {
   isoTimestampMs,
   isSignedReviewBody,
@@ -20,6 +21,7 @@ import {
   evaluateAllowanceFit,
   nativeWorkersToListing,
   readExternalLocalJobs,
+  readLaunchBalances,
   resolveTerminalOriginDetail,
 } from "./terminal_capacity.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
@@ -67,6 +69,7 @@ import {
   type WorkerRef,
 } from "./record.ts";
 import { type QueueItemEvidence, reviewQueue } from "./review_queue.ts";
+import { signedReviewer } from "./review_decision.ts";
 import { verifiedPrCheckout } from "./agy_pr_guard.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import {
@@ -183,7 +186,9 @@ export async function terminalReviewFindings(
   repository: string,
   number: number,
   command: Command,
-): Promise<{ reviews: Array<{ body: string; commit: { oid: string } }> }> {
+): Promise<
+  { reviews: Array<{ body: string; commit: { oid: string }; submittedAt: string; state: string }> }
+> {
   issueKey({ repo: repository, number });
   const pages: unknown = JSON.parse(
     await command("gh", [
@@ -222,12 +227,17 @@ export async function terminalReviewFindings(
       !isCommitSha(row.commit_id) || typeof row.body !== "string" ||
       typeof row.state !== "string" ||
       !["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"].includes(row.state) ||
-      isoTimestampMs(row.submitted_at) === undefined
+      typeof row.submitted_at !== "string" || isoTimestampMs(row.submitted_at) === undefined
     ) {
       throw new Error("Review history is ambiguous");
     }
     ids.add(row.id as number);
-    return { body: row.body, commit: { oid: row.commit_id } };
+    return {
+      body: row.body,
+      commit: { oid: row.commit_id },
+      submittedAt: row.submitted_at,
+      state: row.state,
+    };
   });
   return { reviews };
 }
@@ -263,16 +273,108 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     }
     return runs.flatMap((entry) => "record" in entry ? [entry.record] : []);
   };
+  const terminalReview = async (
+    assignment: Assignment,
+    evidence: { author?: string; posted?: true } | { separate: unknown },
+  ) => {
+    const refusedAuthor = "author" in evidence ? evidence.author : undefined;
+    const posted = "posted" in evidence && evidence.posted;
+    const action = assignment.prAction;
+    if (!action || assignment.skill !== "pr-review") return false;
+    const handoff = assignment.handoffs.at(-1)!;
+    const linkedIssues = new Set(action.linkedIssues?.map((issue) => issue.toLowerCase()) ?? []);
+    const clear = (runs: RunRecord[]) => {
+      const owners = runs.flatMap((run) =>
+        run.assignments.filter((item) =>
+          ACTIVE_STATUSES.includes(item.status) &&
+          item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+          (item.pullRequest?.number === assignment.number ||
+            item.targetKind === "pr" && item.number === assignment.number)
+        ).map((item) => ({ run, item }))
+      );
+      return owners.length === 1 && owners[0].run.runId === runId &&
+        JSON.stringify(owners[0].item) === JSON.stringify(assignment) &&
+        !runs.some((run) =>
+          run.assignments.some((item) =>
+            ACTIVE_STATUSES.includes(item.status) &&
+            item.targetKind !== "pr" && linkedIssues.has(item.key.toLowerCase())
+          ) ||
+          hasPendingWriteForPr(run, assignment.repository, assignment.number, action.head) ||
+          run.repairCheckouts?.some((claim) =>
+            claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+            claim.number === assignment.number &&
+            !["consumed", "cancelled"].includes(claim.status)
+          ) ||
+          run.reviewPosts?.some((post) =>
+            post.key.toLowerCase() === assignment.key.toLowerCase() &&
+            post.head === action.head &&
+            !(posted && run.runId === runId && post.handoffId === handoff.id) &&
+            (!refusedAuthor || post.status !== "posted" || post.reviewer === refusedAuthor ||
+              post.sessionId === assignment.worker.sessionRef ||
+              post.handoffId === assignment.handoffs.at(-1)?.id)
+          )
+        );
+    };
+    if (!clear(await readRuns())) return false;
+    const findings = await terminalReviewFindings(
+      assignment.repository,
+      assignment.number,
+      command,
+    );
+    if ("separate" in evidence) {
+      const { separate } = evidence;
+      // No route ever bound this reservation. Verify a separate, already published review
+      // against both GitHub reads. It is never a receipt for this handoff or the new base.
+      if (
+        assignment.status !== "intended" || assignment.worker.tool !== "agy" ||
+        handoff.agyPrRoute || handoff.started || handoff.outcome || action.launchConsumed ||
+        assignment.worker.sessionRef || !separate || typeof separate !== "object" ||
+        !("reviews" in separate) || !Array.isArray(separate.reviews) ||
+        separate.reviews.length !== 1 ||
+        !("comments" in separate) || !Array.isArray(separate.comments) ||
+        separate.comments.length ||
+        findings.reviews.length !== 1
+      ) return false;
+      const [row] = findings.reviews;
+      const [seen] = separate.reviews;
+      return row.state !== "DISMISSED" && row.commit.oid === action.head &&
+        row.body === seen?.body && seen?.commit?.oid === action.head &&
+        row.submittedAt === seen.submittedAt &&
+        Date.parse(row.submittedAt) >= Date.parse(handoff.intendedAt) &&
+        isSignedReviewBody(row.body) && !!signedReviewer(row.body) && clear(await readRuns());
+    }
+    if (posted) {
+      const runs = await readRuns();
+      const posts = runs.find((r) => r.runId === runId)?.reviewPosts?.filter((entry) =>
+        entry.handoffId === handoff.id
+      );
+      const post = posts?.[0];
+      if (
+        !post || posts?.length !== 1 || post.key !== assignment.key ||
+        post.sessionId !== assignment.worker.sessionRef || post.head !== action.head ||
+        post.baseTip !== action.baseTip || post.baseBranch !== action.baseBranch ||
+        post.reviewer !== refusedAuthor || post.status !== "posted" || !clear(runs)
+      ) return false;
+      const matches = findings.reviews.filter((row) =>
+        row.commit.oid === action.head && signedReviewer(row.body) === refusedAuthor &&
+        isSignedReviewBody(row.body)
+      );
+      return matches.length === 1 && await invocationDigest(matches[0].body) === post.bodyDigest;
+    }
+    // An unsigned or human review at this head is ambiguous about this worker's publication.
+    return findings.reviews.every((review) => {
+      if (review.commit.oid.toLowerCase() !== action.head.toLowerCase()) return true;
+      const author = signedReviewer(review.body);
+      return !!refusedAuthor && !!author && author !== refusedAuthor &&
+        isSignedReviewBody(review.body);
+    }) && clear(await readRuns());
+  };
   const ownClaim = (repository: string, number: number) => ({
     runId,
     key: assignmentKey(repository, number, "pr"),
     onlyIntended: true,
   });
-  const requirePlace = async (
-    sessionId: string,
-    runs: RunRecord[],
-    exclude: ReturnType<typeof ownClaim>,
-  ) => {
+  const readActivity = async (sessionId: string) => {
     let nativeListing: NativeListing;
     if (dependencies.nativeListing) {
       nativeListing = await dependencies.nativeListing(sessionId, options);
@@ -288,6 +390,16 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     const terminalResolution = await resolveTerminalOriginDetail(options);
     const currentTerminal = terminalResolution.origin;
     const externalJobs = await readExternalLocalJobs(currentTerminal, options);
+    return { nativeListing, terminalResolution, currentTerminal, externalJobs };
+  };
+  const requirePlace = async (
+    sessionId: string,
+    runs: RunRecord[],
+    exclude: ReturnType<typeof ownClaim>,
+  ) => {
+    const { nativeListing, terminalResolution, currentTerminal, externalJobs } = await readActivity(
+      sessionId,
+    );
     const terminalReport = await countTerminalLiveJobs({
       currentTerminal,
       terminalOriginFailure: terminalResolution.failureReason,
@@ -482,9 +594,25 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     let available = workerCheck.status === "available";
     let reviewerAvailable = skill === "pr-review" ||
       (!!reviewAllowance && reviewCheck.status === "available");
-    if ((options.readAllowanceBalances || claude) && (available || reviewerAvailable)) {
-      const balances = await options.readAllowanceBalances?.();
-      const reserved = await launchReservations(record, options, runs, exclude);
+    const needed: Allowance[] = [
+      ...(available && workerAllowance ? [workerAllowance] : []),
+      ...(reviewerAvailable && separateReview ? [separateReview] : []),
+    ];
+    if (needed.length) {
+      const toRead = claude ? needed.filter((name) => name !== "claude-code") : needed;
+      const balances = toRead.length
+        ? await readLaunchBalances(toRead, options)
+        : options.readAllowanceBalances
+        ? await options.readAllowanceBalances()
+        : {};
+      const { nativeListing, externalJobs } = await readActivity(record.coordinator.sessionId);
+      const reserved = await readLaunchReservations(record, options, {
+        coordinatorSessionId: record.coordinator.sessionId,
+        runs,
+        nativeListing,
+        externalJobs,
+        exclude,
+      });
       const fits = (allowance: Allowance, remaining: number[]) => {
         const required = minimums?.[allowance];
         if (allowance === "agy-claude-gpt") {
@@ -508,16 +636,18 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           required,
         });
       };
-      if (
-        available && workerAllowance && balances &&
-        (balances[workerAllowance] || workerAllowance === "agy-claude-gpt")
-      ) {
-        available = fits(workerAllowance, balances[workerAllowance] ?? []);
+      if (available && workerAllowance) {
+        available = fits(
+          workerAllowance,
+          balances[workerAllowance] ??
+            (workerAllowance === "claude-code" ? claude?.remaining : undefined) ?? [],
+        );
       }
       if (reviewerAvailable && separateReview) {
         reviewerAvailable = fits(
           separateReview,
-          balances?.[separateReview] ?? claude?.remaining ?? [],
+          balances[separateReview] ??
+            (separateReview === "claude-code" ? claude?.remaining : undefined) ?? [],
         );
       }
     }
@@ -601,6 +731,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         given,
       );
     } catch (error) {
+      if (error instanceof UncertainAuthorship) throw error;
       return error instanceof DirectorRefusal
         ? error
         : new DirectorRefusal("unreadable", "The capacity to start it is unreadable");
@@ -939,48 +1070,9 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       const observed = await recovery(assignment);
       return observed.worker === "stopped" && observed.worktree === "unchanged";
     },
-    async terminalReviewUnposted(assignment) {
-      const action = assignment.prAction;
-      if (!action || assignment.skill !== "pr-review") return false;
-      const linkedIssues = new Set(action.linkedIssues?.map((issue) => issue.toLowerCase()) ?? []);
-      const clear = (runs: RunRecord[]) => {
-        const owners = runs.flatMap((run) =>
-          run.assignments.filter((item) =>
-            ACTIVE_STATUSES.includes(item.status) &&
-            item.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-            (item.pullRequest?.number === assignment.number ||
-              item.targetKind === "pr" && item.number === assignment.number)
-          ).map((item) => ({ run, item }))
-        );
-        return owners.length === 1 && owners[0].run.runId === runId &&
-          JSON.stringify(owners[0].item) === JSON.stringify(assignment) &&
-          !runs.some((run) =>
-            run.assignments.some((item) =>
-              ACTIVE_STATUSES.includes(item.status) &&
-              item.targetKind !== "pr" && linkedIssues.has(item.key.toLowerCase())
-            ) ||
-            hasPendingWriteForPr(run, assignment.repository, assignment.number, action.head) ||
-            run.repairCheckouts?.some((claim) =>
-              claim.repository.toLowerCase() === assignment.repository.toLowerCase() &&
-              claim.number === assignment.number &&
-              !["consumed", "cancelled"].includes(claim.status)
-            ) ||
-            run.reviewPosts?.some((post) =>
-              post.key.toLowerCase() === assignment.key.toLowerCase() && post.head === action.head
-            )
-          );
-      };
-      if (!clear(await readRuns())) return false;
-      const findings = await terminalReviewFindings(
-        assignment.repository,
-        assignment.number,
-        command,
-      );
-      // An unsigned or human review at this head is ambiguous about this worker's publication.
-      return !findings.reviews.some((review) =>
-        review.commit.oid.toLowerCase() === action.head.toLowerCase()
-      ) && clear(await readRuns());
-    },
+    terminalReviewUnposted: (assignment, author) => terminalReview(assignment, { author }),
+    separateReview: (assignment, findings) => terminalReview(assignment, { separate: findings }),
+    historicalPost: (assignment, author) => terminalReview(assignment, { author, posted: true }),
     ...(dependencies.workerAuthor ? { workerAuthor: dependencies.workerAuthor } : {}),
     async reviewed(assignment: Assignment, item: QueueItemEvidence, author: string) {
       const action = assignment.prAction, handoff = assignment.handoffs.at(-1);
@@ -1136,5 +1228,9 @@ export function withStartCheck(
     ...dependencies,
     queue,
   });
-  return { ...queue, startCheck };
+  return {
+    ...queue,
+    startCheck,
+    stoppedHandoffs: () => githubPrHandoffSource(runId, options, dependencies),
+  };
 }

@@ -1505,7 +1505,6 @@ for (const tool of ["claude-code", "codex"] as const) {
         "What time is it?",
         "ok",
         "1",
-        " ",
       ]
     ) assertEquals(await saves(answer(text)), false, text);
     for (const text of ["Yes", "ok, go ahead.", "Yes please!", "No", "no, don’t do it"]) {
@@ -1565,6 +1564,8 @@ for (const tool of ["claude-code", "codex"] as const) {
       ),
       true,
     );
+    // An empty original holds the entire conversation. Exercise it last.
+    assertEquals(await saves(answer(" ")), false);
   });
 }
 
@@ -1826,16 +1827,16 @@ opus(
   },
 );
 
-opus("a reply copied from another conversation cannot show a question", async (claude) => {
-  await claude.start("work Epic 2352");
-  const options = claude.options();
-  const run = await startRun(EPIC_SCOPE, options);
-  for (
-    const [id, extra] of Object.entries({
-      foreign: { sessionId: SESSION_B },
-      copied: { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } },
-    })
-  ) {
+for (
+  const [id, extra] of Object.entries({
+    foreign: { sessionId: SESSION_B },
+    copied: { forkedFrom: { sessionId: SESSION_B, messageUuid: "m" } },
+  })
+) {
+  opus(`a ${id} reply from another conversation cannot show a question`, async (claude) => {
+    await claude.start("work Epic 2352");
+    const options = claude.options();
+    const run = await startRun(EPIC_SCOPE, options);
     const text = `Proceed with the ${id} one?`;
     await recordQuestion(run.runId, {
       id,
@@ -1852,8 +1853,8 @@ opus("a reply copied from another conversation cannot show a question", async (c
       DirectorRefusal,
       "cannot be verified",
     );
-  }
-});
+  });
+}
 
 opus("one reply cannot answer the questions of two runs", async (claude, fx) => {
   await fx.session(SESSION_B);
@@ -2027,3 +2028,35 @@ opus("a usage report keeps its tool when both tools share a session ID", async (
   await resumeRun(run.runId, codex);
   assertEquals(await operatorCapacity(run.runId, "claude-code", codex), "exhausted");
 });
+
+for (const tool of ["claude-code", "codex"] as const) {
+  opus(
+    `ask refuses putting a force-push authorization in a numbered list (${tool})`,
+    async (claude, fx) => {
+      const { options } = await urgentHost(tool, claude, fx);
+      options.readNativeListing = () => Promise.resolve({ "/root": "running" });
+      options.readAllowanceBalances = () =>
+        Promise.resolve({ "agy-gemini": [1, 1], codex: [1, 1] });
+      const { runId } = await startRun(URGENT_SCOPE, options);
+      const { key } = await claimAssignment(runId, {
+        repository: URGENT_SCOPE.repository,
+        number: 7,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-hydrogen-high", effort: "high" },
+      }, options);
+      const before = await snapshot(fx.stateDir);
+      await assertRejects(
+        () =>
+          requestWorkerDecision(
+            runId,
+            key,
+            "Prepared rebase.\n1. Force push WebJamApps/web-jam-back#7\n2. Hold",
+            options,
+          ),
+        DirectorRefusal,
+        "Never ask Josh to choose a number to authorize a force push",
+      );
+      assertEquals(await snapshot(fx.stateDir), before);
+    },
+  );
+}

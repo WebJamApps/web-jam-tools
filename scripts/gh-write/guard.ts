@@ -12,6 +12,7 @@
 import { probeRoster } from "../../hooks/lib/authored_by_footer.ts";
 import { findBareWriteRefs } from "../../hooks/lib/detect_bare_issue_refs.ts";
 import { findCredentialLiteral } from "../../hooks/lib/detect_credential_literal.ts";
+import { markdownContentLines } from "../../src/shared/markdown_lines.ts";
 import {
   isAgySession,
   isCodexSession,
@@ -63,12 +64,51 @@ export function checkNoCredentialLiteral(body: string): GuardResult {
   return { ok: true };
 }
 
+/** A non-blank line a reader sees outside fenced code blocks and HTML comments. */
+interface VisibleLine {
+  lineNum: number;
+  /** The line as written, without comments or trailing spaces. */
+  text: string;
+  /** False inside a quotation, and when indented far enough to be code. */
+  canBeForm: boolean;
+  /** Whether an earlier list item holds the line, as it holds a nested bullet. */
+  nested: boolean;
+}
+
+function visibleLines(body: string): VisibleLine[] {
+  const visible: VisibleLine[] = [];
+  for (const line of markdownContentLines(body.split(/\r?\n/))) {
+    const text = line.line.replace(/<!--.*?-->/g, "").trimEnd();
+    if (line.fenced || line.commented || !text) continue;
+    const canBeForm = line.quoteDepth === 0 && line.indent < 4;
+    visible.push({ lineNum: line.lineNum, text, canBeForm, nested: line.inListItem });
+  }
+  return visible;
+}
+
+/** The heading a line shows, spaced as the form writes it, or undefined for any other line. */
+function headingOf(line: VisibleLine | undefined): string | undefined {
+  const text = line?.canBeForm ? line.text.trimStart() : "";
+  if (!/^#{1,6}(?:\s|$)/.test(text)) return undefined;
+  return text.replace(/\s+#+$/, "").replace(/\s+/g, " ");
+}
+
+/**
+ * Whether a body is a review: it shows the "## PR Review Summary" heading,
+ * however spaced or capitalized. A body that only quotes the heading, in a code
+ * example, a quotation or a sentence, is not one.
+ */
+export function carriesReviewHeading(body: string): boolean {
+  const wanted = REVIEW_SUMMARY_HEADER.toLowerCase();
+  return visibleLines(body).some((line) => headingOf(line)?.toLowerCase() === wanted);
+}
+
 /**
  * Refuses a review body with no "## PR Review Summary" header — a malformed
  * review is a failed run, not a post. Binds the review verb only (§4).
  */
 export function checkReviewSummaryHeader(body: string): GuardResult {
-  if (!body.includes(REVIEW_SUMMARY_HEADER)) {
+  if (!carriesReviewHeading(body)) {
     return {
       ok: false,
       error: `refusing to post: review body is missing the "${REVIEW_SUMMARY_HEADER}" ` +
@@ -101,14 +141,18 @@ function isInvalidToolOrModel(val: string): boolean {
  * Refuses a review body with no well-formed "🤖 Reviewed by <tool> — <model>"
  * line, so a posted review always says which agent and model wrote it. A
  * pure function of the body text: it has no way to fail on its own, so there
- * is no "cannot be determined" outcome. It checks the line is present and
- * well-formed on the last non-empty line — never that the named model is the
- * one really running.
+ * is no "cannot be determined" outcome. It checks the raw final non-empty line
+ * against the same signature grammar the signer uses while verifying it is
+ * visible (outside code blocks and HTML comments) — never that the named model
+ * is the one really running.
  */
 export function checkReviewerLine(body: string): GuardResult {
   const lines = body.trimEnd().split(/\r?\n/);
-  const lastLine = lines[lines.length - 1] ?? "";
-  const match = lastLine.match(REVIEWER_LINE);
+  const rawLast = lines[lines.length - 1] ?? "";
+  const last = visibleLines(body).at(-1);
+  const match = last?.lineNum === lines.length && rawLast.trimEnd() === last.text
+    ? rawLast.match(REVIEWER_LINE)
+    : null;
   if (!match) {
     return {
       ok: false,
@@ -223,10 +267,14 @@ export async function checkedComment(
   scriptPath?: string,
 ): Promise<string> {
   const body = await rewriteSigningLines(original, signing);
-  // A body carrying the review header is a Step 4 follow-up review; any other
-  // comment (e.g. a "Fixed by" note) is posted exactly as before.
-  const isReview = body.includes(REVIEW_SUMMARY_HEADER);
-  const form = runFormGuards(body, { requireReviewerLine: isReview });
+  // A body carrying the review heading is a Step 4 follow-up review; any other
+  // comment (e.g. a "Fixed by" note, or one quoting the heading in an example)
+  // is posted exactly as before.
+  const isReview = carriesReviewHeading(body);
+  const form = runFormGuards(body, {
+    requireReviewerLine: isReview,
+    ...(isReview ? { reviewForm: "follow-up" as const } : {}),
+  });
   if (!form.ok) throw new Error(form.error);
   // --- Author roster check for Work-by footers and a follow-up review's reviewer line ---
   const signers = extractFooterEntries(body);
@@ -273,11 +321,245 @@ export function extractFooterAuthors(body: string): string[] {
   return extractFooterEntries(body).map((entry) => entry.author);
 }
 
+/**
+ * The colored-icon review form ("Review post form" in the design above,
+ * web-jam-tools#2153). It checks structure only — headings, the verdict line,
+ * icons and section order — never whether a finding is right.
+ */
+export type ReviewFormMode = "review" | "follow-up";
+
+const APPROVED = "**✅ Approved**";
+const CHANGES_REQUESTED = "**🛑 Changes Requested**";
+const MUST_FIX_RED = "### 🛑 Must Fix Items";
+const MUST_FIX_NONE = "### Must Fix Items";
+const CHANGES_SINCE = "### Changes Since Last Review";
+const CHECKLIST = "### Checklist Verification";
+const SUGGESTIONS_ICON = "### 🟡 Suggestions";
+const SUGGESTIONS_NONE = "### Suggestions";
+const NITS_ICON = "### 🔵 Nits";
+const NITS_NONE = "### Nits";
+const CHECKLIST_ROW = /^- \*\*[^*]+\*\*: (?:✅|🛑|🟡)(?:\s|$)/u;
+/** A list bullet with any of Markdown's three markers. */
+const ANY_BULLET = /^[-*+]\s/;
+/** A bullet written as a check: a bold label and a colon. */
+const LABELED_BULLET = /^[-*+]\s+\*\*[^*]+\*\*:/;
+/** The headings of each part of the form. A review shows one from a part, once. */
+const FORM_PARTS = [
+  [REVIEW_SUMMARY_HEADER],
+  [MUST_FIX_RED, MUST_FIX_NONE],
+  [CHANGES_SINCE],
+  [CHECKLIST],
+  [SUGGESTIONS_ICON, SUGGESTIONS_NONE],
+  [NITS_ICON, NITS_NONE],
+];
+
+interface FormSection {
+  heading: string;
+  /** The lines under the heading that can be form, without leading spaces. */
+  lines: { text: string; nested: boolean }[];
+}
+
+interface ParsedForm {
+  verdict: string;
+  firstAfterVerdict: string | undefined;
+  sections: FormSection[];
+}
+
+/** The first heading that repeats a part of the form, or adds its other version. */
+function repeatedPart(headings: string[]): string | undefined {
+  for (const part of FORM_PARTS) {
+    const [first, second] = headings.filter((heading) => part.includes(heading));
+    if (second === undefined) continue;
+    return second === first
+      ? `"${first}" must appear only once`
+      : `"${second}" cannot appear with "${first}"`;
+  }
+  return undefined;
+}
+
+/** Exact summary heading accepted by review readers and the duplicate check. */
+const CANONICAL_REVIEW_HEADING = /^## PR Review Summary[ \t]*$/;
+
+function parseReviewForm(body: string): ParsedForm | string {
+  // The closing reviewer line is checked on its own.
+  const rawLines = body.trimEnd().split(/\r?\n/);
+  const lines = visibleLines(body).slice(0, -1);
+  const start = lines.findIndex((line) => headingOf(line) === REVIEW_SUMMARY_HEADER);
+  if (start < 0) return `missing a standalone "${REVIEW_SUMMARY_HEADER}" heading`;
+  const rawHeading = rawLines[lines[start].lineNum - 1] ?? "";
+  if (!CANONICAL_REVIEW_HEADING.test(rawHeading)) {
+    return `the "${REVIEW_SUMMARY_HEADER}" heading must be written exactly as ` +
+      `"${REVIEW_SUMMARY_HEADER}" (found "${rawHeading}")`;
+  }
+  const early = lines.slice(0, start).map(headingOf).find((heading) =>
+    heading !== undefined && FORM_PARTS.some((part) => part.includes(heading))
+  );
+  if (early) return `"${early}" must come after "${REVIEW_SUMMARY_HEADER}"`;
+  const rest = lines.slice(start + 1);
+  const verdict = rest[0]?.text ?? "";
+  if (verdict !== APPROVED && verdict !== CHANGES_REQUESTED) {
+    return `the line after "${REVIEW_SUMMARY_HEADER}" must be exactly "${APPROVED}" or ` +
+      `"${CHANGES_REQUESTED}" (found "${verdict}")`;
+  }
+  const sections: FormSection[] = [];
+  for (const line of rest.slice(1)) {
+    const heading = headingOf(line);
+    if (heading && /^#{1,3} /.test(heading)) sections.push({ heading, lines: [] });
+    else if (line.canBeForm) {
+      sections.at(-1)?.lines.push({ text: line.text.trimStart(), nested: line.nested });
+    }
+  }
+  return { verdict, firstAfterVerdict: headingOf(rest[1]), sections };
+}
+
+const findSection = (form: ParsedForm, heading: string) =>
+  form.sections.findIndex((section) => section.heading === heading);
+
+/** A finding section must exist and carry at least one top-level icon bullet. */
+function needBullet(form: ParsedForm, heading: string, bullet: string): string | undefined {
+  const index = findSection(form, heading);
+  if (index < 0) return `missing "${heading}"`;
+  return form.sections[index].lines.some((line) => !line.nested && line.text.startsWith(bullet))
+    ? undefined
+    : `"${heading}" needs at least one "${bullet}" bullet line`;
+}
+
+/** A plain section with nothing to report must say "✅ None". */
+function needNone(form: ParsedForm, heading: string): string | undefined {
+  const index = findSection(form, heading);
+  if (index < 0) return `missing "${heading}" with "✅ None"`;
+  // A comment inside a paragraph can run over several of its lines.
+  const text = form.sections[index].lines.map((line) => line.text).join("\n");
+  return text.replace(/<!--[\s\S]*?-->/g, "").includes("✅ None")
+    ? undefined
+    : `"${heading}" must contain "✅ None"`;
+}
+
+/** The icon heading needs a bullet; the plain heading says "✅ None". */
+function needBulletOrNone(
+  form: ParsedForm,
+  iconHeading: string,
+  bullet: string,
+  noneHeading: string,
+): string | undefined {
+  if (findSection(form, iconHeading) >= 0) return needBullet(form, iconHeading, bullet);
+  return findSection(form, noneHeading) >= 0
+    ? needNone(form, noneHeading)
+    : `missing "${iconHeading}" or "${noneHeading}"`;
+}
+
+function checkMustFix(form: ParsedForm): string | undefined {
+  if (form.verdict === CHANGES_REQUESTED) {
+    if (form.firstAfterVerdict !== MUST_FIX_RED) {
+      return `"${MUST_FIX_RED}" must come right after "${CHANGES_REQUESTED}" with nothing between`;
+    }
+    return needBullet(form, MUST_FIX_RED, "- 🛑 ");
+  }
+  if (findSection(form, MUST_FIX_RED) >= 0) {
+    return `"${MUST_FIX_RED}" is not allowed with "${APPROVED}"`;
+  }
+  return needNone(form, MUST_FIX_NONE);
+}
+
+function checkSectionOrder(form: ParsedForm): string | undefined {
+  const changes = findSection(form, CHANGES_SINCE);
+  const mustFix = Math.max(findSection(form, MUST_FIX_RED), findSection(form, MUST_FIX_NONE));
+  return changes >= 0 && changes < mustFix
+    ? `"${CHANGES_SINCE}" must come after the Must Fix section`
+    : undefined;
+}
+
+/**
+ * Every top-level bullet of the checklist is a row. A nested bullet may be plain
+ * detail about its row, unless it is written as a check of its own.
+ */
+function checkChecklist(form: ParsedForm): string | undefined {
+  const index = findSection(form, CHECKLIST);
+  if (index < 0) return `missing "${CHECKLIST}"`;
+  const bad = form.sections[index].lines.find(({ text, nested }) =>
+    (nested ? LABELED_BULLET : ANY_BULLET).test(text) && !CHECKLIST_ROW.test(text)
+  );
+  return bad === undefined
+    ? undefined
+    : `checklist row "${bad.text}" needs ✅, 🛑 or 🟡 right after its bold label and colon, ` +
+      'as in "- **Scope**: ✅ "';
+}
+
+function checkNitsLast(form: ParsedForm): string | undefined {
+  const missing = needBulletOrNone(form, NITS_ICON, "- 🔵 ", NITS_NONE);
+  if (missing) return missing;
+  const last = form.sections.at(-1)?.heading;
+  return last === NITS_ICON || last === NITS_NONE
+    ? undefined
+    : "the Nits section must be the last section before the reviewer line";
+}
+
+function reviewFormProblem(form: ParsedForm): string | undefined {
+  const checks = [
+    checkMustFix,
+    checkSectionOrder,
+    checkChecklist,
+    (f: ParsedForm) => needBulletOrNone(f, SUGGESTIONS_ICON, "- 🟡 ", SUGGESTIONS_NONE),
+    checkNitsLast,
+  ];
+  for (const check of checks) {
+    const problem = check(form);
+    if (problem) return problem;
+  }
+  return undefined;
+}
+
+function followUpFormProblem(form: ParsedForm): string | undefined {
+  const forbidden = [CHECKLIST, NITS_ICON, NITS_NONE].find((h) => findSection(form, h) >= 0);
+  if (forbidden) return `a CircleCI follow-up must not carry "${forbidden}"`;
+  if (form.verdict === CHANGES_REQUESTED) return needBullet(form, MUST_FIX_RED, "- 🛑 ");
+  if (findSection(form, MUST_FIX_RED) >= 0) {
+    return `"${MUST_FIX_RED}" is not allowed with "${APPROVED}"`;
+  }
+  return needBullet(form, SUGGESTIONS_ICON, "- 🟡 ");
+}
+
+/**
+ * Refuses a review body that breaks the colored-icon form: "review" for
+ * post-pr-review, "follow-up" for a post-pr-comment body carrying the header.
+ */
+export function checkReviewForm(body: string, mode: ReviewFormMode): GuardResult {
+  const reviewer = checkReviewerLine(body);
+  if (!reviewer.ok) return reviewer;
+  const form = parseReviewForm(body);
+  const problem = typeof form === "string"
+    ? form
+    : (mode === "review" ? reviewFormProblem(form) : followUpFormProblem(form)) ??
+      repeatedPart([REVIEW_SUMMARY_HEADER, ...form.sections.map((section) => section.heading)]);
+  return problem ? { ok: false, error: `refusing to post: review form: ${problem}` } : { ok: true };
+}
+
 export interface FormGuardOptions {
   /** Only true for the review verb — the header check binds it alone. */
   requireReviewHeader?: boolean;
   /** True for the review verb and for a comment carrying the review header. */
   requireReviewerLine?: boolean;
+  /** The colored-icon form to enforce: "review" or a Step 4 "follow-up". */
+  reviewForm?: ReviewFormMode;
+}
+
+/**
+ * Reads a body file for a posting command. An unreadable file is a refusal
+ * with a clear message, raised before anything reaches `gh`.
+ */
+export async function readBodyFile(
+  deps: { readFileText: (path: string) => Promise<string> },
+  path: string,
+): Promise<string> {
+  try {
+    return await deps.readFileText(path);
+  } catch (error) {
+    throw new Error(
+      `refusing to post: cannot read body file ${path}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
 }
 
 /** Runs the guards that bind every verb, then any verb-specific ones. */
@@ -299,6 +581,11 @@ export function runFormGuards(body: string, opts: FormGuardOptions = {}): GuardR
   if (opts.requireReviewerLine) {
     const hasReviewer = checkReviewerLine(body);
     if (!hasReviewer.ok) return hasReviewer;
+  }
+
+  if (opts.reviewForm) {
+    const form = checkReviewForm(body, opts.reviewForm);
+    if (!form.ok) return form;
   }
 
   return { ok: true };

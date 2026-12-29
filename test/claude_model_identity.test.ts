@@ -503,6 +503,7 @@ async function posts(
   signing: Parameters<typeof resolveSigningAuthor>[1],
 ): Promise<{ posted: boolean; error: string }> {
   const writes: string[][] = [], errors: string[] = [];
+  let postedBody = body;
   const original = console.error;
   console.error = (...args: unknown[]) => errors.push(args.join(" "));
   try {
@@ -510,10 +511,16 @@ async function posts(
       signing,
       readFileText: () => Promise.resolve(body),
       sleep: () => Promise.resolve(),
-      runCmd: (cmd: string[]) => {
+      runCmd: async (cmd: string[]) => {
         if (cmd.includes("--check-author")) return realProbeRunner(cmd);
-        if (cmd[2] !== "view") writes.push(cmd);
-        return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+        if (cmd[2] !== "view") {
+          writes.push(cmd);
+          postedBody = await rewriteSigningLines(body, signing, true);
+        }
+        const stdout = cmd.includes("--jq")
+          ? JSON.stringify({ head_sha: "abc" })
+          : JSON.stringify({ reviews: [{ body: postedBody, commit: { oid: "abc" } }] });
+        return { code: 0, stdout, stderr: "" };
       },
     });
     assertEquals(code === 0, writes.length === 1, errors.join("\n"));
@@ -523,7 +530,10 @@ async function posts(
   }
 }
 
-const review = (author: string) => `## PR Review Summary\n\n🤖 Reviewed by ${author}\n`;
+const review = (author: string) =>
+  `## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Suggestions\n✅ None\n\n### Nits\n✅ None\n\n🤖 Reviewed by ${author}\n`;
+const followUp = (author: string) =>
+  `## PR Review Summary\n**✅ Approved**\n\n### 🟡 Suggestions\n- 🟡 Note.\n\n🤖 Reviewed by ${author}\n`;
 
 for (
   const [author, posted] of [
@@ -538,8 +548,8 @@ for (
 ) {
   Deno.test(`a review and its follow-up signed '${author}' are ${posted ? "posted" : "refused"}`, () =>
     withClaudeSigningFixture([S56], async (signing) => {
-      for (const run of [postReview, postComment]) {
-        assertEquals((await posts(run, review(author), signing)).posted, posted);
+      for (const [run, body] of [[postReview, review], [postComment, followUp]] as const) {
+        assertEquals((await posts(run, body(author), signing)).posted, posted);
       }
     }));
 }

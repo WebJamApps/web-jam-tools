@@ -1,3 +1,4 @@
+import { claudeRows, codexFields, emptyHistory } from "./fixtures/agent_messages.ts";
 /**
  * test/push_task.test.ts
  *
@@ -113,6 +114,9 @@ Deno.test("a forced agy name with no invocation context cannot push", () =>
   }));
 
 const fixBody = (author: string) => `Fixed formatting.\n\n🤖 Fixed by ${author}\n`;
+/** A fix comment that quotes the review heading in an example, which does not make it a review. */
+const quotingFixBody = (author: string) =>
+  `Example:\n\n\`\`\`md\n## PR Review Summary\n\`\`\`\n\n${fixBody(author)}`;
 
 interface FixtureEnv {
   tempDir: string;
@@ -190,14 +194,14 @@ for (const surface of ["claude", "agy", "codex"] as const) {
       assertEquals(missing.code, 1);
       assertStringIncludes(missing.stderr, comment);
 
-      await Deno.writeTextFile(comment, fixBody("Codex — GPT"));
+      await Deno.writeTextFile(comment, quotingFixBody("Codex — GPT"));
       const result = await runDenoTaskPush(args, fixture.repoDir, true, fixture.shellEnv);
       assertEquals(result.code, 0, result.stderr);
       assertEquals(
         await Deno.readTextFile(fixture.shellEnv.PUSH_TEST_COMMENT_OUTPUT),
-        fixBody(signature),
+        quotingFixBody(signature),
       );
-      assertEquals(await Deno.readTextFile(comment), fixBody(signature));
+      assertEquals(await Deno.readTextFile(comment), quotingFixBody(signature));
       assertEquals(
         (await fixture.git(["ls-remote", "origin", "refs/heads/probe-branch"])).split(/\s+/)[0],
         await fixture.git(["rev-parse", "HEAD"]),
@@ -227,7 +231,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
       assertEquals(await fixture.git(["ls-remote", "origin"]), remote);
       assertEquals(
         await Deno.readTextFile(fixture.shellEnv.PUSH_TEST_COMMENT_OUTPUT),
-        fixBody(signature),
+        quotingFixBody(signature),
       );
       assertEquals(await Deno.readTextFile(fixture.shellEnv.PUSH_TEST_TRACE), "post\npost\npost\n");
     } finally {
@@ -1403,13 +1407,13 @@ Deno.test("deno.json grants push and fix-pr:resolve-target CircleCI's host and t
   const tasks = JSON.parse(await Deno.readTextFile(SHARED_CONFIG_PATH)).tasks;
   assertStringIncludes(tasks.push, "--allow-net=circleci.com ");
   assertStringIncludes(tasks.push, ",CIRCLECI_TOKEN ");
-  // Read-only: CircleCI's host, gh and git, the session variables, and the four session stores only.
+  // Read-only: CircleCI's host, gh and git, the session variables, and the session stores and delivery list only.
   assertEquals(
     tasks["fix-pr:resolve-target"],
     "bash -c 'exec deno run --allow-net=circleci.com --allow-run=gh,git " +
       "--allow-env=CIRCLECI_TOKEN,CODEX_THREAD_ID,CODEX_HOME,HOME,USERPROFILE,CLAUDE_CODE_SESSION_ID," +
       "AGY_HOOK_RECORD_PATH,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,WJT_SURFACE,WJT_UNATTENDED " +
-      '--allow-read="$HOME/.claude/projects","${CODEX_HOME:-$HOME/.codex}/sessions",' +
+      '--allow-read="$HOME/.claude/state/agent-messages","$HOME/.claude/projects","${CODEX_HOME:-$HOME/.codex}/sessions",' +
       '"$HOME/.gemini/antigravity-cli/brain","${AGY_HOOK_RECORD_PATH:-/tmp/agy-hook-invocations.jsonl}" ' +
       'scripts/resolve-fix-pr-target.ts "$@"\' fix-pr-resolve-target',
   );
@@ -1447,6 +1451,7 @@ async function createFixFixture(surface: Surface) {
   const fixture = await createFixtureRepo();
   const userHome = `${fixture.tempDir}/home`;
   const toolsDir = `${fixture.tempDir}/bin`;
+  emptyHistory(userHome);
   const codexHome = `${userHome}/.codex`;
   const sessionPath = surface === "codex"
     ? `${codexHome}/sessions/rollout-${fixtureThread}.jsonl`
@@ -1527,6 +1532,7 @@ async function createFixFixture(surface: Surface) {
           payload: {
             type: "message",
             role: "user",
+            ...codexFields(),
             content: [{ type: "input_text", text }],
           },
         })),
@@ -1544,14 +1550,17 @@ async function createFixFixture(surface: Surface) {
       ]
       : texts.map((text, step_index) => ({
         type: "USER_INPUT",
+        created_at: "2026-10-13T01:00:00Z",
         timestamp: "2026-10-13T01:00:00Z",
         source: "USER_EXPLICIT",
         step_index,
-        content: `<USER_REQUEST>${text}</USER_REQUEST>`,
+        content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`,
       }));
     await Deno.writeTextFile(
       sessionPath,
-      records.map((record) => JSON.stringify(record)).join("\n") + "\n" + (damaged ? "{torn" : ""),
+      (surface === "claude" ? claudeRows(fixtureThread, records) : records).map((record) =>
+        JSON.stringify(record)
+      ).join("\n") + "\n" + (damaged ? "{torn" : ""),
     );
     if (surface === "agy") {
       await Deno.writeTextFile(

@@ -28,15 +28,26 @@ for (const row of cases) {
     Deno.test(`filing citations: ${verb}, ${row.name}`, async () => {
       const calls: string[][] = [];
       const body = verb === "review"
-        ? `## PR Review Summary\n${row.body}\n\n🤖 Reviewed by ${TEST_AUTHOR}`
+        // A review in the full colored-icon form (web-jam-tools#2153), so only the
+        // citation decides whether it posts.
+        ? `## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n` +
+          `### Checklist Verification\n- **Scope**: ✅ ${row.body}\n\n### Suggestions\n✅ None\n\n` +
+          `### Nits\n✅ None\n\n🤖 Reviewed by ${TEST_AUTHOR}`
         : `## What this builds\n${row.body}`;
       const deps = withPassingProbe({
         readFileText: () => Promise.resolve(body),
+        sleep: () => Promise.resolve(),
         runCmd: (cmd: string[]) => {
           calls.push(cmd);
           return Promise.resolve({
             code: 0,
-            stdout: JSON.stringify({ body: "Old body" }),
+            stdout: JSON.stringify(
+              verb === "review" && cmd.includes("--jq")
+                ? { head_sha: "abc" }
+                : verb === "review" && cmd[2] === "view"
+                ? { reviews: [{ body, commit: { oid: "abc" } }] }
+                : { body: "Old body" },
+            ),
             stderr: "",
           });
         },

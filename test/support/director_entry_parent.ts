@@ -14,10 +14,46 @@ if (Deno.env.get("DIRECTOR_TEST_DETACHED")) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
-async function execute(resultFile: string, command: string[], input?: string) {
+async function execute(
+  resultFile: string,
+  command: string[],
+  input?: string,
+  task = "director",
+  env?: Record<string, string>,
+) {
+  if (input === "private-pty") {
+    const python = await new Deno.Command("python3", {
+      args: [
+        `${repo}/test/support/director_repair_pty.py`,
+        resultFile,
+        Deno.execPath(),
+        repo,
+        task,
+        ...command,
+      ],
+      stdout: "null",
+      stderr: "piped",
+    }).output();
+    const outputPath = `${resultFile}.terminal`;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      try {
+        const stdout = await Deno.readTextFile(outputPath);
+        await Deno.writeTextFile(
+          resultFile,
+          JSON.stringify({ code: python.code, stdout, stderr: "" }),
+        );
+        return;
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    throw new Error("The private terminal observer did not finish");
+  }
   const child = new Deno.Command(Deno.env.get("DIRECTOR_TEST_DENO") ?? Deno.execPath(), {
-    args: ["task", "--config", `${repo}/deno.json`, "director", ...command],
+    args: ["task", "--config", `${repo}/deno.json`, task, ...command],
     cwd: repo,
+    env,
     stdin: input ? "piped" : "null",
     stdout: "piped",
     stderr: "piped",
@@ -46,7 +82,13 @@ if (resultPath === "--server") {
     } catch { /* Keep servicing the local fixture. */ }
     try {
       const request = JSON.parse(await Deno.readTextFile(`${directory}/request-${index}.json`));
-      await execute(`${directory}/result-${index}.json`, request.args, request.input);
+      await execute(
+        `${directory}/result-${index}.json`,
+        request.args,
+        request.input,
+        request.task,
+        request.env,
+      );
       index++;
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) throw error;

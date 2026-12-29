@@ -511,6 +511,7 @@ Deno.test("end-to-end real fixture: OK, Drifted, and Could not tell per row, wri
     await copyDirRecursive(join(REPO_ROOT, "hooks"), join(repo, "hooks"));
     await copyDirRecursive(join(REPO_ROOT, "scripts"), join(repo, "scripts"));
     await copyDirRecursive(join(REPO_ROOT, "src/install-skills"), join(repo, "src/install-skills"));
+    await copyDirRecursive(join(REPO_ROOT, "src/agent-message"), join(repo, "src/agent-message"));
     await copyDirRecursive(join(REPO_ROOT, "src/install-codex"), join(repo, "src/install-codex"));
     await copyDirRecursive(join(REPO_ROOT, "src/session-load"), join(repo, "src/session-load"));
     await copyDirRecursive(join(REPO_ROOT, "codex"), join(repo, "codex"));

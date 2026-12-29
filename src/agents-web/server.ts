@@ -10,6 +10,8 @@
 //   ~/Dropbox/web-jam-llms/Operations/agent-remote-access-design-2026-09-26.md
 //   ("Mobile web control & voice input", "What it refuses to do", "Where things live").
 
+import { inputLock } from "../agent-message/input.ts";
+
 export const SESSION = "agents";
 export const TABS = ["claude", "codex", "agy"] as const;
 export const KEYS = ["Enter", "Escape", "Up", "Down", "Tab", "C-c", "1", "2", "3", "y", "n"];
@@ -213,14 +215,29 @@ async function readBody(req: Request): Promise<string | null> {
   return new TextDecoder().decode(all);
 }
 
+async function inputTarget(tmux: Tmux, tab: Tab) {
+  const result = await tmux([
+    "list-windows",
+    "-t",
+    SESSION_TARGET,
+    "-F",
+    "#{window_name}\t#{pid}\t#{pane_id}\t#{pane_pid}",
+  ]);
+  const rows = result.stdout.trimEnd().split("\n").filter((row) => row.startsWith(tab + "\t"));
+  const match = rows.length === 1 && /^\w+\t([1-9]\d*)\t%(\d+)\t([1-9]\d*)$/.exec(rows[0]);
+  if (result.code !== 0 || !match) throw new Error("No single live target");
+  return { server: Number(match[1]), pane: Number(match[2]), identity: rows[0] };
+}
+
 export interface HandlerOptions {
+  inputDir: string;
   token: string;
   tmux: Tmux;
 }
 
 /** The request handler for every route; tmux runs only after every check has passed. */
 export function createHandler(
-  { token, tmux }: HandlerOptions,
+  { token, tmux, inputDir }: HandlerOptions,
 ): (req: Request) => Promise<Response> {
   const authenticated = async (req: Request): Promise<boolean> => {
     const given = bearerToken(req) ?? cookieToken(req);
@@ -260,6 +277,20 @@ export function createHandler(
       }
     }
     return json(200, { ok: true });
+  };
+
+  const input = async (tab: Tab, steps: string[][]) => {
+    try {
+      const original = await inputTarget(tmux, tab);
+      using _lock = inputLock(inputDir, original);
+      for (const [index, keys] of steps.entries()) {
+        if ((await inputTarget(tmux, tab)).identity !== original.identity) break;
+        const result = await tmux(["send-keys", "-t", "%" + original.pane, ...keys]);
+        if (result.code !== 0) break;
+        if (index === steps.length - 1) return json(200, { ok: true });
+      }
+    } catch { /* Unreadable target or contended lock. Never replay. */ }
+    return json(409, { error: "Check the tab before retrying. Some text may remain." });
   };
 
   return async (req: Request): Promise<Response> => {
@@ -318,14 +349,14 @@ export function createHandler(
       if (typeof text !== "string" || text.length === 0 || text.length > MAX_TEXT_LENGTH) {
         return json(400, { error: `text must be 1 to ${MAX_TEXT_LENGTH} characters` });
       }
-      const steps = [["send-keys", "-t", target, "-l", "--", text]];
-      if (body.submit !== false) steps.push(["send-keys", "-t", target, "Enter"]);
-      return await act(steps);
+      const steps = [["-l", "--", text]];
+      if (body.submit !== false) steps.push(["Enter"]);
+      return await input(tab, steps);
     }
 
     const key = body.key;
     if (typeof key !== "string" || !KEYS.includes(key)) return json(400, { error: "unknown key" });
-    return await act([["send-keys", "-t", target, key]]);
+    return await input(tab, [[key]]);
   };
 }
 
@@ -391,6 +422,7 @@ export const PAGE_HTML = `<!DOCTYPE html>
   let latest = 0;
   let pending = 0;
   let follow = true;
+  const warnings = new Set();
   // Longer than the two-second poll, so a slow laptop still answers, but finite.
   const STATE_DEADLINE_MS = 6000;
 
@@ -442,7 +474,7 @@ export const PAGE_HTML = `<!DOCTYPE html>
     if (r.status === 401) { failed("Signed out: open the bookmarked link again."); return; }
     if (!s) { failed("Could not read the agents (" + r.status + ")"); return; }
     status.textContent = !s.sessionRunning ? "The agents session is not running." :
-      s.paneRead ? "" : "The " + want + " tab is not open.";
+      s.paneRead ? (warnings.has(want) ? "Check the " + want + " tab before retrying." : "") : "The " + want + " tab is not open.";
     for (const b of document.querySelectorAll("#tabs button")) {
       const t = (s.tabs || []).find((x) => x.name === b.dataset.tab);
       b.classList.toggle("active", b.dataset.tab === tab);
@@ -465,7 +497,10 @@ export const PAGE_HTML = `<!DOCTYPE html>
   async function act(path, body) {
     const target = shown;
     if (target === null || target !== tab) return null;
-    const r = await post(path, target, body);
+    const r = await post(path, target, body).catch(() => null);
+    if (!r || !r.ok) warnings.add(target);
+    else warnings.delete(target);
+    setShown(null);
     refresh(true);
     return r;
   }
@@ -497,8 +532,9 @@ export const PAGE_HTML = `<!DOCTYPE html>
   }
   document.getElementById("send").addEventListener("click", async () => {
     if (!text.value) return;
-    const r = await act("/api/send", { text: text.value, submit: true });
-    if (r && r.ok) text.value = "";
+    const draft = text.value;
+    const r = await act("/api/send", { text: draft, submit: true });
+    if (r && r.ok && text.value === draft) text.value = "";
   });
   setShown(null);
   refresh(true);

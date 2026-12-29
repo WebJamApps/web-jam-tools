@@ -4,6 +4,11 @@ import { directorCommand } from "../scripts/director.ts";
 import { observeWait } from "../src/director/monitor.ts";
 import { githubPullRequests } from "../src/director/pull_requests.ts";
 import { classifyWorkerNotices } from "../src/director/worker_notices.ts";
+import { independentFindings } from "../src/director/independent_findings.ts";
+import { githubPrHandoffSource } from "../src/director/pr_handoff_source.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import { githubQueueSource } from "../src/director/queue_source.ts";
+import { type QueueItemEvidence, reviewQueue } from "../src/director/review_queue.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import {
   assert,
@@ -118,21 +123,25 @@ async function recordOf(fx: DirectorFixture, runId: string): Promise<RunRecord> 
   return read.record;
 }
 
-async function oldWorker(fx: DirectorFixture, skill: HandoffRequest["skill"] = "work-issue") {
+async function oldWorker(
+  fx: DirectorFixture,
+  skill: HandoffRequest["skill"] = "work-issue",
+  target = OPUS,
+) {
   const run = await started(fx);
   const worker = new ClaudeSession(fx, SESSION_B);
   const pr = skill !== "work-issue";
-  const key = pr ? `pr:${KEY}` : KEY;
+  const key = pr ? `pr:${target.repository}#${target.number}` : KEY;
   const handoffId = crypto.randomUUID();
   const prompt = pr
-    ? `/${skill} ${KEY}\n\nDirector run ${run.runId}, assignment ${key}, handoff ${handoffId}.`
+    ? `/${skill} ${target.repository}#${target.number}\n\nDirector run ${run.runId}, assignment ${key}, handoff ${handoffId}.`
     : "/work-issue web-jam-tools#2353\n\nImplement the assigned change.";
   const request: HandoffRequest = pr
     ? {
-      ...OPUS,
+      ...target,
       skill,
       targetKind: "pr",
-      pullRequest: { number: OPUS.number },
+      pullRequest: { number: target.number },
       prAction: {
         head: "a".repeat(40),
         baseBranch: "dev",
@@ -187,6 +196,328 @@ async function oldWorker(fx: DirectorFixture, skill: HandoffRequest["skill"] = "
   record.pendingQuestions.push(entry);
   record.updatedAt = now;
   return { worker, record, entry, prompt };
+}
+
+Deno.test("repair settlement verifies the current digest twice across aliases and skips removed paths", () =>
+  withDirectorFixture(async (fx) => {
+    const { record } = await oldWorker(fx, "fix-pr");
+    const options = fx.options(SESSION_A);
+    const path = join(fx.root, "repair"), alias = join(fx.root, "alias");
+    await Deno.mkdir(path);
+    await Deno.symlink(path, alias);
+    const canonical = await Deno.realPath(path);
+    const previous = record.assignments[0];
+    previous.status = "completed";
+    previous.endedReason = "Verified PR action result";
+    previous.worktree = previous.prAction!.worktree = path;
+    previous.worktreeDigest = previous.prAction!.worktreeDigest;
+    const current = structuredClone(previous);
+    current.handoffs[0].id = crypto.randomUUID();
+    current.worktree = current.prAction!.worktree = alias;
+    const digest = "e".repeat(64);
+    current.worktreeDigest = digest;
+    record.assignments.push(current);
+    record.pendingQuestions = [];
+    const { repository, number } = OPUS;
+    const pr = {
+      repository,
+      number,
+      title: "Repair",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repository,
+      headBranch: "feature",
+      head: "c".repeat(40),
+      base: previous.prAction!.baseTip,
+      baseBranch: "dev",
+    };
+    // This reservation preceded both repairs and no longer describes the checkout.
+    const reservation = `/tmp/fix-pr-${number}`;
+    record.repairCheckouts = [{
+      id: crypto.randomUUID(),
+      repository,
+      number,
+      path: reservation,
+      head: previous.prAction!.head,
+      headBranch: pr.headBranch,
+      baseBranch: pr.baseBranch,
+      baseTip: pr.base,
+      digest: "0".repeat(64),
+      status: "cancelled",
+      release: {
+        reason: "source-head-changed",
+        observedHead: pr.head,
+        observedBaseTip: pr.base,
+        coordinatorSessionId: SESSION_A,
+        coordinatorGeneration: 1,
+        releasedAt: record.updatedAt,
+      },
+    }];
+    await saveRecord(record, options);
+    const verified: string[][] = [];
+    let actual = digest;
+    let previousState: "running" | "unknown" | "stopped" = "stopped";
+    let unusedReads = 0;
+    const source = githubQueueSource(
+      record.runId,
+      options,
+      {
+        open: () => Promise.resolve([pr]),
+        read: () => Promise.resolve(pr),
+        baseTip: () => Promise.resolve(pr.base),
+      },
+      (worker) =>
+        Promise.resolve({
+          worker: worker.worktreeDigest === previous.worktreeDigest ? previousState : "stopped",
+          worktree: worker.worktreeDigest === actual ? "unchanged" : "changed",
+        }),
+      false,
+      () => Promise.resolve({ activeAuthor: false, repairInProgress: false }),
+      (candidate) => Deno.realPath(candidate === reservation ? path : candidate),
+      undefined,
+      undefined,
+      () => {
+        unusedReads++;
+        return Promise.reject(new Error("stale reservation"));
+      },
+      undefined,
+      (checkout, expected) => {
+        verified.push([checkout, expected]);
+        return Promise.resolve(pr.head);
+      },
+    );
+    const held = async () => (await source.inspect(repository, number)).activeAuthor;
+    assertEquals(await held(), false);
+    assertEquals(unusedReads, 0);
+    assertEquals(verified, [[canonical, digest], [canonical, digest]]);
+    record.repairCheckouts = [];
+    await saveRecord(record, options);
+    // The newer repair matches, but the earlier worker could still be writing.
+    previousState = "unknown";
+    const blocked = await source.inspect(repository, number);
+    assertEquals(blocked.activeAuthor, true);
+    assertEquals(blocked.repairInProgress, true);
+    assertEquals(blocked.obstacle, "A worker has not been verified stopped");
+    previousState = "running";
+    assertEquals(await held(), true);
+    previousState = "stopped";
+    actual = "f".repeat(64);
+    assertEquals(await held(), true);
+    await Deno.remove(path);
+    assertEquals(await held(), true); // Dangling alias
+    await Deno.remove(alias);
+    assertEquals(await held(), false);
+    assertEquals(verified.length, 2);
+  }));
+
+for (
+  const scenario of [
+    "replay",
+    "unreadable",
+    "pending",
+    "live",
+    "human",
+    "moved",
+    "later turn",
+    "merged",
+    "same head",
+    "posted",
+    "advanced base",
+    "reported ancestor",
+    "mismatched post",
+    "self review",
+  ]
+) {
+  Deno.test(`priority review 6494236658 after an unattended refusal: ${scenario}`, () =>
+    withDirectorFixture(async (fx) => {
+      const repository = OPUS.repository, number = 2509;
+      const { record, entry, worker } = await oldWorker(fx, "pr-review", { ...OPUS, number });
+      const { runId } = record, options = fx.options(SESSION_A);
+      const assignment = record.assignments[0], action = assignment.prAction!;
+      const head = "17c891b36f6181c9e9c04943ca48f3fd5e8ad43c";
+      const base = scenario === "advanced base" ? "c".repeat(40) : action.baseTip;
+      action.head = scenario === "same head" ? head : "043885cd".padEnd(40, "0");
+      action.reviewer = "Opus";
+      action.headBranch = "priority-check";
+      const pr = {
+        repository,
+        number,
+        head,
+        base: scenario === "reported ancestor" ? "e".repeat(40) : base,
+        baseBranch: "dev",
+        headBranch: action.headBranch,
+        headRepository: repository,
+        draft: false,
+        owner: "worker",
+        title: "Priority checks",
+        state: scenario === "merged" ? "merged" as const : "open" as const,
+      };
+      const reviewer = "Codex — GPT-6.3 Astra";
+      const body = [
+        "## PR Review Summary",
+        "**🛑 Changes Requested**",
+        "### 🛑 Must Fix Items",
+        "- 🛑 Check dependencies",
+        "- 🛑 Check the parent",
+        "- 🛑 Check related issues",
+        "### Suggestions",
+        "✅ None",
+        "### Checklist Verification",
+        "- **Priority checks** 🛑",
+        "### Nits",
+        "✅ None",
+        "🤖 Reviewed by " + reviewer,
+      ].join("\n");
+      const submittedAt = "2026-12-24T09:39:39Z";
+      const findings = { reviews: [{ body, submittedAt, commit: { oid: head } }], comments: [] };
+      const historical = ["posted", "mismatched post"].includes(scenario);
+      // A successful earlier post doesn't produce a tool refusal notice.
+      if (scenario === "posted") record.pendingQuestions = [];
+      const priorBody = body.replace(reviewer, "Claude Code — Claude Opus 5.6");
+      if (scenario === "pending" || historical) {
+        record.reviewPosts = [{
+          key: entry.assignment,
+          handoffId: assignment.handoffs[0].id,
+          head: action.head,
+          baseTip: base,
+          baseBranch: "dev",
+          bodyDigest: scenario === "posted" ? await invocationDigest(priorBody) : "a".repeat(64),
+          status: historical ? "posted" : "posting",
+          reviewer: "Claude Code — Claude Opus 5.6",
+          sessionId: worker.id,
+        }];
+      }
+      if (scenario === "human") {
+        record.pendingQuestions.push({
+          ...entry,
+          id: crypto.randomUUID(),
+          text: "Allow the write?",
+        });
+      }
+      if (scenario === "later turn") {
+        await worker.row({ type: "user", message: { role: "user", content: "Wait" } });
+      }
+      record.recoveryHolds = historical ? [KEY, entry.assignment] : [KEY];
+      await saveRecord(record, options);
+      let reads = 0, lookups = 0;
+      const pulls = {
+        open: () => Promise.resolve([pr]),
+        read: () => Promise.resolve(pr),
+        baseTip: () =>
+          Promise.resolve(++reads % 2 === 0 && scenario === "moved" ? "c".repeat(40) : base),
+      };
+      const handoffs = githubPrHandoffSource(runId, options, {
+        pullRequests: pulls,
+        stopped: () => Promise.resolve(scenario !== "live"),
+        workerAuthor: () => Promise.resolve("Claude Code — Claude Opus 5.6"),
+        command: (name, args) => {
+          assertEquals([name, args[0]], ["gh", "api"]);
+          lookups++;
+          return Promise.resolve(
+            scenario === "unreadable" ? "[]" : JSON.stringify([[{
+              id: 6494236658,
+              submitted_at: submittedAt,
+              commit_id: historical ? action.head : head,
+              body: historical ? priorBody : body,
+              state: "COMMENTED",
+            }]]),
+          );
+        },
+      });
+      const inspect = async (): Promise<QueueItemEvidence> => {
+        const saved = await recordOf(fx, runId);
+        const active = !!activeAssignment(saved, entry.assignment);
+        const review = await independentFindings(
+          saved,
+          pr,
+          {
+            head,
+            baseTip: base,
+            baseBranch: "dev",
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            findings,
+            checks: "passed",
+            mergeable: "clean",
+          },
+          options,
+          { label: () => Promise.resolve("Astra"), read: () => Promise.reject() },
+          () =>
+            Promise.resolve({
+              contributors: [scenario === "self review" ? "Astra" : "Luna"],
+              head,
+              baseBranch: "dev",
+              baseTip: base,
+            }),
+          () => Promise.resolve({ astra: 4, luna: 1 }),
+        );
+        return {
+          pullRequest: pr,
+          currentBaseTip: base,
+          activeAuthor: active,
+          repairInProgress: false,
+          repairAccess: "allowed",
+          branch: {
+            head,
+            baseTip: base,
+            state: "current",
+            reportedBase: pr.base,
+            reportedBaseState: pr.base === base ? "current" : "ancestor",
+          },
+          version: { head, baseTip: base, state: "not-applicable" },
+          review,
+        };
+      };
+      const refresh = () =>
+        refreshReviewQueue(runId, { inspect, stoppedHandoffs: () => handoffs }, undefined, options);
+      if (scenario === "replay") await Promise.allSettled([refresh(), refresh()]);
+      const first = await refresh();
+      const second = await refresh();
+      const saved = await recordOf(fx, runId);
+      const settled = [
+        "replay",
+        "same head",
+        "merged",
+        "posted",
+        "self review",
+        "advanced base",
+        "reported ancestor",
+      ].includes(scenario);
+      if (scenario === "posted") {
+        assertEquals(saved.assignments[0].handoffs[0].notices?.length ?? 0, 0);
+      }
+      assertEquals(saved.assignments[0].status, settled ? "released" : "dispatched");
+      assertEquals(
+        saved.pendingQuestions.length,
+        scenario === "human" || scenario === "later turn" ? 1 : 0,
+      );
+      assertEquals(
+        saved.recoveryHolds,
+        scenario === "mismatched post" ? [KEY, entry.assignment] : [KEY],
+      );
+      assertEquals(saved.reviewReceipts ?? [], []);
+      assertEquals(saved.approvals, []);
+      assertEquals(first.items, second.items);
+      if (settled) {
+        assertEquals(lookups, 1);
+        assertEquals(first.items.map((item) => item.action), [
+          scenario === "merged"
+            ? "closed"
+            : scenario === "self review"
+            ? "blocked"
+            : "fix-implementer",
+        ]);
+        const item = await inspect();
+        assertEquals(item.review?.reviewer, reviewer);
+        assertEquals(
+          reviewQueue([{ ...item, review: { ...item.review!, independent: false } }]).ready,
+          0,
+        );
+      } else assertEquals(first.items[0].action, "active");
+    }));
 }
 
 for (const skill of ["work-issue", "pr-review", "fix-pr"] as const) {

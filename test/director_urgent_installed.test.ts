@@ -3,6 +3,7 @@ import { fromFileUrl, join } from "@std/path";
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
+import { installAlertFixture } from "./support/codex_alert_fixture.ts";
 
 Deno.test("installed Director selects and refreshes a filtered paginated fixture", () =>
   withDirectorFixture(async (fx) => {
@@ -46,6 +47,7 @@ Deno.test("installed Director selects and refreshes a filtered paginated fixture
         );
       }
     }
+    await installAlertFixture(root, home);
     assertEquals(installCodex({ home, repo: root }), 0);
     assertEquals(
       await Deno.realPath(join(home, ".codex/skills/director/SKILL.md")),

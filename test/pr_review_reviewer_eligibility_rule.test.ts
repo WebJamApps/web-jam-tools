@@ -5,8 +5,8 @@ const text = (await Deno.readTextFile("skills/pr-review/SKILL.md")).replace(/\s+
 Deno.test("review eligibility uses the master design and fails closed before diff", () => {
   for (
     const required of [
-      "pr-review-self-posting-design-2026-08-22.md",
-      "model-tier-order-design-2026-10-02.md",
+      "pr-review-2.13.0.md",
+      "model-tier-order-1.31.0.md",
       "If any required file is unreadable, STOP",
       "A model must not review its own implementation or behavioral fixes",
       "ask Josh, and post nothing",

@@ -28,11 +28,11 @@ Deno.test("skills/draft-pr/SKILL.md carries the hook issue rule and points to th
   // Pointer to design document and sections
   assertStringIncludes(
     normalized,
-    "Replaced by the canonical design document `/home/joshua/Dropbox/web-jam-llms/Token_Savings/design-issue-file-issue-design-2026-08-23.md`",
+    "Replaced by the canonical design document `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`",
   );
   assertStringIncludes(
     normalized,
-    '"Manual Steps & Runbooks" and "How a pull request names its issue"',
+    '"Manual Steps and Runbooks" and "How a pull request names its issue"',
   );
   assertStringIncludes(normalized, "--local-step");
   assertStringIncludes(normalized, "Part of #N (local step after merge)");
@@ -49,7 +49,7 @@ Deno.test("skills/draft-pr/SKILL.md defines issue line cases and --local-step", 
 
   assertStringIncludes(rawContent, "--local-step");
   assertStringIncludes(normalized, "Part of #N (local step after merge)");
-  assertStringIncludes(normalized, "Manual Steps & Runbooks");
+  assertStringIncludes(normalized, "Manual Steps and Runbooks");
 });
 
 Deno.test("skills/draft-pr/SKILL.md does not contain the retired unconditional hook carve-out", async () => {

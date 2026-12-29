@@ -8,6 +8,8 @@
  * starts the command's shell, and never lists a helper's. So a command is the main conversation's
  * only when its own shell matches one of those entries by launch time and text.
  */
+import { currentBranch } from "../agent-message/prompts.ts";
+export { currentBranch };
 import {
   parseTranscriptJsonl,
   type TranscriptEntry,
@@ -98,11 +100,11 @@ export function callShells(): Promise<CallShell[]> {
   })();
 }
 
-async function readRows(path: string): Promise<TranscriptEntry[]> {
+async function readRows(path: string) {
   for (let read = 1;; read++) {
     const text = await Deno.readTextFile(path);
     try {
-      return parseTranscriptJsonl(text, true);
+      return { raw: text, rows: parseTranscriptJsonl(text, true) };
     } catch (error) {
       if (read === READS) throw new Error(`${(error as Error).message}: ${path}`);
       await new Promise((done) => setTimeout(done, REREAD_MS));
@@ -111,46 +113,12 @@ async function readRows(path: string): Promise<TranscriptEntry[]> {
 }
 
 /** Read one session's main conversation. A missing, duplicated or damaged record throws. */
-export async function readClaudeRecord(sessionId: string, env: Env): Promise<ClaudeRecord> {
+export async function readClaudeRecord(
+  sessionId: string,
+  env: Env,
+): Promise<ClaudeRecord & { raw: string }> {
   const path = await claudeSessionRecord(sessionId, env("HOME"));
-  return { sessionId, path, rows: await readRows(path) };
-}
-
-/**
- * The main conversation's rows on its current branch, oldest first. Rewinding leaves the withdrawn
- * messages in the file. Compaction starts a new chain and names the row that it continues from. That
- * row is not always saved. The last preserved message, which was on the branch too, then stands in.
- */
-export function currentBranch(rows: readonly TranscriptEntry[]): TranscriptEntry[] {
-  const position = new Map<string, number>();
-  rows.forEach((row, index) => {
-    if (typeof row.uuid !== "string") return;
-    if (position.has(row.uuid)) throw new Error("The session record repeats a row");
-    position.set(row.uuid, index);
-  });
-  const continuedFrom = (boundary: TranscriptEntry): number | undefined => {
-    const metadata = boundary.compactMetadata as
-      | { preservedSegment?: { tailUuid?: unknown } }
-      | undefined;
-    const known = [boundary.logicalParentUuid, metadata?.preservedSegment?.tailUuid]
-      .flatMap((uuid) => typeof uuid === "string" ? position.get(uuid) ?? [] : []);
-    return known.every((index) => index === known[0]) ? known[0] : undefined;
-  };
-  const branch: TranscriptEntry[] = [];
-  let index = rows.findLastIndex((row) => typeof row.uuid === "string" && row.isSidechain !== true);
-  while (index >= 0) {
-    const row = rows[index];
-    branch.push(row);
-    if (typeof row.parentUuid !== "string" && row.subtype !== "compact_boundary") break;
-    const parent = typeof row.parentUuid === "string"
-      ? position.get(row.parentUuid)
-      : continuedFrom(row);
-    if (parent === undefined || parent >= index || rows[parent].isSidechain === true) {
-      throw new Error("The session record's message order cannot be read");
-    }
-    index = parent;
-  }
-  return branch.reverse();
+  return { sessionId, path, ...await readRows(path) };
 }
 
 /** The newest reply a model really gave on one branch. */

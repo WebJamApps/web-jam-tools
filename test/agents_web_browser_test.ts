@@ -10,7 +10,7 @@ import { assertEquals } from "@std/assert";
 
 const PAGE_TEST = new URL("./browser/agents_web_page.ts", import.meta.url).pathname;
 
-Deno.test("the phone page passes its Playwright browser test", async () => {
+Deno.test("the phone page preserves drafts on conflicts and passes navigation checks", async () => {
   const out = await new Deno.Command(Deno.execPath(), {
     args: ["test", "-A", "--no-prompt", PAGE_TEST],
     stdout: "piped",

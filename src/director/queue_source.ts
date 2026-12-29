@@ -1,8 +1,11 @@
 /** Live queue reads; unavailable ownership or review facts remain unknown. */
 import { gitLine, gitText } from "./git_output.ts";
+import { join } from "@std/path";
 import {
+  type Assignment,
   assignmentAllowances,
   hasBlockingQuestion,
+  hasPendingWriteForPr,
   isActive,
   workerRestriction,
 } from "./record.ts";
@@ -11,19 +14,26 @@ import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { openPrHistory } from "./pr_history.ts";
 import { issueKey } from "./discovery.ts";
-import { matchesLink, savedLink, stillSelected, verifyIssueLink } from "./issue_pr_links.ts";
+import {
+  matchesLink,
+  savedLink,
+  savedLinksFor,
+  stillSelected,
+  verifyIssueLink,
+} from "./issue_pr_links.ts";
 import type { QueueSource } from "./queue_run.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import type { DirectorOptions } from "./run.ts";
-import { listRuns, readRun } from "./store.ts";
+import { listRuns, readRun, runPaths } from "./store.ts";
 import { githubQueueFacts } from "./queue_github.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import type { RecoverySources } from "./recovery.ts";
 import { smallFixWorkers } from "./small_fix_assessment.ts";
 import { readCodexIdentity } from "../shared/codex_running_model.ts";
-import { verifyRepairCheckout } from "./repair_checkout.ts";
+import { matchesPrCheckpoint, verifyRepairCheckout } from "./repair_checkout.ts";
+import { agyCheckoutIdle } from "./terminal_capacity.ts";
 import { type PrAttributionSource, releasedDraftCheckout } from "./pr_attribution.ts";
 import { type DraftAuthorProof, verifyDraftAuthor } from "./draft_author.ts";
 import {
@@ -37,12 +47,59 @@ import {
 } from "./draft_handover.ts";
 import { DraftHold } from "./draft_publication.ts";
 import { worktreeFingerprint } from "./progress.ts";
+import { independentFindings } from "./independent_findings.ts";
+import { checkoutIdle } from "./checkout_publication.ts";
 
 export interface StoppedCheckoutProof {
   path: string;
   head: string;
   digest: string;
   continuationId?: string;
+}
+
+class CheckoutHold extends Error {}
+
+// A missing path supplies no exemption. The live Git listing still holds any
+// registered checkout without a matching proof, including a prunable entry.
+async function presentPath(path: string, realPath: typeof Deno.realPath) {
+  try {
+    return await realPath(path);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    try {
+      await Deno.lstat(path);
+    } catch (statError) {
+      if (statError instanceof Deno.errors.NotFound) return undefined;
+      throw statError;
+    }
+    throw new CheckoutHold("The checkout path is dangling or changed");
+  }
+}
+
+function unattributedPatch(name: string) {
+  return /\.patch$/i.test(name) && !/^fix-pr-[1-9]\d*(?:-[^/]+)?\.patch$/i.test(name);
+}
+
+async function verifyStoppedCheckout(
+  path: string,
+  expectedDigest: string,
+  options: DirectorOptions,
+): Promise<string> {
+  if (!await agyCheckoutIdle(path, undefined, options) || !await checkoutIdle(path)) {
+    throw new CheckoutHold("A worker may still be editing the checkout");
+  }
+  if (await worktreeFingerprint(path) !== expectedDigest) {
+    throw new CheckoutHold("The saved checkout changed");
+  }
+  const result = await new Deno.Command("git", {
+    args: ["rev-parse", "--verify", "HEAD^{commit}"],
+    cwd: path,
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (!result.success) throw new CheckoutHold("The checkout head is unreadable");
+  return gitLine(gitText(result.stdout));
 }
 
 export function githubQueueSource(
@@ -59,6 +116,7 @@ export function githubQueueSource(
   stoppedProof?: StoppedCheckoutProof,
   verifyCheckout: typeof verifyRepairCheckout = verifyRepairCheckout,
   attribution?: PrAttributionSource,
+  verifyStopped: typeof verifyStoppedCheckout = verifyStoppedCheckout,
 ): QueueSource {
   return {
     pullRequests,
@@ -274,6 +332,24 @@ export function githubQueueSource(
             !ownStaleCheckout;
         let stoppedCheckout: string | string[] | undefined;
         let verifiedAuthorHead = false;
+        const publications = new Map<Assignment, { author: string; digest: string }>();
+        let publicationHold: string | undefined;
+        const inspectFormer = async (a: Assignment) => {
+          const observed = await inspectWorker(a);
+          if (observed.publication) publications.set(a, observed.publication);
+          if (
+            a.worker.tool === "agy" && a.status === "completed" &&
+            (observed.worker !== "stopped" || (observed.worktree !== "unchanged" &&
+              (a.skill === "work-issue" || a.pullRequest?.verifiedHead === pullRequest.head)))
+          ) {
+            publicationHold = observed.worker === "unknown"
+              ? "Recheck the saved Antigravity turn, transcript and hook log before handoff"
+              : observed.worker === "running"
+              ? "Recheck when the Antigravity conversation and checkout are idle"
+              : "Reconcile the changed Antigravity checkout before handoff";
+          }
+          return observed;
+        };
         const completedAuthors = allRuns.flatMap((item) =>
           "record" in item
             ? item.record.assignments.filter((assignment) =>
@@ -285,15 +361,20 @@ export function githubQueueSource(
             )
             : []
         );
-        if (!owned && completedAuthors.length === 1) {
+        if (pullRequest.draft && !owned && completedAuthors.length === 1) {
           const former = completedAuthors[0];
           try {
-            const observed = await inspectWorker(former);
+            const observed = await inspectFormer(former);
             if (observed.worker === "stopped" && observed.worktree === "unchanged") {
               stoppedCheckout = await realPath(former.worktree!);
               verifiedAuthorHead = former.pullRequest?.verifiedHead === pullRequest.head;
             }
           } catch { /* Unverifiable checkouts remain owned. */ }
+        } else if (
+          pullRequest.draft && completedAuthors.length > 1 &&
+          completedAuthors.some((a) => a.worker.tool === "agy")
+        ) {
+          publicationHold = "Resolve the competing publication records before handoff";
         }
         let stoppedRepairCheckout: string | undefined;
         let verifiedRepairHead = false;
@@ -317,7 +398,8 @@ export function githubQueueSource(
               claim.repository.toLowerCase() === repository.toLowerCase() &&
               claim.number === number && !!claim.digest &&
               ((claim.status === "cancelled" &&
-                claim.release?.reason === "source-head-changed") ||
+                (claim.release?.reason === "source-head-changed" ||
+                  claim.release?.reason === "repair-obsolete")) ||
                 (claim.status === "consumed" &&
                   item.record.prRecoveryDecisions?.some((decision) =>
                     decision.decision === "unused-repair-released" &&
@@ -329,11 +411,11 @@ export function githubQueueSource(
             )
             : []
         );
-        if (!owned && (completedRepairs.length || releasedUnused.length)) {
+        if (pullRequest.draft && !owned && (completedRepairs.length || releasedUnused.length)) {
           const paths = new Set<string>();
           for (const former of completedRepairs) {
             try {
-              const observed = await inspectWorker(former);
+              const observed = await inspectFormer(former);
               if (observed.worker === "stopped" && observed.worktree === "unchanged") {
                 paths.add(await realPath(former.worktree!));
                 if (former.pullRequest?.verifiedHead === pullRequest.head) {
@@ -358,6 +440,136 @@ export function githubQueueSource(
           }
           if (paths.size === 1) stoppedRepairCheckout = [...paths][0];
           else verifiedRepairHead = false;
+        }
+        // Publication evidence is valid only after every run's competing ownership and pending
+        // writes have been checked. A preserved checkout alone is never a release receipt.
+        const settledCheckouts: Array<StoppedCheckoutProof & { unused?: true }> = [];
+        const observedPaths = new Map<string, string | undefined>();
+        let settlementHold: string | undefined;
+        if (
+          !pullRequest.draft && !owned &&
+          (completedAuthors.length || completedRepairs.length || releasedUnused.length)
+        ) {
+          try {
+            for (const item of allRuns) {
+              if (!("record" in item)) throw new CheckoutHold("A Director run is unreadable");
+              if (hasPendingWriteForPr(item.record, repository, number, pullRequest.head)) {
+                throw new CheckoutHold("A pending PR write requires reconciliation");
+              }
+              const ids = (item.record.repairCheckouts ?? []).filter((claim) =>
+                claim.repository.toLowerCase() === repository.toLowerCase() &&
+                claim.number === number
+              ).map((claim) => claim.id);
+              ids.push(
+                ...item.record.assignments.filter((assignment) =>
+                  assignment.repository.toLowerCase() === repository.toLowerCase() &&
+                  (assignment.number === number && assignment.targetKind === "pr" ||
+                    assignment.pullRequest?.number === number)
+                ).flatMap((assignment) => assignment.handoffs.map((handoff) => handoff.id)),
+              );
+              try {
+                for await (
+                  const entry of Deno.readDir(
+                    join(runPaths(item.runId, options).dir, "checkpoints"),
+                  )
+                ) {
+                  if (
+                    ids.some((id) => matchesPrCheckpoint(entry.name, id, repository, number)) ||
+                    matchesPrCheckpoint(entry.name, "", repository, number) ||
+                    unattributedPatch(entry.name)
+                  ) {
+                    throw new CheckoutHold(
+                      "A separate checkpoint or patch requires reconciliation",
+                    );
+                  }
+                }
+              } catch (error) {
+                if (!(error instanceof Deno.errors.NotFound)) throw error;
+              }
+            }
+            // A repair path can outlive several workers and unused reservations.
+            // Match its current contents rather than selecting by run order.
+            const groups = new Map<string, {
+              workers: typeof completedRepairs;
+              claims: typeof releasedUnused;
+            }>();
+            const group = async (path: string) => {
+              if (!observedPaths.has(path)) {
+                observedPaths.set(path, await presentPath(path, realPath));
+              }
+              const canonical = observedPaths.get(path);
+              if (!canonical) return;
+              if (!groups.has(canonical)) groups.set(canonical, { workers: [], claims: [] });
+              return groups.get(canonical);
+            };
+            for (const worker of [...completedAuthors, ...completedRepairs]) {
+              (await group(worker.worktree!))?.workers.push(worker);
+            }
+            for (const claim of releasedUnused) {
+              (await group(claim.path))?.claims.push(claim);
+            }
+            for (const [path, { workers, claims }] of groups) {
+              const matches = [];
+              for (const worker of workers) {
+                const observed = await inspectFormer(worker);
+                // A stale digest does not prove the previous worker has stopped.
+                if (observed.worker !== "stopped") {
+                  throw new CheckoutHold(
+                    observed.worker === "running"
+                      ? "A worker is still editing the checkout"
+                      : "A worker has not been verified stopped",
+                  );
+                }
+                if (observed.worktree === "changed") continue;
+                if (observed.worktree !== "unchanged") {
+                  throw new CheckoutHold("The checkout has not been verified unchanged");
+                }
+                matches.push(worker);
+              }
+              if (matches.length > 1) throw new CheckoutHold("Checkout ownership is ambiguous");
+              const owner = matches[0];
+              // Always require publication evidence for a worker's checkout, even
+              // if an older unused reservation recorded the same commit.
+              let digest = owner?.worktreeDigest;
+              let unusedHead: string | undefined;
+              if (!owner) {
+                for (const claim of claims) {
+                  const verified = await verifyCheckout(
+                    repository,
+                    number,
+                    claim.path,
+                    claim.head,
+                    options,
+                  )
+                    .catch(() => undefined);
+                  if (!verified || verified !== claim.digest) continue;
+                  if (digest && (digest !== verified || unusedHead !== claim.head)) {
+                    throw new CheckoutHold("Checkout evidence conflicts");
+                  }
+                  digest = verified;
+                  unusedHead = claim.head;
+                }
+              }
+              if (!digest) throw new CheckoutHold("The saved checkout changed");
+              const head = await verifyStopped(path, digest, options);
+              if (!/^[0-9a-f]{40}$/i.test(head) || (unusedHead && head !== unusedHead)) {
+                throw new CheckoutHold("The saved checkout head changed");
+              }
+              settledCheckouts.push({
+                path,
+                head,
+                digest,
+                ...(unusedHead ? { unused: true as const } : {}),
+              });
+              if (owner?.skill === "work-issue") stoppedCheckout = path;
+              else stoppedRepairCheckout = path;
+            }
+          } catch (error) {
+            settledCheckouts.length = 0;
+            settlementHold = error instanceof CheckoutHold
+              ? error.message
+              : "Checkout evidence is unreadable";
+          }
         }
         let resumeAuthor = false;
         if (
@@ -400,19 +612,30 @@ export function githubQueueSource(
         const baseTip = pullRequest.state === "open"
           ? await pullRequests.baseTip(repository, pullRequest.baseBranch)
           : undefined;
+        const reconcilingBase = ownCheckout && checkout!.claim.id === staleCheckoutId;
         if (
           (ownCheckout || ownReservation || ownCreating) && baseTip !== checkout!.claim.baseTip &&
-          !(ownCheckout && checkout!.claim.id === staleCheckoutId)
+          !reconcilingBase
         ) {
           throw new BranchCheckError("repairCheckoutBaseChanged");
         }
         if (
           link && issues === undefined && (pullRequest.state !== "open" ||
-            !matchesLink(saved.record, repository, number, {
-              ...pullRequest,
-              baseTip: baseTip ?? "",
-            }) ||
-            pullRequest.draft !== link.draft || pullRequest.headRepository !== link.headRepository)
+            (reconcilingBase
+              ? link.unverified ||
+                savedLinksFor(saved.record, repository, number).length !== 1 ||
+                !matchesLink(saved.record, repository, number, {
+                  head: pullRequest.head,
+                  headBranch: pullRequest.headBranch,
+                  baseBranch: pullRequest.baseBranch,
+                  baseTip: link.baseTip,
+                })
+              : !matchesLink(saved.record, repository, number, {
+                ...pullRequest,
+                baseTip: baseTip ?? "",
+              })) ||
+            pullRequest.draft !== link.draft ||
+            pullRequest.headRepository?.toLowerCase() !== link.headRepository?.toLowerCase())
         ) {
           throw new Error("The linked PR changed. Refresh the review queue");
         }
@@ -455,7 +678,7 @@ export function githubQueueSource(
         };
         const handover = !retained && !owned && pullRequest.draft && !verifiedAuthorHead &&
             !verifiedRepairHead
-          ? handoverFor(saved.record, pullRequest)
+          ? handoverFor(saved.record, pullRequest, issues)
           : undefined;
         const recheck = async () => {
           if (!retained) return;
@@ -488,7 +711,7 @@ export function githubQueueSource(
           }
         } else if (
           !retained && !owned && pullRequest.draft && baseTip && !completedAuthors.length &&
-          !completedRepairs.length && saved.record.scope.kind === "prs" &&
+          !completedRepairs.length &&
           Array.isArray(saved.record.prAttributions) && saved.record.prAttributions.some((entry) =>
             entry?.key === repository.toLowerCase() + "#" + number
           )
@@ -500,6 +723,7 @@ export function githubQueueSource(
               baseTip,
               options,
               attribution,
+              issues,
             );
             stoppedCheckout = standaloneAuthor?.checkout;
           } catch (error) {
@@ -536,6 +760,9 @@ export function githubQueueSource(
               stoppedRepairCheckout,
               ownStaleCheckout && staleCheckoutPath ? checkout!.claim.head : stoppedClaimHead,
               finishingLinked,
+              settledCheckouts,
+              undefined,
+              publications,
             );
           } catch (error) {
             if (error instanceof ReportedBaseRefreshError && attempt === 0) {
@@ -543,6 +770,18 @@ export function githubQueueSource(
             }
             throw error;
           }
+        }
+        if (facts.review) {
+          facts.review = await independentFindings(
+            saved.record,
+            facts.pullRequest ?? pullRequest,
+            facts.review,
+            options,
+            attribution,
+            undefined,
+            undefined,
+            standaloneAuthor,
+          );
         }
         if (facts.review && Array.isArray(saved.record.smallFixAssessments)) {
           const workers = await smallFixWorkers(
@@ -593,13 +832,79 @@ export function githubQueueSource(
               ? await recheck()
               : handover
               ? await checkHandover(handover)
-              : await releasedDraftCheckout(runId, pullRequest, baseTip, options, attribution))
+              : await releasedDraftCheckout(
+                runId,
+                pullRequest,
+                baseTip,
+                options,
+                attribution,
+                issues,
+              ))
               ?.digest !== standaloneAuthor.digest
         ) {
           throw new Error("The standalone draft author changed during queue inspection");
         }
+        if (
+          owned && !owners.length && checkout?.runId === runId &&
+          checkout.claim.status === "created"
+        ) {
+          for (const a of [...completedAuthors, ...completedRepairs]) {
+            if (a.worker.tool === "agy" && a.status === "completed") {
+              await inspectFormer(a);
+            }
+          }
+          if (publications.size) {
+            publicationHold ??= "Repair checkout reserved. Recheck the reservation before handoff";
+          }
+        }
+        if (
+          publications.size && allRuns.some((item) =>
+            !("record" in item) ||
+            hasPendingWriteForPr(item.record, repository, number, pullRequest.head)
+          )
+        ) {
+          publicationHold = "Reconcile the pending PR write before handoff";
+        }
+        for (const [worker, proof] of publications) {
+          const observed = await inspectWorker(worker);
+          if (
+            observed.publication?.digest !== proof.digest ||
+            observed.publication.author !== proof.author
+          ) {
+            publicationHold =
+              "The completed worker evidence changed. Recheck the original conversation and checkout";
+          }
+        }
+        if (!settlementHold && (observedPaths.size || publications.size)) {
+          // Discovery is advisory. Do not publish it even provisionally if a competing
+          // coordinator, a writer or the checkout changed while reading GitHub.
+          const fresh = await listRuns(options);
+          if (JSON.stringify(fresh) !== JSON.stringify(allRuns)) {
+            settlementHold = "Director ownership changed during checkout verification";
+          } else {
+            for (const [original, canonical] of observedPaths) {
+              if (
+                await presentPath(original, realPath).catch(() =>
+                  null
+                ) !== canonical
+              ) {
+                settlementHold = "The checkout path changed during verification";
+              }
+            }
+            for (const { path, head, digest } of settledCheckouts) {
+              if (
+                await verifyStopped(path, digest, options).catch(() => undefined) !== head
+              ) {
+                settlementHold = "The worker or checkout changed during verification";
+              }
+            }
+          }
+        }
         return {
           pullRequest,
+          ...(publications.size
+            ? { publicationDigests: [...publications.values()].map((p) => p.digest).sort() }
+            : {}),
           ...(standaloneAuthor ? { draftAuthor: standaloneAuthor } : {}),
           ...(baseTip ? { currentBaseTip: baseTip } : {}),
           ...(linkedIssues.size
@@ -607,9 +912,7 @@ export function githubQueueSource(
               ownerRuns: [
                 ...new Set([
                   ...issueOwners,
-                  ...owners.map((o) =>
-                    o.runId
-                  ),
+                  ...owners.map((o) => o.runId),
                   ...checkoutClaims.map((o) => o.runId),
                 ]),
               ],
@@ -624,6 +927,17 @@ export function githubQueueSource(
             ? { obstacle: "Fork ownership or access is unverified" }
             : {}),
           ...facts,
+          ...(publicationHold
+            ? {
+              activeAuthor: owned ? true : null,
+              repairInProgress: owned ? true : null,
+              repairAccess: "unknown" as const,
+              obstacle: publicationHold,
+            }
+            : {}),
+          ...(settlementHold
+            ? { activeAuthor: true, repairInProgress: true, obstacle: settlementHold }
+            : {}),
         };
       }
       throw new BranchCheckError("prReportedBaseChanged");

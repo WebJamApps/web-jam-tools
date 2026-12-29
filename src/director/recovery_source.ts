@@ -7,7 +7,10 @@ import type { DirectorOptions } from "./run.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { codexExecStopped, startedByCodexExec } from "./codex_exec.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
+import { inspectNativeIssueTurn } from "./native_continue.ts";
 import { agyCheckoutIdle, agyWorkerIdle } from "./terminal_capacity.ts";
+import { completedAgyEvidence } from "./completed_agy.ts";
+import { checkoutIdle } from "./checkout_publication.ts";
 
 async function idle(assignment: Assignment, options: DirectorOptions): Promise<boolean> {
   const session = assignment.worker.sessionRef;
@@ -15,6 +18,10 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
     throw new Error("Invalid worker session");
   }
   if (assignment.worker.tool === "codex") {
+    if (assignment.skill === "work-issue" && assignment.continuation?.native) {
+      await inspectNativeIssueTurn(assignment, options);
+      return true;
+    }
     const parent = options.env ?? ((name: string) => Deno.env.get(name));
     if (await startedByCodexExec(session, parent)) {
       return await codexExecStopped(assignment, parent);
@@ -100,6 +107,7 @@ export function localRecoverySource(
     author?: typeof verifiedWorkerAuthor;
     idle?: (assignment: Assignment) => Promise<boolean>;
     fingerprint?: (path: string) => Promise<string>;
+    checkoutIdle?: typeof checkoutIdle;
   } = {},
 ): NonNullable<RecoverySources["inspect"]> {
   return async (assignment) => {
@@ -107,14 +115,23 @@ export function localRecoverySource(
     let worker: "running" | "stopped" | "unknown" = "unknown";
     let worktree: "unchanged" | "changed" | "unknown" | "none" = checkout ? "unknown" : "none";
     const outcome = assignment.handoffs.at(-1)?.outcome;
+    let publication;
     if (
       assignment.worker.sessionRef && outcome?.status === "dispatched" &&
       (assignment.worker.tool === "codex" ||
         ["finished", "blocked", "failed"].includes(outcome.turnStatus ?? ""))
     ) {
       try {
-        await (dependencies.author ?? verifiedWorkerAuthor)(assignment.worker, options);
-        worker = await (dependencies.idle ?? ((item) => idle(item, options)))(assignment)
+        if (
+          assignment.worker.tool === "agy" && assignment.status === "completed" &&
+          (assignment.skill === "work-issue" || assignment.skill === "fix-pr")
+        ) {
+          publication = await completedAgyEvidence(assignment, options);
+        } else {
+          await (dependencies.author ?? verifiedWorkerAuthor)(assignment.worker, options);
+        }
+        worker = await (dependencies.idle ?? ((item) => idle(item, options)))(assignment) &&
+            (!publication || await (dependencies.checkoutIdle ?? checkoutIdle)(checkout!))
           ? "stopped"
           : "running";
       } catch { /* Unknown identity or process state retains the hold. */ }
@@ -136,6 +153,10 @@ export function localRecoverySource(
           : "changed";
       } catch { /* Unreadable checkout remains unknown. */ }
     }
-    return { worker, worktree };
+    return {
+      worker,
+      worktree,
+      ...(publication && worker === "stopped" && worktree === "unchanged" ? { publication } : {}),
+    };
   };
 }

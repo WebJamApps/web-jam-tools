@@ -17,7 +17,11 @@ import {
 } from "./pr_reading.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
-import type { RunRecord } from "./record.ts";
+import type { Assignment, RunRecord } from "./record.ts";
+import { signature } from "./pr_attribution.ts";
+import { referencesIssue } from "./pr_history.ts";
+import { remoteCommit } from "./git_output.ts";
+import { checkoutPublicationHold } from "./checkout_publication.ts";
 
 export type QueueRead = (
   command: string,
@@ -25,10 +29,43 @@ export type QueueRead = (
   cwd?: string,
 ) => Promise<{ code: number; stdout: string }>;
 
+type Publications = ReadonlyMap<Assignment, { author: string }>;
+
+function signedPublication(
+  a: Assignment,
+  author: string,
+  details: Record<string, unknown>,
+  pr: PullRequest,
+) {
+  if (a.skill === "work-issue") {
+    return typeof details.body === "string" && signature(details.body, "Work") === author &&
+      referencesIssue(
+        details.body,
+        pr.repository,
+        { repo: a.repository, number: a.number },
+        true,
+      ) &&
+      a.pullRequest?.baseBranch === pr.baseBranch;
+  }
+  const commit = a.pullRequest!.verifiedHead!;
+  if (
+    a.prAction?.headBranch !== pr.headBranch || a.prAction?.baseBranch !== pr.baseBranch ||
+    !Array.isArray(details.comments)
+  ) return false;
+  const matching = details.comments.filter((c) =>
+    typeof c?.body === "string" && signature(c.body, "Fixed") &&
+    [...c.body.matchAll(/(?<![\w-])[0-9a-f]{7,40}(?![\w-])/gi)].some(([oid]) =>
+      commit.startsWith(oid.toLowerCase())
+    )
+  );
+  return matching.length === 1 && signature(matching[0].body, "Fixed") === author;
+}
+
 const runRead: QueueRead = async (command, args, cwd) => {
   const child = new Deno.Command(command, {
     args,
     cwd,
+    env: { GIT_OPTIONAL_LOCKS: "0" },
     stdin: "null",
     stdout: "piped",
     stderr: "null",
@@ -85,7 +122,18 @@ function version(value: unknown): number[] | undefined {
   return parts.every(Number.isSafeInteger) ? parts : undefined;
 }
 
-function versionState(base: unknown, head: unknown): "current" | "needs-bump" | "unknown" {
+export function nodeVersionRequired(repository: string) {
+  const nodeRepos = [
+    "collegelutheran",
+    "jammusic",
+    "timshermanmusic",
+    "web-jam-back",
+    "webjamsocketcluster",
+  ];
+  return nodeRepos.includes(repository.split("/")[1]?.toLowerCase());
+}
+
+export function versionState(base: unknown, head: unknown): "current" | "needs-bump" | "unknown" {
   const a = version(object(base).version), b = version(object(head).version);
   if (!a || !b) return "unknown";
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return b[i] > a[i] ? "current" : "needs-bump";
@@ -123,7 +171,10 @@ async function localOwnership(
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,
   finishingLinked = false,
-): Promise<boolean | null> {
+  settledCheckouts?: ReadonlyArray<{ path: string; head: string; unused?: true }>,
+  repairDirectory?: string,
+  publications?: Publications,
+): Promise<boolean | null | string> {
   if (
     (pr.draft && !finishingLinked && !stoppedCheckout && !stoppedRepairCheckout &&
       !(claimedCheckout && claimedCheckoutHead)) ||
@@ -146,10 +197,39 @@ async function localOwnership(
   if (listing.code !== 0 || !listing.stdout.endsWith("\0")) return null;
   const records = listing.stdout.split("\0\0").filter(Boolean).map((record) => record.split("\0"));
   if (!records.length || records.some((record) => !record[0]?.startsWith("worktree "))) return null;
+  if (publications?.size) {
+    for (const a of publications.keys()) {
+      const branch = a.skill === "work-issue" ? headBranch : `fix-pr/${pr.number}`;
+      if (
+        !records.some((row) =>
+          row[0] === "worktree " + a.worktree &&
+          row.includes("branch refs/heads/" + branch) &&
+          row.includes("HEAD " + a.pullRequest!.verifiedHead)
+        )
+      ) {
+        return "The completed worker’s registered checkout, branch or commit changed";
+      }
+    }
+    const ref = "refs/heads/" + headBranch;
+    const live = await run("git", ["ls-remote", "--heads", "origin", ref], cwd);
+    if (live.code !== 0 || remoteCommit(live.stdout, ref) !== pr.head) {
+      return "Recheck the remote publication";
+    }
+  }
   const matching = records.filter((record) =>
     record.includes(`branch refs/heads/${headBranch}`) || record.includes(`HEAD ${pr.head}`) ||
     record.includes(`branch refs/heads/fix-pr/${pr.number}`)
   );
+  if (
+    !pr.draft &&
+    settledCheckouts?.some(({ path }) =>
+      !matching.some((row) =>
+        row.includes(`worktree ${path}`) &&
+        (row.includes(`branch refs/heads/${headBranch}`) ||
+          row.includes(`branch refs/heads/fix-pr/${pr.number}`))
+      )
+    )
+  ) return "The registered checkout or its branch changed";
   if (!matching.length) return false;
   const clean = async (path: string) => {
     const status = await run(
@@ -166,6 +246,22 @@ async function localOwnership(
       record.includes(`HEAD ${claimedCheckoutHead ?? pr.head}`)
     ) return true;
     const path = record[0].slice("worktree ".length);
+    if (!pr.draft) {
+      const proofs = settledCheckouts?.filter((item) => item.path === path) ?? [];
+      if (proofs.length !== 1 || !record.includes(`HEAD ${proofs[0].head}`)) {
+        return "Stopped checkout ownership and pending writes are not settled";
+      }
+      const hold = await checkoutPublicationHold(run, {
+        path,
+        localHead: proofs[0].head,
+        unused: proofs[0].unused,
+        liveHead: pr.head,
+        number: pr.number,
+        ownerAndWritesSettled: true,
+        separatePatchesSettled: true,
+      }, repairDirectory);
+      return hold ?? true;
+    }
     if (
       stoppedCheckout && [stoppedCheckout].flat().includes(path) &&
       record.includes(`branch refs/heads/${headBranch}`)
@@ -180,8 +276,8 @@ async function localOwnership(
     ) return await clean(stoppedRepairCheckout);
     return false;
   }));
-  if (exempt.every(Boolean)) return false;
-  return true;
+  if (exempt.every((item) => item === true)) return false;
+  return exempt.find((item): item is string => typeof item === "string") ?? true;
 }
 
 /** All positive facts are checked against the same independently reread head and base. */
@@ -196,6 +292,9 @@ export async function githubQueueFacts(
   stoppedRepairCheckout?: string,
   claimedCheckoutHead?: string,
   finishingLinked = false,
+  settledCheckouts?: ReadonlyArray<{ path: string; head: string; unused?: true }>,
+  repairDirectory?: string,
+  publications?: Publications,
 ): Promise<Partial<QueueItemEvidence>> {
   if (
     !isCommitSha(pr.head) || !isCommitSha(pr.base) || !isCommitSha(baseTip) ||
@@ -204,7 +303,8 @@ export async function githubQueueFacts(
     throw new BranchCheckError("prCommitMalformed");
   }
   const fields =
-    "number,state,headRefOid,headRefName,headRepository,baseRefName,baseRefOid,mergeable,statusCheckRollup,reviews,comments";
+    "number,state,headRefOid,headRefName,headRepository,baseRefName,baseRefOid,mergeable,statusCheckRollup,reviews,comments" +
+    (publications?.size ? ",body" : "");
   const details = await json(run, [
     "pr",
     "view",
@@ -223,6 +323,17 @@ export async function githubQueueFacts(
     !reading.headRepository || !reading.reviews || !reading.comments
   ) throw new BranchCheckError("prMetadataIncomplete");
   const pullRequest = withSourceBranch(pr, first);
+  for (const [worker, proof] of publications ?? []) {
+    if (!signedPublication(worker, proof.author, details, pullRequest)) {
+      return {
+        pullRequest,
+        activeAuthor: null,
+        repairInProgress: null,
+        repairAccess: "unknown",
+        obstacle: "Recheck the issue link and signed publication for the completed worker",
+      };
+    }
+  }
   let reportedBaseState: "current" | "ancestor" = "current";
   if (pr.base !== baseTip) {
     const baseCompare = await json(
@@ -248,14 +359,18 @@ export async function githubQueueFacts(
     stoppedRepairCheckout,
     claimedCheckoutHead,
     finishingLinked,
+    settledCheckouts,
+    repairDirectory,
+    publications,
   );
   if (active !== false) {
     return {
       pullRequest,
-      activeAuthor: active,
-      repairInProgress: active,
+      activeAuthor: typeof active === "string" ? true : active,
+      repairInProgress: typeof active === "string" ? true : active,
       repairAccess: "unknown",
       ...(active === null ? { obstacle: "Local branch ownership could not be verified" } : {}),
+      ...(typeof active === "string" ? { obstacle: active } : {}),
     };
   }
   const compare = await json(
@@ -277,17 +392,10 @@ export async function githubQueueFacts(
     reportedBaseState,
     state: headCompare.state,
   };
-  const nodeRepos = [
-    "collegelutheran",
-    "jammusic",
-    "timshermanmusic",
-    "web-jam-back",
-    "webjamsocketcluster",
-  ];
   const short = pr.repository.split("/")[1].toLowerCase();
   let versionResult: "current" | "needs-bump" | "not-applicable" | "unknown" = "unknown";
   if (short === "web-jam-tools") versionResult = "not-applicable";
-  else if (nodeRepos.includes(short)) {
+  else if (nodeVersionRequired(pr.repository)) {
     try {
       versionResult = versionState(
         await packageVersion(run, pr.repository, baseTip),
@@ -326,6 +434,9 @@ export async function githubQueueFacts(
     fields,
   ]);
   const confirmed = compareReadings(first, readDetails(latest));
+  if (publications?.size && latest.body !== details.body) {
+    throw new BranchCheckError("prEvidenceChanged");
+  }
   if (confirmed === "base-changed") throw new ReportedBaseRefreshError("prEvidenceChanged");
   if (confirmed === "changed") throw new BranchCheckError("prEvidenceChanged");
   if (confirmed === "unreadable") throw new BranchCheckError("prMetadataIncomplete");

@@ -1,6 +1,7 @@
 /** Read-only fresh-plan check before releasing an existing issue worker's recovery hold. */
 import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
-import { isSignedReviewBody } from "../fix-pr/review_findings.ts";
+import { hasRemoteActivitySinceAttempt } from "./pr_reading.ts";
+export { hasRemoteActivitySinceAttempt } from "./pr_reading.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { type DirectorIssue, issueKey } from "./discovery.ts";
@@ -61,6 +62,8 @@ export function liveRecoveryPlan(
         (intent.status === "intended" || intent.status === "verified")
       )
       : undefined;
+    const heldForRecovery =
+      record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase()) ?? false;
     const pending: PendingReservationRef | undefined = routingIntent && assignment
       ? {
         runId,
@@ -69,9 +72,16 @@ export function liveRecoveryPlan(
         routeId: routingIntent.id,
         worker: assignment.worker,
         reviewer: routingIntent.reviewer,
+        ...(heldForRecovery ? { reconcilingHold: true as const } : {}),
       }
       : assignment?.status === "intended" && latestHandoffId
-      ? { runId, key: assignment.key, handoffId: latestHandoffId, worker: assignment.worker }
+      ? {
+        runId,
+        key: assignment.key,
+        handoffId: latestHandoffId,
+        worker: assignment.worker,
+        ...(heldForRecovery ? { reconcilingHold: true as const } : {}),
+      }
       : undefined;
     const scope = discoveryScopeFor(record.scope, record.approvals);
     const [snapshot, evidence, runs] = await Promise.all([
@@ -147,42 +157,6 @@ export function liveRecoveryPlan(
       await stale(assignment);
     return (eligible || fallback || triaged) && await capacity(allowance) === "available";
   };
-}
-
-/** Fail closed when remote reviews/comments match the target head or arrived during the attempt. */
-export function hasRemoteActivitySinceAttempt(
-  findings: unknown,
-  intendedAt: string,
-  head: string,
-): boolean {
-  if (!findings || typeof findings !== "object" || Array.isArray(findings)) return true;
-  const raw = findings as Record<string, unknown>;
-  if (!Array.isArray(raw.reviews) || !Array.isArray(raw.comments)) return true;
-  const since = Date.parse(intendedAt);
-  if (!Number.isFinite(since)) return true;
-  for (const entry of raw.reviews) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return true;
-    const row = entry as Record<string, unknown>;
-    const commit = row.commit && typeof row.commit === "object" && !Array.isArray(row.commit)
-      ? (row.commit as Record<string, unknown>).oid
-      : undefined;
-    if (typeof commit !== "string" || typeof row.body !== "string") return true;
-    if (commit === head && isSignedReviewBody(row.body)) return true;
-    const submitted = typeof row.submittedAt === "string" ? Date.parse(row.submittedAt) : NaN;
-    if (!Number.isFinite(submitted) || submitted >= since) return true;
-  }
-  for (const entry of raw.comments) {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return true;
-    const row = entry as Record<string, unknown>;
-    const stamp = typeof row.createdAt === "string"
-      ? row.createdAt
-      : typeof row.submittedAt === "string"
-      ? row.submittedAt
-      : "";
-    const created = Date.parse(stamp);
-    if (!Number.isFinite(created) || created >= since) return true;
-  }
-  return false;
 }
 
 /** Retire a proven failed review when a verified target advance now requires repair. */

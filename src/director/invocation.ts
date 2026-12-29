@@ -38,13 +38,16 @@ export async function invocationDigest(text: string): Promise<string> {
 export async function readDirectorInvocation(
   identity: CoordinatorIdentity,
   options: CoordinatorCheckOptions = {},
+  purpose?: "record-refusal",
 ): Promise<DirectorInvocation> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   if (env("WJT_UNATTENDED") === "1") {
     throw new Error("An unattended session cannot authorize a Director run");
   }
   const current = env(identity.tool === "codex" ? "CODEX_THREAD_ID" : "CLAUDE_CODE_SESSION_ID");
-  const call = latestHumanSkillCall(await readHumanMessages(identity, { env }));
+  const call = latestHumanSkillCall(
+    await readHumanMessages(identity, { env, recordingRefusal: purpose === "record-refusal" }),
+  );
   if (
     current !== identity.sessionId || !call ||
     call.name.split(":").at(-1) !== "director" || call.cancelled
@@ -65,7 +68,10 @@ export async function readDirectorInvocation(
   };
 }
 
-export function sameInvocation(a: DirectorInvocation, b: DirectorInvocation): boolean {
+export function sameInvocation(
+  a: DirectorInvocation,
+  b: Omit<DirectorInvocation, "arguments">,
+): boolean {
   return a.sessionId === b.sessionId && a.messageId === b.messageId &&
     a.timestamp === b.timestamp && a.digest === b.digest;
 }

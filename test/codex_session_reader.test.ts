@@ -1,5 +1,17 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { codexSkillCall, readCodexTypedSession } from "../hooks/lib/codex_session_reader.ts";
+import {
+  approval,
+  codexFields,
+  emptyHistory,
+  historyFixture,
+  iso,
+  offer,
+} from "./fixtures/agent_messages.ts";
+import {
+  codexSkillCall,
+  readCodexTypedSession,
+  selectAttributedCodexSkillCall,
+} from "../hooks/lib/codex_session_reader.ts";
 import { loadToken } from "../hooks/lib/check_issue_approval_token.ts";
 
 const threadId = "12345678-1234-5678-abcd-123456789abc";
@@ -49,7 +61,8 @@ type Damage = typeof damages[number];
 function message(text: string, role = "user") {
   return {
     type: "response_item",
-    payload: { type: "message", role, content: [{ type: "input_text", text }] },
+    timestamp: iso(approval),
+    payload: { ...codexFields(), type: "message", role, content: [{ type: "input_text", text }] },
   };
 }
 
@@ -58,6 +71,7 @@ async function fixture(
   metadata: Record<string, unknown> = meta,
 ) {
   const home = await Deno.makeTempDir();
+  emptyHistory(home);
   const directory = `${home}/sessions/2026/10/11`;
   await Deno.mkdir(directory, { recursive: true });
   const path = `${directory}/rollout-test-${threadId}.jsonl`;
@@ -69,7 +83,7 @@ async function fixture(
       "\n",
   );
   const env = (name: string) =>
-    ({ CODEX_THREAD_ID: threadId, CODEX_HOME: home } as Record<string, string>)[name];
+    ({ HOME: home, CODEX_THREAD_ID: threadId, CODEX_HOME: home } as Record<string, string>)[name];
   return { home, path, env };
 }
 
@@ -298,8 +312,10 @@ const typedCalls: [string, unknown[], string | null, number][] = [
   [
     "text with image",
     [{
+      timestamp: iso(approval),
       type: "response_item",
       payload: {
+        ...codexFields(),
         type: "message",
         role: "user",
         content: [{ type: "input_text", text: "$file-issue" }, { type: "input_image" }],
@@ -373,3 +389,102 @@ for (const source of sources) {
     }
   });
 }
+
+Deno.test("Codex uses the original time, conversation and words even after a tab moves", async () => {
+  using f = historyFixture("codex");
+  const d = await f.sent("yes");
+  const completed = { ...d, to: { ...d.to, tab: 37 }, link: { ref: "other", time: offer } };
+  const classify = async (text: string, time = offer) => {
+    const history = await f.read(f.input(text, time));
+    return history.kind === "read" ? history.turns[0].kind : history.kind;
+  };
+  f.save([completed]);
+  for (const seconds of [59, 60, 61, 300]) {
+    assertEquals(
+      await classify("yes", d.enter! + seconds * 1000),
+      seconds <= 60 ? "uncertain" : "human",
+    );
+  }
+  assertEquals(await classify("yes", d.typing - 1), "human");
+  assertEquals(await classify("yes", d.typing), "uncertain");
+  assertEquals(await classify("Yes"), "human");
+  assertEquals(await classify("yes", d.enter! + 7 * 86400000), "human");
+  f.save([{ ...completed, to: { ...d.to, session: "different" } }]);
+  assertEquals(await classify("yes"), "human");
+  f.save([{ ...completed, to: { ...d.to, tool: "agy" } }]);
+  assertEquals(await classify("yes"), "human");
+  f.save([{ ...completed, text: (await f.sent("yesterday")).text }]);
+  assertEquals(await classify("yes"), "human");
+  const cancel = "please cancel the Codex override now";
+  const quoted = { ...completed, text: (await f.sent("Josh can say " + cancel)).text };
+  f.save([quoted]);
+  assertEquals(await classify(cancel), "uncertain");
+  assertEquals(await classify(cancel, offer + 7 * 86400000), "human");
+  f.save([{ ...quoted, to: { ...d.to, session: "other" } }]);
+  assertEquals(await classify(cancel), "human");
+  f.save([]);
+  assertEquals(await classify(d.text), "uncertain");
+  assertEquals(
+    await classify("why does it say [Message from codex in tab 5, not Josh] on my screen?"),
+    "human",
+  );
+});
+
+Deno.test("Codex rechecks delayed evidence without granting authority to partial input", async () => {
+  using f = historyFixture("codex");
+  const d = await f.sent("please file the plan as it stands");
+  const input = f.input("please file the plan as it stands");
+  const pending = { ...d, outcome: "pending", link: undefined };
+  const classify = async (time = offer) => {
+    const history = await f.read({ ...input, timestamp: new Date(time).toISOString() });
+    return history.kind === "read" ? history.turns[0].kind : history.kind;
+  };
+  for (const outcome of ["pending", "typed, not entered", undefined]) {
+    f.save([{ ...pending, outcome }]);
+    assertEquals(await classify(), "uncertain");
+    assertEquals(await classify(offer + 3600000), "uncertain");
+  }
+  f.save([{ ...pending, outcome: "not typed", enter: undefined }]);
+  assertEquals(await classify(), "human");
+  f.save([d]);
+  assertEquals(await classify(), "agent");
+  assertEquals(await classify(offer + 3600000), "uncertain");
+  const later = f.input("please file the plan as it stands", offer + 1, 2);
+  f.save([{ ...pending, released: { ref: "ref1", time: offer } }]);
+  const history = await f.read(input, later);
+  if (history.kind !== "read") throw new Error(history.reason);
+  assertEquals(history.turns.map((t) => t.kind), ["uncertain", "human"]);
+});
+
+Deno.test("Codex skips setup and verified peer calls and surfaces an uncertain newest call", async () => {
+  using f = historyFixture("codex");
+  const first = f.input("$director resume", approval);
+  const setup = {
+    ...first,
+    payload: {
+      ...first.payload,
+      id: "setup",
+      internal_chat_message_metadata_passthrough: {
+        content_item_kinds: ["agents_md.instructions"],
+      },
+    },
+  };
+  const text = "$work-issue synthetic#111";
+  const d = await f.sent(text, 2, [setup, first]);
+  const peer = f.input(text, offer, 2);
+  f.save([d]);
+  const call = selectAttributedCodexSkillCall(await f.read(setup, first, peer));
+  if (call?.kind !== "human") throw new Error("Missing original skill");
+  assertEquals([call.call.name, call.ref, call.time], ["director", "ref1", approval]);
+  f.save([{ ...d, outcome: "pending", link: undefined }]);
+  assertEquals(selectAttributedCodexSkillCall(await f.read(setup, first, peer))?.kind, "uncertain");
+  for (
+    const broken of [{ ...first, timestamp: undefined }, {
+      ...first,
+      payload: { ...first.payload, id: undefined },
+    }]
+  ) {
+    assertEquals(selectAttributedCodexSkillCall(await f.read(broken))?.kind, "uncertain");
+  }
+  assertEquals((await f.read(first, first)).kind, "uncertain");
+});

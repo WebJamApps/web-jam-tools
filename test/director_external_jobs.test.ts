@@ -130,7 +130,7 @@ Deno.test("live external evidence retains a finished worker's shared allowance",
     await assertRejects(
       () => claimAssignment(run.runId, { ...request, number: 9002 }, options),
       Error,
-      "reservations",
+      "10% reserved for other work, 10% needed",
     );
     jobs = [];
     await claimAssignment(run.runId, { ...request, number: 9002 }, options);

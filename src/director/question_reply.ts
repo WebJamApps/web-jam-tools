@@ -4,6 +4,7 @@
  */
 import type { ConversationMessage, HumanMessage, ShownText } from "./human_messages.ts";
 import type { RunRecord } from "./record.ts";
+import { authorizesForcePush, type ForceTarget } from "./repair_imperative.ts";
 
 /** Looser wording, used only to notice that some other question was shown as well. */
 const plain = (text: string) => text.replace(/[*_`\\"“”]/g, "").replace(/\s+/g, " ").trim();
@@ -51,14 +52,12 @@ function progress(text: string, question: string): boolean {
   });
 }
 
-function decides(reply: string, question: string, texts: ShownText[], start: number): boolean {
-  const alone = texts.length === 1;
-  const answer = bare(reply);
-  const choice = /^(?:option |number )?(\d+)$/.exec(answer)?.[1];
-  if (!choice) return alone && !needsMore(question) && (YES.test(answer) || NO.test(answer));
-  const options = [...question.matchAll(/^\s*(\d+)[.)]\s/gm)];
-  if (options.filter(([, n]) => n === choice).length !== 1) return false;
-  if (alone) return true;
+function validProgressSequence(
+  question: string,
+  texts: ShownText[],
+  start: number,
+): boolean {
+  if (texts.length === 1) return true;
   // Check every update in transcript order, even those sent before the question was saved.
   for (const [index, { shown, sentAt }] of texts.entries()) {
     if (!(sentAt >= start)) return false;
@@ -66,6 +65,29 @@ function decides(reply: string, question: string, texts: ShownText[], start: num
     start = sentAt;
   }
   return true;
+}
+
+function decides(reply: string, question: string, texts: ShownText[], start: number): boolean {
+  const alone = texts.length === 1;
+  const answer = bare(reply);
+  const choice = /^(?:option |number )?(\d+)$/.exec(answer)?.[1];
+  if (!choice) return alone && !needsMore(question) && (YES.test(answer) || NO.test(answer));
+  const options = [...question.matchAll(/^\s*(\d+)[.)]\s/gm)];
+  if (options.filter(([, n]) => n === choice).length !== 1) return false;
+  return validProgressSequence(question, texts, start);
+}
+
+function decidesRepairPush(
+  reply: string,
+  question: string,
+  texts: ShownText[],
+  start: number,
+  target: ForceTarget,
+): "command" | "refusal" | undefined {
+  if (!validProgressSequence(question, texts, start)) return undefined;
+  if (authorizesForcePush(reply, target)) return "command";
+  if (NO.test(bare(reply))) return "refusal";
+  return undefined;
 }
 
 /** What Director shows, as a message of its own, to have Josh confirm his words. */
@@ -85,6 +107,7 @@ export function replyToQuestion(
   target: { runId: string; id: string },
   messageId: string,
   since: number,
+  options: { repairForcePush?: ForceTarget } = {},
 ): HumanMessage | undefined {
   const questions = runs.flatMap((run) =>
     run.pendingQuestions.map((question) => ({
@@ -94,6 +117,8 @@ export function replyToQuestion(
   );
   const question = questions.find((item) => item.wanted)?.question;
   if (!question || !plain(question.text)) return undefined;
+  const isBoundRepair = question.repairPush !== undefined;
+  if (isBoundRepair && !options.repairForcePush) return undefined;
   const from = Math.max(since, Date.parse(question.savedAt ?? ""));
 
   const copies = new Map<string, number>();
@@ -103,6 +128,7 @@ export function replyToQuestion(
   let unconfirmed: HumanMessage | undefined;
   /** The message that settles the question, and any message that confirmed it. */
   let settled: HumanMessage[] = [];
+  let settledByCommand = false;
   for (const item of conversation) {
     if ("shown" in item) {
       if (item.shown.trim()) texts.push(item);
@@ -117,7 +143,10 @@ export function replyToQuestion(
     );
     // Whatever Josh sends concerns this question until he is shown another one.
     if (asked.length > 0) inForce = asked.some((other) => other.wanted);
-    if (inForce) settled = [];
+    if (inForce) {
+      settled = [];
+      settledByCommand = false;
+    }
     const waiting = unconfirmed;
     unconfirmed = undefined;
     const valid = last !== undefined && asked.length === 1 && asked[0].wanted &&
@@ -125,17 +154,45 @@ export function replyToQuestion(
       last.sentAt <= time(message) && !(previous && last.sentAt < time(previous));
     if (valid && last.shown === question.text) {
       const start = previous ? Math.max(since, time(previous)) : since;
-      if (decides(message.text, question.text, texts, start)) settled = [message];
-      else unconfirmed = message;
+      if (isBoundRepair) {
+        const decision = decidesRepairPush(
+          message.text,
+          question.text,
+          texts,
+          start,
+          options.repairForcePush!,
+        );
+        if (decision) {
+          settled = [message];
+          settledByCommand = decision === "command";
+        }
+      } else if (
+        options.repairForcePush &&
+        validProgressSequence(question.text, texts, start) &&
+        authorizesForcePush(message.text, options.repairForcePush)
+      ) {
+        settled = [message];
+        settledByCommand = true;
+      } else if (decides(message.text, question.text, texts, start)) {
+        settled = [message];
+        settledByCommand = false;
+      } else {
+        unconfirmed = message;
+      }
     } else if (
-      valid && waiting && alone && CONFIRMED.test(message.text.trim()) &&
+      !isBoundRepair && valid && waiting && alone && CONFIRMED.test(message.text.trim()) &&
       last.shown === confirmAnswer(question.text, waiting.text)
-    ) settled = [waiting, message];
+    ) {
+      settled = [waiting, message];
+      settledByCommand = false;
+    }
     copies.set(message.messageId, (copies.get(message.messageId) ?? 0) + 1);
     previous = message;
     texts = [];
   }
   const [answer] = settled;
+  // Never search past a later human message for force-push permission.
+  if (settledByCommand && answer !== previous) return undefined;
   return answer?.messageId === messageId && answer.text.trim() &&
       settled.every((message) => copies.get(message.messageId) === 1)
     ? answer
