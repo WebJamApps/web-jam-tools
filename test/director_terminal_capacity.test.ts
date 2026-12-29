@@ -907,16 +907,18 @@ try { listener.close(); } catch { /* ignore */ }
 `,
   );
 
-  const waitForFile = async (path: string) => {
-    for (let i = 0; i < 150; i++) {
+  const startupTimeoutMs = 4_500;
+  const waitForFile = async (path: string, timeoutMs = startupTimeoutMs) => {
+    const deadline = performance.now() + timeoutMs;
+    for (;;) {
       try {
         return await Deno.readTextFile(path);
       } catch (error) {
         if (!(error instanceof Deno.errors.NotFound)) throw error;
+        if (performance.now() >= deadline) throw new Error(`Timed out waiting for ${path}`);
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
     }
-    throw new Error(`Timed out waiting for ${path}`);
   };
 
   const runTmux = async (args: string[]) => {
@@ -1180,6 +1182,8 @@ sleep 120`,
 
     const probeFromServer = async (
       extraEnv: Record<string, string | undefined>,
+      // Allow for contention between coverage workers. Stall tests use a short deadline.
+      probeTimeoutMs = 10_000,
     ): Promise<{ origin?: { id: string; tmuxPane?: string }; failureReason?: string }> => {
       const id = reqIndex++;
       const env: Record<string, string> = {
@@ -1191,13 +1195,19 @@ sleep 120`,
         if (v === undefined) delete env[k];
         else env[k] = v;
       }
+      env.TEST_PROBE_TIMEOUT_MS = String(probeTimeoutMs);
       const reqPath = join(root, `req-${id}.json`);
       await Deno.writeTextFile(
         reqPath + ".tmp",
         JSON.stringify({ env, extraArgs: [canarySecretArg] }),
       );
       await Deno.rename(reqPath + ".tmp", reqPath);
-      const raw = JSON.parse(await waitForFile(join(root, `res-${id}.json`))) as {
+      // One response can include two pane reads, one ancestry lookup and two shared-server
+      // checks. Allow each its own deadline plus time to start the child and publish the reply.
+      const responseTimeoutMs = 5 * probeTimeoutMs + startupTimeoutMs;
+      const raw = JSON.parse(
+        await waitForFile(join(root, `res-${id}.json`), responseTimeoutMs),
+      ) as {
         code: number;
         stdout: string;
         stderr: string;
@@ -1670,8 +1680,7 @@ wait "$child"
       TMUX: `${p1.socketPath},${p1.serverPid},0`,
       TMUX_PANE: p1.paneId,
       PATH: `${slowSsDir}:${basePath}`,
-      TEST_PROBE_TIMEOUT_MS: "1000",
-    });
+    }, 1000);
     assert(performance.now() - slowStart < 3_500, "stalled ss probe should time out promptly");
     assertEquals(slowSs.origin, undefined);
     assertStringIncludes(slowSs.failureReason ?? "", "timed out");
@@ -1716,8 +1725,7 @@ wait "$child"
       TMUX: `${p1.socketPath},${p1.serverPid},0`,
       TMUX_PANE: p1.paneId,
       PATH: `${slowTmuxDir}:${basePath}`,
-      TEST_PROBE_TIMEOUT_MS: "1000",
-    });
+    }, 1000);
     assertEquals(slowTmux.origin, undefined);
     assertStringIncludes(slowTmux.failureReason ?? "", "timed out");
     assertNoPrivateLeak(slowTmux.failureReason);

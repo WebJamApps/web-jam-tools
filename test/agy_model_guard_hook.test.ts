@@ -6,10 +6,13 @@
 // asserting the shim's emitted verdict is agy's `decision:"deny"` form for
 // a disallowed model, and `decision:"allow"` for an approved model at any effort.
 
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import { identityDirForRecordPath, verifyAgyIdentity } from "../hooks/lib/agy_identity.ts";
 import { checkSessionModel } from "../hooks/lib/check_agy_session_model.ts";
 import { matcherMatches } from "../hooks/lib/agy_hook_shim.ts";
 import { AGY_ACCEPTED_INPUTS, AGY_REJECTED_INPUTS } from "./support/agy_signing_fixture.ts";
+import { withAgyIdentityFixture } from "./support/agy_identity_fixture.ts";
 
 const SHIM_PATH = new URL("../hooks/agy-hook-shim.sh", import.meta.url).pathname;
 const GUARD_PATH = new URL("../hooks/agy-model-guard.sh", import.meta.url).pathname;
@@ -44,6 +47,7 @@ async function runDirect(payload: unknown): Promise<Result> {
 async function runViaShim(
   payload: unknown,
   switchPath = "/dev/null",
+  extraEnv: Record<string, string> = {},
 ): Promise<{ decision: string; reason?: string }> {
   const matcherB64 = btoa(".*");
   const cmd = new Deno.Command("bash", {
@@ -55,6 +59,7 @@ async function runViaShim(
       ...Deno.env.toObject(),
       AGY_HOOK_RECORD_PATH: "off",
       WORKFLOW_SWITCH_PATH: switchPath,
+      ...extraEnv,
     },
   });
   const child = cmd.spawn();
@@ -346,4 +351,57 @@ Deno.test("shim: a missing modelName still proceeds with a note on read_file and
     assertEquals(verdict.decision, "allow", toolCall.name);
     assert(verdict.reason?.includes("could not determine modelName"), verdict.reason);
   }
+});
+
+Deno.test("shim: model guard publishes identity on scratch recordPath, keeps verdicts independent of write failures, and writes nothing under default off", async () => {
+  await withAgyIdentityFixture(async (fx) => {
+    const transcriptPath = join(fx.root, "guard-conv.jsonl");
+    const allowPayload = {
+      toolCall: COMMAND_CALL,
+      conversationId: "guard-conv",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath,
+    };
+
+    // Default runViaShim uses AGY_HOOK_RECORD_PATH=off and writes nothing to HOME/.claude/state.
+    const defaultVerdict = await runViaShim(allowPayload, "/dev/null", { HOME: fx.home });
+    assertEquals(defaultVerdict.decision, "allow");
+    await assertRejects(() => Deno.lstat(fx.identityDir), Deno.errors.NotFound);
+    await assertRejects(
+      () => Deno.lstat(join(fx.home, ".claude/state/agy-identities")),
+      Deno.errors.NotFound,
+    );
+
+    // Scratch AGY_HOOK_RECORD_PATH publishes a verified private identity record.
+    const recordedVerdict = await runViaShim(allowPayload, "/dev/null", {
+      HOME: fx.home,
+      AGY_HOOK_RECORD_PATH: fx.recordPath,
+    });
+    assertEquals(recordedVerdict.decision, "allow");
+    const verified = await verifyAgyIdentity({
+      recordPath: fx.recordPath,
+      conversationId: "guard-conv",
+      modelName: "gemini-4-carbon-high",
+      transcriptPath,
+      env: () => undefined,
+    });
+    assert(verified.ok, verified.ok ? "" : verified.reason);
+
+    // Blocking identity directory creation with a regular file never alters allow/deny verdicts.
+    const blockedRecord = join(fx.root, "blocked-record.jsonl");
+    await Deno.writeTextFile(identityDirForRecordPath(blockedRecord), "not-a-directory");
+    const allowBlocked = await runViaShim(allowPayload, "/dev/null", {
+      HOME: fx.home,
+      AGY_HOOK_RECORD_PATH: blockedRecord,
+    });
+    assertEquals(allowBlocked.decision, "allow");
+
+    const denyBlocked = await runViaShim(
+      { ...allowPayload, modelName: "gemini-3.6-flash-low" },
+      "/dev/null",
+      { HOME: fx.home, AGY_HOOK_RECORD_PATH: blockedRecord },
+    );
+    assertEquals(denyBlocked.decision, "deny");
+    assert(denyBlocked.reason && denyBlocked.reason.length > 0);
+  });
 });

@@ -1,4 +1,4 @@
-import { assertEquals, assertMatch } from "@std/assert";
+import { assertEquals, assertMatch, assertRejects } from "@std/assert";
 
 const targetedCases: ReadonlyArray<readonly [file: string, filter: string]> = [
   [
@@ -19,12 +19,17 @@ const targetedCases: ReadonlyArray<readonly [file: string, filter: string]> = [
     "Gmail fence: shell entry point classifies literal fixtures and denies unreadable input",
   ],
   ["test/block_agy_gmail_send_delete_hook.test.ts", "Gmail fence: shim preserves"],
+  [
+    "test/agy_model_guard_hook.test.ts",
+    "agy-native model guard: an approved modelName driven through the shim yields decision:allow",
+  ],
 ];
 
 Deno.test("direct hook tests leave an inherited recording sentinel unchanged", async () => {
   const dir = await Deno.makeTempDir();
   try {
     const record = `${dir}/record.jsonl`;
+    const identityDir = `${record}.identities`;
     const sentinel = new TextEncoder().encode("sentinel\n");
     await Deno.writeFile(record, sentinel);
     for (const [file, filter] of targetedCases) {
@@ -44,6 +49,10 @@ Deno.test("direct hook tests leave an inherited recording sentinel unchanged", a
         `filter ${JSON.stringify(filter)} in ${file} matched no test`,
       );
       assertEquals(await Deno.readFile(record), sentinel);
+      await assertRejects(
+        () => Deno.lstat(identityDir),
+        Deno.errors.NotFound,
+      );
     }
   } finally {
     await Deno.remove(dir, { recursive: true });
