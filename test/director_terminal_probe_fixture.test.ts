@@ -92,8 +92,15 @@ Deno.test("fixture interruption waits for the active probe and removes its serve
       new TextDecoder().decode(result.stdout),
       "Intentional fixture interruption",
     );
-    const saved = JSON.parse(await Deno.readTextFile(record)) as { root: string; pid: number };
+    const saved = JSON.parse(await Deno.readTextFile(record)) as {
+      root: string;
+      pid: number;
+      stopMarkerExists: boolean;
+      serverExited: boolean;
+    };
     assert(Number.isSafeInteger(saved.pid) && saved.pid > 1);
+    assertEquals(saved.stopMarkerExists, true);
+    assertEquals(saved.serverExited, true);
     let rootExists = true;
     try {
       await Deno.stat(saved.root);

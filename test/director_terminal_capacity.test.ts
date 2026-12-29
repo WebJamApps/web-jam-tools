@@ -922,6 +922,9 @@ for (let index = 0;;) {
     stdin: "null",
     stdout: "piped",
     stderr: "piped",
+    // The caller allows five 10-second checks plus startup time. If the probe
+    // outlives that budget, fail shutdown without claiming it completed.
+    signal: AbortSignal.timeout(60_000),
   }).spawn();
   if (req.env.TEST_FIXTURE_DELAY_MS) {
     await Deno.writeTextFile(reqDir + "/probe-started", "1");
@@ -983,6 +986,7 @@ await Deno.rename(reqDir + "/server-stopped.tmp", reqDir + "/server-stopped");
       stdin: "null",
       stdout: "piped",
       stderr: "piped",
+      signal: AbortSignal.timeout(15_000),
     }).output();
     assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
     return new TextDecoder().decode(out.stdout).trim();
@@ -1990,8 +1994,25 @@ printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
       stdin: "null",
       stdout: "null",
       stderr: "null",
-    }).output().catch(() => {});
+      signal: AbortSignal.timeout(15_000),
+    }).output();
     if (serverStarted) await waitForServerShutdown();
+    const shutdownRecord = Deno.env.get("WJT_TEST_FIXTURE_SHUTDOWN_RECORD");
+    if (shutdownRecord && serverStarted) {
+      const stopMarkerExists = await Deno.stat(join(root, "server-stopped")).then(
+        () => true,
+        () => false,
+      );
+      await Deno.writeTextFile(
+        shutdownRecord,
+        JSON.stringify({
+          root,
+          pid: fixtureServerPid,
+          stopMarkerExists,
+          serverExited: await fixtureProcessExited(fixtureServerPid),
+        }),
+      );
+    }
     await Deno.remove(root, { recursive: true }).catch(() => {});
     await Deno.remove(sockDir, { recursive: true }).catch(() => {});
   }
