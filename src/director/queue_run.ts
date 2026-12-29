@@ -504,8 +504,13 @@ export async function judgeIssueStart(
     [...linked, ...(result.issueLinks ?? []).flatMap(({ issues }) => issues)]
       .some((ref) => issueKey(ref) === key) ||
     result.issueLinkHolds?.some((hold) => hold.issue === key)
-  ) return { refusal: "An open pull request may already do this work; reconcile it first" };
-  return result.mayAssignNewIssues ? { readings } : { refusal };
+  ) {
+    return {
+      refusal: "An open pull request may already do this work; reconcile it first",
+      readings,
+    };
+  }
+  return result.mayAssignNewIssues ? { readings } : { refusal, readings };
 }
 
 export async function refreshReviewQueue(

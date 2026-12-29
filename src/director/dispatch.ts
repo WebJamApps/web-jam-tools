@@ -47,6 +47,7 @@ import {
   claimContinuation,
   type DirectorOptions,
   type LaunchEvidence,
+  ObservedLaunchRefusal,
   recordAgyWorkerStart,
   recordCodexTerminal,
   recordContinuation,
@@ -352,50 +353,58 @@ async (record: RunRecord, key: string): Promise<LaunchEvidence> => {
   const stale = record.staleIntents?.find((intent) => intent.handoffId === handoffId);
   const routed = record.routingIntents?.find((intent) => intent.handoffId === handoffId);
   const intent = stale ?? routed;
-  const [decision, queued, issue, report, live] = await Promise.all([
-    checkReadiness(again, { repo: repository, number, workerLabel, fableChosen: false }),
-    queue?.(record, { repo: repository, number }),
-    intent && pickup?.readIssue(repository, number),
-    routed && pickup?.again?.(record),
-    discover && readDiscovery(record, (scope) => discover(scope, { repo: repository, number })),
-  ]);
-  if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
-  if (queued?.refusal) throw new DirectorRefusal("conflict", queued.refusal);
-  if (live && !live.ready.has(key.toLowerCase())) throw notCandidate();
-  const afterRaw = again.selected(repository, number);
-  let same = before !== undefined && before === afterRaw;
-  const discovered = live?.issues.get(key.toLowerCase());
-  if (same && live) {
-    const after = JSON.parse(afterRaw!) as { body?: string };
-    same = !!discovered && discovered.state === "open" && !discovered.epic &&
-      discovered.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
-      discovered.body === after.body;
+  const [decisionResult, queueResult, issueResult, reportResult, liveResult] = await Promise
+    .allSettled([
+      checkReadiness(again, { repo: repository, number, workerLabel, fableChosen: false }),
+      queue?.(record, { repo: repository, number }),
+      intent && pickup?.readIssue(repository, number),
+      routed && pickup?.again?.(record),
+      discover && readDiscovery(record, (scope) => discover(scope, { repo: repository, number })),
+    ]);
+  const readings = queueResult.status === "fulfilled" ? queueResult.value?.readings : undefined;
+  try {
+    const decision = settled(decisionResult), queued = settled(queueResult);
+    const issue = settled(issueResult), report = settled(reportResult), live = settled(liveResult);
+    if (!decision.eligible) throw new DirectorRefusal("conflict", decision.reason);
+    if (queued?.refusal) throw new DirectorRefusal("conflict", queued.refusal);
+    if (live && !live.ready.has(key.toLowerCase())) throw notCandidate();
+    const afterRaw = again.selected(repository, number);
+    let same = before !== undefined && before === afterRaw;
+    const discovered = live?.issues.get(key.toLowerCase());
+    if (same && live) {
+      const after = JSON.parse(afterRaw!) as { body?: string };
+      same = !!discovered && discovered.state === "open" && !discovered.epic &&
+        discovered.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
+        discovered.body === after.body;
+    }
+    if (same && intent) {
+      const { digest, normalized, validateIssue } = await import("./routing.ts");
+      if (issue) validateIssue(issue, repository, number);
+      same = !!issue && issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
+        issue.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
+        (!discovered || (
+          discovered.title === issue.title &&
+          discovered.body === issue.body &&
+          discovered.state.toUpperCase() === issue.state.toUpperCase() &&
+          discovered.labels.toSorted().join("\n") === issue.labels.toSorted().join("\n")
+        )) &&
+        await digest(normalized(issue, [
+            ...issue.labels.filter((label) => label !== intent.workerLabel),
+            stale?.oldLabel ?? "Opus",
+          ])) === intent.metadataDigest;
+    }
+    if (!same) {
+      throw new DirectorRefusal("conflict", "The issue changed after it was selected");
+    }
+    const receipt = record.staleAssessment as { key?: string; evidenceRef?: string } | undefined;
+    if (stale && receipt?.key === key.toLowerCase() && receipt.evidenceRef !== stale.evidenceRef) {
+      throw new DirectorRefusal("conflict", "The issue was triaged again after its correction");
+    }
+    return { ...(readings ? { readings } : {}), ...(routed ? sameRoute(routed, report) : {}) };
+  } catch (error) {
+    if (readings) throw new ObservedLaunchRefusal(error, readings);
+    throw error;
   }
-  if (same && intent) {
-    const { digest, normalized, validateIssue } = await import("./routing.ts");
-    if (issue) validateIssue(issue, repository, number);
-    same = !!issue && issue.labels.filter((label) => label === intent.workerLabel).length === 1 &&
-      issue.labels.toSorted().join("\n") === decision.labels.toSorted().join("\n") &&
-      (!discovered || (
-        discovered.title === issue.title &&
-        discovered.body === issue.body &&
-        discovered.state.toUpperCase() === issue.state.toUpperCase() &&
-        discovered.labels.toSorted().join("\n") === issue.labels.toSorted().join("\n")
-      )) &&
-      await digest(normalized(issue, [
-          ...issue.labels.filter((label) => label !== intent.workerLabel),
-          stale?.oldLabel ?? "Opus",
-        ])) === intent.metadataDigest;
-  }
-  if (!same) {
-    throw new DirectorRefusal("conflict", "The issue changed after it was selected");
-  }
-  const receipt = record.staleAssessment as { key?: string; evidenceRef?: string } | undefined;
-  if (stale && receipt?.key === key.toLowerCase() && receipt.evidenceRef !== stale.evidenceRef) {
-    throw new DirectorRefusal("conflict", "The issue was triaged again after its correction");
-  }
-  const { readings } = queued ?? {};
-  return { ...(readings ? { readings } : {}), ...(routed ? sameRoute(routed, report) : {}) };
 
   /** Require that the allowances still lead to the saved route, and tell how long they do. */
   function sameRoute(saved: RoutingIntent, found: CapacityReport | undefined): LaunchEvidence {
@@ -417,6 +426,12 @@ async (record: RunRecord, key: string): Promise<LaunchEvidence> => {
     };
   }
 };
+
+/** Wait for every concurrent check before acting on any failure. */
+function settled<T>(result: PromiseSettledResult<T>): T {
+  if (result.status === "rejected") throw result.reason;
+  return result.value;
+}
 
 export function requireMatchingLabels(discovered: string[], live: string[]): void {
   const left = [...discovered].sort();

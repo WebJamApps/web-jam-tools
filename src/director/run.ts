@@ -3687,6 +3687,15 @@ export interface LaunchEvidence {
   again?: () => Promise<LaunchEvidence>;
 }
 
+/** A refused target can still have verified observations that the rollback must retain. */
+export class ObservedLaunchRefusal extends Error {
+  constructor(readonly original: unknown, readonly readings: PullRequestReading[]) {
+    super(original instanceof Error ? original.message : "The launch target was refused", {
+      cause: original,
+    });
+  }
+}
+
 /** What a launch relies on outside its record. The locks are held, so none of these may take one. */
 export interface LaunchChecks {
   /** Require that nobody works in the checkout, which means looking for processes. */
@@ -3914,7 +3923,17 @@ function consumeLaunch(
         };
         // Reading the balances took time. The live target is remote, so it is read only here.
         const again = await (async () => {
-          const last = rely(await target?.(record));
+          let found: LaunchEvidence | void;
+          try {
+            found = await target?.(record);
+          } catch (error) {
+            if (error instanceof ObservedLaunchRefusal) {
+              rely({ readings: error.readings });
+              throw error.original;
+            }
+            throw error;
+          }
+          const last = rely(found);
           await requireCurrent(reserved);
           return last;
         })().catch(refuse);

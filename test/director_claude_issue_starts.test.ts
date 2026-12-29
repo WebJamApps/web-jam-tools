@@ -74,6 +74,11 @@ for (const route of ["stale", "fallback"] as const) {
       "linked",
       "linked, unreadable",
       "reopened",
+      "reopened, label",
+      "reopened, existing work",
+      "reopened, read failure",
+      "reopened, linked",
+      "reopened, full queue",
       "claim",
       ...(route === "fallback"
         ? ["Opus again", "Opus soon", "Opus unannounced"] as const
@@ -91,7 +96,8 @@ for (const route of ["stale", "fallback"] as const) {
             models: [{ slug: "gpt-6.1-terra", supported_reasoning_levels: [{ effort }] }],
           }),
         );
-        const codex = change === "reopened" ? 0.25 : 0.9;
+        const hasReopening = change.startsWith("reopened");
+        const codex = hasReopening ? 0.25 : 0.9;
         let atRead = () => Promise.resolve(), late = 0;
         /** Happens while the run is saved next. */
         let saving = () => {};
@@ -114,7 +120,7 @@ for (const route of ["stale", "fallback"] as const) {
         const started = await readRun(runId, director);
         assert("record" in started);
         started.record.assignments = [1, 2, 3, 4].map(delivered);
-        if (change === "reopened") {
+        if (hasReopening) {
           const [work] = started.record.assignments, { recordedAt } = work.handoffs[0].outcome!;
           work.issueReviewer = "Astra";
           work.handoffs[0].allowanceReservation = {
@@ -156,10 +162,12 @@ for (const route of ["stale", "fallback"] as const) {
               ...(ends.endUnknown ? { endUnknown: true as const } : {}),
             }),
           readIssue: () =>
-            Promise.resolve({
-              ...structuredClone(issue),
-              labels: issue.labels.filter((label) => !hidden.includes(label)),
-            }),
+            reopened && change === "reopened, read failure"
+              ? Promise.reject(new Error("Issue read failed"))
+              : Promise.resolve({
+                ...structuredClone(issue),
+                labels: issue.labels.filter((label) => !hidden.includes(label)),
+              }),
           editLabels: (_repo, _number, remove, add) => {
             issue = {
               ...issue,
@@ -185,7 +193,7 @@ for (const route of ["stale", "fallback"] as const) {
           // The delivered work may be on an open issue of the run too, so that its review is still due.
           children: () =>
             Promise.resolve(
-              [...(gone ? [] : [2355]), ...(change === "reopened" ? [1] : [])]
+              [...(gone ? [] : [2355]), ...(hasReopening ? [1] : [])]
                 .map((number) => ({ repo: REPO, number })),
             ),
           blockers: () => Promise.resolve([]),
@@ -227,7 +235,8 @@ for (const route of ["stale", "fallback"] as const) {
               if (unreadable || (number === 77 && change === "linked, unreadable")) {
                 return Promise.reject(new Error("unreadable"));
               }
-              const open = number === 77 || (number === 1 && reopened);
+              const open = number === 77 || (number === 1 && reopened) ||
+                (reopened && change === "reopened, full queue");
               return Promise.resolve({
                 pullRequest: { ...tracked(number), repository, state: open ? "open" : "closed" },
                 currentBaseTip: BASE,
@@ -324,7 +333,7 @@ for (const route of ["stale", "fallback"] as const) {
           });
         }
         // The first look at the queue finds the delivered pull request closed, so it holds nothing.
-        if (change === "reopened") {
+        if (hasReopening) {
           await refreshReviewQueue(runId, options.queueSource, 4, director);
         }
         await plan();
@@ -367,14 +376,14 @@ for (const route of ["stale", "fallback"] as const) {
           if (!(await assignment()).launching) return;
           if (change === "closed") issue = { ...corrected, state: "CLOSED" };
           if (change === "title") issue = { ...corrected, title: "Another task" };
-          exists = change === "existing work";
-          if (change === "label") hidden = ["Terra"];
+          exists = change === "existing work" || change === "reopened, existing work";
+          if (change === "label" || change === "reopened, label") hidden = ["Terra"];
           if (change === "expired") late += 66_000;
           unreadable = change === "queue";
           if (change === "Opus again") opus = "available";
           gone = change === "leaves the Epic";
-          linked = change.startsWith("linked");
-          reopened = change === "reopened";
+          linked = change.startsWith("linked") || change === "reopened, linked";
+          reopened = hasReopening;
           // Opus is known to come back soon, or comes back at a time that nothing tells, while the used
           // launch is saved.
           if (change === "Opus soon") [ends, saving] = [{ seconds: 20 }, () => late += 30_000];
@@ -395,6 +404,11 @@ for (const route of ["stale", "fallback"] as const) {
           linked: "An open pull request may already do this work",
           "linked, unreadable": "An open pull request may already do this work",
           reopened: "20% reserved for other work",
+          "reopened, label": "The issue changed after it was selected",
+          "reopened, existing work": "Existing work must be reconciled",
+          "reopened, read failure": "Issue read failed",
+          "reopened, linked": "An open pull request may already do this work",
+          "reopened, full queue": "The review queue is at its limit",
           "Opus again": "The allowances no longer lead to this fallback worker",
           "Opus soon": "The capacity evidence expired",
           "Opus unannounced": "The allowances no longer lead to this fallback worker",
@@ -405,10 +419,26 @@ for (const route of ["stale", "fallback"] as const) {
         await assertRejects(launch, Error, reasons[change]);
         const refused = await assignment();
         assertEquals([await cli.calls(), refused.item, refused.launching], [[], undefined, true]);
-        if (change === "reopened") {
+        if (hasReopening) {
           // The verified reopened PR reading survives rollback and still holds its 20% share.
           assertEquals(activeAllowanceReservations([refused.record]).counts.codex, 1);
           assertEquals(activeAllowanceReservations([refused.record]).minimums.codex, 0.2);
+          const queue = refused.record.reviewQueue as {
+            readings: { number: number; state: string }[];
+          };
+          assertEquals(queue.readings.find((reading) => reading.number === 1)?.state, "open");
+          // Claim directly, before any queue refresh could repair the stored reading.
+          await assertRejects(
+            () =>
+              claimAssignment(runId, {
+                repository: REPO,
+                number: 2356,
+                skill: "work-issue",
+                worker: { tool: "codex", model: choice.worker, effort },
+              }, director),
+            Error,
+            "20% reserved for other work",
+          );
           [issue, exists, atRead] = [corrected, false, () => Promise.resolve()];
           [hidden, unreadable, late] = [[], false, 0];
           [gone, linked, ends, opus] = [false, false, {}, "exhausted"];
