@@ -39,6 +39,7 @@ import {
   workerRestriction,
 } from "./urgent_selection.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
+import { inspectToolCapacity } from "./tool_capacity.ts";
 import {
   ACTIVE_STATUSES,
   activeAssignment,
@@ -775,7 +776,6 @@ async function reserveTerminalAndAllowance(input: {
        * reported outage always stops the work. Missing evidence does so only where it is required.
        */
       const requireCurrent = async (allowance: DirectorAllowance, provider: Capacity) => {
-        const { inspectToolCapacity } = await import("./tool_capacity.ts");
         const { status, operator } = await inspectToolCapacity(
           input.record.runId,
           allowance,
