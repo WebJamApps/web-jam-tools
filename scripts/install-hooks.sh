@@ -220,10 +220,16 @@ probe_agy_permissions() {
     fi
   else
     local tmp_h
-    tmp_h=$(mktemp -d /tmp/agy-perm-check-XXXXXX)
-    mkdir -p "$tmp_h/.gemini/antigravity-cli"
+    tmp_h=$(mktemp -d /tmp/agy-perm-check-XXXXXX) || return 1
+    if ! mkdir -p "$tmp_h/.gemini/antigravity-cli"; then
+      rm -rf "$tmp_h"
+      return 1
+    fi
     if [ -e "$target_settings" ]; then
-      cp "$target_settings" "$tmp_h/.gemini/antigravity-cli/settings.json"
+      if ! cp "$target_settings" "$tmp_h/.gemini/antigravity-cli/settings.json"; then
+        rm -rf "$tmp_h"
+        return 1
+      fi
     fi
     local status=0
     out=$(HOME="$tmp_h" agy -p "/permissions" 2>/dev/null) || status=$?
@@ -418,18 +424,40 @@ deno eval --no-config '
   await Deno.writeTextFile(Deno.args[0], JSON.stringify(data, null, 2) + "\n");
 ' "$AGY_HOOKS_PATH"
 
-# Add agy allow-list entry (web-jam-tools#1320)
+# Validate saved and CLI evidence before backing up or changing agy permissions.
 agy_check_perms=""
+agy_saved_perms=""
+if ! agy_saved_perms=$(read_agy_permissions "$AGY_SETTINGS_PATH"); then
+  echo "error: cannot read agy permissions from $AGY_SETTINGS_PATH" >&2
+  exit 1
+fi
 if ! agy_check_perms=$(probe_agy_permissions "$AGY_SETTINGS_PATH"); then
   echo "error: cannot read agy permissions (cannot tell: agy -p \"/permissions\" failed or unreadable)" >&2
   exit 1
 fi
 
-if ! printf '%s\n' "$agy_check_perms" | grep -Fx "$AGY_SKILL_RUN_ALLOW_ENTRY" >/dev/null 2>&1; then
-  if [ -e "$AGY_SETTINGS_PATH" ]; then
-    cp "$AGY_SETTINGS_PATH" "$AGY_SETTINGS_PATH.bak-$STAMP"
+missing_agy_entries=()
+for entry in "${AGY_MANAGED_ALLOW_ENTRIES[@]}"; do
+  saved=0
+  probed=0
+  jq -e --arg entry "$entry" 'index($entry) != null' <<< "$agy_saved_perms" >/dev/null && saved=1
+  jq -e --arg entry "$entry" 'index($entry) != null' <<< "$agy_check_perms" >/dev/null && probed=1
+  if [ "$saved" -ne "$probed" ]; then
+    echo "error: agy permission probe disagrees with saved settings for $entry" >&2
+    exit 1
   fi
-  deno run --no-config --allow-read="$AGY_SETTINGS_PATH" --allow-write="$(dirname "$AGY_SETTINGS_PATH")" "$REPO_DIR/scripts/agy-permissions.ts" add-allow "$AGY_SETTINGS_PATH" "$AGY_SKILL_RUN_ALLOW_ENTRY"
+  if [ "$saved" -eq 0 ]; then missing_agy_entries+=("$entry"); fi
+done
+if [ "${#missing_agy_entries[@]}" -gt 0 ]; then
+  if [ -e "$AGY_SETTINGS_PATH" ]; then
+    agy_backup=$(mktemp "$AGY_SETTINGS_PATH.bak-$STAMP-XXXXXX")
+    if ! cp "$AGY_SETTINGS_PATH" "$agy_backup"; then
+      rm -f "$agy_backup"
+      echo "error: cannot back up agy permissions" >&2
+      exit 1
+    fi
+  fi
+  deno run --no-config --allow-read="$AGY_SETTINGS_PATH" --allow-write="$(dirname "$AGY_SETTINGS_PATH")" "$REPO_DIR/scripts/agy-permissions.ts" add-allow "$AGY_SETTINGS_PATH" "${missing_agy_entries[@]}"
 else
   echo "agy settings.json: ok (allow-list entry already present)"
 fi

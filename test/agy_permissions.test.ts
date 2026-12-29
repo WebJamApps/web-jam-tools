@@ -11,6 +11,13 @@ Deno.test("permission output accepts only exact global allow grants", () => {
   assertEquals(parsePermissionOutput("\x1b[32mglobal\tallow\tcommand(/script)\x1b[0m\r\n"), [
     "command(/script)",
   ]);
+  assertEquals(parsePermissionOutput("global deny command(example)"), []);
+  assertEquals(
+    parsePermissionOutput(
+      "session allow write_file(/work)\nworkspace allow write_file(/work)\nglobal deny write_file(/work)",
+    ),
+    [],
+  );
   for (
     const output of [
       "",
@@ -44,9 +51,10 @@ Deno.test("adding an allow grant is idempotent and refuses malformed files uncha
   const dir = await Deno.makeTempDir();
   const path = `${dir}/settings.json`;
   try {
-    await run(["add-allow", path, "command(/script)"]);
+    await run(["add-allow", path, "command(/script)", "write_file(/work)", "write_file(/work)"]);
     const initial = await Deno.readTextFile(path);
-    await run(["add-allow", path, "command(/script)"]);
+    assertEquals(JSON.parse(initial).permissions.allow, ["command(/script)", "write_file(/work)"]);
+    await run(["add-allow", path, "command(/script)", "write_file(/work)"]);
     assertEquals(await Deno.readTextFile(path), initial);
     await Deno.writeTextFile(path, '{"permissions":{"allow":null}}');
     let refused = false;
