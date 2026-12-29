@@ -16,6 +16,7 @@ import {
 } from "../src/director/plan_assessment.ts";
 import {
   claimAssignment,
+  claimContinuation,
   claimPullRequestAction,
   recordOutcome,
   refreshPullRequestRun,
@@ -1897,7 +1898,10 @@ Deno.test("shared Codex background server and direct client agree across plannin
             mode === "direct" ? [9901, pane.panePid, pane.serverPid, 1] : [9901, 667199, 4517, 1],
           ),
         ...(mode === "direct" ? {} : {
-          verifySharedCodexTerminal: () => {
+          verifySharedCodexTerminal: (_pane, _key, thread, purpose) => {
+            if (thread !== SESSION_A || purpose !== "capacity") {
+              return Promise.resolve({ ok: false });
+            }
             checkCount++;
             if (mode === "shared-ok") {
               return Promise.resolve({
@@ -2008,10 +2012,38 @@ Deno.test("shared Codex background server and direct client agree across plannin
     assertEquals(chOk.terminalCapacity.elsewhereCount, 5);
     assertEquals(chOk.terminalCapacity.originFailure, undefined);
 
+    // A new coordinator process must honor the persisted zero budget. Only
+    // attesting a fresh challenge can raise it, even with two free places.
     await directorCommand(["attest-plan", run.runId], {
       ...planDeps(sharedOkOpts),
       assessmentInput: {
         digest: chOk.digest,
+        places: 0,
+        minimums: { codex: 0.1 },
+        choices,
+      },
+    });
+    const restarted = planDeps(makeTerminalOpts(paneOne, "shared-ok"));
+    const held = await directorCommand(["plan", run.runId], restarted) as Array<{ status: string }>;
+    assertEquals(held.map((item) => item.status), ["waiting", "waiting", "waiting"]);
+    await assertRejects(
+      () =>
+        claimAssignment(run.runId, {
+          repository: repo,
+          number: 2601,
+          skill: "work-issue",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+        }, restarted.director),
+      Error,
+      "No workstream place is available",
+    );
+    const fresh = await directorCommand(["challenge-plan", run.runId], restarted) as {
+      digest: string;
+    };
+    await directorCommand(["attest-plan", run.runId], {
+      ...restarted,
+      assessmentInput: {
+        digest: fresh.digest,
         places: 3,
         minimums: { codex: 0.1 },
         choices,
@@ -2132,6 +2164,23 @@ Deno.test("shared Codex background server and direct client agree across plannin
     assertEquals(chPaneTwo.terminalCapacity.occupied, 1);
     assertEquals(chPaneTwo.terminalCapacity.remaining, 2);
     assertEquals(chPaneTwo.terminalCapacity.elsewhereCount, 7);
+
+    // Continuation requires a fresh two-pass check, including when the last
+    // verified turn finished in this same pane.
+    await recordOutcome(run.runId, claim1.key, claim1.handoffId, {
+      reportedModel: "gpt-6.1-terra",
+      observedEffort: "high",
+      sessionRef: "worker-finished-2601",
+      turnStatus: "finished",
+    }, sharedOkOpts);
+    await assertRejects(
+      () => claimContinuation(run.runId, claim1.key, makeTerminalOpts(paneOne, "shared-mid-exit")),
+      Error,
+      "changed during check",
+    );
+    const resumed = await claimContinuation(run.runId, claim1.key, sharedOkOpts);
+    const continued = resumed.record.assignments.find((item) => item.key === claim1.key);
+    assertEquals(continued?.continuation?.terminalOrigin?.tmuxPane, paneOne.paneId);
 
     // All 6 original records in the other run retain their owners untouched.
     const verifiedOther = await readRun(otherRun.runId, otherRunOpts);

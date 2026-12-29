@@ -22,6 +22,7 @@ import {
   resolveTerminalOrigin,
   resolveTerminalOriginDetail,
   sameTerminalOrigin,
+  type TerminalOriginResolution,
   verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
@@ -823,6 +824,7 @@ if (fixtureDelay) await new Promise((resolve) => setTimeout(resolve, fixtureDela
 const timeoutRaw = Deno.env.get("TEST_PROBE_TIMEOUT_MS");
 const result = await resolveTerminalOriginDetail(
   timeoutRaw ? { terminalProbeTimeoutMs: Number(timeoutRaw) } : {},
+  Deno.env.get("TEST_UNIQUE_CALLER") ? "unique" : "capacity",
 );
 console.log(JSON.stringify(result));
 `,
@@ -1303,7 +1305,7 @@ sleep 120`,
       extraEnv: Record<string, string | undefined>,
       // Allow for contention between coverage workers. Stall tests use a short deadline.
       probeTimeoutMs = 10_000,
-    ): Promise<{ origin?: { id: string; tmuxPane?: string }; failureReason?: string }> => {
+    ): Promise<TerminalOriginResolution> => {
       const id = reqIndex++;
       const env: Record<string, string> = {
         ...cleanEnv,
@@ -1388,6 +1390,61 @@ sleep 120`,
         result.failureReason ?? "expected verified origin for the connected pane",
       );
       assertEquals(result.failureReason, undefined);
+    }
+
+    // One live client can keep two conversations open after a third has closed.
+    const paneRequest = {
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    };
+    const siblingTime = nowNs();
+    const sibling = await writeSnapshot(threadAmbiguous, p1, siblingTime);
+    const historical = await writeSnapshot("cccccccc-aaaa-4bbb-8ccc-deadbeef0012", p1);
+    try {
+      for (const thread of [thread1, threadAmbiguous, thread1]) {
+        const result = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread });
+        assertEquals(
+          result.origin?.id,
+          `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+          result.failureReason,
+        );
+        const shared = {
+          currentTerminal: result.origin,
+          coordinatorSessionId: thread,
+          runs: [sixRecordRun as never],
+          nativeListing: { "/root": "running" as const },
+        };
+        const report = await countTerminalLiveJobs(shared);
+        assertEquals([report.elsewhereCount, report.occupied, report.remaining], [5, 1, 2]);
+        const full = await countTerminalLiveJobs({
+          ...shared,
+          nativeListing: { ...shared.nativeListing, "/root/a": "running" },
+          externalJobs: [
+            { id: "a", nativePath: "/root/a", terminalOrigin: result.origin },
+            { id: "b", terminalOrigin: result.origin },
+          ],
+        });
+        assertEquals([full.elsewhereCount, full.occupied, full.remaining], [5, 3, 0]);
+      }
+      const strict = await probeFromServer({ ...paneRequest, TEST_UNIQUE_CALLER: "1" });
+      assertStringIncludes(strict.failureReason ?? "", "binding is ambiguous");
+      await assertCountsAllSix(strict);
+      for (const [pane, stamp] of [[p2, nowNs()], [p1, siblingTime.slice(0, -6)]] as const) {
+        const conflict = await writeSnapshot(threadAmbiguous, pane, stamp);
+        try {
+          const refused = await probeFromServer(paneRequest);
+          assertStringIncludes(refused.failureReason ?? "", "binding is ambiguous");
+          assertNoPrivateLeak(refused.failureReason);
+          await assertCountsAllSix(refused);
+        } finally {
+          await Deno.remove(conflict);
+        }
+      }
+      await Deno.utime(sibling, 1, 1);
+      await assertCountsAllSix(await probeFromServer(paneRequest));
+    } finally {
+      await Deno.remove(sibling);
+      await Deno.remove(historical);
     }
 
     // 1b. Swapping pane claims between two live connected clients fails closed on BOTH sides!
@@ -1479,6 +1536,10 @@ f.close();`,
       assertStringIncludes(competingRes.failureReason ?? "", "competing lock");
       assertNoPrivateLeak(competingRes.failureReason);
       await assertCountsAllSix(competingRes);
+      const blockedSibling = await probeFromServer(paneRequest);
+      assertStringIncludes(blockedSibling.failureReason ?? "", "competing lock");
+      assertNoPrivateLeak(blockedSibling.failureReason);
+      await assertCountsAllSix(blockedSibling);
     } finally {
       await Deno.writeTextFile(competingStop, "1").catch(() => {});
       await competingHolder.status.catch(() => {});
@@ -1489,6 +1550,39 @@ f.close();`,
     const realTmuxPath = new TextDecoder().decode(
       (await new Deno.Command("which", { args: ["tmux"], stdout: "piped" }).output()).stdout,
     ).trim();
+    // Both observations would succeed alone. Replacing the sibling, removing it
+    // or creating its previously absent lock file must invalidate the pair.
+    const changeDir = join(root, "change-tmux");
+    await Deno.mkdir(changeDir);
+    const historicalId = "cccccccc-aaaa-4bbb-8ccc-deadbeef0012";
+    for (const change of ["replace", "remove", "lock"]) {
+      const path = await writeSnapshot(historicalId, p1);
+      const lock = join(locksDir, `${historicalId}.lock`);
+      const marker = join(changeDir, change);
+      await Deno.writeTextFile(
+        join(changeDir, "tmux"),
+        `#!/bin/sh
+set -e
+if [ -e "${marker}" ]; then
+  case "${change}" in
+    replace) cp -p "${path}" "${marker}" && mv "${marker}" "${path}" ;;
+    remove) mv "${path}" "${marker}" ;;
+    lock) touch "${lock}" ;;
+  esac
+else
+  touch "${marker}"
+fi
+exec "${realTmuxPath}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      const changed = await probeFromServer({ ...paneRequest, PATH: `${changeDir}:${basePath}` });
+      assertStringIncludes(changed.failureReason ?? "", "changed during check");
+      assertNoPrivateLeak(changed.failureReason);
+      await assertCountsAllSix(changed);
+      if (change !== "remove") await Deno.remove(path);
+      if (change === "lock") await Deno.remove(lock);
+    }
     const releaseTmuxDir = join(root, "release-tmux");
     await Deno.mkdir(releaseTmuxDir);
     const releaseCountFile = join(root, "release-tmux-count");
@@ -1575,6 +1669,7 @@ exec "${realTmuxPath}" "$@"
     // do not establish a different pane and must fail closed as ambiguous while keeping all 6 jobs counted.
     for (
       const malformedPaneLine of [
+        "",
         `declare -x TMUX_PANE=""`,
         `declare -x TMUX_PANE="%1`,
       ]

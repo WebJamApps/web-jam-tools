@@ -52,6 +52,8 @@ export interface SharedCodexTerminalCheck {
   pairingKey?: string;
 }
 
+export type TerminalProofPurpose = "unique" | "capacity";
+
 export interface TerminalOriginResolution {
   origin?: TerminalOrigin;
   /** Safe, static explanation of which verification failed (never contains process args, env, or session IDs). */
@@ -166,7 +168,8 @@ function validTerminalSessionId(value: string): boolean {
   return value.length > 0 && value === value.trim() && !/[\r\n\0]/.test(value);
 }
 const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*:\d+-\d+-\d+:\d+-\d+-\d+$/;
+const PAIRING_KEY_RE =
+  /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*:\d+-\d+-\d+:\d+-\d+-\d+:[a-f0-9]{64}$/;
 const DEFAULT_TERMINAL_PROBE_TIMEOUT_MS = 5_000;
 
 const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
@@ -491,7 +494,8 @@ is_competing_snapshot_predating() {
  *    Codex client inside the claimed tmux pane (attached to the pane tty) holds an established
  *    bidirectional Unix domain socket pair to that daemon.
  * 4. Across both verification passes, the server PID/PPID, client PID/PPID, and exact kernel
- *    socket connection inode pair remain unchanged.
+ *    socket connection inode pair remain unchanged. Only job accounting can group stable
+ *    sibling conversations. A unique session is still required by default.
  *
  * Reads only `/proc/<pid>/status` (`Name`, `PPid`), `/proc/<pid>/exe`, `/proc/<pid>/fd/*`,
  * `TMUX`/`TMUX_PANE` lines from the thread's shell snapshot, and kernel Unix socket pairs from
@@ -504,6 +508,7 @@ async function defaultVerifySharedCodexTerminal(
   threadId: string,
   env: (name: string) => string | undefined,
   timeoutMs: number,
+  purpose: TerminalProofPurpose,
   expectedPairingKey?: string,
 ): Promise<SharedCodexTerminalCheck> {
   if (
@@ -532,6 +537,7 @@ thread_id=$5
 expected_tmux_sock=$6
 expected_tmux_srv_pid=$7
 expected_tmux_pane=$8
+purpose=$9
 server_bin="$home/.codex/packages/app-server-daemon/current/bin/codex"
 client_bin="$home/.codex/packages/standalone/current/bin/codex"
 control_link="$home/.codex/app-server-control/app-server-control.sock"
@@ -592,8 +598,14 @@ parse_snapshot_tmux() {
   return 0
 }
 
-verify_exclusive_lock() {
-  local fail_not_held=$1 fail_competing=$2
+# The caller must own a writer lock. For siblings only, record a verified absence
+# separately from an existing unlocked inode. Neither result retires a job.
+check_writer_lock() {
+  local fail_not_held=$1 fail_competing=$2 thread_lock=$3 role=$4
+  if [[ "$role" == sibling && ! -e "$thread_lock" && ! -L "$thread_lock" ]]; then
+    lock_devino_key=absent
+    return 0
+  fi
   local lstat lmaj lmin lino locks_snap line _idx ltype _lcls lmode lpid ldevino _start _end
   local dmaj dmin dino
   if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
@@ -631,6 +643,10 @@ verify_exclusive_lock() {
     exit 0
   fi
   if (( server_ex == 0 )); then
+    if [[ "$role" == sibling ]]; then
+      lock_devino_key="unlocked-$lock_devino_key"
+      return 0
+    fi
     printf 'FAIL:%s\\n' "$fail_not_held"
     exit 0
   fi
@@ -687,7 +703,7 @@ if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
   printf 'FAIL:thread_lock_missing\\n'
   exit 0
 fi
-verify_exclusive_lock thread_lock_not_held thread_lock_competing
+check_writer_lock thread_lock_not_held thread_lock_competing "$thread_lock" caller
 first_lock_key=$lock_devino_key
 
 newest_snap=; snap_ts_ns=0; snap_tie=0
@@ -929,7 +945,18 @@ if ! is_snapshot_fresh_for_client "$snap_ts_ns" "$snap_mtime_ns" "$client_start_
   exit 0
 fi
 
-# Reject if another thread has a relevant snapshot that claims this pane OR cannot be ruled out (unreadable/ambiguous/malformed).
+# Compare only validated UUID keys. A conversation claiming this client cannot
+# also claim another location, even if the conflicting record sorts first.
+ambiguous_binding() { printf 'FAIL:thread_binding_ambiguous\\n'; exit 0; }
+lock_dir="$home/.codex/thread-writer-locks"
+[[ -d "$lock_dir" && ! -L "$lock_dir" && -O "$lock_dir" && -r "$lock_dir" && -x "$lock_dir" ]] || {
+  printf 'FAIL:thread_lock_unreadable\\n'
+  exit 0
+}
+[[ -d "$snap_dir" && -r "$snap_dir" && -x "$snap_dir" ]] || ambiguous_binding
+declare -A locations latest ties
+evidence="$start_ticks"
+
 for other_snap in "$snap_dir/"*.sh; do
   obase=\${other_snap##*/}
   if [[ ! "$obase" =~ ^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.([0-9]+)\\.sh$ ]]; then
@@ -937,41 +964,57 @@ for other_snap in "$snap_dir/"*.sh; do
   fi
   other_thread=\${BASH_REMATCH[1]}
   other_ts=\${BASH_REMATCH[2]}
-  [[ "$other_thread" == "$thread_id" ]] && continue
-  if ! normalize_ts_ns "$other_ts"; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
-  fi
+  [[ "$other_thread" == "$thread_id" && "$purpose" != capacity ]] && continue
+  normalize_ts_ns "$other_ts" || ambiguous_binding
   other_ts_ns=$norm_ns
   if is_competing_snapshot_predating "$other_ts_ns" "$norm_unit_ns" "$client_start_lower_ns" "$snap_ts_ns"; then
     continue
   fi
-  if [[ ! -f "$other_snap" || -L "$other_snap" || ! -O "$other_snap" || ! -r "$other_snap" ]]; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
-  fi
+  [[ -f "$other_snap" && ! -L "$other_snap" && -O "$other_snap" && -r "$other_snap" ]] || ambiguous_binding
   parse_snapshot_tmux "$other_snap"
   other_rc=$?
-  if (( other_rc == 3 )); then
-    # Clean non-tmux snapshot (neither TMUX nor TMUX_PANE present).
-    continue
+  location=elsewhere
+  if (( other_rc == 0 )); then
+    IFS=, read -r osock osrv orest <<< "$parsed_tmux"
+    [[ "$osock" == /* && "$osrv" =~ ^[0-9]+$ && -n "$orest" && "$parsed_pane" =~ ^%[0-9]+$ ]] || ambiguous_binding
+    osock_real=$(readlink -f "$osock" 2>/dev/null || printf '%s' "$osock")
+    if [[ "$osock_real" == "$expected_tmux_sock" && "$osrv" == "$expected_tmux_srv_pid" && "$parsed_pane" == "$expected_tmux_pane" ]]; then
+      [[ "$purpose" == capacity ]] || ambiguous_binding
+      location=here
+    fi
+  elif (( other_rc != 3 )); then
+    ambiguous_binding
   fi
-  if (( other_rc != 0 )); then
-    # Unreadable, partial, or conflicting assignments: cannot rule out a competing claim on this pane.
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
+  [[ "\${locations[$other_thread]:-$location}" == "$location" ]] || ambiguous_binding
+  locations[$other_thread]=$location
+  [[ "$location" == here ]] || continue
+
+  other_mtime_ns=$(date -r "$other_snap" +%s%N 2>/dev/null) || ambiguous_binding
+  is_snapshot_fresh_for_client "$other_ts_ns" "$other_mtime_ns" "$client_start_upper_ns" || ambiguous_binding
+  if (( other_ts_ns > \${latest[$other_thread]:-0} )); then
+    latest[$other_thread]=$other_ts_ns
+    ties[$other_thread]=0
+  elif (( other_ts_ns == \${latest[$other_thread]:-0} )); then
+    ties[$other_thread]=1
   fi
-  IFS=, read -r osock osrv orest <<< "$parsed_tmux"
-  if [[ -z "$osock" || "$osock" != /* || ! "$osrv" =~ ^[0-9]+$ || -z "$orest" || ! "$parsed_pane" =~ ^%[0-9]+$ ]]; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
+  if [[ "$other_thread" == "$thread_id" ]]; then
+    lock_devino_key=$first_lock_key
+  else
+    check_writer_lock thread_lock_unreadable thread_lock_competing "$lock_dir/$other_thread.lock" sibling
   fi
-  osock_real=$(readlink -f "$osock" 2>/dev/null || printf '%s' "$osock")
-  if [[ "$osock_real" == "$expected_tmux_sock" && "$osrv" == "$expected_tmux_srv_pid" && "$parsed_pane" == "$expected_tmux_pane" ]]; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
-  fi
+  # Bind membership, inode, parsed location and lock state across the two probes.
+  # Only the digest leaves the verifier, never paths, shell contents or thread IDs.
+  identity=$(stat -c '%Hd:%Ld:%i:%s:%y:%z' "$other_snap" 2>/dev/null) || ambiguous_binding
+  printf -v row '%q ' "$obase" "$identity" "$parsed_tmux" "$parsed_pane" "$lock_devino_key"
+  evidence+=" $row"
 done
+if [[ "$purpose" == capacity ]]; then
+  [[ "\${latest[$thread_id]}" == "$snap_ts_ns" ]] || ambiguous_binding
+  for tie in "\${ties[@]}"; do
+    (( tie == 0 )) || ambiguous_binding
+  done
+fi
+digest=$(printf '%s' "$evidence" | sha256sum) || ambiguous_binding
 
 read_status "$server_pid" && [[ "$st_name" == codex && "$st_ppid" == "$server_ppid" && "/proc/$server_pid/exe" -ef "$server_bin" ]] || {
   printf 'FAIL:verification_changed\\n'
@@ -992,12 +1035,12 @@ if (( still_holds_lock == 0 )); then
   printf 'FAIL:verification_changed\\n'
   exit 0
 fi
-verify_exclusive_lock verification_changed verification_changed
+check_writer_lock verification_changed verification_changed "$thread_lock" caller
 if [[ "$lock_devino_key" != "$first_lock_key" ]]; then
   printf 'FAIL:verification_changed\\n'
   exit 0
 fi
-pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid:$verified_conn_sig:$first_lock_key:$snap_devino_key"
+pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid:$verified_conn_sig:$first_lock_key:$snap_devino_key:\${digest%% *}"
 if [[ -n "$expected" && "$pair" != "$expected" ]]; then
   printf 'FAIL:verification_changed\\n'
   exit 0
@@ -1018,6 +1061,7 @@ printf 'OK:%s\\n' "$pair"`;
         observedSocket,
         String(pane.serverPid),
         pane.paneId,
+        purpose,
       ],
       safeEnv,
       timeoutMs,
@@ -1167,6 +1211,7 @@ function validOrigin(origin: TerminalOrigin | undefined): TerminalOrigin | undef
  */
 export async function resolveTerminalOriginDetail(
   options: DirectorOptions = {},
+  purpose: TerminalProofPurpose = "unique",
 ): Promise<TerminalOriginResolution> {
   if (options.readTerminalOrigin) {
     let origin: TerminalOrigin | undefined;
@@ -1279,7 +1324,7 @@ export async function resolveTerminalOriginDetail(
         expectedPairingKey?: string,
       ): Promise<SharedCodexTerminalCheck> =>
         options.verifySharedCodexTerminal
-          ? options.verifySharedCodexTerminal(targetPane, expectedPairingKey, threadId!)
+          ? options.verifySharedCodexTerminal(targetPane, expectedPairingKey, threadId!, purpose)
           : defaultVerifySharedCodexTerminal(
             home!,
             observedSocket,
@@ -1287,6 +1332,7 @@ export async function resolveTerminalOriginDetail(
             threadId!,
             env,
             probeTimeoutMs,
+            purpose,
             expectedPairingKey,
           );
       let firstCheck: SharedCodexTerminalCheck;
@@ -1365,8 +1411,9 @@ export async function resolveTerminalOriginDetail(
  */
 export async function resolveTerminalOrigin(
   options: DirectorOptions = {},
+  purpose: TerminalProofPurpose = "unique",
 ): Promise<TerminalOrigin | undefined> {
-  return (await resolveTerminalOriginDetail(options)).origin;
+  return (await resolveTerminalOriginDetail(options, purpose)).origin;
 }
 
 export function sameTerminalOrigin(
@@ -1389,7 +1436,7 @@ export async function savedTerminalFailure(
   options: DirectorOptions,
 ): Promise<string | undefined> {
   if (!validOrigin(saved)) return "The saved terminal is missing or invalid";
-  const current = await resolveTerminalOriginDetail(options);
+  const current = await resolveTerminalOriginDetail(options, "capacity");
   if (!current.origin) return `Terminal origin could not be verified: ${current.failureReason}`;
   if (sameTerminalOrigin(saved, current.origin) !== true) return "The reserved terminal changed";
   return undefined;

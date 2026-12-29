@@ -387,7 +387,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     } else {
       nativeListing = await readNativeListing(sessionId, options);
     }
-    const terminalResolution = await resolveTerminalOriginDetail(options);
+    const terminalResolution = await resolveTerminalOriginDetail(options, "capacity");
     const currentTerminal = terminalResolution.origin;
     const externalJobs = await readExternalLocalJobs(currentTerminal, options);
     return { nativeListing, terminalResolution, currentTerminal, externalJobs };

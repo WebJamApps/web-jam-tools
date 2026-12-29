@@ -461,7 +461,7 @@ export async function challengePlan(
     throw new Error("A Director run is unreadable");
   }
   const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
-  const terminalResolution = await resolveTerminalOriginDetail(options);
+  const terminalResolution = await resolveTerminalOriginDetail(options, "capacity");
   const currentTerminal = terminalResolution.origin;
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   const terminalCapacity = await countTerminalLiveJobs({
@@ -805,7 +805,7 @@ export async function readAssessedPlan(
   if (await nativeListingDigest(nativeListing) !== current.nativeDigest) {
     throw new Error("Native worker evidence changed");
   }
-  const terminalResolution = await resolveTerminalOriginDetail(options);
+  const terminalResolution = await resolveTerminalOriginDetail(options, "capacity");
   const currentTerminal = terminalResolution.origin;
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
   let exclude: ReturnType<typeof verifyPendingReservation> | undefined;
