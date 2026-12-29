@@ -38,6 +38,7 @@ import { newRunId, publishRecord, readRun, runPaths, saveRecord } from "../src/d
 import {
   ASTRA_AUTHOR,
   ASTRA_MODEL,
+  codexReviewBudget,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -751,10 +752,7 @@ async function setupRepairWorkerRead(
   await fx.session(parentSession);
   await fx.invocation(parentSession, "prs web-jam-tools");
   // Repair and review share Codex. Allow room for the indivisible earlier estimate.
-  const coordinatorOptions = fx.options(parentSession, {
-    allowanceMinimums: { codex: 0.1 },
-    readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
-  });
+  const coordinatorOptions = fx.options(parentSession, codexReviewBudget());
   const repo = "WebJamApps/web-jam-tools";
   const checkoutPath = `/tmp/fix-pr-${number}`;
   const head = "a".repeat(40);
