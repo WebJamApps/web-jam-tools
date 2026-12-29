@@ -2,7 +2,7 @@
 import { gitLine, gitText } from "./git_output.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
-import { checks } from "./queue_github.ts";
+import { checksOutcome } from "./pr_reading.ts";
 import type { Assignment } from "./record.ts";
 import { activeAssignment } from "./record.ts";
 import { worktreeFingerprint } from "./progress.ts";
@@ -17,7 +17,7 @@ interface WorkerPr {
   baseBranch?: string;
   baseTip?: string;
   headBranch?: string;
-  checks?: ReturnType<typeof checks>;
+  checks?: ReturnType<typeof checksOutcome>;
   mergeable?: unknown;
   draft: boolean;
   worktreeDigest: string;
@@ -154,7 +154,7 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
         ...(deps.includeChecks
           ? {
             headBranch: pr.headRefName,
-            checks: checks(pr.statusCheckRollup),
+            checks: checksOutcome(pr.statusCheckRollup),
             mergeable: pr.mergeable,
           }
           : {}),

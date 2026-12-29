@@ -4,6 +4,7 @@ import { readCodexSession } from "../shared/codex_running_model.ts";
 import { requireOwnedRun } from "./authority.ts";
 import { codexTurnEvidence } from "./codex_turn.ts";
 import { issuePublication } from "./draft_publication.ts";
+import { patchStates } from "./inventory_record.ts";
 import { githubIssuePrSource, type IssuePrSource, references } from "./issue_pr_progress.ts";
 import {
   type IssueWorktreeSource,
@@ -85,6 +86,8 @@ async function checkLocal(a: Assignment, source: DraftSources) {
       !saved || typeof saved !== "object" || !("head" in saved) ||
       saved.head !== await git(path, "rev-parse", "HEAD") ||
       !("entries" in saved) || !Array.isArray(saved.entries) || saved.entries.length ||
+      !("incomplete" in saved) || saved.incomplete !== false ||
+      !("omitted" in saved) || !Array.isArray(saved.omitted) || saved.omitted.length ||
       !("excluded" in saved) || saved.excluded !== 0
     ) {
       throw new Error("The saved inventory needs reconciliation");
@@ -131,14 +134,10 @@ async function checkLocal(a: Assignment, source: DraftSources) {
     }
   }
 
-  // Do not follow links to patch contents. Even an unreadable or stale
-  // registration needs reconciliation before any work can resume.
-  if (
-    a.handoffs.some((h) =>
-      "registeredPatches" in h &&
-      (!Array.isArray(h.registeredPatches) || h.registeredPatches.length)
-    )
-  ) throw new Error("Registered patches remain");
+  // Historical registrations cease to hold only after a recorded retirement.
+  if ([...patchStates(a.handoffs).values()].includes("active")) {
+    throw new Error("Registered patches remain");
+  }
   try {
     const dir = path + ".patches";
     if (!(await Deno.lstat(dir)).isDirectory) throw new Error("Invalid patch directory");

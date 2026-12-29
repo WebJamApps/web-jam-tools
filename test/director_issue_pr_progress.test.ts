@@ -1,5 +1,6 @@
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import type { DraftSources } from "../src/director/issue_draft.ts";
+import type { WorkInventory } from "../src/director/inventory_record.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { githubIssuePrSource } from "../src/director/issue_pr_progress.ts";
@@ -381,6 +382,9 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     const base = await commit("base");
     await git("switch", "-c", branch);
     const first = await commit("one"), head = await commit("two");
+    const origin = "https://github.com/" + repo + ".git";
+    await git("remote", "add", "origin", origin);
+    await git("config", `url.${origin}.insteadOf`, origin);
     const remotePath = fixture.root + "/bare";
     await git("clone", "--bare", path, remotePath);
     const digest = await worktreeFingerprint(path);
@@ -412,7 +416,11 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
       baseRefOid: base,
       body: "Closes #2355\n\n🤖 Work by " + workerAuthor,
       mergeable: "MERGEABLE",
-      statusCheckRollup: [{ __typename: "StatusContext", state: "SUCCESS" }],
+      statusCheckRollup: [{
+        __typename: "StatusContext",
+        context: "ci",
+        state: "SUCCESS",
+      }] as unknown[],
     };
     let tip = base, extra = false, stopped = true, recorded = digest;
     let commits = [first, head], text = history(commits);
@@ -483,9 +491,28 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     pr.mergeable = "UNKNOWN";
     assertEquals(await inspect(), "mergeability-unknown");
     pr.mergeable = "MERGEABLE";
-    pr.statusCheckRollup[0].state = "FAILURE";
+    pr.statusCheckRollup = [{ __typename: "StatusContext", context: "ci", state: "FAILURE" }];
     assertEquals(await inspect(), "checks-pending-or-failed");
-    pr.statusCheckRollup[0].state = "SUCCESS";
+    for (
+      const [conclusion, expected] of [[["SUCCESS"], "unknown"], [
+        "STARTUP_FAILURE",
+        "failed",
+      ]] as const
+    ) {
+      pr.statusCheckRollup = [{
+        __typename: "CheckRun",
+        name: "ci",
+        status: "COMPLETED",
+        conclusion,
+      }];
+      assertEquals(await inspect(), "checks-pending-or-failed");
+      const saved = await readRun(runId, director);
+      if (!("record" in saved)) throw new Error("missing run");
+      const assignment = saved.record.assignments.find((a) => a.key === key);
+      if (!assignment) throw new Error("missing assignment");
+      assertEquals((await live.inspect(assignment, 7, workerAuthor)).checks, expected);
+    }
+    pr.statusCheckRollup = [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }];
     for (
       const change of [
         { isDraft: false },
@@ -557,6 +584,47 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     await assertRejects(inspect, Error, "patches");
     assertEquals(await Deno.readTextFile(path + ".patches/extra.patch"), "pending");
     await Deno.remove(path + ".patches/extra.patch");
+
+    const inventoryArgs = [runId, key, handoffId];
+    const inventorySource = {
+      stopped: () => Promise.resolve(true),
+      destination: () =>
+        Promise.resolve({
+          repository: repo,
+          branch,
+          target: "dev",
+          targetTip: base,
+          remote: head,
+        }),
+    };
+    const capture = (patches: string[]) =>
+      directorCommand(["inventory-work", ...inventoryArgs], {
+        director,
+        inventorySource,
+        assessmentInput: { files: [], patches },
+      }) as Promise<WorkInventory>;
+    const missing = await capture(["review.patch"]);
+    assertEquals(missing.incomplete, true);
+    assertEquals(missing.omitted, [{
+      layer: "patch",
+      path: "review.patch",
+      reason: "missing-patch",
+    }]);
+    await assertRejects(inspect, Error, "inventory needs reconciliation");
+    await directorCommand(["register-patch", ...inventoryArgs, "review.patch"], { director });
+    await directorCommand(["retire-patch", ...inventoryArgs, "review.patch", "discarded"], {
+      director,
+    });
+    const retired = await capture([]);
+    assertEquals(retired.incomplete, false);
+    assertEquals(retired.omitted, []);
+    assertEquals(await inspect(), "verified");
+    await directorCommand(["register-patch", ...inventoryArgs, "review.patch"], { director });
+    await assertRejects(inspect, Error, "Registered patches remain");
+    await directorCommand(["retire-patch", ...inventoryArgs, "review.patch", "discarded"], {
+      director,
+    });
+    await capture([]);
 
     await git("switch", "-c", "other/2355-check");
     await Deno.writeTextFile(file, "other branch stash");
