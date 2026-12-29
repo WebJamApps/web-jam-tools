@@ -277,7 +277,7 @@ on stdin to `attest-pr-authors` with the same arguments, using `comment:<comment
 for a signed fix comment. Include each commit exactly once. If any identity is unknown, hold that
 PR by sending `{"digest":"<challenge digest>","unknownCommits":["<full commit SHA>"]}` instead.
 
-For a standalone Claude Code or Codex draft in a repository PR run, its author hands it over with
+For a standalone draft in a PR queue or verified Epic or Urgent link, a Claude Code or Codex author hands it over with
 `release-draft`, as the draft-pr skill describes. Complete the contributor assessment above and
 refresh the queue. Director verifies the signed author of the latest commit, the published head and
 branch, the private release in the one registered checkout, and the author's own session record of
@@ -292,10 +292,13 @@ When the queue returns `notices`, pass each one on to Josh once and keep the res
 moving. Josh can hand over any standalone draft in his own words, and only he can for one from
 Antigravity. Run `challenge-draft-handover <run-id>`, compare his message with every listed draft
 and send `{"digest":"<challenge digest>","messageId":"<his message>","fits":[<PR number>]}` on
-stdin to `attest-draft-handover <run-id>`. List every draft that fits. If several or none do, ask
+stdin to `attest-draft-handover <run-id>`. For matching numbers across repositories use
+`"WebJamApps/<repo>#<number>"`. List every draft that fits. If several or none do, ask
 him which one he means. Never choose for him, and never count your own words or another agent's as
 his. Tell him what the command reports about unpublished work. If it stops, tell him what it found,
 leave the checkout and session alone and keep the draft held. A later commit needs his word again.
+Refresh the queue after handover. Verified independent findings on the current head can return
+the repair to its implementer. An outside review cannot approve the draft.
 
 A Claude Code coordinator can review directly only while Ultracode is off. When Director verifies
 that the coordinator is eligible to review directly in this session, use

@@ -7,6 +7,9 @@
  */
 import { runGh } from "../backlog-groom/github.ts";
 import { requireOwnedRun } from "./authority.ts";
+import { issueKey, type IssueRef } from "./discovery.ts";
+import { linkedDraft, savedLinks, verifyIssueLink } from "./issue_pr_links.ts";
+import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
 import { type DraftAuthorProof, isOwnDraft } from "./draft_author.ts";
 import { DraftHold } from "./draft_publication.ts";
 import { type HumanMessage, readHumanMessages } from "./human_messages.ts";
@@ -18,7 +21,7 @@ import { githubPullRequests, type PullRequest } from "./pull_requests.ts";
 import { isActive, type RunRecord } from "./record.ts";
 import type { QueueItemDecision } from "./review_queue.ts";
 import { type DirectorOptions, type ReadUnder, updateRun } from "./run.ts";
-import { listRuns } from "./store.ts";
+import { listRuns, ownershipLockPath, withFileLock } from "./store.ts";
 
 /** Josh's word for one commit. His message stays in the session that he sent it to. */
 export interface DraftHandover {
@@ -30,9 +33,11 @@ export interface DraftHandover {
   sessionId: string;
   messageId: string;
   timestamp: string;
+  linkedIssues?: string[];
 }
 
 export interface HandoverSource {
+  issueHistory?: () => PrHistoryReader;
   open(repository: string): Promise<PullRequest[]>;
   /** The description of each open pull request, by number. */
   bodies(repository: string): Promise<Map<number, string>>;
@@ -76,9 +81,53 @@ const isFor =
     item.number === number && item.repository.toLowerCase() === repository.toLowerCase();
 
 /** The handover that covers this draft's commit, if Josh gave one in this run. */
-export const handoverFor = (record: RunRecord, pr: PullRequest): DraftHandover | undefined =>
-  record.draftHandovers?.filter(isFor(pr.repository, pr.number))
+export function handoverFor(
+  record: RunRecord,
+  pr: PullRequest,
+  issues?: IssueRef[],
+): DraftHandover | undefined {
+  const handover = record.draftHandovers?.filter(isFor(pr.repository, pr.number))
     .find(({ head, headBranch }) => head === pr.head && headBranch === pr.headBranch);
+  if (!handover || record.scope.kind === "prs") return handover;
+  const link = linkedDraft(record, pr, issues);
+  if (
+    link &&
+    JSON.stringify(handover.linkedIssues) === JSON.stringify(link.issues.map(issueKey).sort())
+  ) {
+    return handover;
+  }
+}
+
+/** Repository queues see the whole repository. Issue runs see only their verified drafts. */
+async function handoverDrafts(record: RunRecord, source: HandoverSource) {
+  const linked = record.scope.kind !== "prs";
+  const repos = linked
+    ? new Set(savedLinks(record).filter((l) => l.draft && !l.unverified).map((l) => l.repository))
+    : [record.scope.repository];
+  const history = linked ? (source.issueHistory ?? openPrHistory)() : undefined;
+  const drafts = [];
+  for (const repo of repos) {
+    const [open, bodies] = await Promise.all([source.open(repo), source.bodies(repo)]);
+    for (const pr of open) {
+      if (!isOwnDraft(pr) || pr.repository.toLowerCase() !== repo.toLowerCase()) continue;
+      const body = bodies.get(pr.number) ?? "";
+      const link = linked ? linkedDraft(record, pr) : undefined;
+      if (history) {
+        if (
+          !link || link.owners.length ||
+          !link.issues.every((ref) => referencesIssue(body, repo, ref))
+        ) continue;
+        await verifyIssueLink(record, link, history);
+      }
+      drafts.push({
+        pullRequest: pr,
+        author: signature(body, "Work") ?? UNSIGNED,
+        ...(link ? { link } : {}),
+      });
+    }
+  }
+  return drafts;
+}
 
 export async function challengeDraftHandover(
   runId: string,
@@ -86,25 +135,16 @@ export async function challengeDraftHandover(
   source: HandoverSource = githubHandoverSource(),
 ) {
   const { identity, record } = await requireOwnedRun(runId, options);
-  const { scope } = record;
   // Josh's word can come before he resumes the run in the same conversation.
   const since = Math.min(
     ...[record.coordinator, ...record.previousCoordinators].flatMap(({ invocation }) =>
       invocation ? [Date.parse(invocation.timestamp)] : []
     ),
   );
-  if (scope.kind !== "prs") throw new DraftHold("Drafts are handed over in a pull request run");
   const messages = (await readHumanMessages(identity, options)).filter((message: HumanMessage) =>
     message.beforeCall !== false && Date.parse(message.timestamp) >= since
   ).slice(-20).map(({ messageId, timestamp, text }) => ({ messageId, timestamp, text }));
-  const [open, bodies] = await Promise.all([
-    source.open(scope.repository),
-    source.bodies(scope.repository),
-  ]);
-  const drafts = open.filter(isOwnDraft).map((pullRequest) => ({
-    pullRequest,
-    author: signature(bodies.get(pullRequest.number) ?? "", "Work") ?? UNSIGNED,
-  }));
+  const drafts = await handoverDrafts(record, source);
   const digest = await invocationDigest(
     JSON.stringify([runId, identity.sessionId, messages, drafts]),
   );
@@ -130,12 +170,20 @@ export async function attestDraftHandover(
     throw new DirectorRefusal("conflict", "Josh's messages or the drafts changed; read them again");
   }
   const message = current.messages.find((item) => item.messageId === messageId);
-  const named = current.drafts.filter(({ pullRequest }) => fits.includes(pullRequest.number));
-  if (!message || named.length !== new Set(fits).size) {
+  const matches = (fit: unknown) =>
+    current.drafts.filter(({ pullRequest: pr }) =>
+      fit === pr.number || fit === `${pr.repository}#${pr.number}`
+    );
+  const choices = [...new Set(fits)].map(matches);
+  if (!message || choices.some((choice) => !choice.length)) {
     throw new Error("The message or a draft is not in the current list");
   }
+  const named = [...new Set(choices.flat())];
   if (named.length !== 1) {
-    const names = named.map(({ pullRequest }) => `${pullRequest.number} "${pullRequest.title}"`);
+    const crossRepo = new Set(named.map(({ pullRequest }) => pullRequest.repository)).size > 1;
+    const names = named.map(({ pullRequest }) =>
+      `${crossRepo ? pullRequest.repository + "#" : ""}${pullRequest.number} "${pullRequest.title}"`
+    );
     throw new DirectorRefusal(
       "conflict",
       `${names.length ? "Several drafts fit" : "No open draft fits"}; ask Josh which one he means${
@@ -143,7 +191,7 @@ export async function attestDraftHandover(
       }`,
     );
   }
-  const [{ pullRequest: pr, author }] = named;
+  const [{ pullRequest: pr, author, link }] = named;
   // The branch can have carried an earlier draft, so Josh's words cannot be about a newer one.
   const sentAt = Date.parse(message.timestamp), openedAt = Date.parse(pr.createdAt ?? "");
   if (!Number.isFinite(openedAt)) {
@@ -159,22 +207,6 @@ export async function attestDraftHandover(
   if (received + 1000 > sentAt) {
     throw new DraftHold("its latest commit arrived after Josh's message; ask him again");
   }
-  for (const run of await listRuns(options)) {
-    if (!("record" in run)) throw new DraftHold("a saved Director run cannot be read");
-    const { assignments, repairCheckouts = [] } = run.record;
-    const sameRepo = (item: { repository: string }) =>
-      item.repository.toLowerCase() === pr.repository.toLowerCase();
-    if (
-      assignments.some((item) =>
-        isActive(item) && sameRepo(item) &&
-        (item.targetKind === "pr" ? item.number : item.pullRequest?.number) === pr.number
-      ) ||
-      repairCheckouts.some((item) =>
-        sameRepo(item) && item.number === pr.number &&
-        !["consumed", "cancelled"].includes(item.status)
-      )
-    ) throw new DraftHold("Director is already working on it");
-  }
   const { remains } = await checkLocalWork(pr, [pr.head], current, options, {
     repairs: true,
   });
@@ -187,25 +219,56 @@ export async function attestDraftHandover(
     sessionId: current.sessionId,
     messageId,
     timestamp: message.timestamp,
+    ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
   };
-  await updateRun(
-    runId,
-    (record) => ({
-      ...record,
-      draftHandovers: [
-        ...(record.draftHandovers ?? []).filter((item) => !isFor(pr.repository, pr.number)(item)),
-        handover,
-      ],
-    }),
-    options,
-    owner,
-  );
+  // No new issue or PR claim may slip between the live ownership check and the save.
+  await withFileLock(ownershipLockPath(options), async () => {
+    await requireUnclaimedDraft(handover, options);
+    await updateRun(
+      runId,
+      (record) => {
+        if (link && JSON.stringify(linkedDraft(record, pr)) !== JSON.stringify(link)) {
+          throw new DraftHold("The linked draft changed during handover");
+        }
+        return {
+          ...record,
+          draftHandovers: [
+            ...(record.draftHandovers ?? []).filter((item) =>
+              !isFor(pr.repository, pr.number)(item)
+            ),
+            handover,
+          ],
+        };
+      },
+      options,
+      owner,
+    );
+  }, options);
   return {
     handedOver: { number: pr.number, title: pr.title, author, head: pr.head },
     unpublishedWork: remains
       ? "None was found in its checkout"
       : "Unknown, because no checkout of its branch remains on this computer",
   };
+}
+
+async function requireUnclaimedDraft(handover: DraftHandover, options: DirectorOptions) {
+  const same = isFor(handover.repository, handover.number);
+  const issues = new Set(handover.linkedIssues);
+  for (const run of await listRuns(options)) {
+    if (!("record" in run)) throw new DraftHold("a saved Director run cannot be read");
+    const { assignments, repairCheckouts = [] } = run.record;
+    if (
+      assignments.some((item) => {
+        if (!isActive(item)) return false;
+        if (item.targetKind === "pr") return same(item);
+        return issues.has(item.key.toLowerCase()) ||
+          (item.pullRequest &&
+            same({ repository: item.repository, number: item.pullRequest.number }));
+      }) ||
+      repairCheckouts.some((item) => same(item) && !["consumed", "cancelled"].includes(item.status))
+    ) throw new DraftHold("Director is already working on it");
+  }
 }
 
 /** The checkouts where Director's own repair of this pull request is still under way. */
@@ -257,7 +320,7 @@ export async function heldDraftNotices(
   owner: ReadUnder,
   items: readonly QueueItemDecision[],
   options: DirectorOptions = {},
-  source: Pick<HandoverSource, "bodies"> = githubHandoverSource(),
+  source: HandoverSource = githubHandoverSource(),
 ): Promise<string[]> {
   const held = items.filter(({ action, reason }) =>
     action === "blocked" && reason.startsWith(DRAFT_HELD) &&
@@ -266,37 +329,42 @@ export async function heldDraftNotices(
   if (!held.length) return [];
   const { record } = await requireOwnedRun(runId, options);
   const key = (item: QueueItemDecision) => `${item.repository.toLowerCase()}#${item.number}`;
-  const fresh = held.filter((item) => {
-    const pr = record.pullRequests?.find(({ pullRequest }) => pullRequest.number === item.number)
-      ?.pullRequest;
-    return pr && !handoverFor(record, pr) && !record.draftNotices?.includes(key(item));
-  });
-  if (!fresh.length) return [];
-  const name = (item: QueueItemDecision) => {
-    const { title } =
-      record.pullRequests!.find(({ pullRequest }) => pullRequest.number === item.number)!
-        .pullRequest;
-    return `${item.repository.split("/")[1]}#${item.number} "${title}"`;
-  };
-  const bodies = await source.bodies(fresh[0].repository).catch(() => undefined);
-  if (!bodies) {
-    return [
-      `GitHub did not show who wrote the held ${fresh.length > 1 ? "drafts" : "draft"} ${
-        fresh.map(name).join(", ")
-      }. The next queue check tries again.`,
-    ];
+  const fresh = held.filter((item) => !record.draftNotices?.includes(key(item)));
+  const notices: string[] = [], sent: string[] = [];
+  for (const repo of new Set(fresh.map((item) => item.repository))) {
+    const tracked = record.scope.kind === "prs"
+      ? record.pullRequests?.map(({ pullRequest }) => pullRequest)
+      : await source.open(repo).catch(() => undefined);
+    if (!tracked) continue;
+    const bodies = await source.bodies(repo).catch(() => undefined);
+    for (const item of fresh.filter((item) => item.repository === repo)) {
+      const pr = tracked.find(isFor(repo, item.number));
+      if (
+        !pr || !isOwnDraft(pr) || handoverFor(record, pr) ||
+        (record.scope.kind !== "prs" && !linkedDraft(record, pr))
+      ) continue;
+      const name = `${repo.split("/")[1]}#${pr.number} "${pr.title}"`;
+      if (!bodies) {
+        notices.push(
+          `GitHub did not show who wrote the held draft ${name}. The next queue check tries again.`,
+        );
+        continue;
+      }
+      const author = signature(bodies.get(item.number) ?? "", "Work") ?? UNSIGNED;
+      notices.push(
+        `${name} stays with ${author}: ${
+          item.reason.slice(DRAFT_HELD.length)
+        }. Josh can hand it over by naming it here.`,
+      );
+      sent.push(key(item));
+    }
   }
-  const notices = fresh.map((item) => {
-    const author = signature(bodies.get(item.number) ?? "", "Work") ?? UNSIGNED;
-    return `${name(item)} stays with ${author}: ${
-      item.reason.slice(DRAFT_HELD.length)
-    }. Josh can hand it over by naming it here.`;
-  });
+  if (!sent.length) return notices;
   await updateRun(
     runId,
     (current) => ({
       ...current,
-      draftNotices: [...new Set([...current.draftNotices ?? [], ...fresh.map(key)])],
+      draftNotices: [...new Set([...current.draftNotices ?? [], ...sent])],
     }),
     options,
     owner,

@@ -11,6 +11,7 @@ import {
 } from "./pr_history.ts";
 import { activeAssignment, type Assignment, assignmentKey, type RunRecord } from "./record.ts";
 import type { QueueItemEvidence } from "./review_queue.ts";
+import type { PullRequest } from "./pull_requests.ts";
 
 export interface IssuePrLink {
   issues: IssueRef[];
@@ -38,6 +39,28 @@ export function savedLink(record: RunRecord, repository: string, number: number)
     item.number === number &&
     item.repository.toLowerCase() === repository.toLowerCase()
   );
+}
+
+/** A standalone draft needs a selected, verified link. An old assignment alone cannot admit it. */
+export function linkedDraft(record: RunRecord, pr: PullRequest, issues?: IssueRef[]) {
+  const links = savedLinks(record).filter((item) =>
+    item.number === pr.number && item.repository.toLowerCase() === pr.repository.toLowerCase()
+  );
+  const [link] = links;
+  if (
+    links.length !== 1 || link.unverified || !link.draft || !pr.draft ||
+    link.headRepository?.toLowerCase() !== pr.repository.toLowerCase() ||
+    !pr.headBranch || !matchesLink(record, pr.repository, pr.number, {
+      // The reported base can advance during refresh. The queue checks the
+      // updated base separately before dispatch.
+      head: pr.head,
+      headBranch: pr.headBranch,
+      baseBranch: pr.baseBranch,
+      baseTip: link.baseTip,
+      linkedIssues: issues?.map(issueKey).sort(),
+    })
+  ) return;
+  return link;
 }
 
 /** Review and repair assessments must never derive scope from their own PR handoff. */
