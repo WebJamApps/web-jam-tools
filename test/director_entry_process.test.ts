@@ -178,7 +178,7 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
     );
     await Deno.writeTextFile(
       join(bin, "git"),
-      `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/${repo}.git' ;;\n  "worktree list --porcelain -z") printf 'worktree %s\\000HEAD ${base}\\000branch refs/heads/dev\\000\\000' "$PWD" ;;\n  "rev-parse HEAD") printf '%s\\n' '${base}' ;;\n  "status "*|"diff "*|"ls-files "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
+      `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/${repo}.git' ;;\n  "worktree list --porcelain -z") printf 'worktree %s\\000HEAD ${base}\\000branch refs/heads/dev\\000\\000' "$PWD" ;;\n  "rev-parse HEAD") printf '%s\\n' '${base}' ;;\n  "status "*|"diff "*|"-c diff.autoRefreshIndex=false diff "*|"ls-files "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
       { mode: 0o755 },
     );
     await stubDirectorServices(bin);
@@ -457,8 +457,15 @@ for (const mode of ["single", "pair"] as const) {
     exercisePrRun(mode));
 }
 
-for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as const) {
-  const scope = scenario === "epic" ? "epic" : "urgent";
+for (
+  const scenario of [
+    "urgent",
+    "urgent with an older reservation",
+    "epic",
+    "epic with an older reservation",
+  ] as const
+) {
+  const scope = scenario.startsWith("epic") ? "epic" : "urgent";
   Deno.test(`installed entry point plans and hands off an issue using offline sources (${scenario})`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
@@ -665,19 +672,21 @@ for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as
       );
       await Deno.writeTextFile(
         join(bin, "git"),
-        `#!/bin/sh\nif [ -f '${calls}' ]; then printf 'git %s\\n' "$*" >> '${calls}'; fi\ncase "$*" in\n  "worktree add -b fix-pr/${prNumber} ${checkout} ${head}") mkdir '${checkout}' && touch '${created}' ;;\n  "fetch origin refs/pull/${prNumber}/head") exit 0 ;;\n  "rev-parse --verify FETCH_HEAD^{commit}") echo '${head}' ;;\n  "rev-parse --path-format=absolute --git-dir") echo "$PWD" ;;\n  "rev-parse --path-format=absolute --git-common-dir") echo '${root}' ;;\n    "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "worktree list --porcelain -z") printf 'worktree ${fx.root}\\000HEAD ${head}\\000branch refs/heads/agy/17-task\\000\\000'; if [ -f '${created}' ]; then printf 'worktree ${checkout}\\000HEAD ${head}\\000branch refs/heads/fix-pr/${prNumber}\\000\\000'; fi ;;\n  "rev-parse --show-toplevel") printf '%s\\n' "$PWD" ;;\n  "branch --show-current"|"symbolic-ref --quiet --short HEAD") if [ "$PWD" = '${checkout}' ]; then echo 'fix-pr/${prNumber}'; else echo 'agy/17-task'; fi ;;\n  "rev-parse --verify HEAD^{commit}"|"rev-parse HEAD") printf '%s\\n' '${head}' ;;\n  "check-ref-format "*|"status "*|"diff "*|"ls-files "*) exit 0 ;;\n  "ls-remote --heads origin refs/heads/agy/17-task") printf '${head}\\trefs/heads/agy/17-task\\n' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
+        `#!/bin/sh\nif [ -f '${calls}' ]; then printf 'git %s\\n' "$*" >> '${calls}'; fi\ncase "$*" in\n  "worktree add -b fix-pr/${prNumber} ${checkout} ${head}") mkdir '${checkout}' && touch '${created}' ;;\n  "fetch origin refs/pull/${prNumber}/head") exit 0 ;;\n  "rev-parse --verify FETCH_HEAD^{commit}") echo '${head}' ;;\n  "rev-parse --path-format=absolute --git-dir") echo "$PWD" ;;\n  "rev-parse --path-format=absolute --git-common-dir") echo '${root}' ;;\n    "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "worktree list --porcelain -z") printf 'worktree ${fx.root}\\000HEAD ${head}\\000branch refs/heads/agy/17-task\\000\\000'; if [ -f '${created}' ]; then printf 'worktree ${checkout}\\000HEAD ${head}\\000branch refs/heads/fix-pr/${prNumber}\\000\\000'; fi ;;\n  "rev-parse --show-toplevel") printf '%s\\n' "$PWD" ;;\n  "branch --show-current"|"symbolic-ref --quiet --short HEAD") if [ "$PWD" = '${checkout}' ]; then echo 'fix-pr/${prNumber}'; else echo 'agy/17-task'; fi ;;\n  "rev-parse --verify HEAD^{commit}"|"rev-parse HEAD") printf '%s\\n' '${head}' ;;\n  "check-ref-format "*|"status "*|"diff "*|"-c diff.autoRefreshIndex=false diff "*|"ls-files "*) exit 0 ;;\n  "ls-remote --heads origin refs/heads/agy/17-task") printf '${head}\\trefs/heads/agy/17-task\\n' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
         { mode: 0o755 },
       );
       await stubDirectorServices(bin);
       // lsof returns 1 with no diagnostics when no process has the checkout open.
       await Deno.writeTextFile(join(bin, "lsof"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-      for (const tool of ["claude", "agy", "tmux"]) {
+      for (const tool of ["claude", "agy", "codex", "tmux"]) {
         await Deno.writeTextFile(
           join(bin, tool),
           `#!/bin/sh\nif [ -f '${calls}' ]; then echo '${tool}' >> '${calls}'; fi\nexit 1\n`,
         );
       }
-      const fake = join(bin, "codex");
+      // The coordinator is a local Deno executable; PATH providers remain logging stubs.
+      const fake = join(fx.root, "coordinator", "codex");
+      await Deno.mkdir(join(fx.root, "coordinator"));
       await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
       const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
       const env = {
@@ -738,7 +747,12 @@ for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as
       };
       await listWorkers();
       let counter = 0;
-      async function execute(args: string[], input?: unknown, refusal?: string) {
+      async function execute(
+        args: string[],
+        input?: unknown,
+        refusal?: string,
+        overrideEnv?: Record<string, string>,
+      ) {
         if (["challenge-plan", "attest-plan", "plan", "handoff-codex"].includes(args[0])) {
           await listWorkers();
         }
@@ -748,6 +762,7 @@ for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as
           JSON.stringify({
             args,
             ...(input ? { input: JSON.stringify(input) } : {}),
+            ...(overrideEnv ? { env: overrideEnv } : {}),
           }),
         );
         let result: { code: number; stdout: string; stderr: string } | undefined;
@@ -864,7 +879,7 @@ for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as
         assertEquals(resumed.kind, "reconciled");
         assertEquals(resumed.record.recoveryHolds, []);
         assertEquals(resumed.record.assignments[0].handoffs[0].outcome.turnStatus, "finished");
-        if (scope === "urgent") {
+        {
           await execute(["observe-issue-worktree", run.runId, handoff.key]);
           await execute(["observe-issue-pr", run.runId, handoff.key, String(prNumber)]);
           const queue = await execute(["queue", run.runId]);
@@ -956,7 +971,7 @@ for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as
           const reserved = await execute(["prepare-repair-checkout", ...target, ...minimums]);
           const original = await read();
           assertEquals(original.repairCheckouts?.[0].linkedIssues, ["webjamapps/web-jam-tools#17"]);
-          if (scenario === "urgent with an older reservation") {
+          if (scenario.endsWith("with an older reservation")) {
             // Only the disposable fixture predates issue lists. Recovery must leave it that way.
             await withFileLock(runPaths(run.runId, store).lock, async () => {
               const older = await read();
@@ -976,18 +991,35 @@ for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as
           assertEquals(current.assignments, original.assignments);
           const links = original.repairCheckouts![0].linkedIssues;
           assertEquals(current.repairCheckouts?.map((c) => c.linkedIssues), [
-            scenario === "urgent" ? links : undefined,
+            scenario.endsWith("with an older reservation") ? undefined : links,
             links,
           ]);
           assertEquals(current.repairCheckouts?.map((c) => [c.status, c.path, c.digest]), [
             ["cancelled", checkout, original.repairCheckouts?.[0].digest],
             ["created", checkout, original.repairCheckouts?.[0].digest],
           ]);
+          if (scenario === "epic") {
+            // An Antigravity worker may inherit the coordinator's Codex ID, but cannot
+            // use it to reconcile the reservation or launch provider operations.
+            const before = await Deno.readTextFile(calls);
+            await execute(
+              ["reconcile-repair-checkout", run.runId, recovered.claimId],
+              undefined,
+              "Antigravity both claim this session",
+              { AGY_CONVERSATION_ID: "offline-worker" },
+            );
+            assertEquals(await read(), current);
+            assertEquals(await Deno.readTextFile(calls), before);
+          }
           const operations = (await Deno.readTextFile(calls)).trim().split("\n");
           assert(operations.some((line) => line.includes("compare/")));
           assertEquals(
+            operations.filter((line) => /^(codex|claude|agy)( |$)/.test(line)).length,
+            0,
+          );
+          assertEquals(
             operations.filter((line) =>
-              !/^(git (rev-parse|remote get-url|symbolic-ref|status|diff|ls-files|ls-remote|branch --show-current|worktree list|for-each-ref|check-ref-format)|gh (pr view|api .*--method GET))\b/
+              !/^(git (rev-parse|remote get-url|symbolic-ref|status|diff|-c diff\.autoRefreshIndex=false diff|ls-files|ls-remote|branch --show-current|worktree list|for-each-ref|check-ref-format)|gh (pr view|api .*--method GET))\b/
                 .test(line)
             ),
             [],
@@ -1035,5 +1067,5 @@ for (const scenario of ["urgent", "epic", "urgent with an older reservation"] as
         await new Promise((resolve) => setTimeout(resolve, 16_000));
         await Deno.writeTextFile(join(fx.root, "stop"), "");
       }
-    }, scope === "urgent" ? "/tmp/agy-worktrees" : undefined));
+    }, "/tmp/agy-worktrees"));
 }
