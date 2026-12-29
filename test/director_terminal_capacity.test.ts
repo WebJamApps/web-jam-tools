@@ -1317,11 +1317,6 @@ sleep 120`,
     const forcedShutdownRecord = Deno.env.get("WJT_TEST_FIXTURE_SHUTDOWN_RECORD");
     if (forcedShutdownRecord) {
       await Deno.writeTextFile(
-        forcedShutdownRecord,
-        JSON.stringify({ root, pid: fixtureServerPid }),
-        { createNew: true, mode: 0o600 },
-      );
-      await Deno.writeTextFile(
         join(root, "req-0.json.tmp"),
         JSON.stringify({ env: { ...cleanEnv, TEST_FIXTURE_DELAY_MS: "1000" } }),
       );
@@ -1997,24 +1992,28 @@ printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
       signal: AbortSignal.timeout(15_000),
     }).output();
     if (serverStarted) await waitForServerShutdown();
-    const shutdownRecord = Deno.env.get("WJT_TEST_FIXTURE_SHUTDOWN_RECORD");
-    if (shutdownRecord && serverStarted) {
-      const stopMarkerExists = await Deno.stat(join(root, "server-stopped")).then(
-        () => true,
-        () => false,
-      );
-      await Deno.writeTextFile(
-        shutdownRecord,
-        JSON.stringify({
-          root,
-          pid: fixtureServerPid,
-          stopMarkerExists,
-          serverExited: await fixtureProcessExited(fixtureServerPid),
-        }),
-      );
+    try {
+      const shutdownRecord = Deno.env.get("WJT_TEST_FIXTURE_SHUTDOWN_RECORD");
+      if (shutdownRecord && serverStarted) {
+        const stopMarkerExists = await Deno.stat(join(root, "server-stopped")).then(
+          () => true,
+          () => false,
+        );
+        await Deno.writeTextFile(
+          shutdownRecord,
+          JSON.stringify({
+            root,
+            pid: fixtureServerPid,
+            stopMarkerExists,
+            serverExited: await fixtureProcessExited(fixtureServerPid),
+          }),
+          { createNew: true, mode: 0o600 },
+        );
+      }
+    } finally {
+      await Deno.remove(root, { recursive: true }).catch(() => {});
+      await Deno.remove(sockDir, { recursive: true }).catch(() => {});
     }
-    await Deno.remove(root, { recursive: true }).catch(() => {});
-    await Deno.remove(sockDir, { recursive: true }).catch(() => {});
   }
 });
 

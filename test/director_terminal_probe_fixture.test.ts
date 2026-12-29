@@ -9,6 +9,26 @@ import {
 const missingLock =
   "caller Codex app server does not hold the exclusive writer lock for this thread";
 
+function runInterruptedFixture(record: string, tmpdir?: string): Promise<Deno.CommandOutput> {
+  return new Deno.Command(Deno.execPath(), {
+    args: [
+      "test",
+      "-A",
+      "--filter",
+      "shared Codex background server verifies live tmux panes on Linux",
+      fromFileUrl(new URL("./director_terminal_capacity.test.ts", import.meta.url)),
+    ],
+    env: {
+      WJT_TEST_FIXTURE_SHUTDOWN_RECORD: record,
+      ...(tmpdir ? { TMPDIR: tmpdir } : {}),
+    },
+    stdin: "null",
+    stdout: "piped",
+    stderr: "piped",
+    signal: AbortSignal.timeout(120_000),
+  }).output();
+}
+
 Deno.test("fixture positive recheck requires a held refusal and independently owned lock", async () => {
   for (
     const scenario of ["wrong reason", "competing lock", "lost lock", "second failure"] as const
@@ -74,19 +94,7 @@ Deno.test("fixture interruption waits for the active probe and removes its serve
   const dir = await Deno.makeTempDir();
   const record = join(dir, "server.json");
   try {
-    const result = await new Deno.Command(Deno.execPath(), {
-      args: [
-        "test",
-        "-A",
-        "--filter",
-        "shared Codex background server verifies live tmux panes on Linux",
-        fromFileUrl(new URL("./director_terminal_capacity.test.ts", import.meta.url)),
-      ],
-      env: { WJT_TEST_FIXTURE_SHUTDOWN_RECORD: record },
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-    }).output();
+    const result = await runInterruptedFixture(record);
     assertEquals(result.success, false);
     assertStringIncludes(
       new TextDecoder().decode(result.stdout),
@@ -112,5 +120,28 @@ Deno.test("fixture interruption waits for the active probe and removes its serve
     assertEquals(await fixtureProcessExited(saved.pid), true);
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("fixture preserves an existing shutdown record and still removes its files", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "r26-" });
+  const record = join(dir, "server.json");
+  const tmpdir = join(dir, "t");
+  await Deno.mkdir(tmpdir);
+  const sentinel = new Uint8Array([0, 17, 255, 42, 10]);
+  await Deno.writeFile(record, sentinel, { createNew: true });
+  try {
+    const result = await runInterruptedFixture(record, tmpdir);
+    assertEquals(result.success, false);
+    assertStringIncludes(new TextDecoder().decode(result.stdout), "AlreadyExists");
+    assertEquals(await Deno.readFile(record), sentinel);
+    const leftovers = [];
+    for await (const entry of Deno.readDir(tmpdir)) leftovers.push(entry.name);
+    assertEquals(leftovers, []);
+  } finally {
+    // Preserve the fixture for investigation if a timeout or failed shutdown left files behind.
+    const entries = [];
+    for await (const entry of Deno.readDir(tmpdir)) entries.push(entry.name);
+    if (entries.length === 0) await Deno.remove(dir, { recursive: true });
   }
 });
