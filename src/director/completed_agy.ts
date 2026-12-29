@@ -5,7 +5,7 @@ import { agyLaunchAuthor } from "../../scripts/running-model.ts";
 import { readAuthorRoster } from "../shared/codex_running_model.ts";
 import { type Assignment, assignmentKey, type RunRecord, verifiedWorktreeTurn } from "./record.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
-import { verifyExternalReceipt } from "./external_receipt.ts";
+import { agyPrompt, verifyExternalReceipt } from "./external_receipt.ts";
 import { invocationDigest } from "./invocation.ts";
 import { listRuns, runPaths } from "./store.ts";
 import type { DirectorOptions } from "./run.ts";
@@ -105,7 +105,7 @@ function verifyAttempt(a: Assignment, record: RunRecord) {
 
 // The original RUNNING row is immutable. Only a later system notification from the
 // same task settles it. A planner mentioning the task in prose is not a receipt.
-function verifySteps(text: string, a: Assignment, request: string) {
+function verifySteps(text: string, a: Assignment, request: string, followupEnd?: string) {
   const session = a.worker.sessionRef!;
   const h = a.handoffs.at(-1)!;
   const steps = rows(text), first = steps[0], last = steps.at(-1);
@@ -135,7 +135,7 @@ function verifySteps(text: string, a: Assignment, request: string) {
         );
       }
     }
-    const end = users === 1 ? h.outcome!.recordedAt : turn!.outcome!.recordedAt;
+    const end = users === 1 ? h.outcome!.recordedAt : followupEnd ?? turn!.outcome!.recordedAt;
     requireEvidence(
       step.step_index === index && previous <= time && time <= Date.parse(end) &&
         (step.conversationId === undefined || step.conversationId === session) &&
@@ -195,6 +195,45 @@ async function stableRead(path: string, uid: number) {
       await Deno.realPath(path) === path,
   );
   return text;
+}
+
+/** Match the complete conversation, including its pre-launch prefix, independently of PR state. */
+export async function agyRepairEnd(record: RunRecord, a: Assignment, options: DirectorOptions) {
+  const c = a.continuation!, receipt = c.external, session = a.worker.sessionRef;
+  const home = (options.env ?? Deno.env.get)("HOME");
+  requireEvidence(
+    home && session && /^[\w-]{1,128}$/.test(session) && receipt?.sessionId === session,
+  );
+  const path = join(
+    home,
+    ".gemini/antigravity-cli/brain",
+    session,
+    ".system_generated/logs/transcript.jsonl",
+  );
+  const uid = (await Deno.lstat(runPaths(record.runId, options).state)).uid;
+  requireEvidence(uid !== null && receipt.transcriptPath === path);
+  const text = await stableRead(path, uid);
+  const prefix = text.slice(0, receipt.prefixLength);
+  const original = rows(prefix);
+  const prompt = agyPrompt(original[0]?.content);
+  requireEvidence(
+    text.endsWith("\n") && prefix.endsWith("\n") &&
+      prompt && await invocationDigest(prompt) === a.prAction?.promptDigest &&
+      await invocationDigest(prefix) === receipt.prefixDigest &&
+      String(original.at(-1)?.step_index) === receipt.priorTurn,
+  );
+  const request = "/fix-pr " + a.repository + "#" + (a.pullRequest?.number ?? a.number) +
+    "\n\nDirector run " + record.runId +
+    ", assignment " + a.key + ", handoff " + a.handoffs.at(-1)!.id + ",";
+  if (c.launch?.state === "refused") {
+    requireEvidence(text === prefix && c.launch.refusalCode && !c.outcome?.attempted);
+    verifySteps(text, { ...a, continuation: undefined }, request);
+  } else {
+    requireEvidence(await verifyExternalReceipt("agy", receipt));
+    verifySteps(text, a, request, (options.now?.() ?? new Date()).toISOString());
+  }
+  requireEvidence(await stableRead(path, uid) === text);
+  return await invocationDigest(text);
 }
 
 export async function completedAgyEvidence(a: Assignment, options: DirectorOptions) {

@@ -12,6 +12,7 @@ import {
   queueQuestions,
   reconcileWorkerNotices,
   recordQueueSnapshot,
+  recoverTerminalPermissions,
   refreshPullRequestRun,
   unheldQueueItems,
 } from "./run.ts";
@@ -241,6 +242,7 @@ export async function refreshReviewQueue(
 > {
   const identity = await verifyCoordinator(options);
   await reconcileWorkerNotices(runId, options);
+  await recoverTerminalPermissions(runId, options);
   let saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
