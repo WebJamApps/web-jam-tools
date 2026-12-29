@@ -65,6 +65,7 @@ const runRead: QueueRead = async (command, args, cwd) => {
   const child = new Deno.Command(command, {
     args,
     cwd,
+    env: { GIT_OPTIONAL_LOCKS: "0" },
     stdin: "null",
     stdout: "piped",
     stderr: "null",

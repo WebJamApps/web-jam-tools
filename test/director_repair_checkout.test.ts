@@ -128,6 +128,7 @@ for (
       const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
       const dependencies = {
         absent: () => Promise.resolve(true),
+        checkoutIdle: () => Promise.resolve(true),
         verify: () => Promise.resolve(advanced && mode === "digest" ? "e".repeat(64) : digest),
         realPath: (path: string | URL) => Promise.resolve(String(path)),
         git: (_cwd: string, args: string[]) =>
@@ -398,6 +399,7 @@ for (
       const calls: string[] = [];
       let verifyFails = mode === "checkout-interrupted";
       const dependencies = {
+        checkoutIdle: () => Promise.resolve(true),
         absent: () => Promise.resolve(true),
         verify: () =>
           verifyFails ? Promise.reject(new Error("checkout interrupted")) : Promise.resolve(digest),
@@ -1081,6 +1083,29 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       await child.stdin.close();
       await child.status;
     }
+    const reconcileUnused = () =>
+      directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+        director,
+        queueSource: reconcileSource,
+      });
+    const tracked = join(checkoutPath, "feature.ts");
+    const heldState = await Deno.readTextFile(runPaths(run.runId, director).state);
+    for (const flag of ["assume-unchanged", "skip-worktree"]) {
+      await runRealGit(checkoutPath, ["update-index", `--${flag}`, "feature.ts"]);
+      await Deno.writeTextFile(tracked, `hidden ${flag}\n`);
+      await assertRejects(reconcileUnused);
+      assertEquals(await Deno.readTextFile(runPaths(run.runId, director).state), heldState);
+      assertEquals(await Deno.readTextFile(tracked), `hidden ${flag}\n`);
+      await runRealGit(checkoutPath, ["update-index", `--no-${flag}`, "feature.ts"]);
+      await Deno.writeTextFile(tracked, "export const v = 1;\n");
+    }
+    const openFile = await Deno.open(tracked);
+    try {
+      await assertRejects(reconcileUnused, Error, "active writer");
+      assertEquals(await Deno.readTextFile(runPaths(run.runId, director).state), heldState);
+    } finally {
+      openFile.close();
+    }
     const approved = await readRun(run.runId, director);
     assert("record" in approved);
     approved.record.approvals.push({
@@ -1573,6 +1598,7 @@ Deno.test("two restarts and a coordinator takeover reuse the created checkout af
     await reserve();
     const reconcile = (owner = options, source = queue()) =>
       reconcileRepairCheckout(runId, id, source, owner, {
+        checkoutIdle: () => Promise.resolve(true),
         verify: () => Promise.resolve(digest),
         git: (_cwd, args) =>
           Promise.resolve({ code: 0, stdout: args[0] === "symbolic-ref" ? "fix-pr/7" : fx.root }),

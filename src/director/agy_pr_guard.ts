@@ -17,7 +17,7 @@ import {
   recordPrLaunchRefusal,
 } from "./run.ts";
 import { readRun } from "./store.ts";
-import { worktreeFingerprint } from "./progress.ts";
+import { readGitEvidence, worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
@@ -82,9 +82,13 @@ async function head(path: string): Promise<string> {
 }
 
 async function clean(path: string): Promise<boolean> {
+  const entries = await readGitEvidence(path, ["ls-files", "-v", "-z"]);
+  const names = new TextDecoder().decode(entries).split("\0");
+  if (names.pop() !== "" || names.some((entry) => !entry.startsWith("H "))) return false;
   const result = await new Deno.Command("git", {
     args: ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     cwd: path,
+    env: { GIT_OPTIONAL_LOCKS: "0" },
     stdin: "null",
     stdout: "piped",
     stderr: "null",

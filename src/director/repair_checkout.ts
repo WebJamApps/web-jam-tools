@@ -73,12 +73,14 @@ export interface RepairCheckoutDependencies {
     path: string;
     head: string;
   }) => Promise<boolean>;
+  checkoutIdle?: typeof checkoutIdle;
 }
 
 const git: Git = async (cwd, args) => {
   const result = await new Deno.Command("git", {
     args,
     cwd,
+    env: { GIT_OPTIONAL_LOCKS: "0" },
     stdin: "null",
     stdout: "piped",
     stderr: "null",
@@ -811,6 +813,9 @@ export async function reconcileRepairCheckout(
           throw new Error("The saved repair checkout changed");
         }
       }
+      if (checkoutPresent && !await (dependencies.checkoutIdle ?? checkoutIdle)(claim.path)) {
+        throw new Error("The repair checkout may have an active writer");
+      }
       const local = dependencies.inspectLocalWork
         ? await dependencies.inspectLocalWork({
           runId,
@@ -904,7 +909,7 @@ export async function reconcileRepairCheckout(
     if (!await agyCheckoutIdle(claim.path, undefined, options)) {
       throw new Error("An Antigravity worker process is active in this repair checkout");
     }
-    if (reassess && !dependencies.possibleLaunch && !await checkoutIdle(claim.path)) {
+    if (!await (dependencies.checkoutIdle ?? checkoutIdle)(claim.path)) {
       throw new Error("The repair checkout may have an active writer");
     }
   };

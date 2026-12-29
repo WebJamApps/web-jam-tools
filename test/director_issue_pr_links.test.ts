@@ -487,6 +487,7 @@ for (const advanced of [false, true]) {
         };
         const deps: Parameters<typeof prepareRepairCheckout>[5] = {
           absent: () => Promise.resolve(true),
+          checkoutIdle: () => Promise.resolve(true),
           realPath: (value) => Promise.resolve(String(value)),
           verify: () => Promise.resolve("c".repeat(64)),
           git: (_cwd, args) => {
@@ -2187,6 +2188,7 @@ for (
               const result = await new Deno.Command("git", {
                 args,
                 cwd,
+                env: { GIT_OPTIONAL_LOCKS: "0" },
                 stdin: "null",
                 stdout: "piped",
                 stderr: "null",
@@ -2313,6 +2315,56 @@ for (
         );
       }
 
+      if (order === "refresh-then-recover") {
+        const tracked = join(checkoutPath, "work.ts");
+        const index = await runRealGit(checkoutPath, [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-path",
+          "index",
+        ]);
+        const recover = () =>
+          directorCommand(["reconcile-repair-checkout", runId, claimId], {
+            director: activeOwner,
+            discover: rediscover,
+            repairCheckoutDependencies: { possibleLaunch: () => Promise.resolve(false) },
+            queueSource: makeQueueSource(activeOwner, true, claimId),
+          });
+        for (const flag of ["assume-unchanged", "skip-worktree"]) {
+          await runRealGit(checkoutPath, ["update-index", `--${flag}`, "work.ts"]);
+          await Deno.writeTextFile(tracked, `hidden ${flag}\n`);
+          const stateBefore = await Deno.readTextFile(runPaths(runId, activeOwner).state);
+          const indexBefore = await Deno.readFile(index);
+          await assertRejects(recover);
+          assertEquals(await Deno.readTextFile(runPaths(runId, activeOwner).state), stateBefore);
+          assertEquals(await Deno.readFile(index), indexBefore);
+          assertEquals(await Deno.readTextFile(tracked), `hidden ${flag}\n`);
+          await runRealGit(checkoutPath, ["update-index", `--no-${flag}`, "work.ts"]);
+          await Deno.writeTextFile(tracked, "export const v = 1;\n");
+        }
+        const holder = new Deno.Command("sh", {
+          args: ["-c", 'exec 3< "$1"; printf ready; exec sleep 60', "holder", tracked],
+          stdin: "null",
+          stdout: "piped",
+          stderr: "piped",
+        }).spawn();
+        try {
+          const reader = holder.stdout.getReader();
+          const ready = await reader.read();
+          reader.releaseLock();
+          assertEquals(new TextDecoder().decode(ready.value), "ready");
+          const stateBefore = await Deno.readTextFile(runPaths(runId, activeOwner).state);
+          await assertRejects(recover, Error, "active writer");
+          assertEquals(await Deno.readTextFile(runPaths(runId, activeOwner).state), stateBefore);
+          assertEquals(await Deno.readTextFile(tracked), "export const v = 1;\n");
+        } finally {
+          holder.kill("SIGTERM");
+          await holder.status;
+          await holder.stdout.cancel();
+          await holder.stderr.cancel();
+        }
+      }
+
       if (legacy && order === "refresh-then-recover") {
         const ignored = join(checkoutPath, "pending.txt");
         await Deno.writeTextFile(join(repoPath, ".git/info/exclude"), "\npending.txt\n", {
@@ -2365,12 +2417,25 @@ for (
       assertEquals(afterCrash.record.recoveryHolds, [prHold, unrelatedHold]);
 
       // Exercise the command handler with local sources and a real Git checkout.
+      const indexPath = await runRealGit(checkoutPath, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+      ]);
+      await Deno.utime(
+        join(checkoutPath, "work.ts"),
+        new Date(1_600_000_000_000),
+        new Date(1_600_000_000_000),
+      );
+      const unchangedIndex = await Deno.readFile(indexPath);
       const first = await directorCommand(["reconcile-repair-checkout", runId, claimId], {
         director: activeOwner,
         discover: rediscover,
         repairCheckoutDependencies: { possibleLaunch: () => Promise.resolve(false) },
         queueSource: makeQueueSource(activeOwner, true, claimId),
       }) as { status: string; claimId: string; path: string; baseTip: string };
+      assertEquals(await Deno.readFile(indexPath), unchangedIndex);
       assertEquals(first.status, "created");
       assertEquals(first.baseTip, newTip);
       assertEquals(first.path, checkoutPath);
@@ -2663,6 +2728,7 @@ for (
       };
       const deps: Parameters<typeof prepareRepairCheckout>[5] = {
         absent: () => Promise.resolve(true),
+        checkoutIdle: () => Promise.resolve(true),
         realPath: (value) => Promise.resolve(String(value)),
         verify: () => Promise.resolve(verifyDigest),
         possibleLaunch: () => Promise.resolve(possibleLaunchFlag),
