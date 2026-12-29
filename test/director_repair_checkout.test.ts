@@ -128,6 +128,7 @@ for (
       const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
       const dependencies = {
         absent: () => Promise.resolve(true),
+        checkoutIdle: () => Promise.resolve(true),
         verify: () => Promise.resolve(advanced && mode === "digest" ? "e".repeat(64) : digest),
         realPath: (path: string | URL) => Promise.resolve(String(path)),
         git: (_cwd: string, args: string[]) =>
@@ -200,6 +201,11 @@ for (
       ]);
       assertEquals(after.record.repairCheckouts?.[1].id, result.claimId);
       assertEquals(after.record.repairCheckouts?.[1].headBranch, "feature");
+      // Repository queues have no issue selection to rebuild.
+      assertEquals(after.record.repairCheckouts?.map((item) => item.linkedIssues), [
+        undefined,
+        undefined,
+      ]);
       assertEquals(after.record.repairCheckouts?.[1].digest, digest);
       assertEquals(after.record.recoveryHolds, []);
       await assertRejects(reconcile);
@@ -393,6 +399,7 @@ for (
       const calls: string[] = [];
       let verifyFails = mode === "checkout-interrupted";
       const dependencies = {
+        checkoutIdle: () => Promise.resolve(true),
         absent: () => Promise.resolve(true),
         verify: () =>
           verifyFails ? Promise.reject(new Error("checkout interrupted")) : Promise.resolve(digest),
@@ -1076,6 +1083,29 @@ Deno.test("unused repair checkout releases exactly once when source advances, pr
       await child.stdin.close();
       await child.status;
     }
+    const reconcileUnused = () =>
+      directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+        director,
+        queueSource: reconcileSource,
+      });
+    const tracked = join(checkoutPath, "feature.ts");
+    const heldState = await Deno.readTextFile(runPaths(run.runId, director).state);
+    for (const flag of ["assume-unchanged", "skip-worktree"]) {
+      await runRealGit(checkoutPath, ["update-index", `--${flag}`, "feature.ts"]);
+      await Deno.writeTextFile(tracked, `hidden ${flag}\n`);
+      await assertRejects(reconcileUnused);
+      assertEquals(await Deno.readTextFile(runPaths(run.runId, director).state), heldState);
+      assertEquals(await Deno.readTextFile(tracked), `hidden ${flag}\n`);
+      await runRealGit(checkoutPath, ["update-index", `--no-${flag}`, "feature.ts"]);
+      await Deno.writeTextFile(tracked, "export const v = 1;\n");
+    }
+    const openFile = await Deno.open(tracked);
+    try {
+      await assertRejects(reconcileUnused, Error, "active writer");
+      assertEquals(await Deno.readTextFile(runPaths(run.runId, director).state), heldState);
+    } finally {
+      openFile.close();
+    }
     const approved = await readRun(run.runId, director);
     assert("record" in approved);
     approved.record.approvals.push({
@@ -1568,6 +1598,7 @@ Deno.test("two restarts and a coordinator takeover reuse the created checkout af
     await reserve();
     const reconcile = (owner = options, source = queue()) =>
       reconcileRepairCheckout(runId, id, source, owner, {
+        checkoutIdle: () => Promise.resolve(true),
         verify: () => Promise.resolve(digest),
         git: (_cwd, args) =>
           Promise.resolve({ code: 0, stdout: args[0] === "symbolic-ref" ? "fix-pr/7" : fx.root }),
@@ -1634,4 +1665,283 @@ Deno.test("a changed publication cannot reserve a repair even if both inspection
     assert("record" in saved);
     assertEquals(saved.record.repairCheckouts ?? [], []);
     assertEquals(reads, 2);
+  }));
+
+Deno.test("repository PR queue forward base advance clears only its hold and stale receipt, and refuses cross-substitution, obsolete repairs, pending writes and possible launches", () =>
+  withDirectorFixture(async (fx) => {
+    const number = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
+    const checkoutPath = `/tmp/fix-pr-${number}`;
+    const siblingPatch = `/tmp/fix-pr-${number}.patch`;
+    const siblingComment = `/tmp/fix-pr-${number}-comment.md`;
+    const repo = "WebJamApps/web-jam-tools";
+    await Deno.mkdir(checkoutPath);
+    await using _cleanup = {
+      async [Symbol.asyncDispose]() {
+        await Deno.remove(checkoutPath, { recursive: true }).catch(() => {});
+        await Deno.remove(siblingPatch).catch(() => {});
+        await Deno.remove(siblingComment).catch(() => {});
+      },
+    };
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "prs web-jam-tools");
+    let agyProcs: Array<{ pid: number; cwd?: string }> = [];
+    const directorA = fx.options(SESSION_A, {
+      readAgyProcesses: () => Promise.resolve(agyProcs),
+    });
+    const repoPath = await initRealRepairFixtureRepo(fx.env(SESSION_A).HOME, repo);
+    await Deno.writeTextFile(join(repoPath, "README.md"), "base\n");
+    await runRealGit(repoPath, ["add", "README.md"]);
+    await runRealGit(repoPath, ["commit", "-m", "base"]);
+    const oldTip = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+    await runRealGit(repoPath, ["checkout", "-b", "feature-src"]);
+    await Deno.writeTextFile(join(repoPath, "work.ts"), "export const x = 1;\n");
+    await runRealGit(repoPath, ["add", "work.ts"]);
+    await runRealGit(repoPath, ["commit", "-m", "feature"]);
+    const head = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+    await runRealGit(repoPath, ["checkout", "dev"]);
+    await Deno.writeTextFile(join(repoPath, "dev.txt"), "advance\n");
+    await runRealGit(repoPath, ["add", "dev.txt"]);
+    await runRealGit(repoPath, ["commit", "-m", "advance dev"]);
+    const newTip = await runRealGit(repoPath, ["rev-parse", "HEAD"]);
+    await runRealGit(repoPath, ["branch", "-D", "feature-src"]);
+    await Deno.remove(checkoutPath);
+    await runRealGit(repoPath, [
+      "worktree",
+      "add",
+      "-b",
+      `fix-pr/${number}`,
+      checkoutPath,
+      head,
+    ]);
+
+    const pr = {
+      repository: repo,
+      number,
+      title: "PR",
+      state: "open" as const,
+      draft: false,
+      owner: "author",
+      headRepository: repo,
+      headBranch: "feature",
+      head,
+      base: oldTip,
+      baseBranch: "dev",
+    };
+    const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, directorA);
+    let currentTip = oldTip;
+    let branchState: "behind" | "current" = "behind";
+    const pullRequests = {
+      open: () => Promise.resolve([pr]),
+      read: () => Promise.resolve(pr),
+      baseTip: () => Promise.resolve(currentTip),
+      compare: (_r: string, left: string, right: string) =>
+        Promise.resolve({
+          base_commit: { sha: left },
+          merge_base_commit: { sha: left === oldTip && right === newTip ? oldTip : head },
+          status: left === oldTip && right === newTip ? "ahead" : "diverged",
+        }),
+    };
+    await refreshPullRequestRun(run.runId, pullRequests, directorA);
+    const claimId = crypto.randomUUID();
+    await reserveRepairCheckout(run.runId, {
+      id: claimId,
+      repository: repo,
+      number,
+      head,
+      headBranch: "feature",
+      baseBranch: "dev",
+      baseTip: oldTip,
+      path: checkoutPath,
+      status: "reserved",
+    }, directorA);
+    const { verifyRepairCheckout } = await import("../src/director/repair_checkout.ts");
+    const savedDigest = await verifyRepairCheckout(repo, number, checkoutPath, head, directorA);
+    await advanceRepairCheckout(run.runId, claimId, "reserved", "created", savedDigest, directorA);
+
+    // Add holds and review receipts (one stale for this PR, one for another PR).
+    const prHold = `pr:${repo.toLowerCase()}#${number}`;
+    const unrelatedHold = `pr:${repo.toLowerCase()}#888`;
+    const seeded = await readRun(run.runId, directorA);
+    assert("record" in seeded);
+    seeded.record.recoveryHolds = [prHold, unrelatedHold];
+    seeded.record.reviewReceipts = [
+      {
+        repository: repo,
+        number,
+        head,
+        baseBranch: "dev",
+        baseTip: oldTip,
+        reviewer: "Codex — GPT-6.3 Astra",
+        approved: false,
+      },
+      {
+        repository: repo,
+        number: 888,
+        head,
+        baseBranch: "dev",
+        baseTip: oldTip,
+        reviewer: "Codex — GPT-6.3 Astra",
+        approved: true,
+      },
+    ];
+    await saveRecord(seeded.record, directorA);
+    const cleanSnapshot = structuredClone(seeded.record);
+
+    currentTip = newTip;
+    const source = {
+      pullRequests,
+      inspect: () =>
+        Promise.resolve({
+          pullRequest: pr,
+          currentBaseTip: currentTip,
+          activeAuthor: false,
+          repairInProgress: false,
+          repairAccess: "allowed" as const,
+          branch: {
+            head,
+            baseBranch: "dev",
+            baseTip: currentTip,
+            reportedBase: oldTip,
+            reportedBaseState: "ancestor" as const,
+            state: branchState,
+          },
+          version: {
+            head,
+            baseBranch: "dev",
+            baseTip: currentTip,
+            state: "not-applicable" as const,
+          },
+          review: {
+            findings: { reviews: [], comments: [] },
+            head,
+            baseBranch: "dev",
+            baseTip: currentTip,
+            reviewedHead: "",
+            reviewedBaseTip: "",
+            reviewer: "",
+            independent: null,
+            checks: "passed" as const,
+            mergeable: "clean" as const,
+          },
+        }),
+    };
+
+    // 1. PR queue NEVER substitutes reviewQueue.issueLinks when record.pullRequests lacks this PR.
+    const noTracked = structuredClone(cleanSnapshot);
+    noTracked.pullRequests = [];
+    noTracked.reviewQueue = {
+      limit: 4,
+      items: [],
+      issueLinks: [{
+        issues: [{ repo, number: 1 }],
+        repository: repo,
+        number,
+        head,
+        headBranch: "feature",
+        headRepository: repo,
+        baseBranch: "dev",
+        reportedBase: oldTip,
+        baseTip: oldTip,
+        draft: false,
+        owners: [run.runId],
+      }],
+    };
+    await saveRecord(noTracked, directorA);
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: directorA,
+          queueSource: source,
+        }),
+      Error,
+      "original repair references cannot be verified",
+    );
+    await saveRecord(cleanSnapshot, directorA);
+
+    // 2. An obsolete repair is released once, preserving unrelated holds.
+    branchState = "current";
+    const obsolete = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+      director: directorA,
+      queueSource: source,
+    }) as { status: string };
+    assertEquals(obsolete.status, "released");
+    const afterObsolete = await readRun(run.runId, directorA);
+    assert("record" in afterObsolete);
+    assertEquals(afterObsolete.record.repairCheckouts?.[0].status, "cancelled");
+    assertEquals(afterObsolete.record.recoveryHolds, [unrelatedHold]);
+    await saveRecord(cleanSnapshot, directorA);
+    branchState = "behind";
+
+    agyProcs = [{ pid: 999999, cwd: checkoutPath }];
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: directorA,
+          queueSource: source,
+        }),
+      Error,
+      "worker process is active",
+    );
+    agyProcs = [];
+
+    await Deno.writeTextFile(siblingPatch, "diff --git a/work.ts b/work.ts\n");
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: directorA,
+          queueSource: source,
+        }),
+      Error,
+      "Separate repair patches",
+    );
+    await Deno.remove(siblingPatch);
+
+    await Deno.writeTextFile(siblingComment, "Prepared comment\n");
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: directorA,
+          queueSource: source,
+        }),
+      Error,
+      "Pending local repair artifacts",
+    );
+    await Deno.remove(siblingComment);
+
+    await Deno.writeTextFile(join(checkoutPath, "work.ts"), "export const x = 2;\n");
+    await runRealGit(checkoutPath, ["add", "work.ts"]);
+    await Deno.writeTextFile(join(checkoutPath, "work.ts"), "export const x = 1;\n");
+    await assertRejects(
+      () =>
+        directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+          director: directorA,
+          queueSource: source,
+        }),
+      Error,
+      "PR checkout cannot be verified",
+    );
+    await runRealGit(checkoutPath, ["reset", "HEAD", "--", "work.ts"]);
+
+    // 3. Claude Code coordinator takes over and refreshes cleanly on the same Deno command.
+    const claude = new ClaudeSession(fx, crypto.randomUUID());
+    await claude.start(`resume ${run.runId}`);
+    const directorClaude = claude.options({ readAgyProcesses: () => Promise.resolve([]) });
+    const resumed = await resumeRun(run.runId, directorClaude);
+    assert(resumed.kind === "resumed");
+
+    const refreshed = await directorCommand(["reconcile-repair-checkout", run.runId, claimId], {
+      director: directorClaude,
+      queueSource: source,
+    }) as { status: string; claimId: string; baseTip: string };
+    assertEquals(refreshed.status, "created");
+    assertEquals(refreshed.baseTip, newTip);
+    const after = await readRun(run.runId, directorClaude);
+    assert("record" in after);
+    assertEquals(after.record.recoveryHolds, [unrelatedHold]);
+    assertEquals(after.record.reviewReceipts?.map((r) => r.number), [888]);
+    assertEquals(after.record.repairCheckouts?.map((c) => [c.status, c.baseTip]), [
+      ["cancelled", oldTip],
+      ["created", newTip],
+    ]);
+    assertEquals(await runRealGit(checkoutPath, ["rev-parse", "HEAD"]), head);
   }));

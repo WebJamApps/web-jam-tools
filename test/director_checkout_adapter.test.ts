@@ -38,14 +38,40 @@ Deno.test("PR checkout verification requires an isolated clean checkout at the e
       await git(repo, "remote", "add", "origin", "https://github.com/owner/repo.git");
       const head = await git(repo, "rev-parse", "HEAD");
       await git(repo, "worktree", "add", "--detach", worktree, head);
+      const index = await git(
+        worktree,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+      );
+      await Deno.utime(
+        `${worktree}/file`,
+        new Date(1_600_000_000_000),
+        new Date(1_600_000_000_000),
+      );
+      const indexBefore = await Deno.readFile(index);
       const digest = await verifiedPrCheckout("owner/repo", worktree, head);
+      assertEquals(await Deno.readFile(index), indexBefore);
       assertMatch(digest, /^[0-9a-f]{64}$/);
       assertEquals(await verifiedPrCheckout("owner/repo", worktree, head), digest);
       await assertRejects(() => verifiedPrCheckout("owner/repo", repo, head));
       await assertRejects(() => verifiedPrCheckout("other/repo", worktree, head));
       await assertRejects(() => verifiedPrCheckout("owner/repo", worktree, "a".repeat(40)));
+      for (const flag of ["assume-unchanged", "skip-worktree"]) {
+        await git(worktree, "update-index", `--${flag}`, "file");
+        await Deno.writeTextFile(`${worktree}/file`, `hidden ${flag}\n`);
+        const hiddenIndex = await Deno.readFile(index);
+        await assertRejects(() => verifiedPrCheckout("owner/repo", worktree, head));
+        assertEquals(await Deno.readFile(index), hiddenIndex);
+        assertEquals(await Deno.readTextFile(`${worktree}/file`), `hidden ${flag}\n`);
+        await git(worktree, "update-index", `--no-${flag}`, "file");
+        await Deno.writeTextFile(`${worktree}/file`, "fixture\n");
+      }
       await Deno.writeTextFile(`${worktree}/file`, "changed\n");
+      const dirtyIndex = await Deno.readFile(index);
       await assertRejects(() => verifiedPrCheckout("owner/repo", worktree, head));
+      assertEquals(await Deno.readFile(index), dirtyIndex);
     });
   } finally {
     if (previousGlobal === undefined) Deno.env.delete("GIT_CONFIG_GLOBAL");

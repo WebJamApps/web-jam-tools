@@ -75,6 +75,42 @@ export async function refreshDirectorDiscovery(
     throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
   }
   const scope = discoveryScopeFor(current.record.scope, current.record.approvals);
+  const { snapshot, open, ready, selectedIssueRefs, issues } = await readDirectorSelection(
+    scope,
+    producer,
+  );
+  await updateRun(runId, (record) => {
+    const old = new Map(record.issues.map((issue) => [issue.key.toLowerCase(), issue]));
+    if (scope.kind === "urgent" && scope.label !== undefined) {
+      // Unstarted work that no longer matches leaves the run unless a prerequisite still
+      // requires it; work already assigned stays tracked through review and completion.
+      const started = new Set(record.assignments.map((item) => item.key.toLowerCase()));
+      for (const id of [...old.keys()]) {
+        if (!issues.has(id) && !started.has(id)) old.delete(id);
+      }
+    }
+    for (const issue of open) {
+      old.set(key(issue.ref), {
+        key: `${issue.ref.repo}#${issue.ref.number}`,
+        status: "outstanding",
+      });
+    }
+    return {
+      ...record,
+      issues: [...old.values()],
+      selectedIssueRefs: selectedIssueRefs,
+      readyCandidates: [...ready],
+      dependencies: snapshot.dependencies.map((edge) => ({
+        issue: `${edge.issue.repo}#${edge.issue.number}`,
+        blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
+      })),
+    };
+  }, { readUnder: current.record.coordinator, ...options });
+  return snapshot;
+}
+
+/** Validate fresh discovery without publishing queue changes during checkout recovery. */
+export async function readDirectorSelection(scope: DiscoveryScope, producer: DiscoveryProducer) {
   let snapshot: DiscoverySnapshot;
   try {
     snapshot = await producer(scope);
@@ -223,38 +259,12 @@ export async function refreshDirectorDiscovery(
       if (!issues.has(key(issue.ref))) throw new Error("invalid completion evidence");
     }
     const open = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
-    await updateRun(runId, (record) => {
-      const old = new Map(record.issues.map((issue) => [issue.key.toLowerCase(), issue]));
-      if (scope.kind === "urgent" && scope.label !== undefined) {
-        // Unstarted work that no longer matches leaves the run unless a prerequisite still
-        // requires it; work already assigned stays tracked through review and completion.
-        const started = new Set(record.assignments.map((item) => item.key.toLowerCase()));
-        for (const id of [...old.keys()]) {
-          if (!issues.has(id) && !started.has(id)) old.delete(id);
-        }
-      }
-      for (const issue of open) {
-        old.set(key(issue.ref), {
-          key: `${issue.ref.repo}#${issue.ref.number}`,
-          status: "outstanding",
-        });
-      }
-      return {
-        ...record,
-        issues: [...old.values()],
-        selectedIssueRefs: open.filter((issue) =>
-          reachable.has(key(issue.ref)) &&
-          (!issue.labels.some((label) => label.toLowerCase() === "josh") ||
-            hasPostMergeManualStep(issue.body))
-        ).map((issue) => issue.ref),
-        readyCandidates: [...ready],
-        dependencies: snapshot.dependencies.map((edge) => ({
-          issue: `${edge.issue.repo}#${edge.issue.number}`,
-          blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
-        })),
-      };
-    }, { readUnder: current.record.coordinator, ...options });
-    return snapshot;
+    const selectedIssueRefs = open.filter((issue) =>
+      reachable.has(key(issue.ref)) &&
+      (!issue.labels.some((label) => label.toLowerCase() === "josh") ||
+        hasPostMergeManualStep(issue.body))
+    ).map((issue) => issue.ref);
+    return { snapshot, open, ready, selectedIssueRefs, issues };
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
     throw new DirectorRefusal("unreadable", "Discovery evidence is missing, stale or inconsistent");

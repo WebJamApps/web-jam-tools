@@ -886,6 +886,15 @@ for (const queueMode of ["prs", "urgent"] as const) {
         );
         assertEquals(checkout11.baseTip, gitRepo.devB);
         assertEquals(checkout11.head, gitRepo.headBehind);
+        const reserved = await readRun(run.runId, director);
+        assert("record" in reserved);
+        const claim = reserved.record.repairCheckouts?.find((c) => c.id === checkout11.claimId);
+        assert(claim);
+        assertEquals(claim.assignmentOnly, queueMode === "urgent" ? true : undefined);
+        assertEquals(
+          claim.linkedIssues,
+          queueMode === "urgent" ? [`${REPO.toLowerCase()}#111`] : undefined,
+        );
 
         const repair11 = await preparePrHandoff(
           run.runId,
@@ -899,6 +908,12 @@ for (const queueMode of ["prs", "urgent"] as const) {
           },
           makeHandoffSource(),
           director,
+        );
+        const consumed = await readRun(run.runId, director);
+        assert("record" in consumed);
+        assertEquals(
+          consumed.record.repairCheckouts?.find((c) => c.id === claim.id)?.status,
+          "consumed",
         );
         await recordOutcome(run.runId, repair11.key, repair11.handoffId, {
           reportedModel: "gpt-6-luna",

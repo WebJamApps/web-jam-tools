@@ -1832,10 +1832,14 @@ Deno.test("operational blocker default source enforces evidence, current attempt
     await refresh(makeHistory([]), true);
     const afterClosure = await readRun(run.runId, directorA);
     assert("record" in afterClosure);
-    assertEquals(
-      (afterClosure.record.reviewQueue as { issueLinks?: unknown[] }).issueLinks ?? [],
-      [],
-    );
+    // A legacy created checkout retains its last issue association as unverified
+    // until recovery can establish the complete selection independently.
+    const retainedLinks = (afterClosure.record.reviewQueue as {
+      issueLinks: Array<{ number: number; unverified?: boolean }>;
+    }).issueLinks;
+    assertEquals(retainedLinks.map(({ number, unverified }) => ({ number, unverified })), [
+      { number: 41, unverified: true },
+    ]);
     assertEquals(operationalBlockersFor(afterClosure.record), [savedAfterRefresh]);
     const unrelated = structuredClone(afterClosure.record);
     unrelated.operationalBlockers![0].checkoutLink!.link.issues = [{

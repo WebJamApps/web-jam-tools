@@ -51,7 +51,19 @@ export async function worktreeFingerprint(cwd: string): Promise<string> {
   };
   addField(await git(["rev-parse", "HEAD"]));
   addField(await git(["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
-  addField(await git(["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD", "--"]));
+  // `git diff` can refresh stale index stat data even with optional locks off.
+  addField(
+    await git([
+      "-c",
+      "diff.autoRefreshIndex=false",
+      "diff",
+      "--binary",
+      "--no-ext-diff",
+      "--no-textconv",
+      "HEAD",
+      "--",
+    ]),
+  );
   const names = new TextDecoder().decode(
     await git(["ls-files", "--others", "--exclude-standard", "-z"]),
   ).split("\0").filter(Boolean).sort();

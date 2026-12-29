@@ -12,6 +12,8 @@ import {
 } from "./support/director_fixture.ts";
 import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import { installAlertFixture } from "./support/codex_alert_fixture.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { resumeRun } from "../src/director/run.ts";
 
 const exercisePrRun = (launchMode: "single" | "pair") =>
   withDirectorFixture(async (fx) => {
@@ -178,7 +180,7 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
     );
     await Deno.writeTextFile(
       join(bin, "git"),
-      `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/${repo}.git' ;;\n  "worktree list --porcelain -z") printf 'worktree %s\\000HEAD ${base}\\000branch refs/heads/dev\\000\\000' "$PWD" ;;\n  "rev-parse HEAD") printf '%s\\n' '${base}' ;;\n  "status "*|"diff "*|"ls-files "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
+      `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/${repo}.git' ;;\n  "worktree list --porcelain -z") printf 'worktree %s\\000HEAD ${base}\\000branch refs/heads/dev\\000\\000' "$PWD" ;;\n  "rev-parse HEAD") printf '%s\\n' '${base}' ;;\n  "status "*|"diff "*|"-c diff.autoRefreshIndex=false diff "*|"ls-files "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
       { mode: 0o755 },
     );
     await stubDirectorServices(bin);
@@ -457,8 +459,16 @@ for (const mode of ["single", "pair"] as const) {
     exercisePrRun(mode));
 }
 
-for (const scope of ["urgent", "epic"] as const) {
-  Deno.test(`installed entry point plans and hands off an ${scope} issue using offline sources`, () =>
+for (
+  const scenario of [
+    "urgent",
+    "urgent with an older reservation",
+    "epic",
+    "epic with an older reservation",
+  ] as const
+) {
+  const scope = scenario.startsWith("epic") ? "epic" : "urgent";
+  Deno.test(`installed entry point plans and hands off an issue using offline sources (${scenario})`, () =>
     withDirectorFixture(async (fx) => {
       await fx.session(SESSION_A);
       await fx.invocation(
@@ -518,7 +528,7 @@ for (const scope of ["urgent", "epic"] as const) {
       await Deno.writeTextFile(
         join(codexHome, "models_cache.json"),
         JSON.stringify({
-          models: ["gpt-6.1-terra", "gpt-6.3-astra"].map((slug) => ({
+          models: ["gpt-6.1-terra", "gpt-6.3-astra", "gpt-6-luna"].map((slug) => ({
             slug,
             supported_reasoning_levels: [{ effort: "high" }],
           })),
@@ -558,8 +568,18 @@ for (const scope of ["urgent", "epic"] as const) {
         sub_issues_summary: { total: 1 },
       };
       const repo = "WebJamApps/web-jam-tools", head = "a".repeat(40), base = "b".repeat(40);
+      const prNumber = 1_000_000_000 + crypto.getRandomValues(new Uint32Array(1))[0];
+      const checkout = `/tmp/fix-pr-${prNumber}`;
+      const tip = "c".repeat(40);
+      const advanced = join(fx.root, "advanced"), calls = join(fx.root, "calls");
+      const created = join(fx.root, "created");
+      await using _cleanup = {
+        async [Symbol.asyncDispose]() {
+          if (await Deno.stat(created).then(() => true, () => false)) await Deno.remove(checkout);
+        },
+      };
       const draft = {
-        number: 7,
+        number: prNumber,
         title: "Draft fixture",
         state: "open",
         draft: true,
@@ -570,7 +590,7 @@ for (const scope of ["urgent", "epic"] as const) {
       };
       const body = "Closes #17\n\n🤖 Work by Codex — GPT-6.1 Terra";
       const issuePr = {
-        number: 7,
+        number: prNumber,
         state: "OPEN",
         isDraft: true,
         headRefName: "agy/17-task",
@@ -581,7 +601,7 @@ for (const scope of ["urgent", "epic"] as const) {
         body,
       };
       const attribution = {
-        number: 7,
+        number: prNumber,
         state: "OPEN",
         headRefName: "agy/17-task",
         headRefOid: head,
@@ -593,7 +613,7 @@ for (const scope of ["urgent", "epic"] as const) {
         comments: [],
       };
       const details = {
-        number: 7,
+        number: prNumber,
         state: "OPEN",
         headRefOid: head,
         headRefName: "agy/17-task",
@@ -621,17 +641,25 @@ for (const scope of ["urgent", "epic"] as const) {
       await Deno.mkdir(bin);
       await Deno.writeTextFile(
         join(bin, "gh"),
-        `#!/bin/sh\ncase "$*" in\n  *"isDraft,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body"*) printf '%s\\n' '${
+        `#!/bin/sh\nif [ -f '${calls}' ]; then printf 'gh %s\\n' "$*" >> '${calls}'; fi\ncase "$*" in\n  *"pulls?state=open"*) printf '%s\\n' '${
+          JSON.stringify([[{ ...draft, body }]])
+        }' ;;\n  *"compare/${base}...${tip}"*) printf '%s\\n' '${
+          JSON.stringify({ ...compare, commits: [{ sha: tip }] })
+        }' ;;\n  *"compare/${tip}...${head}"*) printf '%s\\n' '${
+          JSON.stringify({ ...compare, base_commit: { sha: tip }, status: "diverged" })
+        }' ;;\n    *"isDraft,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body"*) printf '%s\\n' '${
           JSON.stringify(issuePr)
         }' ;;\n  *"body,commits,comments"*) printf '%s\\n' '${
           JSON.stringify(attribution)
         }' ;;\n  "pr review "*) exit 0 ;;\n  "pr view "*) if [ -f '${fx.root}/review-state.json' ]; then cat '${fx.root}/review-state.json'; else printf '%s\\n' '${
           JSON.stringify(details)
-        }'; fi ;;\n  *"pulls/7"*) printf '%s\\n' '${
+        }'; fi ;;\n  *"pulls/${prNumber}"*) printf '%s\\n' '${
           JSON.stringify(draft)
-        }' ;;\n  *"commits/dev"*) printf '%s\\n' '${
+        }' ;;\n  *"commits/dev"*) if [ -f '${advanced}' ]; then printf '%s\\n' '${
+          JSON.stringify({ sha: tip })
+        }'; else printf '%s\\n' '${
           JSON.stringify({ sha: base })
-        }' ;;\n  *"compare/"*) printf '%s\\n' '${
+        }'; fi ;;\n  *"compare/"*) printf '%s\\n' '${
           JSON.stringify(compare)
         }' ;;\n  "api repos/${repo} --method GET") printf '%s\\n' '{"permissions":{"push":true}}' ;;\n  *"issues/2352/sub_issues"*) printf '%s\\n' '${
           JSON.stringify([[issue]])
@@ -646,17 +674,48 @@ for (const scope of ["urgent", "epic"] as const) {
       );
       await Deno.writeTextFile(
         join(bin, "git"),
-        `#!/bin/sh\ncase "$*" in\n  "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "worktree list --porcelain -z") printf 'worktree ${fx.root}\\000HEAD ${head}\\000branch refs/heads/agy/17-task\\000\\000' ;;\n  "rev-parse --show-toplevel") printf '%s\\n' "$PWD" ;;\n  "branch --show-current"|"symbolic-ref --quiet --short HEAD") printf '%s\\n' 'agy/17-task' ;;\n  "rev-parse --verify HEAD^{commit}"|"rev-parse HEAD") printf '%s\\n' '${head}' ;;\n  "check-ref-format "*|"status "*|"diff "*|"ls-files "*) exit 0 ;;\n  "ls-remote --heads origin refs/heads/agy/17-task") printf '${head}\\trefs/heads/agy/17-task\\n' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
+        `#!/bin/sh\nif [ -f '${calls}' ]; then printf 'git %s\\n' "$*" >> '${calls}'; fi\ncase "$*" in\n  "worktree add -b fix-pr/${prNumber} ${checkout} ${head}") mkdir '${checkout}' && touch '${created}' ;;\n  "fetch origin refs/pull/${prNumber}/head") exit 0 ;;\n  "rev-parse --verify FETCH_HEAD^{commit}") echo '${head}' ;;\n  "rev-parse --path-format=absolute --git-dir") echo "$PWD" ;;\n  "rev-parse --path-format=absolute --git-common-dir") echo '${root}' ;;\n    "remote get-url origin") printf '%s\\n' 'https://github.com/WebJamApps/web-jam-tools.git' ;;\n  "worktree list --porcelain -z") printf 'worktree ${fx.root}\\000HEAD ${head}\\000branch refs/heads/agy/17-task\\000\\000'; if [ -f '${created}' ]; then printf 'worktree ${checkout}\\000HEAD ${head}\\000branch refs/heads/fix-pr/${prNumber}\\000\\000'; fi ;;\n  "rev-parse --show-toplevel") printf '%s\\n' "$PWD" ;;\n  "branch --show-current"|"symbolic-ref --quiet --short HEAD") if [ "$PWD" = '${checkout}' ]; then echo 'fix-pr/${prNumber}'; else echo 'agy/17-task'; fi ;;\n  "rev-parse --verify HEAD^{commit}"|"rev-parse HEAD") printf '%s\\n' '${head}' ;;\n  "check-ref-format "*|"status "*|"diff "*|"-c diff.autoRefreshIndex=false diff "*|"ls-files "*) exit 0 ;;\n  "ls-remote --heads origin refs/heads/agy/17-task") printf '${head}\\trefs/heads/agy/17-task\\n' ;;\n  "for-each-ref "*|"ls-remote "*) exit 0 ;;\n  *) exit 1 ;;\nesac\n`,
         { mode: 0o755 },
       );
       await stubDirectorServices(bin);
-      const fake = join(bin, "codex");
+      // lsof returns 1 with no diagnostics when no process has the checkout open.
+      await Deno.writeTextFile(join(bin, "lsof"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      for (const tool of ["claude", "agy", "codex", "tmux"]) {
+        await Deno.writeTextFile(
+          join(bin, tool),
+          `#!/bin/sh\nif [ -f '${calls}' ]; then echo '${tool}' >> '${calls}'; fi\nexit 1\n`,
+          { mode: 0o755 },
+        );
+      }
+      // Resolve every provider on the coordinator's PATH, then execute only its absolute fixture
+      // path with a restricted PATH, so a broken stub cannot launch a host provider.
+      await Deno.writeTextFile(calls, "");
+      const coordinatorPath = `${bin}:${Deno.env.get("PATH") ?? ""}`;
+      for (const tool of ["claude", "agy", "codex"]) {
+        const resolved = await new Deno.Command("/bin/sh", {
+          args: ["-c", 'command -v "$1"', "probe", tool],
+          clearEnv: true,
+          env: { PATH: coordinatorPath },
+        }).output();
+        assertEquals(resolved.code, 0);
+        assertEquals(new TextDecoder().decode(resolved.stdout).trim(), join(bin, tool));
+        const invoked = await new Deno.Command(join(bin, tool), {
+          clearEnv: true,
+          env: { PATH: bin },
+        }).output();
+        assertEquals(invoked.code, 1);
+      }
+      assertEquals(await Deno.readTextFile(calls), "claude\nagy\ncodex\n");
+      await Deno.writeTextFile(calls, "");
+      // The coordinator is a local Deno executable; PATH providers remain logging stubs.
+      const fake = join(fx.root, "coordinator", "codex");
+      await Deno.mkdir(join(fx.root, "coordinator"));
       await Deno.symlink(await Deno.realPath(Deno.execPath()), fake);
       const parent = fromFileUrl(new URL("./support/director_entry_parent.ts", import.meta.url));
       const env = {
         ...fx.env(SESSION_A),
         CODEX_HOME: codexHome,
-        PATH: `${bin}:${Deno.env.get("PATH") ?? ""}`,
+        PATH: coordinatorPath,
         DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
       };
       const started = await new Deno.Command("setsid", {
@@ -711,7 +770,12 @@ for (const scope of ["urgent", "epic"] as const) {
       };
       await listWorkers();
       let counter = 0;
-      async function execute(args: string[], input?: unknown) {
+      async function execute(
+        args: string[],
+        input?: unknown,
+        refusal?: string,
+        overrideEnv?: Record<string, string>,
+      ) {
         if (["challenge-plan", "attest-plan", "plan", "handoff-codex"].includes(args[0])) {
           await listWorkers();
         }
@@ -721,6 +785,7 @@ for (const scope of ["urgent", "epic"] as const) {
           JSON.stringify({
             args,
             ...(input ? { input: JSON.stringify(input) } : {}),
+            ...(overrideEnv ? { env: overrideEnv } : {}),
           }),
         );
         let result: { code: number; stdout: string; stderr: string } | undefined;
@@ -732,6 +797,10 @@ for (const scope of ["urgent", "epic"] as const) {
           }
         }
         assert(result);
+        if (refusal) {
+          assert(result.code !== 0 && result.stderr.includes(refusal), result.stderr);
+          return;
+        }
         assertEquals(result.code, 0, `${args[0]}: ${result.stderr}`);
         return JSON.parse(result.stdout);
       }
@@ -833,13 +902,18 @@ for (const scope of ["urgent", "epic"] as const) {
         assertEquals(resumed.kind, "reconciled");
         assertEquals(resumed.record.recoveryHolds, []);
         assertEquals(resumed.record.assignments[0].handoffs[0].outcome.turnStatus, "finished");
-        if (scope === "urgent") {
+        {
           await execute(["observe-issue-worktree", run.runId, handoff.key]);
-          await execute(["observe-issue-pr", run.runId, handoff.key, "7"]);
+          await execute(["observe-issue-pr", run.runId, handoff.key, String(prNumber)]);
           const queue = await execute(["queue", run.runId]);
           assertEquals(queue.items[0].action, "review");
-          const authors = await execute(["challenge-pr-authors", run.runId, repo, "7"]);
-          await execute(["attest-pr-authors", run.runId, repo, "7"], {
+          const authors = await execute([
+            "challenge-pr-authors",
+            run.runId,
+            repo,
+            String(prNumber),
+          ]);
+          await execute(["attest-pr-authors", run.runId, repo, String(prNumber)], {
             digest: authors.digest,
             contributors: [{ commit: head, source: "body", model: "Terra" }],
           });
@@ -847,7 +921,7 @@ for (const scope of ["urgent", "epic"] as const) {
             "prepare-direct-review",
             run.runId,
             repo,
-            "7",
+            String(prNumber),
             root,
             "Review the draft fixture",
           ]);
@@ -876,7 +950,7 @@ for (const scope of ["urgent", "epic"] as const) {
               "--repo",
               repo,
               "--pr",
-              "7",
+              String(prNumber),
               "--body-file",
               bodyFile,
               "--head-sha",
@@ -908,6 +982,211 @@ for (const scope of ["urgent", "epic"] as const) {
           await execute(["finish-pr", run.runId, review.key, review.handoffId]);
           assertEquals((await execute(["queue", run.runId])).items[0].action, "fix-implementer");
           assertEquals(draft.draft, true);
+          const target = [run.runId, repo, String(prNumber)];
+          const minimums = ["--minimums", JSON.stringify({ codex: 0.1 })];
+          const store = { stateDir: join(home, ".local/state/web-jam-tools/director") };
+          const read = async () => {
+            const saved = await readRun(run.runId, store);
+            assert("record" in saved);
+            return saved.record;
+          };
+          await listWorkers(childPath);
+          const reserved = await execute(["prepare-repair-checkout", ...target, ...minimums]);
+          const original = await read();
+          assertEquals(original.repairCheckouts?.[0].linkedIssues, ["webjamapps/web-jam-tools#17"]);
+          if (scenario.endsWith("with an older reservation")) {
+            // Only the disposable fixture predates issue lists. Recovery must leave it that way.
+            await withFileLock(runPaths(run.runId, store).lock, async () => {
+              const older = await read();
+              delete older.repairCheckouts![0].linkedIssues;
+              await saveRecord(older, store);
+            }, store);
+          }
+          await Deno.writeTextFile(advanced, "");
+          await Deno.writeTextFile(calls, "");
+          await execute(["queue", run.runId]);
+          const recover = (id: string) => execute(["reconcile-repair-checkout", run.runId, id]);
+          const recovered = await recover(reserved.claimId);
+          assertEquals(recovered.baseTip, tip);
+          assert(recovered.claimId !== reserved.claimId);
+          assertEquals((await recover(recovered.claimId)).claimId, recovered.claimId);
+          const current = await read();
+          assertEquals(current.assignments, original.assignments);
+          const links = original.repairCheckouts![0].linkedIssues;
+          assertEquals(current.repairCheckouts?.map((c) => c.linkedIssues), [
+            scenario.endsWith("with an older reservation") ? undefined : links,
+            links,
+          ]);
+          assertEquals(current.repairCheckouts?.map((c) => [c.status, c.path, c.digest]), [
+            ["cancelled", checkout, original.repairCheckouts?.[0].digest],
+            ["created", checkout, original.repairCheckouts?.[0].digest],
+          ]);
+          if (scenario === "epic") {
+            // An Antigravity worker may inherit the coordinator's Codex ID, but cannot
+            // use it to reconcile the reservation or launch provider operations.
+            const before = await Deno.readTextFile(calls);
+            await execute(
+              ["reconcile-repair-checkout", run.runId, recovered.claimId],
+              undefined,
+              "Antigravity both claim this session",
+              { AGY_CONVERSATION_ID: "offline-worker" },
+            );
+            assertEquals(await read(), current);
+            assertEquals(await Deno.readTextFile(calls), before);
+          }
+          const operations = (await Deno.readTextFile(calls)).trim().split("\n");
+          assert(operations.some((line) => line.includes("compare/")));
+          assertEquals(
+            operations.filter((line) => /^(codex|claude|agy)( |$)/.test(line)).length,
+            0,
+          );
+          assertEquals(
+            operations.filter((line) =>
+              !/^(git (rev-parse|remote get-url|symbolic-ref|status|diff|-c diff\.autoRefreshIndex=false diff|ls-files|ls-remote|branch --show-current|worktree list|for-each-ref|check-ref-format)|gh (pr view|api .*--method GET))\b/
+                .test(line)
+            ),
+            [],
+          );
+          const reassessed = await execute(["challenge-pr-authors", ...target]);
+          await execute(["attest-pr-authors", ...target], {
+            digest: reassessed.digest,
+            contributors: [{ commit: head, source: "body", model: "Terra" }],
+          });
+          const prepare = async (refusal?: string) => {
+            await listWorkers(childPath);
+            return await execute(
+              [
+                "prepare-pr",
+                ...target,
+                "fix-pr",
+                "codex",
+                "gpt-6-luna",
+                "high",
+                checkout,
+                "Rebase the offline draft",
+                ...minimums,
+              ],
+              undefined,
+              refusal,
+            );
+          };
+          const repair = await prepare();
+          assert(repair.prompt.includes("$fix-pr"));
+          await prepare("linked PR owners do not match the reservation");
+          const after = await read();
+          assertEquals(after.repairCheckouts?.map((c) => c.status), ["cancelled", "consumed"]);
+          assertEquals(
+            after.assignments.filter((a) => a.skill === "fix-pr").flatMap((a) => a.handoffs).length,
+            1,
+          );
+          if (scope === "epic") {
+            // Set up Claude ownership in the disposable run; recovery below uses the installed
+            // command and Claude's real process and transcript verification.
+            await withFileLock(runPaths(run.runId, store).lock, async () => {
+              if (scenario.endsWith("with an older reservation")) {
+                delete original.repairCheckouts![0].linkedIssues;
+              }
+              await saveRecord(original, store);
+            }, store);
+            const session = crypto.randomUUID();
+            const claude = new ClaudeSession(fx, session);
+            await claude.start(`resume ${run.runId}`);
+            const takeover = await resumeRun(run.runId, claude.options({ ...store }));
+            assert(takeover.kind === "resumed");
+            assertEquals(takeover.record.coordinator.tool, "claude-code");
+            const fakeClaude = join(fx.root, "coordinator", "claude");
+            await Deno.symlink(await Deno.realPath(Deno.execPath()), fakeClaude);
+            const claudeParent = fromFileUrl(
+              new URL("./support/director_claude_entry_parent.ts", import.meta.url),
+            );
+            const claudeEnv = {
+              ...env,
+              CODEX_THREAD_ID: "",
+              CLAUDE_CODE_SESSION_ID: session,
+              CLAUDECODE: "1",
+            };
+            const spawned = await new Deno.Command("setsid", {
+              args: ["-f", fakeClaude, "run", "-A", claudeParent, root, fx.root],
+              cwd: root,
+              clearEnv: true,
+              env: claudeEnv,
+              stdin: "null",
+              stdout: "null",
+              stderr: "null",
+            }).output();
+            assertEquals(spawned.code, 0);
+            const waitFor = async (path: string) => {
+              for (let i = 0; i < 300; i++) {
+                try {
+                  return await Deno.readTextFile(path);
+                } catch (error) {
+                  if (!(error instanceof Deno.errors.NotFound)) throw error;
+                  await new Promise((resolve) => setTimeout(resolve, 100));
+                }
+              }
+              throw new Error(`Claude fixture did not write ${path}`);
+            };
+            try {
+              await waitFor(join(fx.root, "claude-ready"));
+              let sequence = 0;
+              const executeClaude = async (args: string[]) => {
+                const quote = (s: string) => `'${s.replaceAll("'", `'"'"'`)}'`;
+                const command = [
+                  Deno.execPath(),
+                  "task",
+                  "--config",
+                  join(root, "deno.json"),
+                  "director",
+                  ...args,
+                ].map(quote).join(" ");
+                await claude.call(command);
+                const index = sequence++;
+                await Deno.writeTextFile(
+                  join(fx.root, `claude-request-${index}.json`),
+                  JSON.stringify({ command }),
+                );
+                const result = JSON.parse(
+                  await waitFor(join(fx.root, `claude-result-${index}.json`)),
+                );
+                assertEquals(result.code, 0, `${args[0]}: ${result.stderr}`);
+                return JSON.parse(result.stdout);
+              };
+              await executeClaude(["queue", run.runId]);
+              await Deno.writeTextFile(calls, "");
+              const recoveredByClaude = await executeClaude([
+                "reconcile-repair-checkout",
+                run.runId,
+                reserved.claimId,
+              ]);
+              assertEquals(recoveredByClaude.baseTip, tip);
+              assertEquals(
+                (await executeClaude([
+                  "reconcile-repair-checkout",
+                  run.runId,
+                  recoveredByClaude.claimId,
+                ])).claimId,
+                recoveredByClaude.claimId,
+              );
+              const claudeRecovered = await read();
+              assertEquals(claudeRecovered.assignments, takeover.record.assignments);
+              assertEquals(claudeRecovered.repairCheckouts?.map((c) => c.status), [
+                "cancelled",
+                "created",
+              ]);
+              assertEquals(claudeRecovered.repairCheckouts?.map((c) => c.linkedIssues), [
+                scenario.endsWith("with an older reservation") ? undefined : links,
+                links,
+              ]);
+              assertEquals(
+                (await Deno.readTextFile(calls)).split("\n").filter((line) =>
+                  /^(codex|claude|agy)( |$)/.test(line)
+                ),
+                [],
+              );
+            } finally {
+              await Deno.writeTextFile(join(fx.root, "claude-stop"), "");
+            }
+          }
         }
       } finally {
         const store = { stateDir: join(home, ".local/state/web-jam-tools/director") };
@@ -919,5 +1198,5 @@ for (const scope of ["urgent", "epic"] as const) {
         await new Promise((resolve) => setTimeout(resolve, 16_000));
         await Deno.writeTextFile(join(fx.root, "stop"), "");
       }
-    }, scope === "urgent" ? "/tmp/agy-worktrees" : undefined));
+    }, "/tmp/agy-worktrees"));
 }

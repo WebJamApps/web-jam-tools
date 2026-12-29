@@ -14,7 +14,13 @@ if (Deno.env.get("DIRECTOR_TEST_DETACHED")) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }
-async function execute(resultFile: string, command: string[], input?: string, task = "director") {
+async function execute(
+  resultFile: string,
+  command: string[],
+  input?: string,
+  task = "director",
+  env?: Record<string, string>,
+) {
   if (input === "private-pty") {
     const python = await new Deno.Command("python3", {
       args: [
@@ -47,6 +53,7 @@ async function execute(resultFile: string, command: string[], input?: string, ta
   const child = new Deno.Command(Deno.env.get("DIRECTOR_TEST_DENO") ?? Deno.execPath(), {
     args: ["task", "--config", `${repo}/deno.json`, task, ...command],
     cwd: repo,
+    env,
     stdin: input ? "piped" : "null",
     stdout: "piped",
     stderr: "piped",
@@ -75,7 +82,13 @@ if (resultPath === "--server") {
     } catch { /* Keep servicing the local fixture. */ }
     try {
       const request = JSON.parse(await Deno.readTextFile(`${directory}/request-${index}.json`));
-      await execute(`${directory}/result-${index}.json`, request.args, request.input, request.task);
+      await execute(
+        `${directory}/result-${index}.json`,
+        request.args,
+        request.input,
+        request.task,
+        request.env,
+      );
       index++;
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound || error instanceof SyntaxError)) throw error;

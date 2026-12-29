@@ -34,6 +34,17 @@ export function savedLinks(record: RunRecord): IssuePrLink[] {
   return queue?.issueLinks ?? [];
 }
 
+export function savedLinksFor(
+  record: RunRecord,
+  repository: string,
+  number: number,
+): IssuePrLink[] {
+  return savedLinks(record).filter((item) =>
+    item.number === number &&
+    item.repository.toLowerCase() === repository.toLowerCase()
+  );
+}
+
 export function savedLink(record: RunRecord, repository: string, number: number) {
   return savedLinks(record).find((item) =>
     item.number === number &&
@@ -227,21 +238,27 @@ export async function verifyIssueLink(
   record: RunRecord,
   link: IssuePrLink,
   history: PrHistoryReader,
+  freshSelection?: IssueRef[],
 ) {
   const key = issueKey({ repo: link.repository, number: link.number });
   const inFlight = pinned(record, link);
-  const { candidates } = await findIssuePrs(record, history, inFlight ? link.issues : []);
+  const { candidates } = await findIssuePrs(
+    freshSelection ? { ...record, selectedIssueRefs: freshSelection } : record,
+    history,
+    freshSelection ?? (inFlight ? link.issues : []),
+  );
   const current = candidates.get(key);
   if (
     !current || current.entry.headSha !== link.head ||
     current.entry.headRefName !== link.headBranch ||
     current.entry.baseRefName !== link.baseBranch ||
     current.entry.headRepository?.toLowerCase() !== link.headRepository?.toLowerCase() ||
-    (!inFlight && current.issues.length !== link.issues.length) ||
+    ((freshSelection || !inFlight) && current.issues.length !== link.issues.length) ||
     !link.issues.every((issue) => current.issues.some((ref) => issueKey(ref) === issueKey(issue)))
   ) {
     throw new Error("The issue link changed or is ambiguous. Refresh the review queue");
   }
+  return current.issues.map(issueKey).sort();
 }
 
 /** Bind the final review/repair gate to the issue set captured before dispatch. */

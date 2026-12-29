@@ -244,7 +244,7 @@ export function prestartRefusalReason(assignment: Assignment): string | undefine
 }
 
 export interface RepairCheckoutRelease {
-  reason: "source-head-changed";
+  reason: "source-head-changed" | "repair-obsolete";
   observedHead: string;
   observedBaseTip: string;
   coordinatorSessionId: string;
@@ -795,6 +795,10 @@ export interface RunRecord {
     draftAuthor?: import("./draft_author.ts").DraftAuthorProof;
     baseTip: string;
     path: string;
+    /** Issue selection captured when this checkout was reserved. */
+    linkedIssues?: string[];
+    /** This reservation was made directly from observed issue work, without a queue link. */
+    assignmentOnly?: true;
     status: "reserved" | "fetching" | "creating" | "created" | "consumed" | "cancelled";
     digest?: string;
     /** Recorded outcome when an unused reservation is released after the source head changed. */
@@ -2373,11 +2377,32 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
         fail("repairCheckouts", "invalid or duplicate claim");
       }
       checkSourceUnknown(claim, "repairCheckouts");
+      if (
+        claim.assignmentOnly !== undefined &&
+        (claim.assignmentOnly !== true || claim.linkedIssues === undefined)
+      ) {
+        fail("repairCheckouts.assignmentOnly", "requires the original issue assignments");
+      }
+      if (claim.linkedIssues !== undefined) {
+        const issues = claim.linkedIssues;
+        if (
+          !Array.isArray(issues) || !issues.length ||
+          issues.some((issue) => typeof issue !== "string" || !issue) ||
+          new Set(issues).size !== issues.length ||
+          JSON.stringify(issues) !== JSON.stringify([...issues].sort())
+        ) {
+          fail("repairCheckouts.linkedIssues", "requires distinct sorted issue references");
+        }
+      }
       if (claim.release !== undefined) {
         if (status !== "cancelled" || !isObj(claim.release)) {
           fail("repairCheckouts.release", "applies only to a cancelled unused reservation");
         }
-        oneOf(claim.release.reason, ["source-head-changed"], "repairCheckouts.release.reason");
+        oneOf(
+          claim.release.reason,
+          ["source-head-changed", "repair-obsolete"],
+          "repairCheckouts.release.reason",
+        );
         const observedHead = text(
           claim.release.observedHead,
           "repairCheckouts.release.observedHead",
@@ -2387,7 +2412,9 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           "repairCheckouts.release.observedBaseTip",
         );
         if (
-          !/^[0-9a-f]{40}$/i.test(observedHead) || observedHead === claim.head ||
+          !/^[0-9a-f]{40}$/i.test(observedHead) ||
+          (claim.release.reason === "source-head-changed" && observedHead === claim.head) ||
+          (claim.release.reason === "repair-obsolete" && observedHead !== claim.head) ||
           !/^[0-9a-f]{40}$/i.test(observedBaseTip)
         ) {
           fail("repairCheckouts.release", "must carry a changed observed head and valid base tip");
