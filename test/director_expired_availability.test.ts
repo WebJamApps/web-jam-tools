@@ -2,6 +2,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { UncertainAuthorship } from "../hooks/lib/agent_messages.ts";
 import { directorCommand } from "../scripts/director.ts";
+import { readConversation } from "../src/director/human_messages.ts";
 import { verifyCoordinator } from "../src/director/identity.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
@@ -157,4 +158,44 @@ Deno.test("current positive reports retain attribution checks", () =>
         }),
       UncertainAuthorship,
     );
+  }));
+
+Deno.test("availability expiring during report verification cannot grant capacity", () =>
+  withDirectorFixture(async (fx) => {
+    const at = new Date("2026-12-24T15:00:00.000Z");
+    await fx.session(SESSION_A, { at });
+    const initial = fx.options(SESSION_A, { now: () => at });
+    const run = await startRun(EPIC_SCOPE, initial);
+    await fx.human(SESSION_A, "Claude Code is available.", at);
+    const report = await challengeOperatorLimit(run.runId, "claude-code", initial);
+    await attestOperatorAvailability(
+      run.runId,
+      "claude-code",
+      report.digest,
+      true,
+      initial,
+      () => Promise.resolve({ status: "unknown" }),
+    );
+    const invocation = await readDirectorInvocation(await verifyCoordinator(initial), initial);
+    for (const [afterRead, expected] of [[300_000, "available"], [301_000, "unknown"]] as const) {
+      let now = at.getTime() + 299_000;
+      let reads = 0;
+      const options = fx.options(SESSION_A, {
+        now: () => new Date(now),
+        readInvocation: () => Promise.resolve(invocation),
+        readConversation: async (session, opts) => {
+          const messages = await readConversation(session, opts);
+          reads++;
+          now = at.getTime() + afterRead;
+          return messages;
+        },
+      });
+      assertEquals(
+        await toolCapacity(run.runId, "claude-code", options, {
+          provider: () => Promise.resolve({ status: "unknown" }),
+        }),
+        expected,
+      );
+      assertEquals(reads, 1);
+    }
   }));

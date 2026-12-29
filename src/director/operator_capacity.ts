@@ -1103,15 +1103,17 @@ export async function inspectOperatorCapacity(
       saved.record.coordinator.invocation.timestamp !== call.timestamp ||
       saved.record.coordinator.invocation.digest !== call.digest
     ) return { status: "unknown", invalid: true };
-    const now = (options.now?.() ?? new Date()).getTime();
+    const beforeRead = (options.now?.() ?? new Date()).getTime();
     const observedAt = Date.parse(report.observedAt);
-    if (!Number.isFinite(now) || observedAt > now) return { status: "unknown", invalid: true };
+    if (!Number.isFinite(beforeRead) || observedAt > beforeRead) {
+      return { status: "unknown", invalid: true };
+    }
     // A positive report outside its session or lifetime can grant nothing. Do not read its
     // historical conversation: delivery coverage may have advanced since it was recorded.
     if (
       kind === "available" &&
       (reporter.tool !== identity.tool || report.sessionId !== identity.sessionId ||
-        now - observedAt > FIVE_MINUTES_MS)
+        beforeRead - observedAt > FIVE_MINUTES_MS)
     ) {
       return {
         status: "unknown",
@@ -1133,6 +1135,7 @@ export async function inspectOperatorCapacity(
     const digest = await messageDigest(runId, allowance, report.sessionId, message);
     if (digest !== report.digest) return { status: "unknown", invalid: true };
     const at = Date.parse(message.timestamp);
+    const now = (options.now?.() ?? new Date()).getTime();
     if (!Number.isFinite(at) || !Number.isFinite(now) || at > now) {
       return { status: "unknown", invalid: true };
     }
