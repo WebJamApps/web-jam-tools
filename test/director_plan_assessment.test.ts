@@ -1,3 +1,5 @@
+import { parseClaudeUsage, readClaudeCapacity } from "../src/director/claude_capacity.ts";
+import { fullWeek, installClaudeUsage } from "./support/claude_usage.ts";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { WEEKLY_WINDOW_MINUTES } from "../src/director/codex_capacity.ts";
@@ -651,13 +653,17 @@ Deno.test("human-only steps stay visible without requiring a worker checkout", (
     assertEquals([planned.status, planned.manualPending], ["manual", true]);
   }));
 
-Deno.test("an exhausted Opus lane can plan the standing Neon fallback", () =>
+Deno.test("only a verified full Claude week permits fallback and the reviewer must still fit", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     const director = fixture.options(SESSION_A), run = await startRun(EPIC_SCOPE, director);
+    await installClaudeUsage(fixture.env(SESSION_A), fullWeek);
+    let claude = parseClaudeUsage(fullWeek.replace("100% used", "99% used"));
+    let reviewRoom = 0.05;
     const current = async () => ({
       ...await capacities(),
-      "claude-code": { status: "exhausted" as const, remaining: [] },
+      "claude-code": claude,
+      codex: { status: "available" as const, remaining: [reviewRoom] },
       "agy-gemini": { status: "available" as const, remaining: [0.8, 0.7] },
     });
     const options = {
@@ -669,11 +675,8 @@ Deno.test("an exhausted Opus lane can plan the standing Neon fallback", () =>
         capacities: current,
       },
       toolCapacity: (name: string) =>
-        Promise.resolve(name === "claude-code" ? "exhausted" as const : "available" as const),
+        Promise.resolve(name === "claude-code" ? claude.status : "available" as const),
       reviewRanks: () => Promise.resolve({ neon: 2, astra: 2 }),
-    };
-    const challenge = await directorCommand(["challenge-plan", run.runId], options) as {
-      digest: string;
     };
     const choices = [{
       key: `${EPIC_SCOPE.repository.toLowerCase()}#2355`,
@@ -685,15 +688,32 @@ Deno.test("an exhausted Opus lane can plan the standing Neon fallback", () =>
       uncertain: true,
       fitsCapacity: true,
     }];
-    await directorCommand(["attest-plan", run.runId], {
-      ...options,
-      assessmentInput: {
-        digest: challenge.digest,
-        places: 2,
-        minimums: { codex: 0.1, "agy-gemini": 0.2 },
-        choices,
-      },
-    });
+    const assess = async () => {
+      const challenge = await directorCommand(["challenge-plan", run.runId], options) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", run.runId], {
+        ...options,
+        assessmentInput: {
+          digest: challenge.digest,
+          places: 2,
+          minimums: { codex: 0.1, "agy-gemini": 0.2 },
+          choices,
+        },
+      });
+    };
+    assertEquals(claude.status, "unknown");
+    await assertRejects(assess, Error, "outside the live issue or model lane");
+    claude = await readClaudeCapacity(director);
+    await assess();
+    const [held] = await directorCommand(["plan", run.runId], options) as Array<
+      { status: string; reason: string }
+    >;
+    assertEquals([held.status, held.reason], [
+      "waiting",
+      "Waiting for sufficient codex review capacity",
+    ]);
+    reviewRoom = 0.9;
     const [planned] = await directorCommand(["plan", run.runId], options) as Array<
       { status: string; choice?: { worker: string } }
     >;
