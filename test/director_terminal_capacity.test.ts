@@ -3360,6 +3360,19 @@ Deno.test("uncertain follow-up occupies its own terminal and an unknown origin s
       nativeListing: {},
     })).occupied;
   assertEquals([await occupied(first), await occupied(second)], [0, 1]);
+  const local = await countTerminalLiveJobs({
+    runs: [run],
+    coordinatorSessionId: SESSION_A,
+    currentTerminal: first,
+    nativeListing: {},
+    externalJobs: [{
+      id: "pid:42",
+      tool: "agy",
+      sessionRef: a.worker.sessionRef,
+      terminalOrigin: first,
+    }],
+  });
+  assertEquals(local.occupied, 1);
   delete c.terminalOrigin;
   assertEquals([await occupied(first), await occupied(second)], [1, 1]);
   delete c.outcome;

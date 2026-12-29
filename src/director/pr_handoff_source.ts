@@ -406,6 +406,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
       runs,
     );
     const terminalReport = await countTerminalLiveJobs({
+      options,
       currentTerminal,
       terminalOriginFailure: terminalResolution.failureReason,
       capacityBlocked: terminalResolution.capacityBlocked,

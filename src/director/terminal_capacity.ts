@@ -147,6 +147,7 @@ done`;
 }
 
 export interface CountedLiveJob {
+  holdReason?: string;
   id: string;
   source: "handoff" | "native" | "external";
   kind: "running" | "pending-launch" | "uncertain" | "unattributed-origin";
@@ -1833,11 +1834,15 @@ function summarizeWaitReason(
   );
   if (local.length) details.push(`Blocked by ${local.join(", ")} in this terminal`);
   if (possible.length) details.push(`${possible.join(", ")} could belong here`);
+  for (const job of [...jobs, ...uncertainJobs]) {
+    if (job.holdReason) details.push(job.summary);
+  }
   if (originFailure) details.push(`Terminal origin could not be verified (${originFailure})`);
   return details.length ? details.join("; ") : undefined;
 }
 
 export interface CountTerminalJobsInput {
+  options?: DirectorOptions;
   currentTerminal?: TerminalOrigin;
   /** Safe static reason explaining why `currentTerminal` could not be verified. */
   terminalOriginFailure?: string;
@@ -1874,7 +1879,7 @@ export interface CountTerminalJobsInput {
 export async function countTerminalLiveJobs(
   input: CountTerminalJobsInput,
 ): Promise<TerminalCapacityReport> {
-  return (await surveyTerminalJobs(input)).report;
+  return (await surveyTerminalJobs(input, true)).report;
 }
 
 /**
@@ -1994,6 +1999,7 @@ export async function verifyPendingClaimNotRunning(input: {
 
 async function surveyTerminalJobs(
   input: CountTerminalJobsInput,
+  recover = false,
 ): Promise<{ report: TerminalCapacityReport; observed: ObservedAttempts }> {
   input = { ...input, currentTerminal: validOrigin(input.currentTerminal) };
   const observed: ObservedAttempts = new Map();
@@ -2124,7 +2130,8 @@ async function surveyTerminalJobs(
         assignment.prAction?.worktree;
       const seen = new Set<string>(nativeStatus === "running" ? [UNATTRIBUTED] : []);
       let externalMatchesRunning = false;
-      let localNativeWorker = !!nativePath;
+      let localNativeWorker = nativeStatus === "running" || nativeStatus === "idle";
+      let observedHere = false;
       for (let i = 0; i < externalJobs.length; i++) {
         const ext = externalJobs[i];
         const matches = (!!ext.handoffId && ext.handoffId === handoff.id &&
@@ -2140,11 +2147,9 @@ async function surveyTerminalJobs(
         if (matches) {
           matchedExternalIndices.add(i);
           externalMatchesRunning = true;
-          if (
-            ext.siblingNative &&
-            sameTerminalOrigin(ext.terminalOrigin, input.currentTerminal) === true
-          ) {
-            localNativeWorker = true;
+          if (sameTerminalOrigin(ext.terminalOrigin, input.currentTerminal) === true) {
+            observedHere = true;
+            if (ext.siblingNative) localNativeWorker = true;
           }
           seen.add(
             ext.continuationId && continuations.has(ext.continuationId)
@@ -2177,7 +2182,28 @@ async function surveyTerminalJobs(
       const verifiedFinished = !pendingLaunch && !uncertain && verifiedTurn !== undefined &&
         !contradictedByLiveProcess;
 
-      if (verifiedFinished) {
+      let holdReason: string | undefined;
+      const followup = recover && assignment.skill === "fix-pr" && assignment.continuation &&
+        (pendingLaunch || uncertain);
+      if (followup) {
+        const sharedSession = input.runs.some((r) =>
+          r.assignments.some((a) =>
+            a !== assignment &&
+            a.worker.tool === assignment.worker.tool &&
+            a.worker.sessionRef === assignment.worker.sessionRef
+          )
+        );
+        holdReason = seen.size
+          ? "matching worker activity"
+          : sharedSession
+          ? "worker session is ambiguous"
+          : await (await import("./terminal_recovery.ts")).terminalHold(
+            run,
+            assignment,
+            input.options ?? {},
+          );
+      }
+      if (verifiedFinished || (followup && !holdReason)) {
         finishedClaimCount++;
         continue;
       }
@@ -2185,9 +2211,9 @@ async function surveyTerminalJobs(
       // This job is live, pending launch, or uncertain. Check terminal origin.
       const origin = assignmentOrigin(assignment);
       const relation = sameTerminalOrigin(origin, input.currentTerminal);
-      // A local native match consumes a slot even if the saved terminal disagrees.
-      // The matching sibling listing was already deduplicated against this handoff.
-      if (relation === false && !localNativeWorker) {
+      // A live local match still consumes a slot when the saved terminal disagrees.
+      // Its listing has already been deduplicated against this handoff.
+      if (relation === false && !localNativeWorker && !observedHere) {
         elsewhereCount++;
         continue;
       }
@@ -2205,14 +2231,20 @@ async function surveyTerminalJobs(
           (relation === true || (relation === "unknown" && localNativeWorker))
         ? counted
         : uncertainCounted;
+      const title = run.pullRequests?.find((item) =>
+        item.pullRequest.number === assignment.pullRequest?.number &&
+        item.pullRequest.repository === assignment.repository
+      )?.pullRequest.title ?? assignment.prAction?.title;
       target.set(jobId, {
         id: jobId,
         source: "handoff",
         kind: jobKind,
         runId: run.runId,
         assignmentKey: assignment.key,
-        summary:
-          `${assignment.key} (${assignment.worker.tool} ${assignment.worker.model}, ${jobKind})`,
+        ...(holdReason ? { holdReason } : {}),
+        summary: holdReason
+          ? `${title ?? "Repair follow-up"} (${assignment.key}) — ${holdReason}`
+          : `${assignment.key} (${assignment.worker.tool} ${assignment.worker.model}, ${jobKind})`,
       });
     }
   }

@@ -95,14 +95,21 @@ async function checkAgy(run: RunRecord, a: Assignment, options: DirectorOptions)
     launch.worktree !== a.worktree || launch.worktreeDigest !== a.worktreeDigest ||
     !a.prAction?.launchConsumed || h.started?.sessionRef !== t.workerSession ||
     h.started.worktree !== t.worktree || h.started.reportedModel !== t.workerModel ||
+    !(Date.parse(launch.updatedAt) >= Date.parse(c.intendedAt))
+  ) return { hold: "Antigravity launch or conversation identity is unverified" };
+  if (
     !await (options.terminalRecovery?.launcherGone ?? launcherGone)(
       launch.launcherPid,
       launch.launcherStartTime,
-    ) ||
-    !await agyCheckoutIdle(t.worktree, t.workerSession, options) ||
-    !await (options.terminalRecovery?.checkoutIdle ?? checkoutIdle)(t.worktree)
-  ) return;
-  return await agyRepairEnd(run, a, options);
+    )
+  ) return { hold: "Antigravity launcher may still be running" };
+  if (!await agyCheckoutIdle(t.worktree, t.workerSession, options)) {
+    return { hold: "Antigravity worker activity in the conversation or checkout" };
+  }
+  if (!await (options.terminalRecovery?.checkoutIdle ?? checkoutIdle)(t.worktree)) {
+    return { hold: "checkout inactivity is unverified" };
+  }
+  return { digest: await agyRepairEnd(run, a, options) };
 }
 
 /** No cached positive result. A later turn, lost evidence or conflicting activity restores the hold. */
@@ -113,11 +120,11 @@ export async function terminalHold(
 ): Promise<string | undefined> {
   const c = a.continuation!;
   if (a.worker.tool === "agy") {
-    const busy = "launcher, worker or checkout inactivity is unverified";
+    if (c.launch?.state === "reserved") return "Antigravity launch permission is still outstanding";
     try {
       const first = await checkAgy(run, a, options);
-      if (!first) return busy;
-      return await checkAgy(run, a, options) === first
+      if (first.hold) return first.hold;
+      return (await checkAgy(run, a, options)).digest === first.digest
         ? undefined
         : "conversation or activity changed";
     } catch {
@@ -127,7 +134,7 @@ export async function terminalHold(
   if (!c.native) return "missing follow-up preparation";
   const pending = !c.native.read && !!c.native.noticeDigest;
   if (pending && !c.withdrawal) {
-    return "unused permission unverified, resume owner " + run.runId +
+    return "no verified Codex read or withdrawal, resume owner " + run.runId +
       " to check merge and delivery";
   }
   try {
