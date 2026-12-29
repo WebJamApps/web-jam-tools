@@ -1,0 +1,160 @@
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { join } from "@std/path";
+import { UncertainAuthorship } from "../hooks/lib/agent_messages.ts";
+import { directorCommand } from "../scripts/director.ts";
+import { verifyCoordinator } from "../src/director/identity.ts";
+import { readDirectorInvocation } from "../src/director/invocation.ts";
+import {
+  attestOperatorAvailability,
+  attestOperatorLimit,
+  challengeOperatorLimit,
+  inspectOperatorCapacity,
+} from "../src/director/operator_capacity.ts";
+import { resumeRun, startRun } from "../src/director/run.ts";
+import { toolCapacity } from "../src/director/tool_capacity.ts";
+import { ClaudeSession } from "./support/claude_fixture.ts";
+import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
+import {
+  EPIC_SCOPE,
+  SESSION_A,
+  SESSION_B,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+
+Deno.test("takeover after delivery coverage advances expires the previous coordinator's positive report", () =>
+  withDirectorFixture(async (fx) => {
+    const claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start();
+    const old = claude.options();
+    const run = await startRun(EPIC_SCOPE, old);
+    await claude.say("Claude Code is available.");
+    await claude.call();
+    const report = await challengeOperatorLimit(run.runId, "claude-code", old);
+    await attestOperatorAvailability(
+      run.runId,
+      "claude-code",
+      report.digest,
+      true,
+      old,
+      () => Promise.resolve({ status: "unknown" }),
+    );
+    assertEquals(
+      (await inspectOperatorCapacity(run.runId, "claude-code", old)).status,
+      "available",
+    );
+
+    const reportedAt = Date.parse(report.observedAt);
+    const later = new Date(reportedAt + 5 * 24 * 60 * 60_000);
+    await fx.session(SESSION_B, { at: later });
+    await fx.invocation(SESSION_B, `resume ${run.runId}`, later);
+    const options = fx.options(SESSION_B, { now: () => later });
+    await Deno.writeTextFile(
+      join(fx.root, "home", ".claude", "state", "agent-messages", "sent.jsonl"),
+      JSON.stringify({ coverageStart: reportedAt + 2 * 24 * 60 * 60_000 }) + "\n",
+      { mode: 0o600 },
+    );
+    assertEquals((await resumeRun(run.runId, options)).kind, "resumed");
+    const state = await inspectOperatorCapacity(run.runId, "claude-code", options);
+    assertEquals([state.status, state.expired, state.invalid], ["unknown", true, undefined]);
+    for (const provider of ["available", "unknown", "exhausted"] as const) {
+      assertEquals(
+        await toolCapacity(run.runId, "claude-code", options, {
+          provider: () => Promise.resolve({ status: provider }),
+        }),
+        provider,
+      );
+    }
+    const plan = await directorCommand(["challenge-plan", run.runId], {
+      director: options,
+      discover: discoverWithLabels(["Terra"]),
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: async (id, opts) => ({
+          codex: { status: "available", remaining: [0.9, 0.9] },
+          "claude-code": {
+            status: await toolCapacity(id, "claude-code", opts, {
+              provider: () => Promise.resolve({ status: "unknown" }),
+            }),
+            remaining: [],
+          },
+          "agy-gemini": { status: "unknown", remaining: [] },
+          "agy-claude-gpt": { status: "unknown", remaining: [] },
+        }),
+      },
+    }) as { digest: string };
+    assert(plan.digest);
+    // A separate uncertainty in the current coordinator's invocation still fails closed.
+    await Deno.writeTextFile(
+      join(fx.root, "home", ".claude", "state", "agent-messages", "sent.jsonl"),
+      JSON.stringify({ coverageStart: later.getTime() + 1 }) + "\n",
+      { mode: 0o600 },
+    );
+    await assertRejects(
+      () => inspectOperatorCapacity(run.runId, "claude-code", options),
+      UncertainAuthorship,
+    );
+  }));
+
+Deno.test("a dated exhaustion report still requires original attribution after takeover", () =>
+  withDirectorFixture(async (fx) => {
+    const claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start();
+    const old = claude.options();
+    const run = await startRun(EPIC_SCOPE, old);
+    await claude.say("Claude Code is exhausted until tomorrow.");
+    await claude.call();
+    const report = await challengeOperatorLimit(run.runId, "claude-code", old);
+    const at = Date.parse(report.observedAt);
+    await attestOperatorLimit(run.runId, "claude-code", report.digest, true, old, {
+      resetAt: new Date(at + 24 * 60 * 60_000).toISOString(),
+      timeZone: "UTC",
+    });
+    const later = new Date(at + 60 * 60_000);
+    await fx.session(SESSION_B, { at: later });
+    await fx.invocation(SESSION_B, `resume ${run.runId}`, later);
+    const options = fx.options(SESSION_B, { now: () => later });
+    await Deno.writeTextFile(
+      join(fx.root, "home", ".claude", "state", "agent-messages", "sent.jsonl"),
+      JSON.stringify({ coverageStart: at + 1 }) + "\n",
+      { mode: 0o600 },
+    );
+    assertEquals((await resumeRun(run.runId, options)).kind, "resumed");
+    await assertRejects(
+      () => inspectOperatorCapacity(run.runId, "claude-code", options),
+      UncertainAuthorship,
+    );
+  }));
+
+Deno.test("current positive reports retain attribution checks", () =>
+  withDirectorFixture(async (fx) => {
+    const claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start();
+    const options = claude.options();
+    const run = await startRun(EPIC_SCOPE, options);
+    await claude.say("Claude Code is available.");
+    await claude.call();
+    const report = await challengeOperatorLimit(run.runId, "claude-code", options);
+    await attestOperatorAvailability(
+      run.runId,
+      "claude-code",
+      report.digest,
+      true,
+      options,
+      () => Promise.resolve({ status: "unknown" }),
+    );
+    const invocation = await readDirectorInvocation(await verifyCoordinator(options), options);
+    await Deno.writeTextFile(
+      join(fx.root, "home", ".claude", "state", "agent-messages", "sent.jsonl"),
+      JSON.stringify({ coverageStart: Date.parse(report.observedAt) + 1 }) + "\n",
+      { mode: 0o600 },
+    );
+    await assertRejects(
+      () =>
+        inspectOperatorCapacity(run.runId, "claude-code", {
+          ...options,
+          readInvocation: () => Promise.resolve(invocation),
+        }),
+      UncertainAuthorship,
+    );
+  }));
