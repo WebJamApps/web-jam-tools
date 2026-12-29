@@ -14,6 +14,8 @@ import type { ReadinessSource } from "../src/director/readiness.ts";
 import {
   activeAssignment,
   findFinalContinuationRecovery,
+  OPERATIONAL_BLOCKER_STEPS,
+  type OperationalBlockerStep,
   type RunScope,
 } from "../src/director/record.ts";
 import {
@@ -38,9 +40,14 @@ import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   attestCodexOverride,
+  attestOperationalBlocker,
+  challengeOperationalBlocker,
   completeIssueRun,
   completePrRun,
+  defaultOperationalBlockerSource,
   type DirectorOptions,
+  type OperationalBlockerRequest,
+  type OperationalBlockerSource,
   prepareMonitorWait,
   reconcileWorkerNotices,
   recordAnswer,
@@ -132,7 +139,11 @@ import {
   registerPatch,
   retirePatch,
 } from "../src/director/inventory.ts";
-import { observePrWorktree, type PrWorktreeSource } from "../src/director/pr_worktree_progress.ts";
+import {
+  localPrWorktreeSource,
+  observePrWorktree,
+  type PrWorktreeSource,
+} from "../src/director/pr_worktree_progress.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
@@ -254,6 +265,8 @@ interface CommandOptions {
   prWorktreeSource?: PrWorktreeSource;
   stoppedRepairDependencies?: import("../src/director/stopped_repair.ts").StoppedRepairDependencies;
   externalObservationDependencies?: ExternalObservationDependencies;
+  operationalBlockerSource?: OperationalBlockerSource;
+  issueHistory?: () => import("../src/director/pr_history.ts").PrHistoryReader;
   queueLimit?: number | null;
   prHandoffSource?: PrHandoffSource;
   resolveRepairTarget?: typeof resolveTargetCli;
@@ -302,6 +315,72 @@ function issueNumber(value: string): number {
   const number = Number(value);
   if (!Number.isSafeInteger(number)) throw new Error("Issue number is too large");
   return number;
+}
+
+function parseOperationalBlockerArgs(rest: string[]): {
+  runId: string;
+  request: OperationalBlockerRequest;
+} {
+  if (rest.length < 6) {
+    throw new Error(
+      "Usage: challenge-operational-blocker|attest-operational-blocker <run-id> <issue-repo> <issue> <operation> <candidate-repo> <candidate-issue> [<candidate-repo> <candidate-issue> ...] [--pr <pr-repo> <pr-number>] [--assignment <key>] [--handoff <handoff-id>]",
+    );
+  }
+  const [runId, issueRepo, issueText, opText, ...tail] = rest;
+  const affectedNumber = issueNumber(issueText);
+  if (!OPERATIONAL_BLOCKER_STEPS.includes(opText as OperationalBlockerStep)) {
+    throw new Error(`Unsupported operational blocker step: ${opText}`);
+  }
+  const operation = opText as OperationalBlockerStep;
+  let pullRequest: { repository: string; number: number } | undefined;
+  let assignment: string | undefined;
+  let handoffId: string | undefined;
+  const positionals: string[] = [];
+  for (let i = 0; i < tail.length; i++) {
+    const token = tail[i];
+    if (token === "--pr") {
+      if (pullRequest || i + 2 >= tail.length) throw new Error("Invalid --pr option");
+      pullRequest = { repository: tail[i + 1], number: issueNumber(tail[i + 2]) };
+      i += 2;
+      continue;
+    }
+    if (token === "--assignment") {
+      if (assignment !== undefined || i + 1 >= tail.length) {
+        throw new Error("Invalid --assignment option");
+      }
+      assignment = tail[++i];
+      continue;
+    }
+    if (token === "--handoff") {
+      if (handoffId !== undefined || i + 1 >= tail.length) {
+        throw new Error("Invalid --handoff option");
+      }
+      handoffId = tail[++i];
+      continue;
+    }
+    if (token.startsWith("--")) {
+      throw new Error(`Unsupported operational blocker option: ${token}`);
+    }
+    positionals.push(token);
+  }
+  if (positionals.length < 2 || positionals.length % 2 !== 0) {
+    throw new Error("Candidate tooling issues must be supplied as <repo> <issue> pairs");
+  }
+  const candidates = [];
+  for (let i = 0; i < positionals.length; i += 2) {
+    candidates.push({ repo: positionals[i], number: issueNumber(positionals[i + 1]) });
+  }
+  return {
+    runId,
+    request: {
+      issue: `${issueRepo}#${affectedNumber}`,
+      operation,
+      ...(pullRequest ? { pullRequest } : {}),
+      ...(assignment !== undefined ? { assignment } : {}),
+      ...(handoffId !== undefined ? { handoffId } : {}),
+      candidates,
+    },
+  };
 }
 
 function selectEffort(token: string | undefined, supported: string[]) {
@@ -479,6 +558,28 @@ export async function directorCommand(
   }
   if (command === "attest-codex-override" && rest.length === 1) {
     return await attestCodexOverride(runId, options.assessmentInput, options.director);
+  }
+  if (
+    command === "challenge-operational-blocker" || command === "attest-operational-blocker"
+  ) {
+    const { runId: blockerRunId, request } = parseOperationalBlockerArgs(rest);
+    const source = options.operationalBlockerSource ?? defaultOperationalBlockerSource({
+      discoveryIssue: options.discoverySource?.issue,
+      pullRequests: options.pullRequests,
+      issueHistory: options.issueHistory ?? options.prHandoffSource?.issueHistory ??
+        options.queueSource?.issueHistory,
+      prWorktree: options.prWorktreeSource ?? localPrWorktreeSource(options.director),
+    });
+    if (command === "challenge-operational-blocker") {
+      return await challengeOperationalBlocker(blockerRunId, request, options.director, source);
+    }
+    return await attestOperationalBlocker(
+      blockerRunId,
+      request,
+      options.assessmentInput,
+      options.director,
+      source,
+    );
   }
   if (command === "challenge-limit" && (rest.length === 2 || rest.length === 3)) {
     return await challengeOperatorLimit(
@@ -2232,6 +2333,8 @@ export async function directorCommand(
     'attest-small-fix <run-id> <repo> <pr> (stdin: {"digest":"...","small":true,"workers":[...]})',
     "challenge-codex-override <run-id>",
     'attest-codex-override <run-id> (stdin: {"digest":"...","acceptExistingCodexReservations":true})',
+    "challenge-operational-blocker <run-id> <issue-repo> <issue> <operation> <candidate-repo> <candidate-issue> [<candidate-repo> <candidate-issue> ...] [--pr <pr-repo> <pr-number>] [--assignment <key>] [--handoff <handoff-id>]",
+    'attest-operational-blocker <same arguments> (stdin: {"digest":"...","matches":[{"repo":"...","number":17}],"reason":"..."})',
     "challenge-limit <run-id> <allowance> [<message-id>]",
     'attest-limit <run-id> <allowance> (stdin: {"digest":"...","exhausted":true[,"resetUntil":"...","timeZone":"...","messageId":"...","interveningDigest":"...","noSupersedingCorrection":true]})',
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
@@ -2342,6 +2445,7 @@ if (import.meta.main) {
         "attest-epic",
         "attest-limit",
         "attest-codex-override",
+        "attest-operational-blocker",
         "correct-limit",
         "attest-availability",
         "attest-closed",

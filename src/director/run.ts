@@ -17,6 +17,7 @@ import {
   validPatchPathSyntax,
   validPendingPatchPathSyntax,
 } from "./inventory_record.ts";
+import { fromFileUrl } from "@std/path";
 import { ConfirmedSource, keepSourceBranches, listedSourceFor } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { reassignedRepairHead } from "./reassigned_repair_target.ts";
@@ -43,6 +44,7 @@ import {
   activeAssignment,
   addApprovalRef,
   addHandoffIntent,
+  addOperationalBlocker,
   addPendingQuestion,
   addRoutingIntent,
   addTransferIntent,
@@ -63,18 +65,26 @@ import {
   type ContinuationRecoveryDecision,
   type ContinuationRecoveryKind,
   type CoordinatorRecord,
+  currentOperationalBlockerStep,
   endAssignment,
   findFinalContinuationRecovery,
   type HandoffEvidence,
   type HandoffRequest,
   hasBlockingQuestion,
   hasPendingWriteForPr,
+  isRunTrackedIssue,
+  latestAttemptedContinuation,
   launchRoutingIntent,
   type NativeContinuationRead,
   type NativeDelivery,
   newRunRecord,
   NOTICE_SCHEMA,
   observeContinuation,
+  OPERATIONAL_BLOCKER_STEPS,
+  type OperationalBlocker,
+  type OperationalBlockerObservation,
+  type OperationalBlockerPullRequest,
+  type OperationalBlockerStep,
   type PendingQuestion,
   recordContinuationRecovery,
   recordHandoffOutcome,
@@ -93,6 +103,7 @@ import {
   sameRepairPushBinding,
   setAssignmentProgress,
   type StaleIntent,
+  supportedRepository,
   takeOver,
   type TerminalOrigin,
   type TransferIntent,
@@ -140,9 +151,24 @@ import {
   type StoreOptions,
   withFileLock,
 } from "./store.ts";
-import { issueKey } from "./discovery.ts";
-import { matchesLink, savedLink, stillSelected } from "./issue_pr_links.ts";
+import { issueKey, type IssueRef } from "./discovery.ts";
+import { githubDiscovery } from "./discovery_github.ts";
+import {
+  type IssuePrLink,
+  matchesLink,
+  savedLink,
+  stillSelected,
+  verifyIssueLink,
+} from "./issue_pr_links.ts";
+import {
+  matchingPullRequests,
+  openPrHistory,
+  type PrHistoryReader,
+  referencesIssue,
+} from "./pr_history.ts";
+import type { PrWorktreeSource } from "./pr_worktree_progress.ts";
 import { spelled } from "./pr_reading.ts";
+import { githubPullRequests } from "./pull_requests.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { replyToQuestion } from "./question_reply.ts";
@@ -1098,6 +1124,7 @@ function changeRun(
           "recoveryHolds",
           "prRecoveryDecisions",
           "continuationRecoveryDecisions",
+          "operationalBlockers",
           "coordinatorAlerts",
         ].some((
           key,
@@ -5251,4 +5278,1167 @@ export function finishVerifiedPrAssignment(
     true,
     options,
   );
+}
+
+export interface OperationalBlockerObservationInput extends OperationalBlockerObservation {
+  /** Linked pull request coordinates observed with the stopped operation, when applicable. */
+  pullRequest?: OperationalBlockerPullRequest;
+}
+
+export interface OperationalBlockerCandidateIssue {
+  ref: IssueRef;
+  title: string;
+  body: string;
+  state: "open" | "closed";
+  epic: boolean;
+  labels: string[];
+}
+
+export interface OperationalBlockerRequest {
+  /** Affected issue (`Owner/Repo#number`) in this run. */
+  issue: string;
+  /** Stopped Director operation (`repair`, `review`, `issue`, `continuation`, `checkout`). */
+  operation: OperationalBlockerStep;
+  /** Linked pull request when the stopped operation targets a PR. */
+  pullRequest?: { repository: string; number: number };
+  /** Affected assignment key in this run when applicable. */
+  assignment?: string;
+  /** Stopped handoff id on `assignment` when applicable. */
+  handoffId?: string;
+  /** Candidate open tooling issues in supported repositories to verify live from GitHub. */
+  candidates: IssueRef[];
+}
+
+export interface OperationalBlockerContext {
+  checkout?: RepairCheckout;
+  record: RunRecord;
+  issue: string;
+  operation: OperationalBlockerStep;
+  pullRequest?: { repository: string; number: number };
+  assignment?: string;
+  handoffId?: string;
+}
+
+export interface OperationalBlockerSource {
+  observe(
+    context: OperationalBlockerContext,
+  ): Promise<OperationalBlockerObservationInput | null | undefined>;
+  liveTarget(context: OperationalBlockerContext): Promise<string>;
+  toolRevision(): Promise<string>;
+  issue(ref: IssueRef): Promise<OperationalBlockerCandidateIssue>;
+  verifyIssuePrLink?(context: OperationalBlockerContext): Promise<void>;
+}
+
+export interface OperationalBlockerChallenge {
+  runId: string;
+  coordinatorTool: CoordinatorIdentity["tool"];
+  coordinatorSessionId: string;
+  coordinatorGeneration: number;
+  issue: string;
+  operation: OperationalBlockerStep;
+  pullRequest?: OperationalBlockerPullRequest;
+  assignment?: string;
+  handoffId?: string;
+  observation: OperationalBlockerObservation;
+  liveTarget: string;
+  toolRevision: string;
+  candidates: OperationalBlockerCandidateIssue[];
+  digest: string;
+}
+
+const OB_SHA1_RE = /^[0-9a-f]{40}$/i;
+const OB_SHA256_RE = /^[0-9a-f]{64}$/i;
+const OB_ISSUE_KEY_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/;
+const OB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function parseIssueKeyRef(key: string, label: string): IssueRef {
+  const match = OB_ISSUE_KEY_RE.exec(key);
+  if (!match) throw new DirectorRefusal("conflict", `${label} must be Owner/Repo#number`);
+  const repo = match[1];
+  const number = Number(match[2]);
+  if (
+    repo.split("/").some((part) => part === "." || part === "..") ||
+    !Number.isSafeInteger(number) || number < 1
+  ) {
+    throw new DirectorRefusal("conflict", `${label} must be Owner/Repo#number`);
+  }
+  return { repo, number };
+}
+
+function validateObservationInput(
+  raw: unknown,
+  requestPr?: { repository: string; number: number },
+): {
+  observation: OperationalBlockerObservation;
+  pullRequest?: OperationalBlockerPullRequest;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The stopped operation's failure observation is missing or unreadable",
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  const allowed = new Set(["ref", "check", "target", "observedAt", "digest", "pullRequest"]);
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new DirectorRefusal(
+        "unreadable",
+        `Unexpected observation field "${key}"; keep raw logs and worker text out of blocker evidence`,
+      );
+    }
+  }
+  const ref = obj.ref;
+  const check = obj.check;
+  const target = obj.target;
+  const observedAt = obj.observedAt;
+  const digest = obj.digest;
+  if (
+    typeof ref !== "string" || ref.length === 0 || ref.length > 256 || /\s/.test(ref) ||
+    hasControlCharacter(ref) ||
+    typeof check !== "string" || check.trim().length === 0 || check.length > 256 ||
+    hasControlCharacter(check) ||
+    typeof target !== "string" || target.trim().length === 0 || target.length > 256 ||
+    hasControlCharacter(target) ||
+    typeof observedAt !== "string" || !Number.isFinite(Date.parse(observedAt)) ||
+    typeof digest !== "string" || !OB_SHA256_RE.test(digest)
+  ) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "The stopped operation's failure observation is incomplete or malformed",
+    );
+  }
+  let pullRequest: OperationalBlockerPullRequest | undefined;
+  if (obj.pullRequest !== undefined) {
+    const pr = obj.pullRequest;
+    if (!pr || typeof pr !== "object" || Array.isArray(pr)) {
+      throw new DirectorRefusal("unreadable", "Observed pull request metadata is malformed");
+    }
+    const prObj = pr as Record<string, unknown>;
+    const allowedPr = new Set(["repository", "number", "head", "baseBranch", "baseTip"]);
+    for (const key of Object.keys(prObj)) {
+      if (!allowedPr.has(key)) {
+        throw new DirectorRefusal("unreadable", "Unexpected field in observed pull request");
+      }
+    }
+    if (
+      typeof prObj.repository !== "string" || !OB_REPO_RE.test(prObj.repository) ||
+      prObj.repository.split("/").some((part) => part === "." || part === "..") ||
+      typeof prObj.number !== "number" || !Number.isSafeInteger(prObj.number) || prObj.number < 1 ||
+      (prObj.head !== undefined &&
+        (typeof prObj.head !== "string" || !OB_SHA1_RE.test(prObj.head))) ||
+      (prObj.baseBranch !== undefined &&
+        (typeof prObj.baseBranch !== "string" || prObj.baseBranch.trim().length === 0 ||
+          hasControlCharacter(prObj.baseBranch))) ||
+      (prObj.baseTip !== undefined &&
+        (typeof prObj.baseTip !== "string" || !OB_SHA1_RE.test(prObj.baseTip)))
+    ) {
+      throw new DirectorRefusal("unreadable", "Observed pull request metadata is invalid");
+    }
+    if (
+      requestPr &&
+      (requestPr.repository.toLowerCase() !== prObj.repository.toLowerCase() ||
+        requestPr.number !== prObj.number)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Observed pull request does not match the requested pull request",
+      );
+    }
+    pullRequest = {
+      repository: prObj.repository,
+      number: prObj.number,
+      ...(prObj.head !== undefined ? { head: prObj.head as string } : {}),
+      ...(prObj.baseBranch !== undefined ? { baseBranch: prObj.baseBranch as string } : {}),
+      ...(prObj.baseTip !== undefined ? { baseTip: prObj.baseTip as string } : {}),
+    };
+  } else if (requestPr) {
+    pullRequest = { repository: requestPr.repository, number: requestPr.number };
+  }
+  return {
+    observation: {
+      ref,
+      check,
+      target,
+      observedAt,
+      digest: digest.toLowerCase(),
+    },
+    ...(pullRequest ? { pullRequest } : {}),
+  };
+}
+
+type ResolvedOperationalBlockerAttempt =
+  | {
+    kind: "assignment";
+    assignment: Assignment;
+    handoff: Assignment["handoffs"][number];
+    assignmentKey: string;
+    handoffId: string;
+    pullRequest?: { repository: string; number: number };
+    link?: IssuePrLink;
+  }
+  | {
+    kind: "checkout";
+    checkout: NonNullable<RunRecord["repairCheckouts"]>[number];
+    pullRequest: { repository: string; number: number };
+    link: IssuePrLink;
+  };
+
+function resolveCurrentOperationalAttempt(
+  record: RunRecord,
+  canonicalIssue: string,
+  request: OperationalBlockerRequest,
+): ResolvedOperationalBlockerAttempt {
+  const issueLower = canonicalIssue.toLowerCase();
+  if (request.handoffId !== undefined && request.assignment === undefined) {
+    throw new DirectorRefusal("conflict", "A stopped handoff requires its assignment");
+  }
+  if (request.operation === "checkout" && request.assignment === undefined) {
+    const activeCheckouts = (record.repairCheckouts ?? []).filter((rc) =>
+      ["reserved", "fetching", "creating", "created"].includes(rc.status)
+    );
+    const matches: Array<{
+      checkout: NonNullable<RunRecord["repairCheckouts"]>[number];
+      link: IssuePrLink;
+    }> = [];
+    for (const rc of activeCheckouts) {
+      if (
+        request.pullRequest && (
+          rc.repository.toLowerCase() !== request.pullRequest.repository.toLowerCase() ||
+          rc.number !== request.pullRequest.number
+        )
+      ) continue;
+      const link = savedLink(record, rc.repository, rc.number);
+      if (
+        !link || link.unverified || !stillSelected(record, link) ||
+        !link.issues.some((item) => issueKey(item) === issueLower)
+      ) continue;
+      matches.push({ checkout: rc, link });
+    }
+    if (matches.length === 0) {
+      throw new DirectorRefusal(
+        "conflict",
+        `No active repair checkout linked to ${canonicalIssue} was found`,
+      );
+    }
+    if (matches.length > 1) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Multiple active repair checkouts match ${canonicalIssue}; specify --pr`,
+      );
+    }
+    const { checkout, link } = matches[0];
+    return {
+      kind: "checkout",
+      checkout,
+      pullRequest: { repository: checkout.repository, number: checkout.number },
+      link,
+    };
+  }
+
+  // Only the latest assignment entry for a given key can be a current attempt.
+  const latestByKey = new Map<string, Assignment>();
+  for (const item of record.assignments) {
+    latestByKey.set(item.key.toLowerCase(), item);
+  }
+
+  let targetAssignment: Assignment;
+  if (request.assignment !== undefined) {
+    const requestedLower = request.assignment.toLowerCase();
+    const allForKey = record.assignments.filter((item) =>
+      item.key.toLowerCase() === requestedLower
+    );
+    if (allForKey.length === 0) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Assignment ${request.assignment} does not belong to run ${record.runId}`,
+      );
+    }
+    const latest = latestByKey.get(requestedLower)!;
+    if (latest.status === "completed" || latest.status === "released") {
+      throw new DirectorRefusal(
+        "conflict",
+        `Assignment ${latest.key} is ${latest.status} and is no longer a current stopped attempt`,
+      );
+    }
+    if (request.handoffId !== undefined) {
+      const latestHandoff = latest.handoffs.at(-1);
+      if (!latestHandoff || latestHandoff.id !== request.handoffId) {
+        const knownEarlier = allForKey.some((item) =>
+          item.handoffs.some((h) => h.id === request.handoffId)
+        );
+        throw new DirectorRefusal(
+          "conflict",
+          knownEarlier
+            ? `Handoff ${request.handoffId} is superseded and is no longer the current handoff on assignment ${latest.key}`
+            : `Handoff ${request.handoffId} does not belong to assignment ${request.assignment}`,
+        );
+      }
+    }
+    targetAssignment = latest;
+  } else {
+    const currentCandidates = [...latestByKey.values()].filter((item) => {
+      if (item.status === "completed" || item.status === "released") return false;
+      const matchesIssue = item.targetKind !== "pr"
+        ? item.key.toLowerCase() === issueLower
+        : (item.prAction?.linkedIssues?.some((linked) => linked.toLowerCase() === issueLower) ??
+          false);
+      if (!matchesIssue) return false;
+      if (!request.pullRequest) return true;
+      if (item.targetKind === "pr") {
+        return item.repository.toLowerCase() === request.pullRequest.repository.toLowerCase() &&
+          item.number === request.pullRequest.number;
+      }
+      return item.pullRequest !== undefined &&
+        item.repository.toLowerCase() === request.pullRequest.repository.toLowerCase() &&
+        item.pullRequest.number === request.pullRequest.number;
+    });
+    if (currentCandidates.length === 0) {
+      throw new DirectorRefusal(
+        "conflict",
+        `No current stopped assignment found for affected issue ${canonicalIssue}`,
+      );
+    }
+    if (currentCandidates.length > 1) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Multiple current assignments match affected issue ${canonicalIssue}; specify --assignment`,
+      );
+    }
+    targetAssignment = currentCandidates[0];
+  }
+
+  const currentHandoff = targetAssignment.handoffs.at(-1);
+  if (!currentHandoff) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Assignment ${targetAssignment.key} has no current handoff`,
+    );
+  }
+  if (request.handoffId !== undefined && currentHandoff.id !== request.handoffId) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Handoff ${request.handoffId} is not the current handoff on assignment ${targetAssignment.key}`,
+    );
+  }
+
+  const derivedStep = currentOperationalBlockerStep(targetAssignment);
+  if (!derivedStep || derivedStep !== request.operation) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Operation "${request.operation}" does not match current attempt step "${
+        derivedStep ?? "unknown"
+      }" on assignment ${targetAssignment.key}`,
+    );
+  }
+
+  let resolvedPr: { repository: string; number: number } | undefined;
+  let link: IssuePrLink | undefined;
+  if (targetAssignment.targetKind === "pr") {
+    const linkedIssues = targetAssignment.prAction?.linkedIssues ?? [];
+    if (!linkedIssues.some((linked) => linked.toLowerCase() === issueLower)) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pull request assignment ${targetAssignment.key} is not linked to affected issue ${canonicalIssue}`,
+      );
+    }
+    resolvedPr = { repository: targetAssignment.repository, number: targetAssignment.number };
+    if (
+      request.pullRequest && (
+        request.pullRequest.repository.toLowerCase() !== resolvedPr.repository.toLowerCase() ||
+        request.pullRequest.number !== resolvedPr.number
+      )
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pull request ${request.pullRequest.repository}#${request.pullRequest.number} does not match assignment ${targetAssignment.key}`,
+      );
+    }
+    const saved = savedLink(record, resolvedPr.repository, resolvedPr.number);
+    if (
+      !saved || !targetAssignment.prAction ||
+      !matchesLink(record, resolvedPr.repository, resolvedPr.number, {
+        ...targetAssignment.prAction,
+        baseTip: saved.baseTip,
+      }) ||
+      !stillSelected(record, saved) ||
+      !saved.issues.some((item) => issueKey(item) === issueLower)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Pull request assignment ${targetAssignment.key} lacks a verified current issue-to-PR link for ${canonicalIssue}`,
+      );
+    }
+    link = saved;
+  } else {
+    if (targetAssignment.key.toLowerCase() !== issueLower) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Issue assignment ${targetAssignment.key} does not match affected issue ${canonicalIssue}`,
+      );
+    }
+    if (targetAssignment.pullRequest) {
+      resolvedPr = {
+        repository: targetAssignment.repository,
+        number: targetAssignment.pullRequest.number,
+      };
+      if (
+        request.pullRequest && (
+          request.pullRequest.repository.toLowerCase() !== resolvedPr.repository.toLowerCase() ||
+          request.pullRequest.number !== resolvedPr.number
+        )
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          `Pull request ${request.pullRequest.repository}#${request.pullRequest.number} does not match assignment ${targetAssignment.key}`,
+        );
+      }
+      link = savedLink(record, resolvedPr.repository, resolvedPr.number);
+    } else if (request.pullRequest) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Issue assignment ${targetAssignment.key} has no linked pull request; refusing unrelated pull request ${request.pullRequest.repository}#${request.pullRequest.number}`,
+      );
+    }
+  }
+
+  return {
+    kind: "assignment",
+    assignment: targetAssignment,
+    handoff: currentHandoff,
+    assignmentKey: targetAssignment.key,
+    handoffId: currentHandoff.id,
+    ...(resolvedPr ? { pullRequest: resolvedPr } : {}),
+    ...(link ? { link } : {}),
+  };
+}
+
+/** Read-only default evidence source for verifying a stopped operation against live GitHub & git. */
+export function defaultOperationalBlockerSource(deps: {
+  discoveryIssue?: (ref: IssueRef) => Promise<OperationalBlockerCandidateIssue>;
+  pullRequests?: PullRequestSource;
+  issueHistory?: () => PrHistoryReader;
+  prWorktree?: PrWorktreeSource;
+  repoDir?: string;
+} = {}): OperationalBlockerSource {
+  const readIssue = deps.discoveryIssue ?? githubDiscovery().issue;
+  const prs = deps.pullRequests ?? githubPullRequests();
+  const readHistory = () => (deps.issueHistory ? deps.issueHistory() : openPrHistory());
+  const repoDir = deps.repoDir ?? fromFileUrl(new URL("../..", import.meta.url));
+  const resolveAssignment = (ctx: OperationalBlockerContext): Assignment | undefined => {
+    if (!ctx.assignment) return undefined;
+    const latest = ctx.record.assignments.findLast((item) =>
+      item.key.toLowerCase() === ctx.assignment!.toLowerCase()
+    );
+    if (!latest || latest.status === "completed" || latest.status === "released") return undefined;
+    if (ctx.handoffId && latest.handoffs.at(-1)?.id !== ctx.handoffId) return undefined;
+    return latest;
+  };
+  async function livePrTarget(
+    ctx: OperationalBlockerContext,
+    prRef: { repository: string; number: number },
+    assignment?: Assignment,
+  ) {
+    const pr = await prs.read(prRef.repository, prRef.number);
+    if (
+      pr.state !== "open" || pr.repository.toLowerCase() !== prRef.repository.toLowerCase() ||
+      pr.number !== prRef.number ||
+      pr.headRepository?.toLowerCase() !== pr.repository.toLowerCase()
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The linked pull request is not open in this repository",
+      );
+    }
+    const saved = savedLink(ctx.record, pr.repository, pr.number);
+    const expectedBaseBranch = assignment?.prAction?.baseBranch ?? saved?.baseBranch ??
+      assignment?.pullRequest?.baseBranch;
+    const expectedHead = assignment?.prAction?.head ?? saved?.head ??
+      assignment?.pullRequest?.verifiedHead;
+    const expectedHeadBranch = assignment?.prAction?.headBranch ?? saved?.headBranch;
+    if (expectedBaseBranch && pr.baseBranch !== expectedBaseBranch) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pull request base branch changed; reconcile before attributing an operational blocker",
+      );
+    }
+    if (expectedHead && pr.head !== expectedHead) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pull request source head changed; reconcile before attributing an operational blocker",
+      );
+    }
+    if (expectedHeadBranch && pr.headBranch !== expectedHeadBranch) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The pull request source branch changed; reconcile before attributing an operational blocker",
+      );
+    }
+    const baseTip = await prs.baseTip(pr.repository, pr.baseBranch);
+    return {
+      target: `${pr.baseBranch}:${baseTip}@${pr.head}`,
+      livePr: pr,
+      pullRequest: {
+        repository: pr.repository,
+        number: pr.number,
+        head: pr.head,
+        baseBranch: pr.baseBranch,
+        baseTip,
+      },
+    };
+  }
+  return {
+    issue: readIssue,
+    async verifyIssuePrLink(ctx) {
+      const assignment = resolveAssignment(ctx);
+      if (assignment?.targetKind === "pr") {
+        const link = savedLink(ctx.record, assignment.repository, assignment.number);
+        if (!link) throw new Error("The original issue link is no longer current");
+        await verifyIssueLink(ctx.record, link, readHistory());
+        return;
+      }
+      if (ctx.pullRequest) {
+        const saved = savedLink(ctx.record, ctx.pullRequest.repository, ctx.pullRequest.number);
+        if (saved) {
+          await verifyIssueLink(ctx.record, saved, readHistory());
+          return;
+        }
+        const affected = parseIssueKeyRef(ctx.issue, "Affected issue");
+        const openEntries = (await readHistory().read(ctx.pullRequest.repository)).filter((item) =>
+          item.state === "open"
+        );
+        const matches = matchingPullRequests(openEntries, affected.repo, affected.number);
+        const matched = matches.find((entry) =>
+          entry.repository.toLowerCase() === ctx.pullRequest!.repository.toLowerCase() &&
+          entry.number === ctx.pullRequest!.number
+        );
+        if (
+          matches.length !== 1 || !matched ||
+          !referencesIssue(matched.body, matched.repository, affected)
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            `Pull request ${ctx.pullRequest.repository}#${ctx.pullRequest.number} is not uniquely linked to ${ctx.issue}`,
+          );
+        }
+      }
+    },
+    async toolRevision() {
+      const result = await new Deno.Command("git", {
+        args: ["-C", repoDir, "rev-parse", "HEAD"],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      if (!result.success) throw new Error("Unable to read installed tool revision");
+      const sha = new TextDecoder().decode(result.stdout).trim();
+      if (!OB_SHA1_RE.test(sha)) throw new Error("Invalid installed tool revision");
+      return sha;
+    },
+    async liveTarget(ctx) {
+      const assignment = resolveAssignment(ctx);
+      if (ctx.pullRequest) return (await livePrTarget(ctx, ctx.pullRequest, assignment)).target;
+      const issueRef = parseIssueKeyRef(ctx.issue, "Affected issue");
+      const issue = await readIssue(issueRef);
+      if (issueKey(issue.ref) !== issueKey(issueRef)) {
+        throw new Error("GitHub returned a different affected issue");
+      }
+      return `${issue.ref.repo}#${issue.ref.number}:${issue.state}${
+        assignment?.worktreeDigest ? `@${assignment.worktreeDigest}` : ""
+      }`;
+    },
+    async observe(ctx) {
+      // A refusal string, failed launch or identity hold is not evidence of
+      // a particular tooling check. Reproduce the base-tip refusal read-only.
+      if (!ctx.pullRequest) return null;
+      const assignment = resolveAssignment(ctx);
+      const handoff = assignment?.handoffs.at(-1);
+      let claim: RepairCheckout;
+      let check: string;
+      let ref: string;
+      let observedAt: string;
+      if (ctx.operation === "checkout") {
+        const checkout = ctx.checkout;
+        if (
+          !checkout || checkout.status !== "created" || !checkout.digest ||
+          !matchesLink(ctx.record, checkout.repository, checkout.number, {
+            ...checkout,
+            baseTip: savedLink(ctx.record, checkout.repository, checkout.number)?.baseTip ?? "",
+          }) ||
+          ctx.record.assignments.some((item) =>
+            isActiveForPr(item, checkout.repository, checkout.number)
+          )
+        ) return null;
+        claim = checkout;
+        check = "repair_checkout.baseTip";
+        ref = `checkout:${claim.id}:${check}`;
+        observedAt = new Date().toISOString();
+      } else {
+        if (
+          !assignment || !handoff || assignment.targetKind !== "pr" ||
+          assignment.skill !== "fix-pr" || assignment.status !== "dispatched" ||
+          !assignment.prAction || !assignment.pullRequest || !assignment.worker.sessionRef ||
+          !assignment.worktree || assignment.worktree !== assignment.prAction.worktree ||
+          handoff.launchRefusal || handoff.outcome?.status !== "dispatched" ||
+          handoff.notices?.some((notice) => notice.reason === "permission") ||
+          currentOperationalBlockerStep(assignment) !== ctx.operation
+        ) return null;
+        const claims = consumedCheckouts(ctx.record, assignment, "any");
+        if (claims.length !== 1) return null;
+        claim = claims[0];
+        check = "pr_worktree_progress.baseTip";
+        if (ctx.operation === "continuation") {
+          const turn = latestAttemptedContinuation(assignment);
+          if (
+            turn?.outcome?.status !== "observed" || !turn.outcome.attempted ||
+            (turn.outcome.turnStatus !== "failed" && turn.outcome.turnStatus !== "finished")
+          ) return null;
+          observedAt = turn.outcome.recordedAt;
+          ref = `continuation:${turn.id}:${check}`;
+        } else {
+          if (handoff.outcome.turnStatus !== "finished") return null;
+          observedAt = handoff.outcome.recordedAt;
+          ref = `handoff:${handoff.id}:${check}`;
+        }
+      }
+
+      const { target, livePr, pullRequest } = await livePrTarget(ctx, ctx.pullRequest, assignment);
+      const confirmed = new ConfirmedSource(
+        assignment?.prAction?.headBranch,
+        handoff?.verifiedTarget?.branch,
+        claim.headBranch,
+      );
+      if (
+        !confirmed.confirms(livePr.headBranch) || livePr.head !== claim.head ||
+        livePr.baseBranch !== claim.baseBranch || pullRequest.baseTip === claim.baseTip ||
+        (ctx.checkout && livePr.draft !== (claim.draft === true))
+      ) return null;
+      const source = deps.prWorktree ??
+        (await import("./pr_worktree_progress.ts")).localPrWorktreeSource();
+      const inspect = async () => {
+        if (assignment && !await source.stopped(assignment)) return null;
+        const head = await source.head(claim.path);
+        if (!OB_SHA1_RE.test(head)) return null;
+        const fingerprint = await source.verify(claim.repository, claim.number, claim.path, head);
+        if (
+          !OB_SHA256_RE.test(fingerprint) || await source.head(claim.path) !== head ||
+          (ctx.checkout && (head !== claim.head || fingerprint !== claim.digest))
+        ) return null;
+        return { head, fingerprint };
+      };
+      const local = await inspect();
+      if (!local) return null;
+      const again = await inspect();
+      if (again?.head !== local.head || again.fingerprint !== local.fingerprint) return null;
+
+      const digest = await invocationDigest(JSON.stringify({
+        assignment: assignment?.key,
+        handoffId: handoff?.id,
+        continuation: assignment ? latestAttemptedContinuation(assignment) : undefined,
+        latestContinuation: assignment?.continuation,
+        operation: ctx.operation,
+        check,
+        target,
+        claimId: claim.id,
+        baseTip: claim.baseTip,
+        local,
+      }));
+      return { ref, check, target, observedAt, digest, pullRequest };
+    },
+  };
+}
+
+async function evaluateOperationalBlockerChallenge(
+  record: RunRecord,
+  identity: CoordinatorIdentity,
+  request: OperationalBlockerRequest,
+  source: OperationalBlockerSource,
+): Promise<OperationalBlockerChallenge> {
+  if (record.scope.kind === "prs") {
+    throw new DirectorRefusal(
+      "conflict",
+      "A repository pull request list retains its original scope; operational blocker links apply only to Epic and Urgent runs",
+    );
+  }
+  if (!record.coordinator.invocation) {
+    throw new DirectorRefusal("unreadable", "Coordinator invocation is missing");
+  }
+  const affectedRef = parseIssueKeyRef(request.issue, "Affected issue");
+  const canonicalIssue = `${affectedRef.repo}#${affectedRef.number}`;
+  if (!isRunTrackedIssue(record, canonicalIssue)) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Affected issue ${canonicalIssue} is not an active selection or verified prerequisite of this run`,
+    );
+  }
+  if (!OPERATIONAL_BLOCKER_STEPS.includes(request.operation)) {
+    throw new DirectorRefusal("conflict", `Unsupported stopped operation: ${request.operation}`);
+  }
+  if (request.pullRequest) {
+    const { repository, number } = request.pullRequest;
+    if (
+      typeof repository !== "string" || !OB_REPO_RE.test(repository) ||
+      repository.split("/").some((part) => part === "." || part === "..") ||
+      !Number.isSafeInteger(number) || number < 1
+    ) {
+      throw new DirectorRefusal("conflict", "Linked pull request reference is invalid");
+    }
+  }
+  const resolved = resolveCurrentOperationalAttempt(record, canonicalIssue, request);
+  const claimBase = resolved.kind === "checkout"
+    ? resolved.checkout.baseTip
+    : resolved.assignment.prAction?.baseTip;
+  if (
+    resolved.link &&
+    (resolved.link.unverified || (claimBase && claimBase !== resolved.link.baseTip)) &&
+    !source.verifyIssuePrLink
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The changed issue-to-PR link requires live verification",
+    );
+  }
+  const resolvedAssignment = resolved.kind === "assignment" ? resolved.assignmentKey : undefined;
+  const resolvedHandoffId = resolved.kind === "assignment" ? resolved.handoffId : undefined;
+  const resolvedPr = resolved.pullRequest;
+  if (!Array.isArray(request.candidates) || request.candidates.length === 0) {
+    throw new DirectorRefusal(
+      "conflict",
+      "At least one candidate open tooling issue in a supported repository is required",
+    );
+  }
+  const seenCandidates = new Set<string>();
+  const normalizedRefs: IssueRef[] = [];
+  for (const ref of request.candidates) {
+    if (!ref || typeof ref !== "object" || Array.isArray(ref)) {
+      throw new DirectorRefusal("conflict", "Candidate tooling issue reference is invalid");
+    }
+    let key: string;
+    try {
+      key = issueKey(ref);
+    } catch {
+      throw new DirectorRefusal("conflict", "Candidate tooling issue reference is invalid");
+    }
+    const canonicalRepo = supportedRepository(ref.repo);
+    if (!canonicalRepo) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Candidate tooling issue repository ${ref.repo} is not a supported WebJamApps repository`,
+      );
+    }
+    if (key === canonicalIssue.toLowerCase()) {
+      throw new DirectorRefusal(
+        "conflict",
+        "An operational blocker cannot point to the affected issue itself",
+      );
+    }
+    if (seenCandidates.has(key)) {
+      throw new DirectorRefusal("conflict", `Duplicate candidate tooling issue: ${key}`);
+    }
+    seenCandidates.add(key);
+    normalizedRefs.push({ repo: canonicalRepo, number: ref.number });
+  }
+  const context: OperationalBlockerContext = {
+    ...(resolved.kind === "checkout" ? { checkout: resolved.checkout } : {}),
+    record,
+    issue: canonicalIssue,
+    operation: request.operation,
+    ...(resolvedPr ? { pullRequest: resolvedPr } : {}),
+    ...(resolvedAssignment !== undefined ? { assignment: resolvedAssignment } : {}),
+    ...(resolvedHandoffId !== undefined ? { handoffId: resolvedHandoffId } : {}),
+  };
+  if (source.verifyIssuePrLink) {
+    try {
+      await source.verifyIssuePrLink(context);
+    } catch (error) {
+      if (error instanceof DirectorRefusal) throw error;
+      throw new DirectorRefusal(
+        "conflict",
+        `The live issue-to-PR link cannot be verified: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  }
+  let rawObservation: OperationalBlockerObservationInput | null | undefined;
+  try {
+    rawObservation = await source.observe(context);
+  } catch (error) {
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal(
+      "unreadable",
+      `The stopped operation's failure observation cannot be read: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  const { observation, pullRequest } = validateObservationInput(
+    rawObservation,
+    resolvedPr,
+  );
+  if (!resolvedPr && pullRequest) {
+    throw new DirectorRefusal(
+      "conflict",
+      `Observed pull request ${pullRequest.repository}#${pullRequest.number} is not linked to the resolved attempt`,
+    );
+  }
+  let liveTarget: string;
+  try {
+    liveTarget = await source.liveTarget(context);
+  } catch (error) {
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal(
+      "unreadable",
+      `The live target for the stopped operation cannot be read: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  if (
+    typeof liveTarget !== "string" || liveTarget.trim().length === 0 || liveTarget.length > 256 ||
+    hasControlCharacter(liveTarget)
+  ) {
+    throw new DirectorRefusal("unreadable", "The live target for the stopped operation is invalid");
+  }
+  if (liveTarget !== observation.target) {
+    throw new DirectorRefusal(
+      "conflict",
+      "The live target changed since the failure was observed; reassess before recording a blocker",
+    );
+  }
+  let toolRevision: string;
+  try {
+    toolRevision = await source.toolRevision();
+  } catch (error) {
+    if (error instanceof DirectorRefusal) throw error;
+    throw new DirectorRefusal(
+      "unreadable",
+      `The installed tool revision cannot be read: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+  if (typeof toolRevision !== "string" || !OB_SHA1_RE.test(toolRevision)) {
+    throw new DirectorRefusal("unreadable", "The installed tool revision is invalid");
+  }
+  const verifiedCandidates: OperationalBlockerCandidateIssue[] = [];
+  for (const ref of normalizedRefs) {
+    let issue: OperationalBlockerCandidateIssue;
+    try {
+      issue = await source.issue(ref);
+    } catch (error) {
+      if (error instanceof DirectorRefusal) throw error;
+      throw new DirectorRefusal(
+        "unreadable",
+        `Candidate tooling issue ${ref.repo}#${ref.number} cannot be read from GitHub: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+    if (
+      !issue || typeof issue !== "object" || Array.isArray(issue) ||
+      !issue.ref || typeof issue.title !== "string" || typeof issue.body !== "string" ||
+      typeof issue.epic !== "boolean" || !Array.isArray(issue.labels) ||
+      issue.labels.some((label) => typeof label !== "string") ||
+      (issue.state !== "open" && issue.state !== "closed")
+    ) {
+      throw new DirectorRefusal(
+        "unreadable",
+        `Candidate tooling issue ${ref.repo}#${ref.number} returned malformed evidence`,
+      );
+    }
+    let returnedKey: string;
+    try {
+      returnedKey = issueKey(issue.ref);
+    } catch {
+      throw new DirectorRefusal("unreadable", "GitHub returned an invalid candidate reference");
+    }
+    if (returnedKey !== issueKey(ref)) {
+      throw new DirectorRefusal("unreadable", "GitHub returned a different candidate issue");
+    }
+    const repo = supportedRepository(issue.ref.repo);
+    if (!repo || issue.state !== "open") {
+      throw new DirectorRefusal(
+        "conflict",
+        `Candidate tooling issue ${issue.ref.repo}#${issue.ref.number} must be open in a supported WebJamApps repository`,
+      );
+    }
+    verifiedCandidates.push({
+      ref: { repo, number: issue.ref.number },
+      title: issue.title,
+      body: issue.body,
+      state: "open",
+      epic: issue.epic,
+      labels: [...issue.labels].sort(),
+    });
+  }
+  verifiedCandidates.sort((a, b) => issueKey(a.ref).localeCompare(issueKey(b.ref)));
+  const digest = await invocationDigest(JSON.stringify({
+    purpose: "operational-blocker-match",
+    runId: record.runId,
+    coordinator: {
+      tool: identity.tool,
+      sessionId: identity.sessionId,
+      generation: record.coordinator.generation,
+      invocation: record.coordinator.invocation,
+    },
+    scope: record.scope,
+    issue: canonicalIssue,
+    operation: request.operation,
+    ...(pullRequest ? { pullRequest } : {}),
+    ...(resolvedAssignment !== undefined ? { assignment: resolvedAssignment } : {}),
+    ...(resolvedHandoffId !== undefined ? { handoffId: resolvedHandoffId } : {}),
+    // A pre-handoff checkout has no timestamped worker event. Each live probe
+    // has its own read time, while the claim and check evidence must match.
+    observation: resolved.kind === "checkout"
+      ? { ...observation, observedAt: undefined, claimId: resolved.checkout.id }
+      : observation,
+    liveTarget,
+    toolRevision: toolRevision.toLowerCase(),
+    candidates: verifiedCandidates,
+  }));
+  return {
+    runId: record.runId,
+    coordinatorTool: identity.tool,
+    coordinatorSessionId: identity.sessionId,
+    coordinatorGeneration: record.coordinator.generation,
+    issue: canonicalIssue,
+    operation: request.operation,
+    ...(pullRequest ? { pullRequest } : {}),
+    ...(resolvedAssignment !== undefined ? { assignment: resolvedAssignment } : {}),
+    ...(resolvedHandoffId !== undefined ? { handoffId: resolvedHandoffId } : {}),
+    observation,
+    liveTarget,
+    toolRevision: toolRevision.toLowerCase(),
+    candidates: verifiedCandidates,
+    digest,
+  };
+}
+
+/**
+ * Inspect live failure observation, target, installed tool revision, and candidate open tooling
+ * issues before the coordinator attests which single issue blocks the stopped step.
+ */
+export async function challengeOperationalBlocker(
+  runId: string,
+  request: OperationalBlockerRequest,
+  options: DirectorOptions = {},
+  source: OperationalBlockerSource = defaultOperationalBlockerSource(),
+): Promise<OperationalBlockerChallenge> {
+  const identity = await verifyCoordinator(options);
+  const record = await readOwned(runId, identity, options);
+  return await evaluateOperationalBlockerChallenge(record, identity, request, source);
+}
+
+/**
+ * Validate and persist a coordinator's operational-blocker match judgment for this run only.
+ * Rechecks ownership, generation, invocation, live target, observation, tool revision, and live
+ * GitHub issue evidence under the ownership and run locks before saving atomically.
+ */
+export function attestOperationalBlocker(
+  runId: string,
+  request: OperationalBlockerRequest,
+  input: unknown,
+  options: DirectorOptions = {},
+  source: OperationalBlockerSource = defaultOperationalBlockerSource(),
+): Promise<OperationalBlocker> {
+  return refusing(async () => {
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A structured operational blocker judgment with digest, matches and reason is required",
+      );
+    }
+    const body = input as Record<string, unknown>;
+    if ("workerMessage" in body) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A worker message alone cannot establish an operational blocker; verify the stopped check observation and repository issue evidence",
+      );
+    }
+    if ("observation" in body && (body.observation === null || body.observation === undefined)) {
+      throw new DirectorRefusal(
+        "unreadable",
+        "A missing or null observation cannot establish an operational blocker",
+      );
+    }
+    const allowedInputKeys = new Set(["digest", "matches", "reason"]);
+    for (const key of Object.keys(body)) {
+      if (!allowedInputKeys.has(key)) {
+        throw new DirectorRefusal(
+          "conflict",
+          `Unexpected judgment field "${key}"; supply only digest, matches and reason`,
+        );
+      }
+    }
+    const { digest, matches, reason } = body;
+    if (typeof digest !== "string" || !OB_SHA256_RE.test(digest)) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A structured operational blocker judgment requires a valid challenge digest",
+      );
+    }
+    if (!Array.isArray(matches)) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A structured operational blocker judgment requires a matches list",
+      );
+    }
+    if (matches.length === 0) {
+      throw new DirectorRefusal(
+        "conflict",
+        "No matching open tooling issue was verified; scope was not expanded",
+      );
+    }
+    if (matches.length > 1) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Multiple plausible tooling issues remain; cannot expand scope without one unique verified match",
+      );
+    }
+    const rawMatch = matches[0];
+    if (
+      !rawMatch || typeof rawMatch !== "object" || Array.isArray(rawMatch) ||
+      Object.keys(rawMatch).sort().join(",") !== "number,repo" ||
+      typeof (rawMatch as { repo?: unknown }).repo !== "string" ||
+      typeof (rawMatch as { number?: unknown }).number !== "number"
+    ) {
+      throw new DirectorRefusal("conflict", "Matched tooling issue must name repo and number");
+    }
+    const matchRef = rawMatch as IssueRef;
+    let matchKey: string;
+    try {
+      matchKey = issueKey(matchRef);
+    } catch {
+      throw new DirectorRefusal("conflict", "Matched tooling issue reference is invalid");
+    }
+    if (!supportedRepository(matchRef.repo)) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Matched tooling issue repository ${matchRef.repo} is not a supported WebJamApps repository`,
+      );
+    }
+    if (
+      typeof reason !== "string" || reason.trim().length === 0 || reason.length > 500 ||
+      hasControlCharacter(reason)
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "A concise single-line reason binding the observed failure to the tooling issue is required",
+      );
+    }
+    const identity = await verifyCoordinator(options);
+    const call = await invocation(identity, options);
+    return await withFileLock(ownershipLockPath(options), async () => {
+      await recheckIdentity(identity, options);
+      if (!sameInvocation(call, await invocation(identity, options))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The Director invocation changed while waiting for the lock",
+        );
+      }
+      return await withFileLock(runPaths(runId, options).lock, async () => {
+        await recheckIdentity(identity, options);
+        if (!sameInvocation(call, await invocation(identity, options))) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while waiting for the lock",
+          );
+        }
+        const record = await readOwned(runId, identity, options, call);
+        const challenge = await evaluateOperationalBlockerChallenge(
+          record,
+          identity,
+          request,
+          source,
+        );
+        if (challenge.digest !== digest.toLowerCase()) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Operational blocker evidence changed; reassess before recording",
+          );
+        }
+        const matched = challenge.candidates.find((candidate) =>
+          issueKey(candidate.ref) === matchKey
+        );
+        if (!matched) {
+          throw new DirectorRefusal(
+            "conflict",
+            `Matched tooling issue ${matchRef.repo}#${matchRef.number} is not in the verified challenge`,
+          );
+        }
+        // Recheck coordinator identity, owning invocation, and run record immediately before
+        // saving while both the ownership lock and run lock are held, after all async reads.
+        await recheckIdentity(identity, options);
+        const latestCall = await invocation(identity, options);
+        if (!sameInvocation(call, latestCall)) {
+          throw new DirectorRefusal(
+            "conflict",
+            "The Director invocation changed while verifying operational blocker evidence",
+          );
+        }
+        const latestRecord = await readOwned(runId, identity, options, latestCall);
+        if (
+          latestRecord.coordinator.generation !== record.coordinator.generation ||
+          latestRecord.updatedAt !== record.updatedAt
+        ) {
+          throw new DirectorRefusal(
+            "conflict",
+            "Run state changed while verifying operational blocker evidence; reassess before recording",
+          );
+        }
+        const now = nowIso(options);
+        const observedMs = Date.parse(challenge.observation.observedAt);
+        const checkedAt = Number.isFinite(observedMs) && Date.parse(now) < observedMs
+          ? challenge.observation.observedAt
+          : now;
+        const blocker: OperationalBlocker = {
+          id: crypto.randomUUID(),
+          issue: challenge.issue,
+          ...(challenge.pullRequest ? { pullRequest: challenge.pullRequest } : {}),
+          ...(challenge.operation === "checkout"
+            ? (() => {
+              const attempt = resolveCurrentOperationalAttempt(
+                latestRecord,
+                challenge.issue,
+                request,
+              );
+              if (attempt.kind !== "checkout") {
+                throw new DirectorRefusal("conflict", "Checkout changed");
+              }
+              return {
+                checkoutLink: {
+                  checkoutId: attempt.checkout.id,
+                  link: structuredClone(attempt.link),
+                },
+              };
+            })()
+            : {}),
+          ...(challenge.assignment !== undefined ? { assignment: challenge.assignment } : {}),
+          ...(challenge.handoffId !== undefined ? { handoffId: challenge.handoffId } : {}),
+          operation: challenge.operation,
+          observation: challenge.observation,
+          toolRevision: challenge.toolRevision,
+          blockerIssue: `${matched.ref.repo}#${matched.ref.number}`,
+          reason: reason.trim(),
+          judgmentDigest: challenge.digest,
+          coordinatorSessionId: latestRecord.coordinator.sessionId,
+          coordinatorGeneration: latestRecord.coordinator.generation,
+          lastCheckedAt: checkedAt,
+          nextStep: "follow-upstream",
+        };
+        const next = addOperationalBlocker(latestRecord, blocker);
+        await save(next, options);
+        return blocker;
+      }, options);
+    }, options);
+  });
 }
