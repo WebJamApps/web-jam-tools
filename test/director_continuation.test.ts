@@ -8,8 +8,10 @@ import {
   beginContinuation,
   newRunRecord,
   observeContinuation,
+  parseRunRecord,
   recordContinuationRecovery,
   recordHandoffOutcome,
+  releaseAllowanceShares,
   setAssignmentProgress,
 } from "../src/director/record.ts";
 
@@ -105,6 +107,58 @@ Deno.test("recordContinuationRecovery preserves original attempt, saved answers,
     },
   });
   rec = observeContinuation(rec, key, "cont-1", { exitCode: 1 }, false, undefined, now);
+
+  const partiallyReleased = releaseAllowanceShares(rec, {
+    runId: rec.runId,
+    coordinatorSessionId: rec.coordinator.sessionId,
+    coordinatorGeneration: rec.coordinator.generation,
+    key,
+    handoffId,
+    continuationId: "cont-1",
+    worker: rec.assignments[0].worker,
+    worktree: rec.assignments[0].worktree,
+    shares: [{ allowance: "agy-gemini", roles: ["worker"] }],
+    basis: "operator-accepted",
+    reason: "Worker share released",
+    evidence: "receipt",
+    authorization: "approved",
+  }, now);
+  const recoveredPartial = recordContinuationRecovery(partiallyReleased, {
+    key,
+    continuationId: "cont-1",
+    decision: "refused-before-delivery",
+    evidenceSource: "launcher-receipt",
+    reason: "worker-busy",
+    now,
+  });
+  parseRunRecord(recoveredPartial, recoveredPartial.runId);
+  assertEquals(
+    activeAssignment(recoveredPartial, key)?.continuation?.allowanceReservation?.releases?.length,
+    1,
+  );
+  const observedInput = structuredClone(partiallyReleased);
+  const observedId = "22222222-2222-4222-8222-222222222222";
+  observedInput.assignments[0].continuation!.id = observedId;
+  const observedPartial = recordContinuationRecovery(observedInput, {
+    key,
+    continuationId: observedId,
+    decision: "message-arrived-finished",
+    evidenceSource: "transcript",
+    reason: "verified result",
+    now,
+    finished: {
+      turnStatus: "finished",
+      observableChange: true,
+      observedEffort: "high",
+      observedUltracode: "off",
+      worktreeDigest: "a".repeat(64),
+    },
+  });
+  parseRunRecord(observedPartial, observedPartial.runId);
+  assertEquals(
+    activeAssignment(observedPartial, key)?.continuation?.allowanceReservation?.releases?.length,
+    1,
+  );
 
   // Indeterminate holds without releasing reservation.
   const indet = recordContinuationRecovery(rec, {

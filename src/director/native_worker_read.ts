@@ -29,6 +29,7 @@ import {
   hasBlockingQuestion,
   type NativeContinuationRead,
   nativeDeliveryOwner,
+  reservationReleased,
   type RunRecord,
 } from "./record.ts";
 import { type DirectorOptions, recordNativeContinuationRead, requireRecovered } from "./run.ts";
@@ -159,7 +160,7 @@ function verifyReservation(
     throw new DirectorRefusal("conflict", "The continuation belongs to a stale coordinator");
   }
   if (
-    continuation.allowanceReservation?.releasedAt ||
+    reservationReleased(continuation.allowanceReservation) ||
     (assignment.skill === "work-issue" &&
       !continuation.allowanceReservation?.allowances.includes("codex"))
   ) {

@@ -1,5 +1,5 @@
 /** Bind planning judgments to freshly inspected issue and existing-work evidence. */
-import { codexOverride, launchReservations } from "./codex_reservation_override.ts";
+import { codexOverride, readLaunchReservations } from "./codex_reservation_override.ts";
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { join } from "@std/path";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
@@ -22,7 +22,6 @@ import { type Capacity, readAgyBalances } from "./quota.ts";
 import { type NativeListing, readNativeListing } from "./native_capacity.ts";
 import { pairAvailable, type PlanChoice, type PlanEvidence } from "./plan.ts";
 import {
-  activeAllowanceReservations,
   type AllowanceFitEvaluation,
   codexWindowLabel,
   countTerminalLiveJobs,
@@ -31,7 +30,9 @@ import {
   nativeWorkersToListing,
   type PendingReservationRef,
   readExternalLocalJobs,
+  readReservedAllowances,
   resolveTerminalOriginDetail,
+  verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "./terminal_capacity.ts";
 import {
@@ -460,7 +461,6 @@ export async function challengePlan(
     throw new Error("A Director run is unreadable");
   }
   const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
-  const activeReservations = activeAllowanceReservations(runRecords).counts;
   const terminalResolution = await resolveTerminalOriginDetail(options);
   const currentTerminal = terminalResolution.origin;
   const externalJobs = await readExternalLocalJobs(currentTerminal, options);
@@ -473,6 +473,12 @@ export async function challengePlan(
     externalJobs,
     budget: DIRECTOR_TERMINAL_LIMIT,
   });
+  const activeReservations = (await readReservedAllowances({
+    coordinatorSessionId: identity.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
+  })).counts;
   const liveNativeCount =
     Object.entries(nativeListing).filter(([name, status]) =>
       name !== "/root" && (status === "running" || status === "idle")
@@ -824,6 +830,13 @@ export async function readAssessedPlan(
         );
       }
     }
+    await verifyPendingClaimNotRunning({
+      runs: runRecords,
+      exclude,
+      coordinatorSessionId: record.coordinator.sessionId,
+      nativeListing,
+      externalJobs,
+    });
   }
   const terminalReport = await countTerminalLiveJobs({
     currentTerminal,
@@ -835,12 +848,13 @@ export async function readAssessedPlan(
     budget: saved.places,
     exclude,
   });
-  const observedLive = new Set(
-    terminalReport.jobs.flatMap((job) =>
-      job.runId && job.assignmentKey ? [`${job.runId}\0${job.assignmentKey.toLowerCase()}`] : []
-    ),
-  );
-  const reserved = await launchReservations(record, options, runRecords, exclude, observedLive);
+  const reserved = await readLaunchReservations(record, options, {
+    coordinatorSessionId: record.coordinator.sessionId,
+    runs: runRecords,
+    nativeListing,
+    externalJobs,
+    exclude,
+  });
   let codexLabels = current.capacities.codex.windowLabels;
   if (!codexLabels && !source.capacities && current.capacities.codex.remaining.length > 0) {
     try {

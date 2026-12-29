@@ -37,6 +37,7 @@ import {
   hasPendingWriteForPr,
   nativeDeliveryOwner,
   prestartRefusalReason,
+  reservationReleased,
   type RunRecord,
 } from "./record.ts";
 import { type ListRequest, verifyListRequest } from "./invocation.ts";
@@ -1119,7 +1120,7 @@ export async function recoverIssueContinuation(
         owner.generation === continuation.coordinatorGeneration
       );
       if (
-        continuation.allowanceReservation?.releasedAt ||
+        reservationReleased(continuation.allowanceReservation) ||
         (external && (
           owners.length !== 1 || owners[0].sessionId !== external.coordinatorSessionId ||
           external.sessionId !== assignment.worker.sessionRef ||

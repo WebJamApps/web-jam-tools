@@ -28,6 +28,7 @@ import {
   hasPendingWriteForPr,
   isActive,
   nativeDeliveryOwner,
+  reservationReleased,
   type RunRecord,
 } from "./record.ts";
 import { listRuns } from "./store.ts";
@@ -554,7 +555,7 @@ async function checkIssueClaims(
       assignment.pullRequest.number,
       assignment.pullRequest.verifiedHead,
     )) ||
-    !reservation?.allowances.includes("codex") || reservation.releasedAt ||
+    !reservation?.allowances.includes("codex") || reservationReleased(reservation) ||
     hasBlockingQuestion(record, key, assignmentAllowances(assignment)) ||
     record.transferIntents?.some((intent) =>
       intent.assignment.toLowerCase() === key && intent.status !== "completed"

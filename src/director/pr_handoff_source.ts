@@ -1,6 +1,6 @@
 /** Production evidence for a guarded, independent PR review handoff. */
 import { UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
-import { launchReservations } from "./codex_reservation_override.ts";
+import { readLaunchReservations } from "./codex_reservation_override.ts";
 import {
   isoTimestampMs,
   isSignedReviewBody,
@@ -21,6 +21,7 @@ import {
   evaluateAllowanceFit,
   nativeWorkersToListing,
   readExternalLocalJobs,
+  readLaunchBalances,
   resolveTerminalOriginDetail,
 } from "./terminal_capacity.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
@@ -373,11 +374,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     key: assignmentKey(repository, number, "pr"),
     onlyIntended: true,
   });
-  const requirePlace = async (
-    sessionId: string,
-    runs: RunRecord[],
-    exclude: ReturnType<typeof ownClaim>,
-  ) => {
+  const readActivity = async (sessionId: string) => {
     let nativeListing: NativeListing;
     if (dependencies.nativeListing) {
       nativeListing = await dependencies.nativeListing(sessionId, options);
@@ -393,6 +390,16 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     const terminalResolution = await resolveTerminalOriginDetail(options);
     const currentTerminal = terminalResolution.origin;
     const externalJobs = await readExternalLocalJobs(currentTerminal, options);
+    return { nativeListing, terminalResolution, currentTerminal, externalJobs };
+  };
+  const requirePlace = async (
+    sessionId: string,
+    runs: RunRecord[],
+    exclude: ReturnType<typeof ownClaim>,
+  ) => {
+    const { nativeListing, terminalResolution, currentTerminal, externalJobs } = await readActivity(
+      sessionId,
+    );
     const terminalReport = await countTerminalLiveJobs({
       currentTerminal,
       terminalOriginFailure: terminalResolution.failureReason,
@@ -587,10 +594,25 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     let available = workerCheck.status === "available";
     let reviewerAvailable = skill === "pr-review" ||
       (!!reviewAllowance && reviewCheck.status === "available");
-    const check = (options.readAllowanceBalances || claude) && (available || reviewerAvailable);
-    const balances = check ? await options.readAllowanceBalances?.() : undefined;
-    const reserved = await launchReservations(record, options, runs, exclude);
-    if (check) {
+    const needed: Allowance[] = [
+      ...(available && workerAllowance ? [workerAllowance] : []),
+      ...(reviewerAvailable && separateReview ? [separateReview] : []),
+    ];
+    if (needed.length) {
+      const toRead = claude ? needed.filter((name) => name !== "claude-code") : needed;
+      const balances = toRead.length
+        ? await readLaunchBalances(toRead, options)
+        : options.readAllowanceBalances
+        ? await options.readAllowanceBalances()
+        : {};
+      const { nativeListing, externalJobs } = await readActivity(record.coordinator.sessionId);
+      const reserved = await readLaunchReservations(record, options, {
+        coordinatorSessionId: record.coordinator.sessionId,
+        runs,
+        nativeListing,
+        externalJobs,
+        exclude,
+      });
       const fits = (allowance: Allowance, remaining: number[]) => {
         const required = minimums?.[allowance];
         if (allowance === "agy-claude-gpt") {
@@ -614,16 +636,18 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
           required,
         });
       };
-      if (
-        available && workerAllowance && balances &&
-        (balances[workerAllowance] || workerAllowance === "agy-claude-gpt")
-      ) {
-        available = fits(workerAllowance, balances[workerAllowance] ?? []);
+      if (available && workerAllowance) {
+        available = fits(
+          workerAllowance,
+          balances[workerAllowance] ??
+            (workerAllowance === "claude-code" ? claude?.remaining : undefined) ?? [],
+        );
       }
       if (reviewerAvailable && separateReview) {
         reviewerAvailable = fits(
           separateReview,
-          balances?.[separateReview] ?? claude?.remaining ?? [],
+          balances[separateReview] ??
+            (separateReview === "claude-code" ? claude?.remaining : undefined) ?? [],
         );
       }
     }

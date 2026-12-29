@@ -10,7 +10,9 @@ import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
 import { routingCapacity } from "../src/director/routing_capacity.ts";
 import type { OpusCapacityEvidence } from "../src/director/quota.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
-import { activeAssignment } from "../src/director/record.ts";
+import { activeAssignment, takeOver } from "../src/director/record.ts";
+import { nativeTaskName } from "../src/director/native_handoff.ts";
+import type { ExternalLocalJob } from "../src/director/terminal_capacity.ts";
 import {
   claimAssignment,
   claimRoutingLaunch,
@@ -31,6 +33,7 @@ import {
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import { fakeAgyWrapper } from "./support/director_fake_agy.ts";
 import {
+  ASTRA_AUTHOR,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -1229,4 +1232,536 @@ Deno.test("fallback interrupts on each side of the label edit, resumes twice, an
       [0.15, 0.15],
     );
     await finishAssignment(runA.runId, key, handoffAfter, "completed", "done", dirA);
+  }));
+
+Deno.test("stale coordinator generation after takeover A -> B -> A is refused in planning and at launch without rewriting generation", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, "work on urgent issues");
+
+    const termA = { kind: "tty" as const, id: "tty:/dev/pts/71", tty: "/dev/pts/71" };
+    const termB = { kind: "tty" as const, id: "tty:/dev/pts/72", tty: "/dev/pts/72" };
+
+    const dirB = fx.options(SESSION_B, {
+      readTerminalOrigin: () => Promise.resolve(termB),
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.95] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.15 },
+    });
+    const runB = await startRun({
+      kind: "urgent",
+      repository: "WebJamApps/web-jam-back",
+      goal: "Competing 30% Gemini claims",
+    }, dirB);
+    for (const number of [41, 42]) {
+      await claimAssignment(runB.runId, {
+        repository: "WebJamApps/web-jam-back",
+        number,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+      }, dirB);
+    }
+
+    const dirA = fx.options(SESSION_A, {
+      readTerminalOrigin: () => Promise.resolve(termA),
+      readAllowanceBalances: () =>
+        Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.42, 0.9] }),
+      allowanceMinimums: { codex: 0.1, "agy-gemini": 0.12 },
+    });
+    const runA = await startRun(EPIC_SCOPE, dirA);
+
+    const issue = structuredClone(original);
+    let launches = 0;
+    const discover = (scope: DiscoveryScope) => discoverWithLabels(issue.labels)(scope);
+    const planSource = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [0.9, 0.9] },
+          "claude-code": { status: "exhausted" as const, remaining: [] },
+          "agy-gemini": { status: "available" as const, remaining: [0.42, 0.9] },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+    };
+    const cap = (tool: string) =>
+      Promise.resolve(tool === "claude-code" ? "exhausted" as const : "available" as const);
+    const pickup: PickupSource = {
+      capacity: (pending) =>
+        routingCapacity(
+          runA.runId,
+          `${repo.toLowerCase()}#2355`,
+          (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
+          cap,
+          dirA,
+          pending,
+        ),
+      readIssue: () => Promise.resolve(structuredClone(issue)),
+      editLabels: (_r, _n, remove, add) => {
+        issue.labels = [...issue.labels.filter((l) => l !== remove), add];
+        return Promise.resolve();
+      },
+    };
+    const cmdOpts = {
+      director: dirA,
+      discover,
+      planSource,
+      pickup,
+      readiness: {
+        ...readiness,
+        issue: () =>
+          Promise.resolve({
+            state: "OPEN",
+            labels: [...issue.labels],
+            body: issue.body,
+            totalBlockedBy: 0,
+            openBlockedBy: 0,
+          }),
+      },
+      queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+      toolCapacity: cap,
+      reviewRanks: () => Promise.resolve({ neon: 2, astra: 3 }),
+      launchAgy: () => {
+        launches++;
+        return Promise.resolve({
+          evidence: {
+            reportedModel: "gemini-4-neon-high",
+            sessionRef: "neon-stale-gen",
+            observedEffort: "high",
+            exitCode: 0,
+          },
+          turn: "finished" as const,
+        });
+      },
+    };
+
+    const attestNeon = async () => {
+      const ch = await directorCommand(["challenge-plan", runA.runId], cmdOpts) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", runA.runId], {
+        ...cmdOpts,
+        assessmentInput: {
+          digest: ch.digest,
+          places: 3,
+          minimums: { "agy-gemini": 0.12, codex: 0.1 },
+          choices: [{
+            key: `${repo.toLowerCase()}#2355`,
+            worker: "gemini-4-neon-high",
+            tool: "agy",
+            effort: "high",
+            reviewer: "Astra",
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+      });
+    };
+    await attestNeon();
+    const prepared = await directorCommand(
+      ["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"],
+      cmdOpts,
+    ) as { routeId: string; handoffId: string };
+
+    // Take over Run A: SESSION_A (gen 1) -> SESSION_B (gen 2) -> SESSION_A (gen 3).
+    const saved = await readRun(runA.runId, dirA);
+    assert("record" in saved);
+    const key = `${repo}#2355`;
+    const takenB = takeOver(
+      saved.record,
+      { sessionId: SESSION_B, author: ASTRA_AUTHOR },
+      "2026-12-22T10:00:00.000Z",
+    );
+    const takenBackA = takeOver(
+      takenB,
+      {
+        sessionId: SESSION_A,
+        author: ASTRA_AUTHOR,
+        ...(saved.record.coordinator.invocation
+          ? { invocation: saved.record.coordinator.invocation }
+          : {}),
+      },
+      "2026-12-22T10:05:00.000Z",
+    );
+    await saveRecord(takenBackA, dirA);
+    await attestNeon();
+
+    const pendingClaim = {
+      runId: runA.runId,
+      key,
+      handoffId: prepared.handoffId,
+      routeId: prepared.routeId,
+      worker: { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" },
+      reviewer: "Astra",
+    };
+
+    // Both planning and launch refuse the gen-1 claim at gen 3.
+    await assertRejects(
+      () => readAssessedPlan(runA.runId, discover, dirA, planSource, pendingClaim),
+      Error,
+      "earlier or unverified coordinator generation",
+    );
+    await assertRejects(
+      () =>
+        directorCommand(["launch-opus-fallback", runA.runId, prepared.routeId, "/tmp"], cmdOpts),
+      Error,
+      "earlier or unverified coordinator generation",
+    );
+    assertEquals(launches, 0);
+
+    // The gen-1 claim is preserved untouched and its generation is NOT rewritten to 3.
+    const afterRefusal = await readRun(runA.runId, dirA);
+    assert("record" in afterRefusal);
+    assertEquals(afterRefusal.record.coordinator.generation, 3);
+    const preserved = activeAssignment(afterRefusal.record, key);
+    assertEquals(preserved?.status, "intended");
+    assertEquals(preserved?.handoffs.at(-1)?.coordinatorGeneration, 1);
+
+    // Missing coordinatorGeneration is also refused in both planning and launch.
+    const withoutGen = structuredClone(saved.record);
+    delete activeAssignment(withoutGen, key)!.handoffs.at(-1)!.coordinatorGeneration;
+    await saveRecord(withoutGen, dirA);
+    await attestNeon();
+    await assertRejects(
+      () => readAssessedPlan(runA.runId, discover, dirA, planSource, pendingClaim),
+      Error,
+      "earlier or unverified coordinator generation",
+    );
+    await assertRejects(
+      () =>
+        directorCommand(["launch-opus-fallback", runA.runId, prepared.routeId, "/tmp"], cmdOpts),
+      Error,
+      "earlier or unverified coordinator generation",
+    );
+    assertEquals(launches, 0);
+  }));
+
+Deno.test("fallback launch refuses when exact pending handoff is already running as native Terra or external Neon", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const termA = { kind: "tty" as const, id: "tty:/dev/pts/81", tty: "/dev/pts/81" };
+
+    // Part A: Terra native worker running for the exact pending handoff.
+    {
+      const issue = structuredClone(original);
+      let nativeWorkers: string[] = [];
+      let nativeListing: Record<string, "running" | "idle" | "completed" | "failed"> = {
+        "/root": "running",
+      };
+      const dirA = fx.options(SESSION_A, {
+        readTerminalOrigin: () => Promise.resolve(termA),
+        readNativeListing: () => Promise.resolve(nativeListing),
+        readExternalJobs: () => Promise.resolve([]),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9, 0.9] }),
+        allowanceMinimums: { codex: 0.1 },
+      });
+      const runA = await startRun(EPIC_SCOPE, dirA);
+      const discover = (scope: DiscoveryScope) => discoverWithLabels(issue.labels)(scope);
+      const planSource = {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve(nativeWorkers),
+        capacities: () =>
+          Promise.resolve({
+            codex: { status: "available" as const, remaining: [0.9, 0.9] },
+            "claude-code": { status: "exhausted" as const, remaining: [] },
+            "agy-gemini": { status: "exhausted" as const, remaining: [] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          }),
+      };
+      const cap = (tool: string) =>
+        Promise.resolve(tool === "codex" ? "available" as const : "exhausted" as const);
+      const pickup: PickupSource = {
+        capacity: (pending) =>
+          routingCapacity(
+            runA.runId,
+            `${repo.toLowerCase()}#2355`,
+            (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
+            cap,
+            dirA,
+            pending,
+          ),
+        readIssue: () => Promise.resolve(structuredClone(issue)),
+        editLabels: (_r, _n, remove, add) => {
+          issue.labels = [...issue.labels.filter((l) => l !== remove), add];
+          return Promise.resolve();
+        },
+      };
+      const cmdOpts = {
+        director: dirA,
+        discover,
+        planSource,
+        pickup,
+        readiness: {
+          ...readiness,
+          issue: () =>
+            Promise.resolve({
+              state: "OPEN",
+              labels: [...issue.labels],
+              body: issue.body,
+              totalBlockedBy: 0,
+              openBlockedBy: 0,
+            }),
+        },
+        queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+        toolCapacity: cap,
+        reviewRanks: () => Promise.resolve({ terra: 1, astra: 3 }),
+        launchAgy: () => Promise.reject(new Error("Terra fallback should not launch Neon")),
+      };
+
+      const challenge = await directorCommand(["challenge-plan", runA.runId], cmdOpts) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", runA.runId], {
+        ...cmdOpts,
+        assessmentInput: {
+          digest: challenge.digest,
+          places: 3,
+          minimums: { codex: 0.1 },
+          choices: [{
+            key: `${repo.toLowerCase()}#2355`,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "xhigh",
+            reviewer: "Astra",
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+      });
+      const prepared = await directorCommand(
+        ["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"],
+        cmdOpts,
+      ) as { routeId: string; handoffId: string };
+      const task = await nativeTaskName(
+        prepared.handoffId,
+        repo,
+        2355,
+        "work-issue",
+        "gpt-6.1-terra",
+        "xhigh",
+      );
+      const nativePath = `/root/${task}`;
+      const pendingClaim = {
+        runId: runA.runId,
+        key: `${repo}#2355`,
+        handoffId: prepared.handoffId,
+        routeId: prepared.routeId,
+        worker: { tool: "codex" as const, model: "gpt-6.1-terra", effort: "xhigh" },
+        reviewer: "Astra",
+      };
+
+      // Planning refuses when the exact native worker is already running in the attested snapshot.
+      nativeWorkers = [nativePath];
+      const liveChallenge = await directorCommand(["challenge-plan", runA.runId], cmdOpts) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", runA.runId], {
+        ...cmdOpts,
+        assessmentInput: {
+          digest: liveChallenge.digest,
+          places: 3,
+          minimums: { codex: 0.1 },
+          choices: [{
+            key: `${repo.toLowerCase()}#2355`,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "xhigh",
+            reviewer: "Astra",
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+      });
+      await assertRejects(
+        () => readAssessedPlan(runA.runId, discover, dirA, planSource, pendingClaim),
+        Error,
+        "already running as a native worker",
+      );
+
+      // Even if planning saw an empty listing, the lock refuses when the worker is live.
+      nativeWorkers = [];
+      const emptyChallenge = await directorCommand(["challenge-plan", runA.runId], cmdOpts) as {
+        digest: string;
+      };
+      await directorCommand(["attest-plan", runA.runId], {
+        ...cmdOpts,
+        assessmentInput: {
+          digest: emptyChallenge.digest,
+          places: 3,
+          minimums: { codex: 0.1 },
+          choices: [{
+            key: `${repo.toLowerCase()}#2355`,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort: "xhigh",
+            reviewer: "Astra",
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+      });
+      nativeListing = { "/root": "running", [nativePath]: "running" };
+      await assertRejects(
+        () =>
+          directorCommand(["launch-opus-fallback", runA.runId, prepared.routeId, "/tmp"], cmdOpts),
+        Error,
+        "already running as a native worker",
+      );
+      const saved = await readRun(runA.runId, dirA);
+      assert("record" in saved);
+      assertEquals(saved.record.routingIntents?.[0].status, "verified");
+      assertEquals(activeAssignment(saved.record, `${repo}#2355`)?.status, "intended");
+      assertEquals(
+        activeAssignment(saved.record, `${repo}#2355`)?.handoffs.at(-1)?.allowanceReservation
+          ?.releasedAt,
+        undefined,
+      );
+    }
+
+    // Part B: Neon external job already running for the exact pending handoff with a free slot.
+    {
+      const issue = structuredClone(original);
+      let launches = 0;
+      let externalJobs: ExternalLocalJob[] = [];
+      const dirA = fx.options(SESSION_A, {
+        stateDir: `${fx.root}/neon-live/director`,
+        readTerminalOrigin: () => Promise.resolve(termA),
+        readNativeListing: () => Promise.resolve({ "/root": "running" }),
+        readExternalJobs: () => Promise.resolve(externalJobs),
+        readAllowanceBalances: () =>
+          Promise.resolve({ codex: [0.9, 0.9], "agy-gemini": [0.9, 0.9] }),
+        allowanceMinimums: { codex: 0.1, "agy-gemini": 0.12 },
+      });
+      const runA = await startRun(EPIC_SCOPE, dirA);
+      const discover = (scope: DiscoveryScope) => discoverWithLabels(issue.labels)(scope);
+      const planSource = {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities: () =>
+          Promise.resolve({
+            codex: { status: "available" as const, remaining: [0.9, 0.9] },
+            "claude-code": { status: "exhausted" as const, remaining: [] },
+            "agy-gemini": { status: "available" as const, remaining: [0.9, 0.9] },
+            "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+          }),
+      };
+      const cap = (tool: string) =>
+        Promise.resolve(tool === "claude-code" ? "exhausted" as const : "available" as const);
+      const pickup: PickupSource = {
+        capacity: (pending) =>
+          routingCapacity(
+            runA.runId,
+            `${repo.toLowerCase()}#2355`,
+            (claim) => readAssessedPlan(runA.runId, discover, dirA, planSource, claim),
+            cap,
+            dirA,
+            pending,
+          ),
+        readIssue: () => Promise.resolve(structuredClone(issue)),
+        editLabels: (_r, _n, remove, add) => {
+          issue.labels = [...issue.labels.filter((l) => l !== remove), add];
+          return Promise.resolve();
+        },
+      };
+      const cmdOpts = {
+        director: dirA,
+        discover,
+        planSource,
+        pickup,
+        readiness: {
+          ...readiness,
+          issue: () =>
+            Promise.resolve({
+              state: "OPEN",
+              labels: [...issue.labels],
+              body: issue.body,
+              totalBlockedBy: 0,
+              openBlockedBy: 0,
+            }),
+        },
+        queueSource: { inspect: () => Promise.reject(new Error("unexpected PR read")) },
+        toolCapacity: cap,
+        reviewRanks: () => Promise.resolve({ neon: 2, astra: 3 }),
+        launchAgy: () => {
+          launches++;
+          return Promise.resolve({
+            evidence: {
+              reportedModel: "gemini-4-neon-high",
+              sessionRef: "neon-duplicate",
+              observedEffort: "high",
+              exitCode: 0,
+            },
+            turn: "finished" as const,
+          });
+        },
+      };
+
+      const attestNeon = async () => {
+        const ch = await directorCommand(["challenge-plan", runA.runId], cmdOpts) as {
+          digest: string;
+        };
+        await directorCommand(["attest-plan", runA.runId], {
+          ...cmdOpts,
+          assessmentInput: {
+            digest: ch.digest,
+            places: 3,
+            minimums: { codex: 0.1, "agy-gemini": 0.12 },
+            choices: [{
+              key: `${repo.toLowerCase()}#2355`,
+              worker: "gemini-4-neon-high",
+              tool: "agy",
+              effort: "high",
+              reviewer: "Astra",
+              minutes: 30,
+              uncertain: true,
+              fitsCapacity: true,
+            }],
+          },
+        });
+      };
+      await attestNeon();
+      const prepared = await directorCommand(
+        ["prepare-opus-fallback", runA.runId, repo, "2355", "/tmp"],
+        cmdOpts,
+      ) as { routeId: string; handoffId: string };
+      const pendingClaim = {
+        runId: runA.runId,
+        key: `${repo}#2355`,
+        handoffId: prepared.handoffId,
+        routeId: prepared.routeId,
+        worker: { tool: "agy" as const, model: "gemini-4-neon-high", effort: "high" },
+        reviewer: "Astra",
+      };
+
+      // Planning refuses when an external job names this exact pending handoff.
+      externalJobs = [{ id: "pid:9999", tool: "agy", handoffId: prepared.handoffId }];
+      await attestNeon();
+      await assertRejects(
+        () => readAssessedPlan(runA.runId, discover, dirA, planSource, pendingClaim),
+        Error,
+        "already has live external worker activity",
+      );
+      // Launch under lock also refuses even when the external job appears after planning.
+      await assertRejects(
+        () =>
+          directorCommand(["launch-opus-fallback", runA.runId, prepared.routeId, "/tmp"], cmdOpts),
+        Error,
+        "already has live external worker activity",
+      );
+      assertEquals(launches, 0);
+      const saved = await readRun(runA.runId, dirA);
+      assert("record" in saved);
+      assertEquals(saved.record.routingIntents?.[0].status, "verified");
+      assertEquals(activeAssignment(saved.record, `${repo}#2355`)?.status, "intended");
+      assertEquals(
+        activeAssignment(saved.record, `${repo}#2355`)?.handoffs.at(-1)?.allowanceReservation
+          ?.releasedAt,
+        undefined,
+      );
+    }
   }));

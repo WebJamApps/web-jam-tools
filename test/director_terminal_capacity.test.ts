@@ -15,26 +15,57 @@ import {
   CODEX_CLIENT_START_BOUNDS_BASH,
   countTerminalLiveJobs,
   evaluateAllowanceFit,
+  type ExternalLocalJob,
   readAgyProcesses,
   readCoordinatorNativeListing,
+  readReservedAllowances,
   resolveTerminalOrigin,
   resolveTerminalOriginDetail,
+  verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
 import {
   claimAssignment,
+  claimContinuation,
+  recordAgyWorkerStart,
   recordOutcome,
   recordRoutingIntent,
   startRun,
 } from "../src/director/run.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
 import {
+  observeContinuation,
+  parseRunRecord,
+  type RunRecord,
+  takeOver,
+} from "../src/director/record.ts";
+import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import {
+  ASTRA_AUTHOR,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+import {
+  AFTER,
+  balance,
+  continuedRun,
+  endOriginal,
+  expectedTotals,
+  heldRun,
+  NEON,
+  OTHER_KEY,
+  OTHER_RUN,
+  proceed,
+  release,
+  replacedContinuation,
+  REQUEST,
+  reservation,
+  RESERVATION_CASES,
+  sized,
+  TERRA,
+} from "./support/director_reservation_fixture.ts";
 
 Deno.test("terminal origin verifies a real tmux command and caller ancestry", async () => {
   const dir = await Deno.makeTempDir();
@@ -2314,3 +2345,532 @@ fi
     );
   },
 );
+
+Deno.test("released amounts contribute nothing while every other commitment stays counted", async () => {
+  for (const item of RESERVATION_CASES) {
+    const runs = [item.run()];
+    assertEquals(activeAllowanceReservations(runs), expectedTotals(item), item.name);
+    const shared = { coordinatorSessionId: SESSION_A, runs, nativeListing: {}, externalJobs: [] };
+    assertEquals(await readReservedAllowances(shared), expectedTotals(item), item.name);
+  }
+});
+
+Deno.test("an estimate for Claude Code needs its windows even with nothing else reserved", () => {
+  const fit = (
+    allowance: "claude-code" | "codex",
+    remaining: number[],
+    required?: number,
+  ) =>
+    evaluateAllowanceFit({
+      allowance,
+      remaining,
+      activeReserved: 0,
+      activeCount: 0,
+      unsized: 0,
+      required,
+    });
+  assertEquals(fit("claude-code", [], 0.1).fits, false);
+  assertEquals(fit("claude-code", [], 0.1).reason, "missing-evidence");
+  assertEquals(fit("claude-code", []).fits, true);
+  assertEquals(fit("claude-code", [0.5, 0.1], 0.1).fits, true);
+  assertEquals(fit("claude-code", [0.5, 0.09], 0.1).reason, "shortfall");
+  // The other tools keep their rule: with nothing reserved, no reading does not stop the work.
+  assertEquals(fit("codex", [], 0.1).fits, true);
+});
+
+Deno.test("a worker seen running keeps a released amount in use", async () => {
+  const run = heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 }));
+  run.assignments[0].worker.sessionRef = "conversation-1";
+  const released = release(run, ["agy-gemini", "codex"]);
+  const read = (sessionRef: string) =>
+    readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [released],
+      nativeListing: {},
+      externalJobs: [{ id: "pid:9999", tool: "agy", sessionRef }],
+    });
+  assertEquals((await read("unrelated")).counts["agy-gemini"], 0);
+  const live = await read("conversation-1");
+  assertEquals([live.counts["agy-gemini"], live.minimums["agy-gemini"]], [1, 0.15]);
+  assertEquals(live.counts.codex, 0);
+  // The roles saved with the release decide this, not the ones the record implies now.
+  const codex = released.assignments[0].handoffs[0].allowanceReservation!.releases![1];
+  codex.roles = ["worker", "reviewer"];
+  assertEquals((await read("conversation-1")).minimums.codex, 0.12);
+  codex.roles = ["reviewer"];
+  // A result saved after the release also shows that the worker did start.
+  const started = structuredClone(released);
+  started.assignments[0].status = "dispatched";
+  started.assignments[0].handoffs[0].outcome!.recordedAt = "2026-12-20T09:20:00.000Z";
+  assertEquals(activeAllowanceReservations([started]).minimums["agy-gemini"], 0.15);
+});
+
+Deno.test("activity restores the amount of the exact attempt it names", async () => {
+  const both = ["agy-gemini", "codex"] as const;
+  const live = continuedRun(
+    reservation({ "agy-gemini": 0.15, codex: 0.12 }),
+    reservation({ "agy-gemini": 0.05, codex: 0.05 }),
+  );
+  const released = release(live, [...both], "continuation");
+  const gemini = async (
+    run: typeof live,
+    ...externalJobs: Parameters<typeof readReservedAllowances>[0]["externalJobs"]
+  ) => {
+    const read = await readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [run],
+      nativeListing: {},
+      externalJobs,
+    });
+    return [read.counts["agy-gemini"], read.minimums["agy-gemini"]];
+  };
+  const job = { id: "pid:9999", tool: "agy" as const };
+  const session = { ...job, sessionRef: "conversation-1" };
+  assertEquals(await gemini(released), [0, 0]);
+  assertEquals(await gemini(released, { ...job, handoffId: "handoff-1" }), [1, 0.15]);
+  assertEquals(await gemini(released, { ...job, continuationId: "continuation-1" }), [1, 0.05]);
+  assertEquals(await gemini(released, { ...job, continuationId: "unrelated" }), [0, 0]);
+  // Naming the original decides it even when the continuation reserved more.
+  const larger = structuredClone(released);
+  const saved = larger.assignments[0].continuation!.allowanceReservation!;
+  saved.minimums!["agy-gemini"] = 0.2;
+  assertEquals(await gemini(larger, { ...job, handoffId: "handoff-1" }), [1, 0.15]);
+  assertEquals(await gemini(larger, session), [1, 0.2]);
+  // Both turns share the conversation, so the larger amount stays, and only once.
+  assertEquals(await gemini(released, session), [1, 0.15]);
+  assertEquals(await gemini(released, session, { ...session, id: "pid:9998" }), [1, 0.15]);
+  released.assignments[0].worktree = "/tmp/director-attempt-checkout";
+  const anonymous = { ...job, worktree: "/tmp/director-attempt-checkout" };
+  assertEquals(await gemini(released, anonymous), [1, 0.15]);
+  assertEquals(await gemini(released, { ...anonymous, worktree: "/tmp/elsewhere" }), [0, 0]);
+  // While the continuation still holds its amount, that activity is its own.
+  assertEquals(await gemini(live, session), [1, 0.05]);
+  // A continuation that a later one replaced can still be named.
+  assertEquals(
+    await gemini(replacedContinuation(), { ...job, continuationId: "continuation-1" }),
+    [2, 0.2],
+  );
+  // Records created before settledContinuations existed retain the full prior attempt.
+  const legacy = replacedContinuation();
+  delete legacy.assignments[0].settledContinuations;
+  assertEquals(await gemini(legacy, { ...job, continuationId: "continuation-1" }), [2, 0.2]);
+});
+
+Deno.test("a continuation needs room for the review its assignment still holds", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const attempt = async (codex: number, estimated: boolean) => {
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9], codex: [codex] }),
+        allowanceMinimums: { "agy-gemini": 0.1, codex: 0.05 },
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const saved = await readRun(run.runId, options);
+      assert("record" in saved);
+      const held = heldRun(
+        estimated ? reservation({ "agy-gemini": 0.15, codex: 0.12 }) : undefined,
+      );
+      const { assignments } = endOriginal(release(held, ["agy-gemini"]), AFTER);
+      await saveRecord({ ...saved.record, assignments }, options);
+      await claimContinuation(run.runId, OTHER_KEY, options);
+      const after = await readRun(run.runId, options);
+      assert("record" in after);
+      return activeAllowanceReservations([after.record]).minimums.codex;
+    };
+    await assertRejects(() => attempt(0.119, true), Error, "Insufficient codex capacity");
+    assertEquals(await attempt(0.12, true), 0.12);
+    await assertRejects(() => attempt(0.9, false), Error, "own outstanding codex");
+  }));
+
+Deno.test("a continuation needs room for an earlier attempt that is still running", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const both = reservation({ "agy-gemini": 0.15, codex: 0.12 });
+    const original = endOriginal(heldRun(both));
+    const followed = (saved: typeof both | undefined) =>
+      observeContinuation(
+        continuedRun(both, saved),
+        OTHER_KEY,
+        "continuation-1",
+        {
+          reportedModel: NEON.model,
+          sessionRef: "conversation-1",
+          turnStatus: "finished",
+        },
+        true,
+        true,
+        AFTER,
+      );
+    const job = { id: "pid:9999", tool: "agy" as const };
+    const attempt = async (
+      held: RunRecord,
+      gemini: number,
+      ...externalJobs: ExternalLocalJob[]
+    ) => {
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [gemini], codex: [0.9] }),
+        allowanceMinimums: { "agy-gemini": REQUEST, codex: 0.05 },
+        readExternalJobs: () => Promise.resolve(externalJobs),
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const load = async () => {
+        const saved = await readRun(run.runId, options);
+        assert("record" in saved);
+        return saved.record;
+      };
+      const read = async () => {
+        const { minimums, unsized } = await readReservedAllowances({
+          coordinatorSessionId: SESSION_A,
+          runs: [await load()],
+          nativeListing: {},
+          externalJobs,
+        });
+        return [Number(minimums["agy-gemini"].toFixed(6)), unsized["agy-gemini"]];
+      };
+      await saveRecord({ ...await load(), assignments: held.assignments }, options);
+      const before = await read();
+      await claimContinuation(run.runId, OTHER_KEY, options);
+      return [before, await read()];
+    };
+    const live = { ...job, handoffId: "handoff-1" };
+    assertEquals(await attempt(original, REQUEST), [[0, 0], [0.1, 0]]);
+    await assertRejects(() => attempt(original, 0.2, live), Error, "25% needed");
+    await assertRejects(() => attempt(original, 0.249, live), Error, "25% needed");
+    assertEquals(await attempt(original, 0.25, live), [[0.15, 0], [0.25, 0]]);
+    // A process known only by its conversation started before this continuation did.
+    const session = { ...job, sessionRef: "conversation-1" };
+    await assertRejects(() => attempt(original, 0.249, session), Error, "25% needed");
+    // The same holds for an earlier continuation, and one without an estimate cannot be sized.
+    const named = { ...job, continuationId: "continuation-1" };
+    const explicit = followed(reservation({ "agy-gemini": 0.05, codex: 0.05 }));
+    await assertRejects(() => attempt(explicit, 0.149, named), Error, "15% needed");
+    assertEquals(await attempt(explicit, 0.15, named), [[0.05, 0], [0.15, 0]]);
+    const older = followed(undefined);
+    await assertRejects(() => attempt(older, 0.9, named), Error, "own outstanding agy-gemini");
+    assertEquals(await attempt(older, REQUEST), [[0, 0], [0.1, 0]]);
+  }));
+
+Deno.test("a replaced continuation keeps the reservation inferred for it", async () => {
+  const older = observeContinuation(
+    continuedRun(reservation({ "agy-gemini": 0.15, codex: 0.12 }), undefined),
+    OTHER_KEY,
+    "continuation-1",
+    { reportedModel: NEON.model, sessionRef: "conversation-1", turnStatus: "finished" },
+    true,
+    true,
+    AFTER,
+  );
+  const read = async (run: RunRecord) => {
+    const { counts, minimums, unsized } = await readReservedAllowances({
+      coordinatorSessionId: SESSION_A,
+      runs: [parseRunRecord(JSON.parse(JSON.stringify(run)), run.runId)],
+      nativeListing: {},
+      externalJobs: [{ id: "pid:9999", tool: "agy", continuationId: "continuation-1" }],
+    });
+    return [counts["agy-gemini"], minimums["agy-gemini"], unsized["agy-gemini"]];
+  };
+  assertEquals(await read(older), [1, 0, 1]);
+  const next = proceed(older, "continuation-2", reservation({ "agy-gemini": 0.1, codex: 0.05 }));
+  assertEquals(await read(next), [2, 0.1, 1]);
+  assertEquals(activeAllowanceReservations([next]).counts["agy-gemini"], 1);
+});
+
+Deno.test("the locked launch and continuation checks read another Director's reservations the same way", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    for (const item of RESERVATION_CASES) {
+      let spare = REQUEST;
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        readAllowanceBalances: () =>
+          Promise.resolve({
+            "agy-gemini": [balance(item, "agy-gemini", spare)],
+            codex: [balance(item, "codex", spare)],
+          }),
+        allowanceMinimums: { "agy-gemini": REQUEST, codex: REQUEST },
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const claim = (number: number) =>
+        claimAssignment(run.runId, {
+          repository: EPIC_SCOPE.repository,
+          number,
+          skill: "work-issue",
+          worker: NEON,
+        }, options);
+      // A finished turn of our own that the same conversation could continue.
+      const own = await claim(9101);
+      await recordOutcome(run.runId, own.key, own.handoffId, {
+        reportedModel: NEON.model,
+        observedEffort: "high",
+        sessionRef: "conversation-9101",
+        turnStatus: "finished",
+      }, options);
+      await Deno.mkdir(runPaths(OTHER_RUN, options).dir, { recursive: true });
+      await saveRecord(item.run(), options);
+      const proceed = () => claimContinuation(run.runId, own.key, options);
+      if (sized(item, "agy-gemini") && sized(item, "codex")) {
+        spare = REQUEST - 0.001;
+        await assertRejects(proceed, Error, "Insufficient", item.name);
+        await assertRejects(() => claim(9102), Error, "Insufficient", item.name);
+        spare = REQUEST;
+        await proceed();
+        // The accepted continuation now holds that amount against the next claim.
+        await assertRejects(() => claim(9102), Error, "Insufficient", item.name);
+        spare = 2 * REQUEST;
+        await claim(9102);
+      } else {
+        spare = 0.5;
+        await assertRejects(proceed, Error, "Missing estimate", item.name);
+        await assertRejects(() => claim(9102), Error, "Missing estimate", item.name);
+      }
+    }
+  }));
+
+Deno.test("a verified release frees only its share for one of two racing claims", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.2], codex: [0.5] }),
+      allowanceMinimums: { "agy-gemini": REQUEST, codex: REQUEST },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const claim = (number: number) =>
+      claimAssignment(run.runId, {
+        repository: EPIC_SCOPE.repository,
+        number,
+        skill: "work-issue",
+        worker: NEON,
+      }, options);
+    // Two Neon attempts hold 15% and 10%: nothing fits in the last 20%.
+    const other = heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 }));
+    const second = structuredClone(other.assignments[0]);
+    second.key = `${EPIC_SCOPE.repository}#9002`;
+    second.number = 9002;
+    second.handoffs[0].id = "handoff-2";
+    second.handoffs[0].allowanceReservation!.minimums!["agy-gemini"] = REQUEST;
+    other.assignments.push(second);
+    await Deno.mkdir(runPaths(OTHER_RUN, options).dir, { recursive: true });
+    await saveRecord(other, options);
+    await assertRejects(() => claim(9101), Error, "Insufficient");
+    // Releasing the first leaves exactly one place beside the second.
+    await saveRecord(release(other, ["agy-gemini"]), options);
+    const race = await Promise.allSettled([claim(9101), claim(9102)]);
+    assertEquals(race.map((item) => item.status).sort(), ["fulfilled", "rejected"]);
+    const saved = await readRun(OTHER_RUN, options);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments.map((item) => item.key), [OTHER_KEY, second.key]);
+    assertEquals(saved.record.assignments.map((item) => item.status), ["uncertain", "uncertain"]);
+  }));
+
+Deno.test("a released reservation refuses the launch it was saved for", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9], codex: [0.9] }),
+      allowanceMinimums: { "agy-gemini": REQUEST, codex: REQUEST },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const claim = await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9101,
+      skill: "work-issue",
+      worker: NEON,
+    }, options);
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const handoff = saved.record.assignments[0].handoffs[0];
+    handoff.allowanceReservation!.releasedAt = new Date().toISOString();
+    await saveRecord(saved.record, options);
+    await assertRejects(
+      () =>
+        recordAgyWorkerStart(
+          run.runId,
+          claim.key,
+          claim.handoffId,
+          "conversation-1",
+          NEON.model,
+          undefined,
+          options,
+        ),
+      Error,
+      "not current",
+    );
+  }));
+
+Deno.test("verifyPendingReservation rejects stale or missing coordinator generation even for the same session", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9], codex: [0.9] }),
+      allowanceMinimums: { "agy-gemini": 0.12, codex: 0.1 },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const claim = await claimAssignment(run.runId, {
+      repository: EPIC_SCOPE.repository,
+      number: 9201,
+      skill: "work-issue",
+      worker: NEON,
+    }, options);
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const claimRef = {
+      runId: run.runId,
+      key: claim.key,
+      handoffId: claim.handoffId,
+      worker: NEON,
+    };
+
+    // Matching generation 1 passes.
+    assertEquals(
+      verifyPendingReservation({
+        runs: [saved.record],
+        runId: run.runId,
+        coordinatorSessionId: SESSION_A,
+        claim: claimRef,
+      }).handoffId,
+      claim.handoffId,
+    );
+
+    // Same coordinator session returning at generation 3 (A -> B -> A) must refuse gen-1 claim.
+    const takenB = takeOver(
+      saved.record,
+      { sessionId: SESSION_B, author: ASTRA_AUTHOR },
+      "2026-12-20T10:00:00.000Z",
+    );
+    const takenBackA = takeOver(
+      takenB,
+      { sessionId: SESSION_A, author: ASTRA_AUTHOR },
+      "2026-12-20T10:05:00.000Z",
+    );
+    assertEquals(takenBackA.coordinator.generation, 3);
+    assertEquals(takenBackA.assignments[0].handoffs[0].coordinatorGeneration, 1);
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs: [takenBackA],
+          runId: run.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: claimRef,
+        }),
+      Error,
+      "earlier or unverified coordinator generation",
+    );
+    // reconcilingHold without the assignment in recoveryHolds still refuses.
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs: [takenBackA],
+          runId: run.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: { ...claimRef, reconcilingHold: true },
+        }),
+      Error,
+      "earlier or unverified coordinator generation",
+    );
+
+    // Missing coordinatorGeneration is also refused.
+    const missingGen = structuredClone(saved.record);
+    delete missingGen.assignments[0].handoffs[0].coordinatorGeneration;
+    assertThrows(
+      () =>
+        verifyPendingReservation({
+          runs: [missingGen],
+          runId: run.runId,
+          coordinatorSessionId: SESSION_A,
+          claim: claimRef,
+        }),
+      Error,
+      "earlier or unverified coordinator generation",
+    );
+  }));
+
+Deno.test("verifyPendingClaimNotRunning refuses exact running native or external activity for a pending handoff", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const checkout = await Deno.makeTempDir();
+    try {
+      const options = fixture.options(SESSION_A, {
+        readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [0.9], codex: [0.9] }),
+        allowanceMinimums: { "agy-gemini": 0.12, codex: 0.1 },
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const terraClaim = await claimAssignment(run.runId, {
+        repository: EPIC_SCOPE.repository,
+        number: 9202,
+        skill: "work-issue",
+        worker: TERRA,
+      }, options);
+      const saved = await readRun(run.runId, options);
+      assert("record" in saved);
+      saved.record.assignments[0].worktree = checkout;
+      const exclude = {
+        runId: run.runId,
+        key: terraClaim.key,
+        handoffId: terraClaim.handoffId,
+        onlyIntended: true as const,
+      };
+      const task = await nativeTaskName(
+        terraClaim.handoffId,
+        EPIC_SCOPE.repository,
+        9202,
+        "work-issue",
+        TERRA.model,
+        TERRA.effort,
+      );
+
+      // Unrelated native and external workers are allowed.
+      await verifyPendingClaimNotRunning({
+        runs: [saved.record],
+        exclude,
+        coordinatorSessionId: SESSION_A,
+        nativeListing: { "/root": "running", "/root/other_worker": "running" },
+        externalJobs: [{ id: "pid:1111", tool: "codex", handoffId: "other-handoff" }],
+      });
+
+      // Exact running or idle native worker is refused.
+      for (const status of ["running", "idle"] as const) {
+        await assertRejects(
+          () =>
+            verifyPendingClaimNotRunning({
+              runs: [saved.record],
+              exclude,
+              coordinatorSessionId: SESSION_A,
+              nativeListing: { "/root": "running", [`/root/${task}`]: status },
+              externalJobs: [],
+            }),
+          Error,
+          "already running as a native worker",
+        );
+      }
+
+      // Exact external job by handoffId or checkout is refused.
+      await assertRejects(
+        () =>
+          verifyPendingClaimNotRunning({
+            runs: [saved.record],
+            exclude,
+            coordinatorSessionId: SESSION_A,
+            nativeListing: { "/root": "running" },
+            externalJobs: [{ id: "pid:2222", tool: "agy", handoffId: terraClaim.handoffId }],
+          }),
+        Error,
+        "already has live external worker activity",
+      );
+      await assertRejects(
+        () =>
+          verifyPendingClaimNotRunning({
+            runs: [saved.record],
+            exclude,
+            coordinatorSessionId: SESSION_A,
+            nativeListing: { "/root": "running" },
+            externalJobs: [{ id: "pid:3333", tool: "codex", worktree: checkout }],
+          }),
+        Error,
+        "already has live external worker activity",
+      );
+    } finally {
+      await Deno.remove(checkout, { recursive: true }).catch(() => {});
+    }
+  }));

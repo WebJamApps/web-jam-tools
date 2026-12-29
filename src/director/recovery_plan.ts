@@ -62,6 +62,8 @@ export function liveRecoveryPlan(
         (intent.status === "intended" || intent.status === "verified")
       )
       : undefined;
+    const heldForRecovery =
+      record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase()) ?? false;
     const pending: PendingReservationRef | undefined = routingIntent && assignment
       ? {
         runId,
@@ -70,9 +72,16 @@ export function liveRecoveryPlan(
         routeId: routingIntent.id,
         worker: assignment.worker,
         reviewer: routingIntent.reviewer,
+        ...(heldForRecovery ? { reconcilingHold: true as const } : {}),
       }
       : assignment?.status === "intended" && latestHandoffId
-      ? { runId, key: assignment.key, handoffId: latestHandoffId, worker: assignment.worker }
+      ? {
+        runId,
+        key: assignment.key,
+        handoffId: latestHandoffId,
+        worker: assignment.worker,
+        ...(heldForRecovery ? { reconcilingHold: true as const } : {}),
+      }
       : undefined;
     const scope = discoveryScopeFor(record.scope, record.approvals);
     const [snapshot, evidence, runs] = await Promise.all([
