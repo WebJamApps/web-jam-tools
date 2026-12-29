@@ -10,6 +10,8 @@ import {
 import { readCodexExecSession, turnDigest } from "../src/director/codex_exec.ts";
 import { codexTurnStatus } from "../src/director/codex_turn.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
+import { observeExternalContinuation } from "../src/director/external_continue.ts";
+import { resumeAndReconcile } from "../src/director/recovery.ts";
 import {
   attestOperatorAvailability,
   attestOperatorLimit,
@@ -395,7 +397,7 @@ Deno.test(
       (claim) => claim.allowanceReservation!.minimums = { codex: 0.01 },
       (claim) => delete claim.allowanceReservation,
     ];
-    for (const change of breaks) {
+    for (const [index, change] of breaks.entries()) {
       let prints = 0;
       // The claim is saved by then, and nothing holds the locks.
       const fingerprint = async () => {
@@ -407,7 +409,11 @@ Deno.test(
         }
         return digest;
       };
-      await assertRejects(() => resume({ fingerprint }), Error, "no longer holds its allowance");
+      await assertRejects(
+        () => resume({ fingerprint }),
+        Error,
+        index === 0 ? "external continuation changed" : "no longer holds its allowance",
+      );
       assertEquals((await at.assignment()).continuation?.outcome?.attempted, false);
     }
     assertEquals((await cli.calls()).length, 1);
@@ -918,6 +924,81 @@ async function finished(
         ...extra,
       }),
   };
+}
+
+for (const mode of ["finished", "failed", "changed-prompt"] as const) {
+  Deno.test(
+    `interrupted Codex issue continuation is observed once (${mode})`,
+    world(async (at) => {
+      const { runId, options, cli, assignment } = at;
+      const { resume, change } = await finished(at);
+      await cli.next({
+        ...(mode === "failed" ? { end: "error" as const } : {}),
+        ...(mode === "changed-prompt" ? { prompt: "Wrong instruction" } : {}),
+      });
+      const { runCodexExecTurn } = await import("../src/director/codex_exec.ts");
+      await resume({
+        launch: async (turn) => {
+          assert((await assignment()).continuation?.external);
+          await runCodexExecTurn(turn, options.env);
+          change("b");
+          throw new Error("Director interrupted after delivery");
+        },
+      }, "Exact instruction");
+      const before = (await assignment()).continuation!;
+      assertEquals(before.outcome?.status, "uncertain");
+      const calls = (await cli.calls()).length;
+      await resumeAndReconcile(runId, {
+        discover: discoverFixture,
+        plan: () =>
+          Promise.resolve({
+            places: 1,
+            active: [],
+            manual: [],
+            choices: {},
+            contributors: {},
+            reviewerSlots: {},
+          }),
+        queue: { inspect: () => Promise.reject(new Error("unexpected PR")) },
+        inspect: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+      }, options);
+      const held = await readRun(runId, options);
+      assert("record" in held);
+      assert(held.record.recoveryReceiptHolds?.some((item) => item.continuationId === before.id));
+      held.record.recoveryHolds!.push("pr:webjamapps/web-jam-tools#8");
+      await saveRecord(held.record, options);
+      let checkout = "";
+      const observe = () =>
+        observeExternalContinuation(runId, KEY, before.id, options, {
+          fingerprint: () => Promise.resolve("b".repeat(64)),
+          codexStopped: () => Promise.resolve(true),
+          verifyWorktree: () => Promise.resolve(true),
+          checkoutIdentity: () => Promise.resolve(checkout),
+        });
+      if (mode === "changed-prompt") {
+        await assertRejects(observe);
+        assertEquals((await assignment()).continuation?.outcome?.status, "uncertain");
+      } else {
+        checkout = "changed identity";
+        await assertRejects(observe, Error, "checkout changed identity");
+        checkout = "";
+        const receiptHolds = held.record.recoveryReceiptHolds;
+        held.record.recoveryReceiptHolds = [];
+        await saveRecord(held.record, options);
+        await assertRejects(observe, Error, "unrelated recovery hold");
+        held.record.recoveryReceiptHolds = receiptHolds;
+        await saveRecord(held.record, options);
+        await observe();
+        const saved = await readRun(runId, options);
+        assert("record" in saved);
+        assertEquals(saved.record.recoveryHolds?.includes(KEY.toLowerCase()), false);
+        assert(saved.record.recoveryHolds?.includes("pr:webjamapps/web-jam-tools#8"));
+        assertEquals((await assignment()).continuation?.outcome?.turnStatus, mode);
+        await assertRejects(observe);
+      }
+      assertEquals((await cli.calls()).length, calls);
+    }),
+  );
 }
 
 Deno.test(

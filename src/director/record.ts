@@ -1812,6 +1812,9 @@ function checkContinuation(
       typeof external.coordinatorSessionId !== "string" || !external.coordinatorSessionId ||
       typeof external.prefixDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.prefixDigest) ||
       typeof external.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.promptDigest) ||
+      (external.checkoutIdentityDigest !== undefined &&
+        (typeof external.checkoutIdentityDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(external.checkoutIdentityDigest))) ||
       (context.skill === "fix-pr"
         ? typeof external.repairRefsDigest !== "string" ||
           !/^[a-f0-9]{64}$/.test(external.repairRefsDigest)

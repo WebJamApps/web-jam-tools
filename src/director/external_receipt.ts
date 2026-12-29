@@ -14,6 +14,8 @@ export interface ExternalReceipt {
   prefixDigest: string;
   priorTurn: string;
   promptDigest: string;
+  /** Identity of an issue checkout at delivery, independent of its changing files. */
+  checkoutIdentityDigest?: string;
 }
 type Row = Record<string, unknown>;
 function entries(text: string): Row[] {
@@ -131,7 +133,7 @@ export async function verifyExternalReceipt(
 ): Promise<boolean> {
   if (tool === "codex") {
     return await codexContinuationTurn(receipt, prompt).then(
-      ({ status }) => status === "finished",
+      ({ status }) => status === "finished" || status === "failed",
       () => false,
     );
   }

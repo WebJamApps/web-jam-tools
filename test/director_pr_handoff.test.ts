@@ -42,6 +42,7 @@ import {
   resolveTargetCli,
 } from "../scripts/resolve-fix-pr-target.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
+import { observeExternalContinuation } from "../src/director/external_continue.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { ORDERED_REPO, orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
 
@@ -1343,7 +1344,10 @@ for (const surface of ["codex", "claude-code", "agy"] as const) {
 
 const QUESTION = { allowance: "codex" as const, text: "Is Codex available?" };
 
-Deno.test("Claude Code runs a Codex repair worker, then returns the verified target to its session", () =>
+const codexRepairDelivery = (
+  deliveryMode: "finished" | "failed" | "missing" | "unverified" | "interrupted",
+) =>
+() =>
   withDirectorFixture(async (fixture) => {
     const repo = "WebJamApps/web-jam-tools", number = 24;
     const { worktree, baseSha, headSha, digest } = await createRepairCheckoutFixture(
@@ -1443,7 +1447,9 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     let { key, handoffId, prompt } = await prepare();
     /** The pull request that GitHub and the remote show, from the given read on. */
     let views = 0, movedFrom = Infinity, held: boolean[] = [];
-    let atView = () => Promise.resolve(), atLaunch = () => Promise.resolve();
+    let atView = () => Promise.resolve(),
+      atLaunch = () => Promise.resolve(),
+      finalDelivery = false;
     const liveHead = () => views >= movedFrom ? "9".repeat(40) : headSha;
     const options = {
       director,
@@ -1451,7 +1457,15 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
       toolCapacity: () => Promise.resolve("available" as const),
       launchCodex: async (turn: CodexExecTurn) => {
         await atLaunch();
-        return await runCodexExecTurn({
+        if (finalDelivery) {
+          const saved = await readRun(runId, director);
+          assert("record" in saved);
+          assert(activeAssignment(saved.record, key)?.continuation?.external);
+          if (deliveryMode === "missing") {
+            return { evidence: { notStarted: true }, turn: "failed" as const };
+          }
+        }
+        const result = await runCodexExecTurn({
           ...turn,
           authorize: (start) =>
             turn.authorize!(() => {
@@ -1459,6 +1473,10 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
               start();
             }),
         }, director.env);
+        if (finalDelivery && deliveryMode === "interrupted") {
+          throw new Error("response lost");
+        }
+        return result;
       },
       resolveRepairDeps: {
         remoteRef: (_path: string, ref: string) =>
@@ -1489,7 +1507,10 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     let saves = 0;
     const changes: [() => void, string][] = [
       [() => found = "9".repeat(64), "checkout or worker selection changed"],
-      [() => atLaunch = () => Promise.resolve(void (found = "9".repeat(64))), "checkout or worker"],
+      [
+        () => atLaunch = () => Promise.resolve(void (found = "9".repeat(64))),
+        "checkout or worker",
+      ],
       // The branch moves while the balances are read, and the checkout changes during the save.
       [() => atRead = () => shown = { ...pr, head: "9".repeat(40) }, "The PR, findings"],
       // The same commit can come from another repository, or gain a contributor.
@@ -1579,23 +1600,119 @@ Deno.test("Claude Code runs a Codex repair worker, then returns the verified tar
     await Deno.writeTextFile(path, before + before.slice(before.indexOf("\n") + 1));
     await assertRejects(deliver, Error, "session cannot be verified");
     await Deno.writeTextFile(path, before);
+    finalDelivery = true;
+    await cli.next(
+      deliveryMode === "failed"
+        ? { end: "error" }
+        : deliveryMode === "unverified"
+        ? { prompt: "different instruction" }
+        : {},
+    );
     const delivered = await deliver() as Record<string, unknown>;
     assertEquals(
       [delivered.mode, delivered.delivered, delivered.workerSession],
-      ["codex-exec", true, sessionRef],
+      ["codex-exec", deliveryMode === "finished" || deliveryMode === "failed", sessionRef],
     );
     const calls = (await cli.calls()).filter(({ args }) => args.at(-1) !== "Someone else's turn");
-    assertEquals(calls.map(({ cwd }) => cwd), [worktree, worktree]);
+    assertEquals(
+      calls.map(({ cwd }) => cwd),
+      deliveryMode === "missing" ? [worktree] : [worktree, worktree],
+    );
     assertEquals(calls[0].args.at(-1), prompt);
-    assertEquals(calls[1].args.at(-2), sessionRef);
-    assertStringIncludes(calls[1].args.at(-1)!, `"workerSession":"${sessionRef}"`);
+    if (deliveryMode !== "missing") {
+      assertEquals(calls[1].args.at(-2), sessionRef);
+      assertStringIncludes(calls[1].args.at(-1)!, `"workerSession":"${sessionRef}"`);
+    }
     const saved = await readRun(runId, director);
     assert("record" in saved);
     const assignment = activeAssignment(saved.record, key)!;
     assertEquals(assignment.handoffs[0].started?.sessionRef, sessionRef);
     assertEquals(assignment.handoffs[0].verifiedTarget?.workerSession, sessionRef);
-    assertEquals(assignment.continuation?.outcome?.status, "observed");
-  }));
+    assertEquals(
+      assignment.continuation?.outcome?.status,
+      ["unverified", "interrupted"].includes(deliveryMode) ? "uncertain" : "observed",
+    );
+    if (deliveryMode === "failed") {
+      assertEquals(assignment.continuation?.outcome?.turnStatus, "failed");
+    }
+    if (deliveryMode === "unverified" || deliveryMode === "interrupted") {
+      await assertRejects(deliver);
+      assertEquals((await cli.calls()).length, calls.length + 1);
+    }
+    if (deliveryMode === "interrupted") {
+      const id = assignment.continuation!.id;
+      let moved: "head" | "base" | undefined;
+      const repair = {
+        source: {
+          ...source,
+          inspect: async () => {
+            const item = await source.inspect();
+            return {
+              ...item,
+              pullRequest: moved === "head"
+                ? { ...item.pullRequest, head: "9".repeat(40) }
+                : item.pullRequest,
+              currentBaseTip: moved === "base" ? "9".repeat(40) : item.currentBaseTip,
+            };
+          },
+          pullRequests: {
+            ...source.pullRequests,
+            compare: (_repo: string, left: string, right: string) =>
+              Promise.resolve({
+                base_commit: { sha: left },
+                merge_base_commit: { sha: right === headSha ? right : left },
+                status: right === headSha ? "behind" : "identical",
+              }),
+          },
+        },
+        inspectWorker: () =>
+          Promise.resolve({ worker: "stopped" as const, worktree: "unchanged" as const }),
+        checkout: () => Promise.resolve({ head: headSha, digest }),
+        author: () => Promise.resolve("Codex — GPT-6.1 Terra"),
+      };
+      const observe = () =>
+        observeExternalContinuation(runId, key, id, director, {
+          codexStopped: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(digest),
+          repair,
+        });
+      for (const ref of ["head", "base"] as const) {
+        moved = ref;
+        await assertRejects(observe);
+        assertEquals((await cli.calls()).length, calls.length + 1);
+      }
+      moved = undefined;
+      const conflict = await readRun(runId, director);
+      assert("record" in conflict);
+      conflict.record.repairCheckouts = [{
+        id: crypto.randomUUID(),
+        repository: repo,
+        number,
+        head: "9".repeat(40),
+        headBranch: pr.headBranch,
+        baseBranch: "dev",
+        baseTip: baseSha,
+        path: `/tmp/fix-pr-${number}`,
+        status: "consumed",
+        digest,
+      }];
+      await saveRecord(conflict.record, director);
+      await assertRejects(observe, Error, "checkout conflicts");
+      conflict.record.repairCheckouts = [];
+      await saveRecord(conflict.record, director);
+      await observe();
+      await assertRejects(observe);
+      assertEquals((await cli.calls()).length, calls.length + 1);
+    }
+  });
+for (
+  const deliveryMode of ["finished", "failed", "missing", "unverified", "interrupted"] as const
+) {
+  Deno.test(
+    `Claude Code returns the verified target to its Codex worker (${deliveryMode})`,
+    codexRepairDelivery(deliveryMode),
+  );
+}
 for (const owner of ["claude", "codex"] as const) {
   for (
     const event of [

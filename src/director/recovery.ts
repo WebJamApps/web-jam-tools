@@ -426,7 +426,9 @@ export async function resumeAndReconcile(
     );
     if (
       ((assignment.skill === "fix-pr" && assignment.prAction) ||
-        (assignment.skill === "work-issue" && continuation?.native)) &&
+        (assignment.skill === "work-issue" &&
+          (continuation?.native ||
+            assignment.worker.tool === "codex" && continuation?.external))) &&
       continuation &&
       continuation.outcome?.status !== "observed" &&
       (continuation.native || continuation.external) && assignment.status === "dispatched" &&

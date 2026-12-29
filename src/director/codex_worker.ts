@@ -466,6 +466,9 @@ export async function resumeCodex(
       prior,
     };
     receipt = await prepareExternalReceipt("codex", sessionRef, turn.prompt, env);
+    if (assignment.skill === "work-issue") {
+      receipt.checkoutIdentityDigest = await invocationDigest(checkout);
+    }
     if (
       receipt.transcriptPath !== prior.path ||
       receipt.prefixDigest !== await invocationDigest(prior.text)
@@ -475,18 +478,12 @@ export async function resumeCodex(
         "The saved Codex session changed before continuation",
       );
     }
-    if (repair) {
-      const { pr, tip } = repair.target;
-      await recordExternalContinuation(
-        runId,
-        key,
-        continuationId,
-        receipt,
-        before,
-        await invocationDigest(JSON.stringify({ pr, tip })),
-        director,
-      );
-    }
+    const refs = repair
+      ? await invocationDigest(JSON.stringify({ pr: repair.target.pr, tip: repair.target.tip }))
+      : repairTarget
+      ? await invocationDigest(JSON.stringify(repairTarget))
+      : undefined;
+    await recordExternalContinuation(runId, key, continuationId, receipt, before, refs, director);
     // Preparing took time, so the providers are read again. The last step then judges everything
     // else once more while it holds the locks, and starts the turn before it gives them up.
     const approval = await recheckContinuation(runId, key, continuationId, director);
@@ -566,6 +563,7 @@ export async function resumeCodex(
           options.repair,
         );
       }
+      if (repairTarget) await recheckTarget!(repairTarget);
     } catch {
       outcome = { evidence: {}, turn: "unknown" };
       after = undefined;

@@ -1408,7 +1408,9 @@ async function verifyRepairWorker(
   if (
     !initialAssignment || initialAssignment.skill !== "fix-pr" ||
     initialAssignment.handoffs.at(-1)?.id !== handoffId ||
-    !initialAssignment.pullRequest || !initialAssignment.worktree || !observedSession
+    !initialAssignment.pullRequest || !initialAssignment.worktree || !observedSession ||
+    (initialAssignment.continuation &&
+      initialAssignment.continuation.outcome?.status !== "observed")
   ) {
     throw new DirectorRefusal(
       "conflict",
@@ -1516,7 +1518,9 @@ async function verifyRepairWorker(
     if (
       !currentAssignment || !currentSession || currentSession !== observedSession ||
       JSON.stringify(currentAssignment.worker) !== JSON.stringify(initialAssignment.worker) ||
-      currentAssignment.handoffs.at(-1)?.id !== handoffId || !currentAssignment.pullRequest
+      currentAssignment.handoffs.at(-1)?.id !== handoffId || !currentAssignment.pullRequest ||
+      (currentAssignment.continuation &&
+        currentAssignment.continuation.outcome?.status !== "observed")
     ) {
       throw new DirectorRefusal("conflict", "The repair assignment changed during verification");
     }
@@ -1628,7 +1632,7 @@ export async function deliverPrRepairTarget(
   | ({ delivered: false; mode: "native" } & VerifiedRepairDelivery)
   | ({ delivered: true; mode: "claude-code"; outcome: ClaudeOutcome } & VerifiedRepairDelivery)
   | ({ delivered: true; mode: "agy"; outcome: AgyOutcome } & VerifiedRepairDelivery)
-  | ({ delivered: true; mode: "codex-exec"; outcome: CodexExecOutcome } & VerifiedRepairDelivery)
+  | ({ delivered: boolean; mode: "codex-exec"; outcome: CodexExecOutcome } & VerifiedRepairDelivery)
 > {
   const { director } = options;
   const { prior, ...verified } = await verifyRepairWorker(runId, key, handoffId, options);
@@ -1640,7 +1644,9 @@ export async function deliverPrRepairTarget(
       repairTarget: verified.verifiedTarget,
       recheckTarget: (target) => recheckRepairTarget(target, options.resolveDeps),
     });
-    return { delivered: true, mode: "codex-exec", ...verified, outcome };
+    const delivered = !outcome.evidence.notStarted && outcome.turn !== "unknown" &&
+      !!outcome.evidence.verifiedTurn;
+    return { delivered, mode: "codex-exec", ...verified, outcome };
   }
   if (verified.workerTool === "codex") {
     return { delivered: false, mode: "native", ...verified };

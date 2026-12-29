@@ -19,6 +19,7 @@ import {
   assignmentAllowances,
   hasBlockingQuestion,
   nativeDeliveryOwner,
+  type VerifiedRepairTarget,
   verifiedWorktreeTurn,
 } from "./record.ts";
 import { reviewQueue } from "./review_queue.ts";
@@ -78,6 +79,8 @@ export interface StoppedRepairDependencies {
   pendingContinuationId?: string;
   afterDigest?: string;
   receiptOnly?: boolean;
+  /** The initial delivery's already-bound target, verified against its durable receipt. */
+  initialTarget?: VerifiedRepairTarget;
 }
 
 /** Read the same stopped session, saved fingerprint, ownership and fresh PR facts twice. */
@@ -103,7 +106,9 @@ export async function verifyStoppedRepair(
   if (
     !assignment || assignment.status !== "dispatched" || !assignment.pullRequest ||
     assignment.skill !== "fix-pr" || !assignment.worker.sessionRef || !assignment.worktree ||
-    !assignment.worktreeDigest || !action || assignment.worktree !== action.worktree ||
+    (!assignment.worktreeDigest &&
+      !(dependencies.receiptOnly && dependencies.initialTarget && action?.worktreeDigest)) ||
+    !action || assignment.worktree !== action.worktree ||
     assignment.handoffs.at(-1)?.outcome?.status !== "dispatched" ||
     (assignment.continuation && assignment.continuation.outcome?.status !== "observed" &&
       assignment.continuation.id !== dependencies.pendingContinuationId) ||
@@ -124,24 +129,59 @@ export async function verifyStoppedRepair(
     assignment,
     reassignedRepairHead(record, assignment) ? "transferred" : "original",
   );
-  if (claim.length !== 1) throw new Error("The consumed repair checkout is unverified");
+  const initial = dependencies.receiptOnly && dependencies.initialTarget &&
+    JSON.stringify(dependencies.initialTarget) ===
+      JSON.stringify(assignment.handoffs.at(-1)?.verifiedTarget) &&
+    dependencies.initialTarget.runId === runId &&
+    dependencies.initialTarget.assignment.toLowerCase() === key.toLowerCase() &&
+    dependencies.initialTarget.handoffId === assignment.handoffs.at(-1)?.id &&
+    dependencies.initialTarget.coordinatorSessionId === record.coordinator.sessionId &&
+    dependencies.initialTarget.coordinatorGeneration === record.coordinator.generation &&
+    dependencies.initialTarget.workerSession === assignment.worker.sessionRef &&
+    dependencies.initialTarget.workerModel === assignment.worker.model &&
+    dependencies.initialTarget.workerTool === assignment.worker.tool &&
+    dependencies.initialTarget.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+    dependencies.initialTarget.number === number &&
+    dependencies.initialTarget.worktree === assignment.worktree &&
+    dependencies.initialTarget.checkoutBranch === `fix-pr/${number}` &&
+    (!action.headBranch || dependencies.initialTarget.branch === action.headBranch) &&
+    dependencies.initialTarget.head === action.head &&
+    dependencies.initialTarget.baseBranch === action.baseBranch &&
+    dependencies.initialTarget.baseTip === action.baseTip;
+  if (claim.length !== 1 && !(claim.length === 0 && initial)) {
+    throw new Error("The consumed repair checkout is unverified");
+  }
   const tracked = record.pullRequests?.find((item) =>
     item.pullRequest.repository.toLowerCase() === assignment.repository.toLowerCase() &&
     item.pullRequest.number === number
   );
-  const confirmed = new ConfirmedSource(
-    claim[0].headBranch,
-    assignment.handoffs.at(-1)?.verifiedTarget?.branch,
-    action.headBranch,
-    listedSourceFor(record, assignment.repository, number, claim[0], action),
-  );
-  const originalBranch = confirmed.branch;
+  if (
+    !claim.length &&
+    (!tracked || (record.repairCheckouts ?? []).some((other) =>
+      other.status !== "cancelled" &&
+      (other.path === assignment.worktree ||
+        other.repository.toLowerCase() === assignment.repository.toLowerCase() &&
+          other.number === number)
+    ))
+  ) throw new Error("The initial repair checkout conflicts with a reservation or lacks tracking");
+  const confirmed = claim.length
+    ? new ConfirmedSource(
+      claim[0].headBranch,
+      assignment.handoffs.at(-1)?.verifiedTarget?.branch,
+      action.headBranch,
+      listedSourceFor(record, assignment.repository, number, claim[0], action),
+    )
+    : undefined;
+  const originalBranch = confirmed?.branch ??
+    (initial ? dependencies.initialTarget?.branch : undefined);
   if (
     !originalBranch || ["dev", "main"].includes(originalBranch) || /^[+-]/.test(originalBranch) ||
     (dependencies.receiptOnly && assignment.continuation?.native &&
       assignment.handoffs.at(-1)?.verifiedTarget?.branch !== originalBranch) ||
     (tracked && (tracked.obstacle ||
-      !confirmed.confirms(tracked.pullRequest.headBranch) ||
+      (confirmed
+        ? !confirmed.confirms(tracked.pullRequest.headBranch)
+        : tracked.pullRequest.headBranch !== originalBranch) ||
       tracked.pullRequest.head !== action.head ||
       tracked.pullRequest.baseBranch !== action.baseBranch))
   ) {
@@ -158,7 +198,9 @@ export async function verifyStoppedRepair(
           other.skill === "fix-pr" && other.worktree === assignment.worktree)
       ) ||
       entry.record.repairCheckouts?.some((other) =>
-        !["consumed", "cancelled"].includes(other.status) &&
+        (claim.length
+          ? !["consumed", "cancelled"].includes(other.status)
+          : other.status !== "cancelled") &&
         (other.path === assignment.worktree ||
           other.repository.toLowerCase() === assignment.repository.toLowerCase() &&
             other.number === number)
