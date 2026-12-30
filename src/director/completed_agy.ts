@@ -105,7 +105,13 @@ function verifyAttempt(a: Assignment, record: RunRecord) {
 
 // The original RUNNING row is immutable. Only a later system notification from the
 // same task settles it. A planner mentioning the task in prose is not a receipt.
-function verifySteps(text: string, a: Assignment, request: string, followupEnd?: string) {
+async function verifySteps(
+  text: string,
+  a: Assignment,
+  request: string,
+  followupEnd?: string,
+  latestRefused = false,
+) {
   const session = a.worker.sessionRef!;
   const h = a.handoffs.at(-1)!;
   const steps = rows(text), first = steps[0], last = steps.at(-1);
@@ -119,7 +125,31 @@ function verifySteps(text: string, a: Assignment, request: string, followupEnd?:
   const pending = new Set<string>();
   let calls = 0, users = 0;
   let previous = Math.floor(Date.parse(h.intendedAt) / 1000) * 1000;
-  const turn = a.continuation;
+  const earlier = a.previousContinuations ?? [];
+  for (const [index, turn] of earlier.entries()) {
+    requireEvidence(
+      turn.outcome &&
+        (turn.outcome.attempted
+          ? turn.outcome.status === "observed" && (!a.prAction || turn.external)
+          : (turn.outcome.status === "observed" ||
+            turn.launch?.state === "refused" && turn.launch.refusalCode ||
+            turn.recovery?.decision === "refused-before-delivery" &&
+              ["launcher-receipt", "trusted-launch-trace"].includes(
+                turn.recovery.evidenceSource,
+              ))) &&
+        Date.parse(turn.intendedAt) <= Date.parse(turn.outcome.recordedAt) &&
+        Date.parse(turn.outcome.recordedAt) <= Date.parse(
+            (earlier[index + 1] ?? a.continuation)?.intendedAt ?? "",
+          ),
+    );
+  }
+  const turns = [
+    ...earlier.filter((turn) => turn.outcome!.attempted),
+    ...(a.continuation && !latestRefused ? [a.continuation] : []),
+  ];
+  const offsets = [...text.matchAll(/[^\n]*\n/g)].filter((match) => match[0].trim()).map((match) =>
+    match.index
+  );
   for (const [index, step] of steps.entries()) {
     const time = Date.parse(String(step.created_at ?? step.timestamp));
     if (step.type === "USER_INPUT") {
@@ -128,16 +158,37 @@ function verifySteps(text: string, a: Assignment, request: string, followupEnd?:
           typeof step.content === "string" && step.content.trim() && !pending.size && !calls,
       );
       if (++users > 1) {
+        const turn = turns[users - 2];
         requireEvidence(
-          turn && users === 2 &&
-            steps[index - 1].type === "PLANNER_RESPONSE" && !steps[index - 1].tool_calls &&
+          turn &&
+            steps[index - 1].type === "PLANNER_RESPONSE" &&
+            typeof steps[index - 1].content === "string" &&
+            String(steps[index - 1].content).trim() && !steps[index - 1].tool_calls &&
             time >= Math.floor(Date.parse(turn.intendedAt) / 1000) * 1000,
         );
+        const receipt = turn.external;
+        if (receipt) {
+          const prompt = agyPrompt(step.content);
+          requireEvidence(
+            receipt.sessionId === session &&
+              (!a.prAction ||
+                receipt.transcriptPath === a.continuation?.external?.transcriptPath) &&
+              receipt.prefixLength === offsets[index] &&
+              receipt.priorTurn === String(steps[index - 1].step_index) &&
+              await invocationDigest(text.slice(0, offsets[index])) === receipt.prefixDigest &&
+              prompt && await invocationDigest(prompt) === receipt.promptDigest,
+          );
+        } else requireEvidence(!a.prAction || users === 2 && earlier.length === 0);
       }
     }
-    const end = users === 1 ? h.outcome!.recordedAt : followupEnd ?? turn!.outcome!.recordedAt;
+    const current = turns[users - 2];
+    const end = users === 1
+      ? h.outcome!.recordedAt
+      : current === a.continuation && followupEnd
+      ? followupEnd
+      : current?.outcome?.recordedAt;
     requireEvidence(
-      step.step_index === index && previous <= time && time <= Date.parse(end) &&
+      end && step.step_index === index && previous <= time && time <= Date.parse(end) &&
         (step.conversationId === undefined || step.conversationId === session) &&
         (step.conversation_id === undefined || step.conversation_id === session) &&
         (step.model === undefined || step.model === a.worker.model),
@@ -178,7 +229,7 @@ function verifySteps(text: string, a: Assignment, request: string, followupEnd?:
       if (done) requireEvidence(done[1] === done[2] && pending.delete(done[1]));
     } else requireEvidence(step.type === "USER_INPUT");
   }
-  requireEvidence(!pending.size && !calls && users === (turn ? 2 : 1));
+  requireEvidence(!pending.size && !calls && users === turns.length + 1);
 }
 
 async function stableRead(path: string, uid: number) {
@@ -227,10 +278,10 @@ export async function agyRepairEnd(record: RunRecord, a: Assignment, options: Di
     ", assignment " + a.key + ", handoff " + a.handoffs.at(-1)!.id + ",";
   if (c.launch?.state === "refused") {
     requireEvidence(text === prefix && c.launch.refusalCode && !c.outcome?.attempted);
-    verifySteps(text, { ...a, continuation: undefined }, request);
+    await verifySteps(text, a, request, undefined, true);
   } else {
     requireEvidence(await verifyExternalReceipt("agy", receipt));
-    verifySteps(text, a, request, (options.now?.() ?? new Date()).toISOString());
+    await verifySteps(text, a, request, (options.now?.() ?? new Date()).toISOString());
   }
   requireEvidence(await stableRead(path, uid) === text);
   return await invocationDigest(text);
@@ -273,7 +324,7 @@ export async function completedAgyEvidence(a: Assignment, options: DirectorOptio
   requireEvidence(uid !== null);
   const text = await stableRead(path, uid);
   requireEvidence(text.endsWith("\n"));
-  verifySteps(text, a, request);
+  await verifySteps(text, a, request);
   const receipt = a.continuation?.external;
   if (receipt) {
     requireEvidence(

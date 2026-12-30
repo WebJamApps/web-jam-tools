@@ -538,7 +538,7 @@ export async function unusedPreparation(
   );
   if (
     !turn || started?.payload.type !== "task_started" || started.payload.turn_id !== turn ||
-    otherTargetPreps.length ||
+    otherTargetPreps.some((index) => index > prep.index) ||
     await codexAuthor(deliveryTurnModel(events, prep.index), options) !== author
   ) throw new Error("Unverified preparation");
   const after = events.slice(prep.index + 1);
@@ -549,7 +549,7 @@ export async function unusedPreparation(
   if (end?.payload.type !== "task_complete" || end.payload.turn_id !== turn) {
     throw new Error("Preparation still in flight");
   }
-  for (const { type, payload } of events) {
+  for (const { type, payload } of after) {
     if (
       type !== "response_item" || payload.type !== "function_call" ||
       !["followup_task", "send_message"].includes(payload.name ?? "")

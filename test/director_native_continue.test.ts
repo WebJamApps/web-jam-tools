@@ -8,7 +8,7 @@ import {
 } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
 import { countTerminalLiveJobs } from "../src/director/terminal_capacity.ts";
-import { withdrawalEvidence } from "../src/director/terminal_recovery.ts";
+import { terminalHold, withdrawalEvidence } from "../src/director/terminal_recovery.ts";
 import { recoverTerminalPermissions } from "../src/director/run.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import { reservation } from "./support/director_reservation_fixture.ts";
@@ -2614,6 +2614,44 @@ Deno.test("a send just before the locked recheck keeps the notice charged", () =
     assertEquals(await repairRecord(env), state);
   }));
 
+Deno.test("a later Codex preparation ignores earlier work but holds later sends and preparations", () =>
+  withDirectorFixture(async (fx) => {
+    const { env, state, options } = await pendingNotice(fx);
+    const path = fx.sessionPath(SESSION_A);
+    const rows = (await Deno.readTextFile(path)).trim().split("\n").map((line) => JSON.parse(line));
+    const index = rows.findIndex((row) => row.payload?.item?.id === "exec-prep-1");
+    const previous = structuredClone(rows[index]);
+    previous.payload.item.id = "earlier-prep";
+    previous.payload.item.aggregated_output = JSON.stringify({
+      ...env.prepared,
+      continuationId: "earlier",
+    });
+    const send = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        namespace: "collaboration",
+        name: "followup_task",
+        status: "completed",
+        call_id: "earlier-send",
+        arguments: JSON.stringify({ target: env.path, message: "Earlier notice" }),
+      },
+    };
+    rows.splice(index, 0, previous, send, {
+      type: "response_item",
+      payload: { type: "function_call_output", call_id: "earlier-send", output: "" },
+    });
+    const write = (data: unknown[]) =>
+      Deno.writeTextFile(path, data.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    await write(rows);
+    const check = () => withdrawalEvidence(state, state.assignments[0], options);
+    await check();
+    await write([...rows, send]);
+    await assertRejects(check, Error, "Possible worker delivery");
+    await write([...rows, previous]);
+    await assertRejects(check, Error, "Unverified preparation");
+  }));
+
 Deno.test("a matching Codex final turn frees a place independently of the PR until later activity", () =>
   withDirectorFixture(async (fx) => {
     const env = await setupRepairWorkerRead(fx);
@@ -2732,8 +2770,89 @@ async function uncertainAgy(fx: TrialHome, options: RepairReadFixture["coordinat
     run,
     finish: () => Deno.writeTextFile(path, complete),
     later: () => Deno.writeTextFile(path, complete + step(4, "Later activity")),
+    repeated: async (refused: boolean) => {
+      const earlier = structuredClone(c);
+      earlier.id = "earlier-delivered";
+      earlier.outcome = {
+        status: "observed",
+        attempted: true,
+        turnStatus: "finished",
+        reason: "Done",
+        recordedAt: c.intendedAt,
+      };
+      const nonAttempt = structuredClone(earlier);
+      nonAttempt.id = "refused-earlier";
+      nonAttempt.launch!.state = "refused";
+      nonAttempt.launch!.refusalCode = "wrapper-refused";
+      nonAttempt.outcome!.attempted = false;
+      a.previousContinuations = [earlier, nonAttempt];
+      c.external!.prefixLength = complete.length;
+      c.external!.prefixDigest = await invocationDigest(complete);
+      c.external!.priorTurn = "3";
+      c.external!.promptDigest = await invocationDigest("Third turn");
+      c.launch!.promptDigest = c.external!.promptDigest;
+      if (refused) {
+        c.launch!.state = "refused";
+        c.launch!.refusalCode = "wrapper-refused";
+        c.outcome!.attempted = false;
+      }
+      const text = complete + (refused ? "" : step(4, "Third turn") + step(5, "Finished"));
+      await Deno.writeTextFile(path, text);
+      return {
+        extra: () => Deno.writeTextFile(path, text + step(refused ? 4 : 6, "Unmatched")),
+        changeEarlier: () => Deno.writeTextFile(path, text.replace(prompt, "Changed input")),
+        wrongEarlierReceipt: () => {
+          earlier.external!.promptDigest = "0".repeat(64);
+        },
+      };
+    },
   };
 }
+
+for (const refused of [false, true]) {
+  Deno.test(`Antigravity repeated attempts verify each turn and reject unmatched input (refused ${refused})`, () =>
+    withDirectorFixture(async (fx) => {
+      const { options } = await pendingNotice(fx);
+      const agy = await uncertainAgy(fx, options);
+      const changes = await agy.repeated(refused);
+      const check = () => terminalHold(agy.run, agy.run.assignments[0], options);
+      assertEquals(await check(), undefined);
+      const nonAttempt = agy.run.assignments[0].previousContinuations![1];
+      delete nonAttempt.launch;
+      assertEquals(await check(), undefined);
+      nonAttempt.outcome!.status = "uncertain";
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+      nonAttempt.recovery = {
+        decision: "refused-before-delivery",
+        evidenceSource: "launcher-receipt",
+        reason: "Refused before start",
+        recordedAt: nonAttempt.intendedAt,
+        coordinatorSessionId: SESSION_A,
+        coordinatorGeneration: 1,
+      };
+      assertEquals(await check(), undefined);
+      changes.wrongEarlierReceipt();
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+      agy.run.assignments[0].previousContinuations![0].external!.promptDigest =
+        await invocationDigest("Continue the saved repair");
+      await changes.extra();
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+      await changes.changeEarlier();
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+    }));
+}
+
+Deno.test("a Claude Code follow-up names its own unresolved end", () =>
+  withDirectorFixture(async (fx) => {
+    const { state, options } = await pendingNotice(fx);
+    const assignment = state.assignments[0];
+    assignment.worker.tool = "claude-code";
+    delete assignment.continuation!.native;
+    assertEquals(
+      await terminalHold(state, assignment, options),
+      "Claude Code follow-up end is unverified",
+    );
+  }));
 
 for (
   const scope of [EPIC_SCOPE, URGENT_SCOPE, {

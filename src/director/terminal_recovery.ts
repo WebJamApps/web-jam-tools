@@ -131,6 +131,7 @@ export async function terminalHold(
       return "missing ordered Antigravity follow-up and final response or launch evidence";
     }
   }
+  if (a.worker.tool === "claude-code") return "Claude Code follow-up end is unverified";
   if (!c.native) return "missing follow-up preparation";
   const pending = !c.native.read && !!c.native.noticeDigest;
   if (pending && !c.withdrawal) {
