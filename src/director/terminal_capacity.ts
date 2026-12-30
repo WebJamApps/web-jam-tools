@@ -1417,7 +1417,11 @@ export function latestVerifiedTurnStatus(
 
 /** Terminal origin where the current handoff or active continuation is running. */
 export function assignmentOrigin(assignment: Assignment): TerminalOrigin | undefined {
-  if (assignment.continuation && !assignment.continuation.outcome) {
+  if (
+    assignment.continuation &&
+    (assignment.continuation.outcome?.status !== "observed" ||
+      assignment.continuation.outcome.attempted)
+  ) {
     return assignment.continuation.terminalOrigin;
   }
   return assignment.handoffs.at(-1)?.terminalOrigin;

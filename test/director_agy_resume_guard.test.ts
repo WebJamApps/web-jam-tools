@@ -245,6 +245,21 @@ Deno.test("agy resume guard binds coordinator, reservation, session, model and w
     });
     assertEquals(count.jobs.length, 0);
     assertEquals(count.uncertainJobs.length, 1);
+    const uncertain = structuredClone(legacy);
+    uncertain.assignments[0].continuation!.outcome = {
+      status: "uncertain",
+      recordedAt: new Date().toISOString(),
+      reason: "No delivery evidence",
+      attempted: true,
+    };
+    const afterUnknownOutcome = await countTerminalLiveJobs({
+      currentTerminal: await director.readTerminalOrigin!(),
+      coordinatorSessionId: SESSION_A,
+      runs: [uncertain],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(afterUnknownOutcome.jobs.length, 0);
+    assertEquals(afterUnknownOutcome.uncertainJobs.length, 1);
     assertEquals(
       await check(claim.continuationId, "conversation-1", request.worker.model, fx.root),
       false,
