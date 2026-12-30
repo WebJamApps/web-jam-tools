@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { STATUS_CODES } from "node:http";
 import type {
   BatchDispatchResult,
   DraftFingerprintItem,
@@ -70,7 +71,7 @@ export interface UnsentVenue {
 export type BatchDispatchStage = "preflight" | "send";
 
 export class BatchDispatchError extends Error {
-  /** Everything confirmed sent or skipped before the refusal (empty for a pre-flight refusal). */
+  /** All confirmed sends and skips, including any returned by the last call. */
   readonly partialResult: BatchDispatchResult;
   readonly status?: number;
   readonly stage: BatchDispatchStage;
@@ -130,20 +131,29 @@ export interface DispatchBatchOptions extends BackendConfigOptions {
   onProgress?: (progress: DispatchProgress) => void;
 }
 
-async function readRefusalText(res: Response): Promise<string> {
-  let text = "";
+interface DispatchReply extends Partial<BatchDispatchResult> {
+  message?: string;
+  remaining?: number;
+  stopped?: { venueId: string; venueName: string; reason: string };
+  superseded?: { reason: string; unsentVenues: string[] };
+  unsentVenues?: string[];
+}
+
+// Only the controller's public fields carry explanations. Never print a raw error body.
+async function readDispatchReply(res: Response): Promise<DispatchReply> {
   try {
-    text = await res.text();
+    const data = await res.json();
+    if (data && typeof data === "object" && !Array.isArray(data)) return data;
   } catch {
-    text = res.statusText || "";
+    // A non-JSON refusal still has an HTTP status.
   }
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed.message === "string") return parsed.message;
-  } catch {
-    // not JSON; use the raw text
-  }
-  return text;
+  return {};
+}
+
+function refusalReason(res: Response, data: DispatchReply): string {
+  return typeof data.message === "string"
+    ? data.message
+    : STATUS_CODES[res.status] || "Request failed";
 }
 
 function recordVenueId(record: unknown): string | undefined {
@@ -161,7 +171,7 @@ function recordVenueId(record: unknown): string | undefined {
  * remaining set (checks both approval gates, sends nothing, returns a dispatch id), then repeated
  * POST /outreach/batch calls carrying only that dispatch id until the reply's `remaining` is 0.
  * The venue list is never sliced on the client. A refusal on the pre-flight sends nothing; a
- * refusal on any send call stops the loop at once. Either way a BatchDispatchError carries what was
+ * refusal, pause or approval change stops the loop at once. A BatchDispatchError carries what was
  * sent and names every unsent venue.
  */
 export async function dispatchBatchOutreach(
@@ -183,30 +193,45 @@ export async function dispatchBatchOutreach(
     records: [],
   };
 
-  const unsentVenues = (): UnsentVenue[] => {
+  const unsentVenues = (reply?: DispatchReply): UnsentVenue[] => {
     const handled = new Set<string>();
     for (const s of aggregate.skipped) if (s.venueId) handled.add(s.venueId);
     for (const r of aggregate.records) {
       const id = recordVenueId(r);
       if (id) handled.add(id);
     }
-    return options.venueIds
-      .filter((id) => !handled.has(id))
-      .map((id) => ({ venueId: id, venueName: options.venueNames?.[id] || id }));
+    const ids = options.venueIds.filter((id) => !handled.has(id));
+    // The server names venues in dispatch order. Only pair a complete list with the ids.
+    const names = reply?.superseded?.unsentVenues ?? reply?.unsentVenues;
+    const stop = reply?.stopped;
+    return ids.map((venueId, index) => {
+      const name = stop?.venueId === venueId
+        ? stop.venueName
+        : Array.isArray(names) && names.length === ids.length
+        ? names[index]
+        : undefined;
+      return {
+        venueId,
+        venueName: options.venueNames?.[venueId] || (typeof name === "string" && name) || venueId,
+      };
+    });
   };
-  const unsentNames = () => unsentVenues().map((v) => v.venueName).join(", ");
 
   const fail = (
-    msg: string,
+    explanation: string,
     context: {
       status?: number;
       stage: BatchDispatchStage;
       callNumber: number;
       dispatchId?: string;
     },
+    reply?: DispatchReply,
   ): never => {
+    const unsent = unsentVenues(reply);
+    const names = unsent.map((v) => v.venueName).join(", ") || "none";
+    const msg = `${explanation} Unsent venues: ${names}.`;
     console.error(`[book-gig] Error dispatching outreach batch: ${msg}`);
-    throw new BatchDispatchError(msg, aggregate, { ...context, unsentVenues: unsentVenues() });
+    throw new BatchDispatchError(msg, aggregate, { ...context, unsentVenues: unsent });
   };
 
   // Preflight must check the entire approved set before any send. Carry each preview's
@@ -242,19 +267,17 @@ export async function dispatchBatchOutreach(
       headers: buildHeaders(token),
       body: JSON.stringify(preflightPayload),
     });
-  } catch (err) {
+  } catch {
     return fail(
-      `Outreach batch pre-flight network error: ${
-        (err as Error).message
-      }. Nothing was sent. Unsent venues: ${unsentNames()}.`,
+      "Outreach batch pre-flight network error. Nothing was sent.",
       { stage: "preflight", callNumber: 0 },
     );
   }
   if (!preflightRes.ok) {
-    const reason = await readRefusalText(preflightRes);
+    const reason = refusalReason(preflightRes, await readDispatchReply(preflightRes));
     return fail(
       `Outreach batch pre-flight refused with HTTP ${preflightRes.status}: ${reason}. ` +
-        `Nothing was sent. Unsent venues: ${unsentNames()}.`,
+        "Nothing was sent.",
       { status: preflightRes.status, stage: "preflight", callNumber: 0 },
     );
   }
@@ -269,7 +292,7 @@ export async function dispatchBatchOutreach(
   }
   if (!dispatchId) {
     return fail(
-      `Outreach batch pre-flight returned no dispatchId. Nothing was sent. Unsent venues: ${unsentNames()}.`,
+      "Outreach batch pre-flight returned no dispatchId. Nothing was sent.",
       { status: preflightRes.status, stage: "preflight", callNumber: 0 },
     );
   }
@@ -287,60 +310,71 @@ export async function dispatchBatchOutreach(
         headers: buildHeaders(token),
         body: JSON.stringify({ dispatchId }),
       });
-    } catch (err) {
+    } catch {
       return fail(
-        `Outreach batch send call ${callNumber} network error: ${(err as Error).message}. ` +
+        `Outreach batch send call ${callNumber} network error. ` +
           `Sent so far: ${aggregate.sent}. The reply to this call was lost, so venues it may have ` +
-          `emailed are listed as unsent; check the outreach records before re-running. ` +
-          `Unsent venues: ${unsentNames()}.`,
+          "emailed are listed as unsent. Check Sent mail before any resend.",
         ctx,
       );
     }
-    if (!res.ok) {
-      const reason = await readRefusalText(res);
-      return fail(
-        `Outreach batch send call ${callNumber} refused with HTTP ${res.status}: ${reason}. ` +
-          `Sent before the refusal: ${aggregate.sent}. Unsent venues: ${unsentNames()}.`,
-        { ...ctx, status: res.status },
-      );
-    }
-    let data: Record<string, unknown>;
-    try {
-      data = await res.json();
-    } catch (err) {
-      return fail(
-        `Outreach batch send call ${callNumber} response unparseable: ${(err as Error).message}. ` +
-          `Sent so far: ${aggregate.sent}. Unsent venues: ${unsentNames()}.`,
-        { ...ctx, status: res.status },
-      );
+    // Even a failed dispatch update can return confirmed progress from this call.
+    const data = await readDispatchReply(res);
+    aggregate.sent += typeof data.sent === "number" ? data.sent : 0;
+    if (Array.isArray(data.skipped)) aggregate.skipped.push(...data.skipped);
+    if (Array.isArray(data.records)) aggregate.records.push(...data.records);
+    if (typeof data.remaining === "number") {
+      options.onProgress?.({
+        callNumber,
+        sent: aggregate.sent,
+        skipped: aggregate.skipped.length,
+        remaining: data.remaining,
+      });
     }
 
-    aggregate.sent += typeof data.sent === "number" ? data.sent : 0;
-    if (Array.isArray(data.skipped)) {
-      aggregate.skipped.push(...(data.skipped as BatchDispatchResult["skipped"]));
-    }
-    if (Array.isArray(data.records)) {
-      aggregate.records.push(...(data.records as BatchDispatchResult["records"]));
-    }
-    if (typeof data.remaining !== "number") {
+    const replyContext = { ...ctx, status: res.status };
+    if (!res.ok) {
+      const summary = res.status >= 500 ? "Sent so far" : "Sent before the refusal";
+      const reason = res.status === 502 && !data.message
+        ? "Dispatch paused. Check Sent mail before any resend."
+        : refusalReason(res, data);
       return fail(
-        `Outreach batch send call ${callNumber} reply has no numeric "remaining" count. ` +
-          `Sent so far: ${aggregate.sent}. Unsent venues: ${unsentNames()}.`,
-        { ...ctx, status: res.status },
+        `Outreach batch send call ${callNumber} (HTTP ${res.status}): ${reason}\n${summary}: ${aggregate.sent}.`,
+        replyContext,
+        data,
       );
     }
-    options.onProgress?.({
-      callNumber,
-      sent: aggregate.sent,
-      skipped: aggregate.skipped.length,
-      remaining: data.remaining,
-    });
+    // A warning takes precedence even if the server also returned zero remaining.
+    if (data.stopped || data.superseded) {
+      const stop = data.stopped;
+      const reason = stop?.reason ?? data.superseded?.reason;
+      const venue = stop && (stop.venueName || options.venueNames?.[stop.venueId] || stop.venueId);
+      const message = stop
+        ? (venue ? `Dispatch paused at ${venue}` : "Dispatch paused")
+        : "Dispatch ended because an approval changed";
+      return fail(
+        `${message}: ${typeof reason === "string" ? reason : "Dispatch halted."} ` +
+          `Sent so far: ${aggregate.sent}.`,
+        replyContext,
+        data,
+      );
+    }
+    if (typeof data.remaining !== "number") {
+      const problem = Object.keys(data).length
+        ? 'reply has no numeric "remaining" count'
+        : "response unparseable";
+      return fail(
+        `Outreach batch send call ${callNumber} ${problem}. Check Sent mail before any resend. ` +
+          `Sent so far: ${aggregate.sent}.`,
+        replyContext,
+      );
+    }
     if (data.remaining <= 0) break;
     if (data.remaining >= lastRemaining) {
       return fail(
         `Outreach batch send call ${callNumber} made no progress (${data.remaining} still remaining). ` +
-          `Stopping instead of looping. Sent so far: ${aggregate.sent}. Unsent venues: ${unsentNames()}.`,
-        { ...ctx, status: res.status },
+          `Stopping instead of looping. Sent so far: ${aggregate.sent}.`,
+        replyContext,
       );
     }
     lastRemaining = data.remaining;

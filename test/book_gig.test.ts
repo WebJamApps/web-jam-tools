@@ -1749,8 +1749,8 @@ Deno.test("formatPay: handles positive, negative, zero, non-finite, and nullish 
 // The mocks below follow the contract read from web-jam-back origin/dev
 // (src/model/outreach/outreach-controller.ts, preflightBatch / sendDispatchBatch):
 //   POST /outreach/batch/preflight -> 200 { dispatchId, venueCount } | 403/500 { message }
-//   POST /outreach/batch { dispatchId } -> 200 { sent, skipped[{venueId,venueName,reason}], records[], remaining }
-//                                          | 403 { message, unsentVenues } | 404 / 500 { message }
+//   POST /outreach/batch { dispatchId } -> 200 { sent, skipped, records, remaining, stopped?, superseded? }
+//                                          | 403 / 502 { message, unsentVenues } | 404 / 500 { message, sent?, skipped?, records? }
 
 const DISPATCH_WEEKEND: TargetWeekend = {
   start: "2026-10-16",
@@ -1987,7 +1987,7 @@ Deno.test("dispatchBatchOutreach: superseded retains both replies and ends even 
     assertStringIncludes(err.message, reason);
     assert(!err.message.includes("internal-marker"));
     if (remaining) assertStringIncludes(err.message, "Delta Hall");
-    assertEquals(err.unsentVenues.map((v) => v.venueId), remaining ? ["d"] : []);
+    assertEquals(err.unsentVenues, remaining ? [{ venueId: "d", venueName: "Delta Hall" }] : []);
     assertEquals(err.partialResult, {
       requested: venueIds.length,
       sent: 2,
@@ -2154,7 +2154,7 @@ Deno.test("dispatchBatchOutreach: fails closed on a reply without a numeric rema
   assertStringIncludes(err2.message, "made no progress");
 });
 
-Deno.test("dispatchBatchOutreach: unparseable send reply and a text/plain refusal body are reported", async () => {
+Deno.test("dispatchBatchOutreach: malformed replies and plain text refusals do not expose raw bodies", async () => {
   const venueIds = ["v1", "v2"];
   const bad = makeDispatchMock(
     jsonResponse({ dispatchId: "d" }),
@@ -2165,10 +2165,11 @@ Deno.test("dispatchBatchOutreach: unparseable send reply and a text/plain refusa
     BatchDispatchError,
   );
   assertStringIncludes(err1.message, "response unparseable");
+  assert(!err1.message.includes("gateway"));
 
   const plain = makeDispatchMock(
     jsonResponse({ dispatchId: "d" }),
-    [new Response("Service Unavailable", { status: 503 })],
+    [new Response("internal-marker", { status: 503 })],
   );
   const err2 = await assertRejects(
     () => dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds }, plain.fetchFn),
@@ -2176,6 +2177,7 @@ Deno.test("dispatchBatchOutreach: unparseable send reply and a text/plain refusa
   );
   assertEquals(err2.status, 503);
   assertStringIncludes(err2.message, "Service Unavailable");
+  assert(!err2.message.includes("internal-marker"));
   // Unnamed venues fall back to their ids.
   assertEquals(err2.unsentVenues.map((v) => v.venueName), ["v1", "v2"]);
 });
