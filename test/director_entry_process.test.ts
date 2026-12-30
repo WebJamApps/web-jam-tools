@@ -14,6 +14,7 @@ import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import { installAlertFixture } from "./support/codex_alert_fixture.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { resumeRun } from "../src/director/run.ts";
+import "./director_real_codex_trial.test.ts";
 
 const exercisePrRun = (launchMode: "single" | "pair") =>
   withDirectorFixture(async (fx) => {
