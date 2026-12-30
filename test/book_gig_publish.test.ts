@@ -9,6 +9,7 @@ import {
   WEB_JAM_REPORT_BASE_URL,
   writeScratchReportHtml,
 } from "../src/book-gig/publish.ts";
+import { DEFAULT_TEMPLATES } from "../src/book-gig/pitch.ts";
 import { previewDrafts } from "./fixtures/book_gig_preview.ts";
 import { runBookGigCli } from "../src/book-gig/cli.ts";
 import {
@@ -437,7 +438,7 @@ Deno.test("runBookGigCli: publishes HTML report and populates result.reportUrl",
     }
     if (url.includes("/template")) {
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify(DEFAULT_TEMPLATES), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
@@ -497,7 +498,7 @@ Deno.test("runBookGigCli: falls back cleanly without crashing when publish fails
     }
     if (url.includes("/template")) {
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify(DEFAULT_TEMPLATES), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),

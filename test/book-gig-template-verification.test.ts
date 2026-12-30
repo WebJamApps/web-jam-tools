@@ -316,13 +316,96 @@ Deno.test("resolveVenueTemplateType: falls back to MidRangeCafeBar when venue ha
   assertEquals(resolveVenueTemplateType(override), "Originals");
 });
 
+Deno.test("template footer photos: all 16 legacy and current metadata cases", () => {
+  const venue = coldVenue();
+  const ref = "template-17";
+  const png = `footerphoto-${"a".repeat(64)}.png`;
+  const jpg = `footerphoto-${"a".repeat(64)}.jpg`;
+  const other = `footerphoto-${"b".repeat(64)}.png`;
+  const legacy = "footerphoto";
+  const text = "Approved text.";
+  const footer = (cid: string) =>
+    '\n<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;margin-top:16px;"><tr><td style="text-align:center;">' +
+    `<img src="cid:${cid}" width="320" alt="Josh and Maria performing" style="width:320px;max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;"></td></tr></table>`;
+  const cases = [
+    [ref, undefined, text + footer(legacy), true],
+    [ref, png, text + footer(png), true],
+    [ref, jpg, text + footer(jpg), true],
+    [ref, png, text + footer(other), false],
+    [ref, png, text + footer(jpg), false],
+    [ref, png, text + footer(legacy), false],
+    [ref, undefined, text + footer(png), false],
+    [ref, null, text + footer(png), false],
+    ["", undefined, text + footer(legacy), false],
+    ["", png, text + footer(png), false],
+    [ref, png, text, false],
+    [ref, png, text + footer(png) + "Extra", false],
+    [ref, png, text + footer(png).replace("320", "321"), false],
+    [ref, png, "Altered text." + footer(png), false],
+    [ref, png, text + footer(png) + "\\n" + footer(png), false],
+    [ref, "footerphoto-abc.png", text + footer("footerphoto-abc.png"), false],
+  ] as const;
+  const base = { ...FIXTURE_TEMPLATE, introHtml: "", bodyHtml: text };
+  const pitch = renderPitch(venue, WEEKEND, {}, [base]);
+  for (const [i, [footerPhotoRef, cid, htmlBody, expected]] of cases.entries()) {
+    const template = {
+      ...base,
+      footerPhotoRef,
+      ...(cid === undefined ? {} : { footerPhotoCid: cid }),
+    };
+    const result = verifyPitchAgainstTemplate({ ...pitch, htmlBody }, venue, WEEKEND, {}, [
+      template,
+    ]);
+    assertEquals(result === null, expected, `case ${i + 1}: ${result?.reason}`);
+  }
+});
+
+Deno.test("a different stage cannot supply a mismatched or unverifiable photo", () => {
+  const venue = coldVenue();
+  const selected = {
+    ...FIXTURE_TEMPLATE,
+    footerPhotoRef: "template-17",
+    footerPhotoCid: `footerphoto-${"a".repeat(64)}.png`,
+  };
+  const other = {
+    ...RETURNING_TEMPLATE,
+    footerPhotoRef: "template-18",
+    footerPhotoCid: `footerphoto-${"b".repeat(64)}.png`,
+  };
+  const pitch = renderPitch(venue, WEEKEND, {}, [selected]);
+  const verify = (htmlBody: string, templates: EmailTemplate[]) =>
+    verifyPitchAgainstTemplate({ ...pitch, htmlBody }, venue, WEEKEND, {}, templates, "backend");
+  const html = pitch.htmlBody!;
+  assertEquals(verify(wrapDarkEmail(html), [other, selected]), null);
+  assertNotEquals(
+    verify(html.replace(selected.footerPhotoCid, other.footerPhotoCid), [selected, other]),
+    null,
+  );
+  assertNotEquals(verify(html, [{ ...selected, footerPhotoCid: null }, other]), null);
+  assertNotEquals(
+    verify(html, [{ ...selected, stage: "returning" }, {
+      ...selected,
+      footerPhotoCid: other.footerPhotoCid,
+    }]),
+    null,
+  );
+  assertNotEquals(verify(html, []), null);
+  const copy = renderPitch(venue, WEEKEND, {}, [FIXTURE_TEMPLATE]).htmlBody!;
+  assertNotEquals(verify(copy, [FIXTURE_TEMPLATE]), null);
+  assertNotEquals(
+    verify(copy + BACKEND_FOOTER_HTML, [{ ...selected, footerPhotoCid: null }]),
+    null,
+  );
+  assertNotEquals(verify(html + BACKEND_FOOTER_HTML, [selected, other]), null);
+});
+
 Deno.test("verifyPitchAgainstTemplate: accommodates backend footerHtml when template.footerPhotoRef is present", () => {
   const templateWithPhoto: EmailTemplate = {
     ...FIXTURE_TEMPLATE,
     footerPhotoRef: "footer-josh-maria",
   };
   const venue = coldVenue();
-  const pitch = renderPitch(venue, WEEKEND, {}, [templateWithPhoto]);
+  const pitch = renderPitch(venue, WEEKEND, {}, [FIXTURE_TEMPLATE]);
 
   // Case 1: Backend pitch preview includes BACKEND_FOOTER_HTML
   const pitchWithFooter: PitchEmail = {
@@ -338,7 +421,7 @@ Deno.test("verifyPitchAgainstTemplate: accommodates backend footerHtml when temp
   );
   assertEquals(violation, null);
 
-  // Case 2: Local pitch without footerHtml still passes
+  // Case 2: The referenced legacy photo must be present.
   const violationLocal = verifyPitchAgainstTemplate(
     pitch,
     venue,
@@ -346,7 +429,7 @@ Deno.test("verifyPitchAgainstTemplate: accommodates backend footerHtml when temp
     {},
     [templateWithPhoto],
   );
-  assertEquals(violationLocal, null);
+  assertNotEquals(violationLocal, null);
 
   // Case 3: Template without footerPhotoRef refuses pitch that carries BACKEND_FOOTER_HTML
   const violationWithoutRef = verifyPitchAgainstTemplate(
@@ -609,7 +692,7 @@ Deno.test("verifyPitchAgainstTemplate: handles backend dark wrapper when footer 
     footerPhotoRef: "footer-josh-maria",
   };
   const venue = coldVenue();
-  const pitch = renderPitch(venue, WEEKEND, {}, [templateWithPhoto]);
+  const pitch = renderPitch(venue, WEEKEND, {}, [FIXTURE_TEMPLATE]);
 
   // Backend wrap order: footer is appended first, then whole email is wrapped in dark mode
   const wrappedWithFooter: PitchEmail = {

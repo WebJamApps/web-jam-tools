@@ -11,15 +11,11 @@ import {
   renderCandidateTable,
 } from "./candidates.ts";
 export { formatExcludedAuditSummary, isPitchableCandidate, renderCandidateTable };
-import {
-  renderPitchesFromBackend,
-  verificationOptionsFromTweaks,
-  verifyBatchAgainstTemplates,
-} from "./pitch.ts";
+import { renderPitchesFromBackend } from "./pitch.ts";
 import { publishAndOpenReport } from "./publish.ts";
 import { executeLinkGig } from "./venue_link.ts";
 import { executeClearVenueHold, executeVenueHold, parseHoldField } from "./cooldown.ts";
-import { prepareApprovedSend, runGate2Review } from "./run_steps.ts";
+import { prepareApprovedSend, runGate2Review, verifyBackendDrafts } from "./run_steps.ts";
 import { readShownEligibleIds } from "./run_review.ts";
 import { eligibleListId, formatShownReport } from "./html.ts";
 import {
@@ -27,7 +23,6 @@ import {
   dispatchBatchOutreach,
   fetchOutreachCampaigns,
   fetchPendingReplies,
-  fetchTemplates,
   fetchVenueMap,
   recordGate1Approval,
 } from "./outreach_api.ts";
@@ -707,23 +702,7 @@ export async function runBookGigCli(
 
     // 5b. Verify every rendered email against its stored template before Gate 2 artifact
     // emission — a divergence outside declared placeholders refuses the batch (D-50).
-    const templates = await fetchTemplates({}, fetchFn);
-    const templateVerification = verifyBatchAgainstTemplates(
-      pitches,
-      candidates,
-      weekend,
-      templates,
-      verificationOptionsFromTweaks(candidates, parsed.tweaks, weekend, templates),
-    );
-    if (!templateVerification.valid) {
-      const details = templateVerification.violations
-        .map((v) => `  - ${v.venueName} (${v.venueId}): ${v.reason}`)
-        .join("\n");
-      throw new Error(
-        `Batch refused: ${templateVerification.violations.length} rendered email(s) diverge from ` +
-          `their stored Template record outside declared placeholders:\n${details}`,
-      );
-    }
+    await verifyBackendDrafts(pitches, candidates, weekend, fetchFn, parsed.tweaks);
     console.log(`✅ Every rendered email verified against its stored template — no divergence.`);
   }
   let batchDispatch: BatchDispatchResult | undefined;

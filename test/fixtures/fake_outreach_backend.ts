@@ -22,6 +22,7 @@ export const CC = ["josh@example.invalid", "maria@example.invalid"];
 const TYPE = "PubFestivalBrewery" as const;
 const FIRST = (stage: "cold" | "returning" | "upcoming", line: string): EmailTemplate => ({
   type: TYPE,
+  footerPhotoRef: "footer-josh-maria",
   stage,
   subject: "Josh & Maria Music Performance Inquiry - [Venue Name]",
   introHtml: `<p>Hi [Contact Name],</p>\n<p>${line}</p>`,
@@ -29,6 +30,7 @@ const FIRST = (stage: "cold" | "returning" | "upcoming", line: string): EmailTem
 });
 const FOLLOW = (stage: string, line: string): EmailTemplate => ({
   type: TYPE,
+  footerPhotoRef: "footer-josh-maria",
   stage: stage as EmailTemplate["stage"],
   subject: "Booking Josh & Maria - [Venue Name]",
   introHtml: `<p>Hi [Contact Name],</p>\n<p>${line}</p>`,

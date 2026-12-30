@@ -2136,7 +2136,7 @@ function makeCliDispatchFetch(
         };
       })));
     }
-    if (u.includes("/template")) return Promise.resolve(jsonResponse([]));
+
     if (u.includes("/outreach/batch")) {
       batchUrls.push(u);
       return Promise.resolve(batchHandler(u, JSON.parse(String(init?.body || "{}"))));
@@ -2826,7 +2826,7 @@ Deno.test("runBookGigCli: auto-opens HTML review artifact in Chrome unless --no-
     }
     if (u.includes("/template")) {
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify(DEFAULT_TEMPLATES), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
@@ -4506,7 +4506,7 @@ Deno.test("runBookGigCli: logs evaluated vs pitchable discovery counts and print
         ),
       );
     }
-    if (u.includes("/outreach/templates")) {
+    if (u.endsWith("/template")) {
       return Promise.resolve(
         new Response(
           JSON.stringify(DEFAULT_TEMPLATES),
@@ -4717,7 +4717,7 @@ Deno.test("reconciliation & 7 exclusion reasons: accounts for every backend venu
         ),
       );
     }
-    if (u.includes("/outreach/templates")) {
+    if (u.endsWith("/template")) {
       return Promise.resolve(
         new Response(
           JSON.stringify(DEFAULT_TEMPLATES),

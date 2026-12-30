@@ -312,16 +312,17 @@ Deno.test("April run: a changed email refuses approval and dispatch until it is 
     assertStringIncludes((err as Error).message, target.name);
     assertEquals(f.backend.gate2, null);
 
-    // Approving the redisplayed drafts works; changing the copy again stops the send at preflight.
+    // Approving the redisplayed drafts works; a changed contact now stops the send before preflight.
     await run(f, "--record-gate2", APRIL, "--confirm-all");
     f.backend.candidates = f.backend.candidates.map((c) =>
       c._id === target._id ? { ...c, contactName: "Riley" } : c
     );
-    const refused = await assertRejects(
+    await assertRejects(
       () => run(f, "--send", APRIL, "--confirm-drafts"),
-      BatchDispatchError,
+      Error,
+      target.name,
     );
-    assertEquals(refused.stage, "preflight");
+    assertEquals(f.backend.calls("POST", "/outreach/batch/preflight").length, 0);
     assertEquals(f.backend.delivered.length, 0);
   });
 });
