@@ -151,7 +151,7 @@ async function readDispatchReply(res: Response): Promise<DispatchReply> {
 }
 
 function refusalReason(res: Response, data: DispatchReply): string {
-  return typeof data.message === "string"
+  return typeof data.message === "string" && data.message.trim()
     ? data.message
     : STATUS_CODES[res.status] || "Request failed";
 }
@@ -335,11 +335,14 @@ export async function dispatchBatchOutreach(
     const replyContext = { ...ctx, status: res.status };
     if (!res.ok) {
       const summary = res.status >= 500 ? "Sent so far" : "Sent before the refusal";
-      const reason = res.status === 502 && !data.message
-        ? "Dispatch paused. Check Sent mail before any resend."
-        : refusalReason(res, data);
+      const reason = refusalReason(res, data);
+      const uncertain = res.status >= 500 && res.status < 600 &&
+          !(typeof data.message === "string" && data.message.trim())
+        ? ". The reply to this call may have been lost, so venues it may have emailed are " +
+          "listed as unsent. Check Sent mail before any resend."
+        : "";
       return fail(
-        `Outreach batch send call ${callNumber} (HTTP ${res.status}): ${reason}\n${summary}: ${aggregate.sent}.`,
+        `Outreach batch send call ${callNumber} (HTTP ${res.status}): ${reason}${uncertain}\n${summary}: ${aggregate.sent}.`,
         replyContext,
         data,
       );

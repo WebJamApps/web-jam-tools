@@ -2016,6 +2016,7 @@ Deno.test("dispatchBatchOutreach: a failed dispatch update retains the returned 
   assertEquals(mock.sendCalls().length, 1);
   assertEquals(err.status, 500);
   assertStringIncludes(err.message, message);
+  assert(!err.message.includes("The reply to this call may have been lost"));
   assert(!err.message.includes("internal-marker"));
   assertEquals(err.partialResult.sent, 1);
   assertEquals(err.partialResult.records, [{ venueId: "a" }]);
@@ -2177,9 +2178,64 @@ Deno.test("dispatchBatchOutreach: malformed replies and plain text refusals do n
   );
   assertEquals(err2.status, 503);
   assertStringIncludes(err2.message, "Service Unavailable");
+  assertStringIncludes(err2.message, "venues it may have emailed are listed as unsent");
+  assertStringIncludes(err2.message, "Check Sent mail before any resend");
   assert(!err2.message.includes("internal-marker"));
   // Unnamed venues fall back to their ids.
   assertEquals(err2.unsentVenues.map((v) => v.venueName), ["v1", "v2"]);
+});
+
+Deno.test("dispatchBatchOutreach: server errors without a usable send message warn of uncertain delivery", async () => {
+  const cases = [
+    { status: 500, body: "{}", reason: "Internal Server Error" },
+    { status: 502, body: JSON.stringify({ message: "" }), reason: "Bad Gateway" },
+    { status: 503, body: "<html>router timeout</html>", reason: "Service Unavailable" },
+    { status: 504, body: JSON.stringify({ message: "  \t" }), reason: "Gateway Timeout" },
+    {
+      status: 500,
+      body: JSON.stringify({ message: { secret: "internal-marker" } }),
+      reason: "Internal Server Error",
+    },
+  ];
+  for (const { status, body, reason } of cases) {
+    const mock = makeDispatchMock(jsonResponse({ dispatchId: "d" }), [
+      new Response(body, { status }),
+      sendReply(["a", "b"], 0),
+    ]);
+    const err = await assertRejects(
+      () =>
+        dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds: ["a", "b"] }, mock.fetchFn),
+      BatchDispatchError,
+    );
+    assertEquals(mock.sendCalls().length, 1);
+    assertEquals(err.stage, "send");
+    assertEquals(err.status, status);
+    assertEquals(err.unsentVenues.map((v) => v.venueId), ["a", "b"]);
+    assertStringIncludes(err.message, `HTTP ${status}): ${reason}`);
+    assertStringIncludes(err.message, "venues it may have emailed are listed as unsent");
+    assertStringIncludes(err.message, "Check Sent mail before any resend");
+    assert(!err.message.includes("router timeout"));
+    assert(!err.message.includes("internal-marker"));
+  }
+
+  const preflight = makeDispatchMock(jsonResponse({ message: " " }, 503), []);
+  const err = await assertRejects(
+    () => dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds: ["a"] }, preflight.fetchFn),
+    BatchDispatchError,
+  );
+  assertEquals(preflight.sendCalls().length, 0);
+  assertStringIncludes(err.message, "Service Unavailable");
+  assertStringIncludes(err.message, "Nothing was sent");
+  assert(!err.message.includes("Check Sent mail"));
+
+  const clientError = makeDispatchMock(jsonResponse({ dispatchId: "d" }), [jsonResponse({}, 403)]);
+  const clientErr = await assertRejects(
+    () =>
+      dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds: ["a"] }, clientError.fetchFn),
+    BatchDispatchError,
+  );
+  assertStringIncludes(clientErr.message, "Forbidden");
+  assert(!clientErr.message.includes("Check Sent mail"));
 });
 
 function makeCliDispatchFetch(
