@@ -2016,6 +2016,8 @@ Deno.test("shared Codex background server and direct client agree across plannin
       const chFail = await directorCommand(["challenge-plan", run.runId], planDeps(failOpts)) as {
         terminalCapacity: {
           occupied: number;
+          confirmedLocal: number;
+          possibleLocal: number;
           remaining: number;
           elsewhereCount: number;
           originFailure?: string;
@@ -2023,6 +2025,8 @@ Deno.test("shared Codex background server and direct client agree across plannin
         };
       };
       assertEquals(chFail.terminalCapacity.occupied, 6);
+      assertEquals(chFail.terminalCapacity.confirmedLocal, 0);
+      assertEquals(chFail.terminalCapacity.possibleLocal, 6);
       assertEquals(chFail.terminalCapacity.remaining, 0);
       assertEquals(chFail.terminalCapacity.elsewhereCount, 0);
       assertStringIncludes(chFail.terminalCapacity.originFailure ?? "", expectedPhrase);
