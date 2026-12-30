@@ -438,6 +438,27 @@ Deno.test("live planning accepts only scoped judgments and invalidates changed e
     });
     const plan = await directorCommand(["plan", run.runId], options) as Array<{ status: string }>;
     assertEquals(plan[0].status, "candidate");
+    for (const count of [0, 1, 12]) {
+      const unresolved = {
+        ...options,
+        director: {
+          ...director,
+          readTerminalOrigin: () => Promise.resolve(undefined),
+          readExternalJobs: () =>
+            Promise.resolve(Array.from({ length: count }, (_, i) => ({ id: `possible-${i}` }))),
+        },
+      };
+      const challenge = await directorCommand(["challenge-plan", run.runId], unresolved) as {
+        terminalCapacity: { remaining: number; confirmedLocal: number; possibleLocal: number };
+      };
+      assertEquals(challenge.terminalCapacity.remaining, 0);
+      assertEquals(challenge.terminalCapacity.confirmedLocal, 0);
+      assertEquals(challenge.terminalCapacity.possibleLocal, count);
+      const held = await directorCommand(["plan", run.runId], unresolved) as Array<
+        { status: string }
+      >;
+      assertEquals(held[0].status, "waiting");
+    }
     remaining = [0.05, 0.9];
     assertEquals(
       (await directorCommand(["plan", run.runId], options) as Array<{ status: string }>)[0].status,
