@@ -16,7 +16,7 @@ import {
   resumeRun,
   startRun,
 } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import {
   EPIC_SCOPE,
@@ -193,9 +193,57 @@ Deno.test("agy resume guard binds coordinator, reservation, session, model and w
     };
     await Deno.writeTextFile(records, JSON.stringify(entry) + "\n");
     fx.env(SESSION_A).AGY_HOOK_RECORD_PATH = records;
+    const beforeClaim = await readRun(run.runId, director);
+    for (const count of [0, 1, 12]) {
+      await assertRejects(
+        () =>
+          claimContinuation(run.runId, result.key, {
+            ...director,
+            readTerminalOrigin: () => Promise.resolve(undefined),
+            readExternalJobs: () =>
+              Promise.resolve(Array.from({ length: count }, (_, i) => ({ id: `possible-${i}` }))),
+          }),
+        Error,
+        "Terminal origin",
+      );
+      assertEquals(await readRun(run.runId, director), beforeClaim);
+    }
     const claim = await claimContinuation(run.runId, result.key, director);
     const check = (id: string, session: string, model: string, cwd: string) =>
       verifyAgyResume(run.runId, result.key, id, session, model, cwd, director);
+    const savedOrigin = await readRun(run.runId, director);
+    assert("record" in savedOrigin);
+    for (
+      const readTerminalOrigin of [
+        () => Promise.resolve({ kind: "session" as const, id: "session:elsewhere" }),
+        () => Promise.reject(new Error("private failure")),
+      ]
+    ) {
+      assertEquals(
+        await verifyAgyResume(
+          run.runId,
+          result.key,
+          claim.continuationId,
+          "conversation-1",
+          request.worker.model,
+          fx.root,
+          { ...director, readTerminalOrigin, recordLaunchState: true },
+        ),
+        false,
+      );
+      assertEquals(await readRun(run.runId, director), savedOrigin);
+    }
+    const legacy = structuredClone(savedOrigin.record);
+    delete legacy.assignments[0].continuation!.terminalOrigin;
+    await saveRecord(legacy, director);
+    assertEquals(
+      await check(claim.continuationId, "conversation-1", request.worker.model, fx.root),
+      false,
+    );
+    const held = await readRun(run.runId, director);
+    assert("record" in held);
+    assertEquals(held.record, legacy);
+    await saveRecord(savedOrigin.record, director);
     assertEquals(
       await check(claim.continuationId, "conversation-1", request.worker.model, fx.root),
       true,

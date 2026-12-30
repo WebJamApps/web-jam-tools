@@ -161,7 +161,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
         }),
     };
     const checkedModels: string[] = [];
-    const source = githubPrHandoffSource(run.runId, director, {
+    const dependencies: NonNullable<Parameters<typeof githubPrHandoffSource>[2]> = {
       attribution,
       pullRequests: prs,
       queue,
@@ -192,7 +192,8 @@ Deno.test("production handoff accepts only a review of its captured head and bas
             comments: [],
           }),
         ),
-    });
+    };
+    const source = githubPrHandoffSource(run.runId, director, dependencies);
     for (
       const worker of [
         { tool: "codex", model: "gpt-6.2-sol" },
@@ -205,6 +206,21 @@ Deno.test("production handoff accepts only a review of its captured head and bas
     }
     assertEquals(checkedModels, []);
     const sonnet = { tool: "agy" as const, model: "claude-sonnet-5-5-high", effort: "high" };
+    const before = await readRun(run.runId, director);
+    for (const count of [0, 1, 12]) {
+      const failed = githubPrHandoffSource(run.runId, {
+        ...director,
+        readTerminalOrigin: () => Promise.resolve(undefined),
+        readExternalJobs: () =>
+          Promise.resolve(Array.from({ length: count }, (_, i) => ({ id: `possible-${i}` }))),
+      }, dependencies);
+      await assertRejects(
+        () => failed.select(repo, 7, sonnet, "pr-review"),
+        Error,
+        "Terminal origin",
+      );
+      assertEquals(await readRun(run.runId, director), before);
+    }
     const selection = await source.select(repo, 7, sonnet, "pr-review");
     assertEquals(selection.eligible, true);
     assertEquals(selection.workerSettingsVerified, true);
@@ -1054,7 +1070,7 @@ Deno.test("Must Fix and failed checks return to Astra, with Opus 5.6 review when
     probes.length = 0;
     const repair = await select();
     assertEquals(repair.action, "fix-implementer");
-    assertEquals(repair.eligible, true);
+    assertEquals(repair.eligible, true, JSON.stringify(repair));
     assertEquals(repair.reviewer, "opus");
     assertEquals([...new Set(probes)], [
       astraWorker.model,
@@ -1253,7 +1269,11 @@ Deno.test("installed review selection reads live balances against another Direct
       ...fixture.env(SESSION_A),
       PATH: `${bin}:${Deno.env.get("PATH") ?? "/usr/bin:/bin"}`,
     } as Record<string, string>;
-    const director = fixture.options(SESSION_A, { env: (name) => env[name], now: () => now });
+    const director = fixture.options(SESSION_A, {
+      env: (name) => env[name],
+      now: () => now,
+      readTerminalOrigin: () => Promise.resolve({ kind: "session", id: "session:fixture" }),
+    });
     const repo = EPIC_SCOPE.repository, head = "a".repeat(40), base = "b".repeat(40);
     const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
     const pr = {

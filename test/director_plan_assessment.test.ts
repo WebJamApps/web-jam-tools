@@ -1415,7 +1415,7 @@ Deno.test("Counting live work in a terminal: 3-place limit, deduplication, idle 
     });
     assertEquals(mixedReport.occupied, 2);
     assertEquals(mixedReport.jobs.some((j) => j.kind === "pending-launch"), true);
-    assertEquals(mixedReport.jobs.some((j) => j.kind === "unattributed-origin"), true);
+    assertEquals(mixedReport.uncertainJobs.some((j) => j.kind === "unattributed-origin"), true);
 
     // Change of terminal: in Terminal B, pendingClaim (originA) is elsewhere (0 places in B),
     // while legacyAssignment (no origin) still fails closed (1 place in B)!
@@ -1860,7 +1860,7 @@ Deno.test("shared Codex background server and direct client agree across plannin
 
     const makeTerminalOpts = (
       pane: typeof paneOne,
-      mode: "shared-ok" | "shared-mid-exit" | "shared-unreadable" | "direct",
+      mode: "shared-ok" | "shared-mid-exit" | "shared-unreadable" | "shared-no-client" | "direct",
     ) => {
       let checkCount = 0;
       const baseEnv: Record<string, string | undefined> = {
@@ -1896,6 +1896,13 @@ Deno.test("shared Codex background server and direct client agree across plannin
                     failureReason: "interactive Codex client verification changed during check",
                   },
               );
+            }
+            if (mode === "shared-no-client") {
+              return Promise.resolve({
+                ok: false,
+                failureReason:
+                  "Director cannot link this conversation to a live Codex client in the recorded pane.",
+              });
             }
             return Promise.reject(new Error(`unreadable:${SESSION_A}`));
           },
@@ -2002,6 +2009,7 @@ Deno.test("shared Codex background server and direct client agree across plannin
       const [mode, expectedPhrase] of [
         ["shared-mid-exit", "changed during check"],
         ["shared-unreadable", "could not be read"],
+        ["shared-no-client", "cannot link this conversation"],
       ] as const
     ) {
       const failOpts = makeTerminalOpts(paneOne, mode);

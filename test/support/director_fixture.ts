@@ -182,6 +182,13 @@ export async function withDirectorFixture(
         readRoster: () => Promise.resolve([...FIXTURE_ROSTER]),
         readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
         readExternalJobs: () => Promise.resolve([]),
+        ...(!extra.env && !extra.readTmuxPane && !env.TMUX && !env.TMUX_PANE && !env.TTY &&
+            !env.TERM_SESSION_ID
+          ? {
+            readTerminalOrigin: () =>
+              Promise.resolve({ kind: "session" as const, id: "session:fixture" }),
+          }
+          : {}),
         lockWaitMs: 5_000,
         ...extra,
       };

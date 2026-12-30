@@ -14,7 +14,7 @@ import { verifyStoppedWorker } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
 import { githubOriginMatches } from "./origin.ts";
-import { agyCheckoutIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
+import { agyCheckoutIdle, savedTerminalFailure } from "./terminal_capacity.ts";
 
 export async function verifyAgyTransfer(
   runId: string,
@@ -56,12 +56,10 @@ export async function verifyAgyTransfer(
     Date.parse(intent.capacityValidUntil) <= Date.now() ||
     hasBlockingQuestion(saved.record, key, assignmentAllowances(current, intent.reviewer))
   ) return false;
-  if (handoff.terminalOrigin) {
-    const originMatch = sameTerminalOrigin(
-      handoff.terminalOrigin,
-      await resolveTerminalOrigin(options),
-    );
-    if (originMatch !== true) return false;
+  const terminalFailure = await savedTerminalFailure(handoff.terminalOrigin, options);
+  if (terminalFailure) {
+    options.reportTerminalFailure?.(terminalFailure);
+    return false;
   }
   if (
     await Deno.realPath(cwd) !== await Deno.realPath(intent.worktree) ||
@@ -167,7 +165,9 @@ if (import.meta.main) {
   try {
     if (
       Deno.args.length !== 4 ||
-      !await verifyAgyTransfer(Deno.args[0], Deno.args[1], Deno.args[2], Deno.args[3], Deno.cwd())
+      !await verifyAgyTransfer(Deno.args[0], Deno.args[1], Deno.args[2], Deno.args[3], Deno.cwd(), {
+        reportTerminalFailure: (reason) => console.error(reason),
+      })
     ) Deno.exit(1);
   } catch {
     Deno.exit(1);

@@ -149,7 +149,10 @@ export interface TerminalCapacityReport {
   originFailure?: string;
   occupied: number;
   remaining: number;
+  /** Jobs proven to belong to the current terminal. */
   jobs: CountedLiveJob[];
+  /** Jobs that could belong here but whose origin is not proven. */
+  uncertainJobs: CountedLiveJob[];
   elsewhereCount: number;
   finishedClaimCount: number;
   waitReason?: string;
@@ -187,7 +190,7 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   server_not_listening: "caller Codex app server is not listening on the installed control socket",
   pane_process_missing: "claimed tmux pane process is not running",
   no_connected_pane_client:
-    "no live interactive Codex client connected to the shared server was found in the claimed tmux pane",
+    "Director cannot link this conversation to a live Codex client in the recorded pane.",
   ambiguous_pane_clients: "multiple live interactive Codex clients matched the claimed tmux pane",
   verification_changed: "interactive Codex client verification changed during check",
 };
@@ -1131,9 +1134,18 @@ function validOrigin(origin: TerminalOrigin | undefined): TerminalOrigin | undef
     if (
       !origin.tmuxSocket?.startsWith("/") ||
       !Number.isSafeInteger(origin.tmuxServerPid) || (origin.tmuxServerPid ?? 0) <= 0 ||
-      !origin.tmuxPane || !TMUX_PANE_RE.test(origin.tmuxPane)
+      !origin.tmuxPane || !TMUX_PANE_RE.test(origin.tmuxPane) ||
+      origin.id !== `tmux:${origin.tmuxSocket}:${origin.tmuxServerPid}:${origin.tmuxPane}`
     ) return undefined;
   }
+  if (
+    origin.kind === "tty" &&
+    (!origin.tty || !TTY_PATH_RE.test(origin.tty) || origin.id !== `tty:${origin.tty}`)
+  ) return undefined;
+  if (
+    origin.kind === "session" &&
+    (!origin.id.startsWith("session:") || !SESSION_ID_RE.test(origin.id.slice(8)))
+  ) return undefined;
   return origin;
 }
 
@@ -1153,7 +1165,12 @@ export async function resolveTerminalOriginDetail(
   options: DirectorOptions = {},
 ): Promise<TerminalOriginResolution> {
   if (options.readTerminalOrigin) {
-    const origin = validOrigin(await options.readTerminalOrigin());
+    let origin: TerminalOrigin | undefined;
+    try {
+      origin = validOrigin(await options.readTerminalOrigin());
+    } catch {
+      return { failureReason: "supplied terminal origin could not be read" };
+    }
     return origin
       ? { origin }
       : { failureReason: "supplied terminal origin is missing or invalid" };
@@ -1352,8 +1369,26 @@ export function sameTerminalOrigin(
   a: TerminalOrigin | undefined,
   b: TerminalOrigin | undefined,
 ): boolean | "unknown" {
-  if (!a || !b) return "unknown";
-  return a.id === b.id;
+  if (!validOrigin(a) || !validOrigin(b) || !a || !b) return "unknown";
+  if (a.kind !== b.kind || a.id !== b.id) return false;
+  if (a.kind === "tmux") {
+    return a.tmuxSocket === b.tmuxSocket && a.tmuxServerPid === b.tmuxServerPid &&
+      a.tmuxPane === b.tmuxPane;
+  }
+  if (a.kind === "tty") return !!a.tty && a.tty === b.tty;
+  return true;
+}
+
+/** Recheck a saved reservation without replacing or releasing it on uncertain evidence. */
+export async function savedTerminalFailure(
+  saved: TerminalOrigin | undefined,
+  options: DirectorOptions,
+): Promise<string | undefined> {
+  if (!validOrigin(saved)) return "The saved terminal is missing or invalid";
+  const current = await resolveTerminalOriginDetail(options);
+  if (!current.origin) return `Terminal origin could not be verified: ${current.failureReason}`;
+  if (sameTerminalOrigin(saved, current.origin) !== true) return "The reserved terminal changed";
+  return undefined;
 }
 
 /** Direct reviews happen inside a coordinator's own session and take 0 background places. */
@@ -1574,10 +1609,7 @@ export function nativeWorkersToListing(workers: readonly string[]): NativeListin
   return listing;
 }
 
-function summarizeWaitReason(
-  jobs: CountedLiveJob[],
-  originFailure?: string,
-): string | undefined {
+function summarizeJobKinds(jobs: CountedLiveJob[]): string[] {
   const counts = {
     running: 0,
     pending: 0,
@@ -1607,11 +1639,23 @@ function summarizeWaitReason(
       } without origin`,
     );
   }
-  if (!parts.length) {
-    return originFailure ? `Terminal origin could not be verified (${originFailure})` : undefined;
-  }
-  const base = `Blocked by ${parts.join(", ")} in this terminal`;
-  return originFailure ? `${base}; terminal origin could not be verified (${originFailure})` : base;
+  return parts;
+}
+
+function summarizeWaitReason(
+  jobs: CountedLiveJob[],
+  uncertainJobs: CountedLiveJob[],
+  originFailure?: string,
+): string | undefined {
+  const details: string[] = [];
+  const local = summarizeJobKinds(jobs);
+  const possible = summarizeJobKinds(uncertainJobs).map((part) =>
+    part.replace("live local", "live")
+  );
+  if (local.length) details.push(`Blocked by ${local.join(", ")} in this terminal`);
+  if (possible.length) details.push(`${possible.join(", ")} could belong here`);
+  if (originFailure) details.push(`Terminal origin could not be verified (${originFailure})`);
+  return details.length ? details.join("; ") : undefined;
 }
 
 export interface CountTerminalJobsInput {
@@ -1770,12 +1814,14 @@ export async function verifyPendingClaimNotRunning(input: {
 async function surveyTerminalJobs(
   input: CountTerminalJobsInput,
 ): Promise<{ report: TerminalCapacityReport; observed: ObservedAttempts }> {
+  input = { ...input, currentTerminal: validOrigin(input.currentTerminal) };
   const observed: ObservedAttempts = new Map();
   const limit = Math.max(
     0,
     Math.min(DIRECTOR_TERMINAL_LIMIT, input.budget ?? DIRECTOR_TERMINAL_LIMIT),
   );
   const counted = new Map<string, CountedLiveJob>();
+  const uncertainCounted = new Map<string, CountedLiveJob>();
   const representedNative = new Set<string>();
   const matchedExternalIndices = new Set<number>();
   const externalJobs = input.externalJobs ?? [];
@@ -1965,7 +2011,11 @@ async function surveyTerminalJobs(
         : "running";
 
       const jobId = `handoff:${run.runId}:${assignment.key.toLowerCase()}:${handoff.id}`;
-      counted.set(jobId, {
+      const target =
+        input.currentTerminal && (relation === true || (relation === "unknown" && nativePath))
+          ? counted
+          : uncertainCounted;
+      target.set(jobId, {
         id: jobId,
         source: "handoff",
         kind: jobKind,
@@ -1986,7 +2036,7 @@ async function surveyTerminalJobs(
       if (externalJobs[i].nativePath === path) matchedExternalIndices.add(i);
     }
     const jobId = `native:${path}`;
-    counted.set(jobId, {
+    (input.currentTerminal ? counted : uncertainCounted).set(jobId, {
       id: jobId,
       source: "native",
       kind: "running",
@@ -2013,12 +2063,14 @@ async function surveyTerminalJobs(
       : ext.nativePath
       ? `native:${ext.nativePath}`
       : `external:${ext.id}`;
-    if (seenExternalKeys.has(dedupKey) || counted.has(dedupKey)) continue;
+    if (seenExternalKeys.has(dedupKey) || counted.has(dedupKey) || uncertainCounted.has(dedupKey)) {
+      continue;
+    }
     seenExternalKeys.add(dedupKey);
     const kind: CountedLiveJob["kind"] = !ext.terminalOrigin && input.currentTerminal
       ? "unattributed-origin"
       : "running";
-    counted.set(dedupKey, {
+    (relation === true ? counted : uncertainCounted).set(dedupKey, {
       id: dedupKey,
       source: "external",
       kind,
@@ -2027,10 +2079,15 @@ async function surveyTerminalJobs(
   }
 
   const jobs = [...counted.values()];
-  const occupied = jobs.length;
-  const remaining = Math.max(0, limit - occupied);
-  const originFailure = !input.currentTerminal ? input.terminalOriginFailure : undefined;
-  const waitReason = remaining === 0 ? summarizeWaitReason(jobs, originFailure) : undefined;
+  const uncertainJobs = [...uncertainCounted.values()];
+  const occupied = jobs.length + uncertainJobs.length;
+  const remaining = input.currentTerminal ? Math.max(0, limit - occupied) : 0;
+  const originFailure = !input.currentTerminal
+    ? input.terminalOriginFailure ?? "terminal origin is missing"
+    : undefined;
+  const waitReason = remaining === 0
+    ? summarizeWaitReason(jobs, uncertainJobs, originFailure)
+    : undefined;
   const report = {
     limit,
     ...(input.currentTerminal ? { origin: input.currentTerminal } : {}),
@@ -2038,6 +2095,7 @@ async function surveyTerminalJobs(
     occupied,
     remaining,
     jobs,
+    uncertainJobs,
     elsewhereCount,
     finishedClaimCount,
     ...(waitReason ? { waitReason } : {}),

@@ -21,11 +21,7 @@ import { readGitEvidence, worktreeFingerprint } from "./progress.ts";
 import { githubOriginMatches } from "./origin.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
-import {
-  agyCheckoutIdle,
-  resolveTerminalOriginDetail,
-  sameTerminalOrigin,
-} from "./terminal_capacity.ts";
+import { agyCheckoutIdle, savedTerminalFailure } from "./terminal_capacity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 
 export interface AgyPrGuardOptions extends DirectorOptions {
@@ -215,19 +211,10 @@ export async function verifyAndConsumeAgyPr(
   };
   if (uncertain) return await refuse(uncertain.message);
   try {
-    if (handoff.terminalOrigin) {
-      const resolved = await resolveTerminalOriginDetail(options);
-      const originMatch = sameTerminalOrigin(
-        handoff.terminalOrigin,
-        resolved.origin,
-      );
-      if (originMatch !== true) {
-        return await refuse(
-          resolved.failureReason
-            ? `Terminal origin could not be verified before Antigravity launch: ${resolved.failureReason}`
-            : "Terminal origin could not be verified before Antigravity launch",
-        );
-      }
+    const terminalFailure = await savedTerminalFailure(handoff.terminalOrigin, options);
+    if (terminalFailure) {
+      options.reportTerminalFailure?.(terminalFailure);
+      return false;
     }
     if (!await agyCheckoutIdle(cwd, undefined, options)) {
       return await refuse("An Antigravity worker is already running in this checkout");
@@ -296,6 +283,7 @@ async function installedGuard(
   const wrapper = Deno.ppid;
   return {
     recordRefusal: true,
+    reportTerminalFailure: (reason) => console.error(reason),
     readPrLauncher: async () => {
       const saved = await readRun(runId);
       if (!("record" in saved)) return undefined;

@@ -126,6 +126,7 @@ import {
   readCoordinatorNativeListing,
   readExternalLocalJobs,
   resolveTerminalOriginDetail,
+  sameTerminalOrigin,
   type SharedCodexTerminalCheck,
   type TmuxPaneInfo,
   verifyPendingClaimNotRunning,
@@ -247,6 +248,8 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   ) => Promise<SharedCodexTerminalCheck>;
   /** Bounded timeout (ms) for local terminal / shared-server verification probes. */
   terminalProbeTimeoutMs?: number;
+  /** Report a safe terminal-verification failure at a delivery boundary. */
+  reportTerminalFailure?: (reason: string) => void;
   /** Test or adapter seam for live local external jobs/helpers outside Director records. */
   readExternalJobs?: (origin?: TerminalOrigin) => Promise<ExternalLocalJob[]>;
   /** Test or adapter seam for the coordinator's unfiltered native worker listing. */
@@ -543,6 +546,21 @@ async function reserveTerminalAndAllowance(input: {
   ) throw new DirectorRefusal("conflict", "The worker or reviewer is unavailable for launch");
   const terminalResolution = await resolveTerminalOriginDetail(input.options);
   const currentTerminal = terminalResolution.origin;
+  if (input.exclude?.onlyIntended) {
+    const pending = activeAssignment(input.record, input.exclude.key);
+    if (
+      pending &&
+      sameTerminalOrigin(pending.handoffs.at(-1)?.terminalOrigin, currentTerminal) !== true
+    ) {
+      const reason = !pending.handoffs.at(-1)?.terminalOrigin
+        ? "the saved terminal is missing"
+        : terminalResolution.failureReason ?? "the terminal changed";
+      throw new DirectorRefusal(
+        "conflict",
+        `The pending reservation has no matching verified terminal (${reason}); reconcile it before delivery`,
+      );
+    }
+  }
   let externalJobs: ExternalLocalJob[];
   try {
     externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
@@ -585,7 +603,7 @@ async function reserveTerminalAndAllowance(input: {
       throw new DirectorRefusal(
         "conflict",
         report.waitReason
-          ? `No workstream place is available in this terminal: ${report.waitReason}`
+          ? `No workstream place is available: ${report.waitReason}`
           : "No workstream place is available in this terminal",
       );
     }

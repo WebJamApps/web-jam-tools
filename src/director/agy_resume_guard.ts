@@ -19,7 +19,7 @@ import {
 import { type DirectorOptions, transitionContinuationLaunch } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
-import { agyWorkerIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
+import { agyWorkerIdle, savedTerminalFailure } from "./terminal_capacity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 
 export interface AgyResumeGuardOptions extends DirectorOptions {
@@ -171,14 +171,10 @@ export async function verifyAgyResume(
   if (hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))) {
     return await refuse("blocking-question", "A pending question blocks continuation");
   }
-  if (continuation.terminalOrigin) {
-    const originMatch = sameTerminalOrigin(
-      continuation.terminalOrigin,
-      await resolveTerminalOrigin(options),
-    );
-    if (originMatch !== true) {
-      return await refuse("terminal-mismatch", "Terminal origin does not match the reservation");
-    }
+  const terminalFailure = await savedTerminalFailure(continuation.terminalOrigin, options);
+  if (terminalFailure) {
+    options.reportTerminalFailure?.(terminalFailure);
+    return false;
   }
   const realPath = options.realPath ?? Deno.realPath;
   try {
@@ -289,6 +285,7 @@ if (import.meta.main) {
           prompt: Deno.args[5],
           enforceNestedRoute: true,
           recordLaunchState: true,
+          reportTerminalFailure: (reason) => console.error(reason),
         },
       )
     ) Deno.exit(1);

@@ -332,6 +332,24 @@ Deno.test("native listing fallback is limited to mocked callers", () =>
     );
   }));
 
+Deno.test("unverified terminal holds even an empty job list and separates possible jobs", async () => {
+  for (const count of [0, 1, 12]) {
+    const report = await countTerminalLiveJobs({
+      terminalOriginFailure:
+        "Director cannot link this conversation to a live Codex client in the recorded pane.",
+      coordinatorSessionId: SESSION_A,
+      runs: [],
+      nativeListing: { "/root": "running" },
+      externalJobs: Array.from({ length: count }, (_, index) => ({ id: `fixture-${index}` })),
+    });
+    assertEquals(report.remaining, 0);
+    assertEquals(report.jobs.length, 0);
+    assertEquals(report.uncertainJobs.length, count);
+    assertStringIncludes(report.waitReason ?? "", "cannot link this conversation");
+    assert(!(report.waitReason ?? "").includes("in this terminal"));
+  }
+});
+
 Deno.test("terminal wait explains live, pending, uncertain and unattributed jobs", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
@@ -1709,7 +1727,7 @@ exec "${realTmuxPath}" "$@"
         TMUX_PANE: badPane.paneId,
       });
       assertEquals(res.origin, undefined);
-      assertStringIncludes(res.failureReason ?? "", "no live interactive Codex client");
+      assertStringIncludes(res.failureReason ?? "", "cannot link this conversation");
       assertNoPrivateLeak(res.failureReason);
     }
 
@@ -1843,7 +1861,7 @@ wait "$child"
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
     assertEquals(stoppedRes?.origin, undefined);
-    assertStringIncludes(stoppedRes?.failureReason ?? "", "no live interactive Codex client");
+    assertStringIncludes(stoppedRes?.failureReason ?? "", "cannot link this conversation");
     assertNoPrivateLeak(stoppedRes?.failureReason);
 
     // 7b. Pane reuse: a NEW client starts immediately in the SAME pane 2 shell while only thread2's

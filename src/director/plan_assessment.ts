@@ -499,6 +499,8 @@ export async function challengePlan(
     terminalCapacity: {
       limit: terminalCapacity.limit,
       occupied: terminalCapacity.occupied,
+      confirmedLocal: terminalCapacity.jobs.length,
+      possibleLocal: terminalCapacity.uncertainJobs.length,
       remaining: terminalCapacity.remaining,
       elsewhereCount: terminalCapacity.elsewhereCount,
       finishedClaimCount: terminalCapacity.finishedClaimCount,
