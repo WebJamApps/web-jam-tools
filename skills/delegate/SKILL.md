@@ -67,24 +67,13 @@ In Claude Code sessions, rather than running `handle-agy-tasks.sh` directly in a
 
 - **Strict constraint — dispatch-and-report only:** The subagent wrapper exists strictly to run the dispatch command, wait for it to exit, and report the result (exit status, stdout summary, and PR URL) back to the parent session. It is **forbidden** from reading or analyzing the issue, modifying code files, running tests/linters, or reviewing the resulting PR. `handle-agy-tasks.sh` and the child `agy` instance handle the entire task lifecycle; performing task work in the wrapper duplicates effort and pays twice for the same tokens.
 
-Example subagent prompt for Haiku agy dispatch:
+Use the "Thin Haiku agy dispatch" example in `~/WebJamApps/web-jam-tools/docs/skills/delegate.md`; if unreadable, STOP and name the path. Its command is:
 
-```
-You are a thin dispatch runner.
-
-Task: Run the following command in Bash, wait for completion, and report back the resulting PR URL and status:
-  ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --headless [--no-land] "<Repo>#<issue-num>"
-
-Strict rules:
-- Dispatch-and-report ONLY.
-- Do NOT read the issue, do NOT edit files, do NOT run tests or linters, and do NOT review the PR.
-- Report back the exact script output, exit status, and created PR URL.
+```sh
+~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --headless [--no-land] "<Repo>#<issue-num>"
 ```
 
-**Default Tier & Bidirectional Delegation Flexibility:**
-The model tier for a task comes from the triage table in `docs/ai-team-playbook.md` (where everyday coding defaults to `Flash` / `Gemini Flash` in `agy`). Delegation is flexible and works in both directions:
-- **Handoff on "Go" (`Flash` → `Flash`)**: When discussing an issue interactively on `Flash`, once requirements and steps are aligned and Josh gives the go-ahead ("go", "proceed", "start", "work issue #X"), the session does the work itself or hands contained coding tasks to a subagent at the same level (`handle-agy-tasks.sh`, or `invoke_subagent` where `Model: "flash"` runs as `gemini-3.8-flash-tiered` and passes the model guard, or `Model: "inherit"`). Trivial edits go to Luna or Haiku (a `Haiku` subagent, or a Luna handoff since Luna is outside agy's picker).
-- **Delegating up** (tier order: Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus; see `docs/ai-team-playbook.md`): Delegate logic- and safety-heavy coding to `Sol` or `Sonnet`, and open-ended design to `Opus`. `Flash` handles everyday coding on Google's allowance; `Astra` is kept for REAPER recording.
+**Tier routing and delegation:** Follow "The tier order", "How the order is used", "Triage: which label an issue gets", "Models on hold", and "Starting helpers" in `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`. If that path cannot be read, STOP and name it. The triage table in `docs/ai-team-playbook.md` also directs the issue label. Apply the current rules before selecting a worker or helper. Follow "Opus coding and Josh’s choice of Fable" and "Subagents and the work queue" in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`; if that path cannot be read, STOP and name it.
 
 **Setting explicit model chains via `AGY_MODELS`:**
 The default fallback chain runs `Gemini 3.8 Flash (High)`. To target a specific tier directly, set `AGY_MODELS`:
@@ -289,151 +278,32 @@ additive/non-breaking until the front-end ships — see `skills/draft-pr/SKILL.m
 § FE/BE COUPLING for the full expand-contract rule and the venue-address
 example of what breaks when it's skipped.
 
-### Haiku — mechanical / gh / research
+### Per-tier dispatch prompts
 
-```
-You are doing mechanical work in the <repo> repo at ~/WebJamApps/<repo>.
+Use the Haiku, Sonnet, or Opus template in `~/WebJamApps/web-jam-tools/docs/skills/delegate.md` ("Haiku — mechanical / gh / research", "Sonnet — ordinary contained coding", or "Opus — complex coding / multi-file judgment"). If the file cannot be read, STOP and name the path. Include the attribution block and, for code changes, the plan and checkpoint above; follow the backward-compat check when applicable. For ambiguous mechanical work, STOP and report the ambiguity rather than guessing. Use the executing model's actual attribution; for code changes, commit incrementally and get the target repo's lint and tests green. Report changes, exact commands and output, decisions, and anything not verified. Do not bump a version again for an existing PR; never open a second checkpoint PR.
 
-Task: <one precise, unambiguous instruction — name the exact file/field/function/gh command>
+For Sonnet or Opus, finalize the same checkpoint PR using the matching command:
 
-<If this involves a code change, give the sub-agent a Plan checklist here (2-5
-steps) — see the "Dispatch checkpoint" subsection above; skip this whole block
-for a pure research/lookup task that creates no branch.>
-
-Rules:
-- Do not make design decisions. If the task is ambiguous (could point to more than
-  one file/function/flow), STOP and report the ambiguity instead of guessing.
-- If this involves a code change: work on branch claude/<issue#>-<slug> off latest
-  dev. Commit with a clear message ending exactly:
-    Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
-  Follow the "Dispatch checkpoint" subsection above for the whole PR lifecycle:
-  open the checkpoint draft PR early (right after branch + first commit + push,
-  via create-draft-pr.sh CREATE mode), keep it updated at each of the two
-  triggers via create-draft-pr.sh `--update`, and finalize the SAME PR at the end via
-  create-draft-pr.sh `--update` — never open a second PR. (Skip this
-  checkpoint step entirely for a pure research/lookup task that creates no
-  branch.)
-- Do NOT bump the package.json version — that happens once per PR, not per commit
-  (skip entirely if this is a follow-up commit to an already-open PR).
-- Follow the "Backward-compat contract check" subsection above if this touches
-  a shared BE/FE contract.
-
-<Mandatory PR attribution & conventions block from above, filled in for
-"Claude Code — Haiku 5.5">
-
-Report back:
-- What you found/changed, bulleted
-- Exact commands run + their output
-- Anything you stopped on instead of guessing
+```sh
+~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --update \
+  --author "Claude Code — Sonnet 5.5" \
+  --summary "<bulleted, filled in by you>" \
+  --test-plan "<exercise-the-change steps, not just suite invocations —
+    web-jam-tools#152: UI -> exact manual steps; backend/API -> runnable
+    curl + expected response; docs/tooling -> the command that shows the
+    change took effect>" \
+  --test-evidence "<the actual lint+test output you saw>"
 ```
 
-### Sonnet — ordinary contained coding
-
-```
-You are doing ordinary coding work in the <repo> repo at ~/WebJamApps/<repo>.
-
-Task: <what and why, 2-4 sentences of context>
-
-Setup:
-- Repo: ~/WebJamApps/<repo>
-- Branch: claude/<issue#>-<slug> (create off latest dev if it doesn't exist)
-- Plan checklist (fill this in — feeds the "Dispatch checkpoint" subsection
-  above): <2-5 steps>
-- <If this is a follow-up commit to an already-open PR #N: DO NOT bump the
-  package.json version — it was already bumped once for this PR. Only bump on
-  the PR's first commit.>
-
-Rules:
-- Commit incrementally with clear messages ending exactly:
-    Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
-- Follow the "Dispatch checkpoint" subsection above for the whole PR lifecycle:
-  open the checkpoint draft PR early (right after branch + first commit + push,
-  via create-draft-pr.sh CREATE mode per that subsection's recipe), keep it
-  updated at each of the two triggers via create-draft-pr.sh `--update`, and finalize the SAME
-  PR at the end via create-draft-pr.sh **--update** — never open a second PR.
-  (Skip entirely if this is a follow-up commit to an already-open checkpoint
-  PR — just keep updating it, and let whichever dispatch finishes the work run
-  the `--update` finalize.)
-- Find this repo's real lint + test scripts (AGENTS.md / package.json "scripts" —
-  commonly `npm run lint` + `npm test`, some repos use `npm run test:lint` /
-  `npm run test:unit`) and get both green before finishing.
-- Follow the "Backward-compat contract check" subsection above if this touches
-  a shared BE/FE contract.
-- To finalize the checkpoint PR at the end, run:
-    ~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --update \
-      --author "Claude Code — Sonnet 5.5" \
-      --summary "<bulleted, filled in by you>" \
-      --test-plan "<exercise-the-change steps, not just suite invocations —
-        web-jam-tools#152: UI -> exact manual steps; backend/API -> runnable
-        curl + expected response; docs/tooling -> the command that shows the
-        change took effect>" \
-      --test-evidence "<the actual lint+test output you saw>"
-  This re-runs the full guard pipeline on the real content and replaces the
-  checkpoint scaffolding in place — never a hand-written `gh pr edit` for this
-  step.
-
-<Mandatory PR attribution & conventions block from above, filled in for
-"Claude Code — Sonnet 5.5">
-
-Report back:
-- Summary of what changed, bulleted
-- The real lint/test output (this is what feeds the finalized Test evidence — don't paraphrase it)
-- Any open questions or things you couldn't verify
-```
-
-### Opus — complex coding / multi-file judgment
-
-```
-You are doing complex/multi-file coding work in the <repo> repo at ~/WebJamApps/<repo>.
-
-Task: <what and why, plus the judgment call(s) involved — why this isn't
-routine enough for Sonnet>
-
-Setup:
-- Repo: ~/WebJamApps/<repo>
-- Branch: claude/<issue#>-<slug> (create off latest dev if it doesn't exist)
-- Plan checklist (fill this in — feeds the "Dispatch checkpoint" subsection
-  above): <2-5 steps>
-- <If this is a follow-up commit to an already-open PR #N: DO NOT bump the
-  package.json version — only the PR's first commit bumps it.>
-
-Rules:
-- Commit incrementally with clear messages ending exactly:
-    Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>
-- Follow the "Dispatch checkpoint" subsection above for the whole PR lifecycle:
-  open the checkpoint draft PR early (right after branch + first commit + push,
-  via create-draft-pr.sh CREATE mode per that subsection's recipe), keep it
-  updated at each of the two triggers via create-draft-pr.sh `--update`, and finalize the SAME
-  PR at the end via create-draft-pr.sh **--update** — never open a second PR.
-  (Skip entirely if this is a follow-up commit to an already-open checkpoint
-  PR — just keep updating it, and let whichever dispatch finishes the work run
-  the `--update` finalize.)
-- Find this repo's real lint + test scripts (AGENTS.md / package.json "scripts")
-  and get both green before finishing.
-- Follow the "Backward-compat contract check" subsection above if this touches
-  a shared BE/FE contract.
-- Where there's a genuine design choice, make it and say why in the summary —
-  don't ask a follow-up question you could resolve yourself with repo context.
-- To finalize the checkpoint PR at the end, run:
-    ~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --update \
-      --author "Claude Code — Opus 4.8" \
-      --summary "<bulleted, filled in by you>" \
-      --test-plan "<exercise-the-change steps, not just suite invocations —
-        web-jam-tools#152: UI -> exact manual steps; backend/API -> runnable
-        curl + expected response; docs/tooling -> the command that shows the
-        change took effect>" \
-      --test-evidence "<the actual lint+test output you saw>"
-  This re-runs the full guard pipeline on the real content and replaces the
-  checkpoint scaffolding in place — never a hand-written `gh pr edit` for this
-  step.
-
-<Mandatory PR attribution & conventions block from above, filled in for
-"Claude Code — Opus 4.8">
-
-Report back:
-- Summary of what changed AND the reasoning behind any judgment call, bulleted
-- The real lint/test output (feeds the finalized Test evidence — don't paraphrase it)
-- Any open questions or things you couldn't verify
+```sh
+~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh --update \
+  --author "Claude Code — Opus 4.8" \
+  --summary "<bulleted, filled in by you>" \
+  --test-plan "<exercise-the-change steps, not just suite invocations —
+    web-jam-tools#152: UI -> exact manual steps; backend/API -> runnable
+    curl + expected response; docs/tooling -> the command that shows the
+    change took effect>" \
+  --test-evidence "<the actual lint+test output you saw>"
 ```
 
 ## Non-goals (don't do these here)

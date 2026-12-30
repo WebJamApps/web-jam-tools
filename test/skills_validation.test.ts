@@ -1723,35 +1723,58 @@ Deno.test("work-issue uses lane eligibility and recorded working-model tracking"
   assertFalse(text.includes("Gemini 3.8 Flash (High)"));
 });
 
-Deno.test("skills/delegate/SKILL.md escalates coding to Sol or Sonnet and design to Opus", async () => {
-  const text = await Deno.readTextFile("skills/delegate/SKILL.md");
-
+Deno.test("delegate points to current routing and complete procedural templates", async () => {
+  const skill = await Deno.readTextFile("skills/delegate/SKILL.md");
+  const reference = await Deno.readTextFile("docs/skills/delegate.md");
   assertStringIncludes(
-    text,
-    "Delegate logic- and safety-heavy coding to `Sol` or `Sonnet`, and open-ended design to `Opus`.",
+    skill,
+    "~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
   );
-  assertStringIncludes(
-    text,
-    "Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
-  );
-  assertStringIncludes(text, "`Astra` is kept for REAPER recording.");
-  assertFalse(
-    text.includes("`Sonnet` is **not** a rung above `Flash`"),
-    "the superseded sentence denying Sonnet a rung above Flash must be gone",
-  );
+  for (
+    const section of [
+      "The tier order",
+      "How the order is used",
+      "Triage: which label an issue gets",
+      "Models on hold",
+      "Starting helpers",
+    ]
+  ) {
+    assertStringIncludes(skill, section);
+  }
+  assertStringIncludes(skill, "If that path cannot be read, STOP and name it");
+  assertStringIncludes(skill, "~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md");
+  assertStringIncludes(skill, "Opus coding and Josh’s choice of Fable");
+  assertStringIncludes(skill, "Subagents and the work queue");
+  assertStringIncludes(skill, "if that path cannot be read, STOP and name it");
+  assertStringIncludes(skill, "~/WebJamApps/web-jam-tools/docs/skills/delegate.md");
+  for (
+    const section of [
+      "Thin Haiku agy dispatch",
+      "Haiku — mechanical / gh / research",
+      "Sonnet — ordinary contained coding",
+      "Opus — complex coding / multi-file judgment",
+    ]
+  ) {
+    assertStringIncludes(skill, section);
+    assertStringIncludes(reference, `## ${section}`);
+  }
+  assertStringIncludes(skill, "if unreadable, STOP and name the path");
+  assertStringIncludes(skill, "For ambiguous mechanical work, STOP and report the ambiguity");
+  assertStringIncludes(skill, "--headless [--no-land]");
+  assertStringIncludes(skill, "create-draft-pr.sh --update");
+  assertStringIncludes(skill, "never open a second checkpoint PR");
 });
 
-// --- Tier-order pin across playbook and delegate (web-jam-tools#1134) ---
+// --- Historical tier-order pin in the playbook (web-jam-tools#1134) ---
 //
 // The tier order across all seven model labels is:
 // Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus (Sol, Astra, and Sonnet share a rung).
-// Stated in docs/ai-team-playbook.md and skills/delegate/SKILL.md.
+// Stated in docs/ai-team-playbook.md; delegate points to the current design.
 // Must fail on any other tier-order line in those two files.
 
 const EXPECTED_TIER_ORDER = "Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus";
 const TIER_ORDER_FILES = [
   "docs/ai-team-playbook.md",
-  "skills/delegate/SKILL.md",
 ];
 
 function assertTierOrder(text: string, file: string): void {
@@ -1768,7 +1791,7 @@ function assertTierOrder(text: string, file: string): void {
 }
 
 Deno.test(
-  "tier order across docs/ai-team-playbook.md and skills/delegate/SKILL.md states Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
+  "playbook tier-order pin states Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
   async () => {
     for (const file of TIER_ORDER_FILES) {
       const text = await Deno.readTextFile(file);
