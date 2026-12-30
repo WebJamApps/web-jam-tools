@@ -9,8 +9,11 @@ import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 import type { DiscoveryProducer } from "../src/director/discovery_seam.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import { directorCommand } from "../scripts/director.ts";
+import { readClaudeCapacity } from "../src/director/claude_capacity.ts";
+import type { PlanningCapacities } from "../src/director/plan_assessment.ts";
+import { availableUsage, fullWeek, installClaudeUsage } from "./support/claude_usage.ts";
 
-for (const scenario of ["unchanged", "different reviewer", "short window"] as const) {
+for (const scenario of ["unchanged", "different reviewer", "short window", "full week"] as const) {
   Deno.test(
     "verified correction guards the reserved review - " + scenario,
     () =>
@@ -57,7 +60,7 @@ for (const scenario of ["unchanged", "different reviewer", "short window"] as co
           planSource: {
             inspect: () => Promise.resolve("clean" as const),
             nativeWorkers: () => Promise.resolve([]),
-            capacities: () =>
+            capacities: (): Promise<PlanningCapacities> =>
               Promise.resolve({
                 codex: { status: "available" as const, remaining: [0.9, 0.9] },
                 "claude-code": { status: "available" as const, remaining: [0.9, 0.9] },
@@ -146,13 +149,25 @@ for (const scenario of ["unchanged", "different reviewer", "short window"] as co
           return;
         }
         const enough = options.planSource.capacities;
-        {
-          if (scenario === "short window") {
-            options.planSource.capacities = async () => ({
-              ...await enough(),
-              "claude-code": { status: "available" as const, remaining: [0.01, 0.9] },
-            });
-          }
+        const shortage = scenario === "short window" || scenario === "full week";
+        const refresh = async (screen: string) => {
+          await installClaudeUsage(fx.env(SESSION_A), screen);
+          const claude = await readClaudeCapacity(director);
+          options.planSource.capacities = async () => ({
+            ...await enough(),
+            "claude-code": claude,
+          });
+          return claude.status;
+        };
+        if (scenario === "full week") {
+          assertEquals(await refresh(fullWeek), "exhausted");
+        } else if (scenario === "short window") {
+          options.planSource.capacities = async () => ({
+            ...await enough(),
+            "claude-code": { status: "available", remaining: [0.01, 0.9] },
+          });
+        }
+        const reassess = async () => {
           const plan = await directorCommand(["challenge-plan", run.runId], options) as {
             digest: string;
           };
@@ -167,15 +182,16 @@ for (const scenario of ["unchanged", "different reviewer", "short window"] as co
                 worker: triage.worker,
                 tool: triage.tool,
                 effort: triage.effort,
-                reviewer: scenario === "short window" ? triage.reviewer : "gpt-6.3-astra",
+                reviewer: shortage ? triage.reviewer : "gpt-6.3-astra",
                 minutes: 30,
                 uncertain: true,
                 fitsCapacity: true,
               }],
             },
           });
-        }
-        if (scenario === "short window") {
+        };
+        await reassess();
+        if (shortage) {
           const fresh = await readRun(run.runId, director);
           assert("record" in fresh);
           fresh.record.recoveryHolds = [assignment.key];
@@ -187,7 +203,15 @@ for (const scenario of ["unchanged", "different reviewer", "short window"] as co
           assert("record" in after);
           assertEquals(after.record.recoveryHolds, [assignment.key]);
           // The balance is back, so the same pair fits again and the hold ends.
-          options.planSource.capacities = enough;
+          if (scenario === "full week") {
+            assertEquals(await refresh(availableUsage), "available");
+            await assertRejects(
+              () => directorCommand(["reconcile-held", run.runId, assignment.key], options),
+              Error,
+              "Planning evidence changed",
+            );
+            await reassess();
+          } else options.planSource.capacities = enough;
           await directorCommand(["reconcile-held", run.runId, assignment.key], options);
           const restored = await readRun(run.runId, director);
           assert("record" in restored);

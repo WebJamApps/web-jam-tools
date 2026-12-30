@@ -48,29 +48,44 @@ async function tmux(socket: string, env: Record<string, string>, args: string[])
   }
 }
 
-/** Parse the rendered pane, never the escape sequence history or local activity percentages. */
-export function parseClaudeUsage(screen: string): ClaudeCapacity {
+const percentUsed = /^[\s\u2500-\u259f]*(100|[1-9]?\d)% used$/;
+const resetLine = /^Resets [^(]*\d[^\d(]*\([^)]+\)/;
+
+/** Compare only the usage windows and completion marker across private captures. */
+function usageReading(screen: string): { capacity: ClaudeCapacity; evidence: string } | undefined {
   if (
     /refreshing|failed to|unable to|could not|error loading|cached|last updated|trust this folder|sign in/i
-      .test(screen) ||
-    !/esc to close/i.test(screen)
-  ) return unavailable();
+      .test(screen)
+  ) return;
   const lines = screen.split("\n").map((line) => line.trim()).filter(Boolean);
   const headings = lines.filter((line) => /^Current (session|week)\b/.test(line));
   if (
     headings.length !== 2 || !/^Current session(?: · .+)?$/.test(headings[0]) ||
     !/^Current week \(all models\)(?: · .+)?$/.test(headings[1])
-  ) return unavailable();
-  const remaining: number[] = [];
-  for (const heading of headings) {
-    const index = lines.indexOf(heading);
-    const match = /^[\s\u2500-\u259f]*(100|[1-9]?\d)% used$/.exec(lines[index + 1] ?? "");
-    if (!match || !/^Resets [^(]*\d[^\d(]*\([^)]+\)/.test(lines[index + 2] ?? "")) {
-      return unavailable();
-    }
-    remaining.push((100 - Number(match[1])) / 100);
-  }
-  return { status: remaining.includes(0) ? "exhausted" : "available", remaining };
+  ) return;
+  const [session, week] = headings.map((heading) => lines.indexOf(heading));
+  const sessionUsed = percentUsed.exec(lines[session + 1])?.[1];
+  const weekUsed = percentUsed.exec(lines[week + 1])?.[1];
+  const weekReset = lines[week + 2];
+  const marker = lines.slice(week + 3).find((line) => /\besc to close\b/i.test(line));
+  if (!sessionUsed || !weekUsed || !resetLine.test(weekReset) || !marker) return;
+
+  // An omitted session reset can only establish exhaustion, never available capacity.
+  const sessionReset = session + 2 === week ? undefined : lines[session + 2];
+  if (sessionReset === undefined) {
+    if (sessionUsed !== "0" || weekUsed !== "100") return;
+  } else if (!resetLine.test(sessionReset)) return;
+
+  const remaining = [sessionUsed, weekUsed].map((used) => (100 - Number(used)) / 100);
+  return {
+    capacity: { status: remaining.includes(0) ? "exhausted" : "available", remaining },
+    evidence: JSON.stringify([headings, remaining, sessionReset, weekReset, marker]),
+  };
+}
+
+/** Parse the rendered pane, never the escape sequence history or local activity percentages. */
+export function parseClaudeUsage(screen: string): ClaudeCapacity {
+  return usageReading(screen)?.capacity ?? unavailable();
 }
 
 type Env = (name: string) => string | undefined;
@@ -105,18 +120,16 @@ async function probe(env: Env): Promise<ClaudeCapacity> {
         "/usage",
       );
       const deadline = performance.now() + 6500;
-      let previous: ClaudeCapacity | undefined;
+      let previous: string | undefined;
       while (performance.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 350));
         const screen = await call("capture-pane", "-p");
-        if (/trust this folder|sign in to claude/i.test(screen)) break;
-        const current = parseClaudeUsage(screen);
-        if (
-          current.status !== "unknown" && previous &&
-          current.remaining[0] === previous.remaining[0] &&
-          current.remaining[1] === previous.remaining[1]
-        ) return current;
-        previous = current;
+        if (performance.now() >= deadline || /trust this folder|sign in to claude/i.test(screen)) {
+          break;
+        }
+        const current = usageReading(screen);
+        if (current && current.evidence === previous) return current.capacity;
+        previous = current?.evidence;
       }
     } finally {
       await call("kill-server");
