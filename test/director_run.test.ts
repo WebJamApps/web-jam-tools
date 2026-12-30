@@ -1079,6 +1079,32 @@ Deno.test("one owner per assignment across runs", () =>
     assertEquals(moved.key, KEY);
   }));
 
+Deno.test("a missing or unreadable terminal cannot reserve a place, even with no jobs", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    const before = await recordOf(fx, epic.runId);
+    for (
+      const readTerminalOrigin of [
+        () => Promise.resolve(undefined),
+        () => Promise.reject(new Error("private terminal details")),
+      ]
+    ) {
+      for (const count of [0, 1, 12]) {
+        const options = fx.options(SESSION_A, {
+          readTerminalOrigin,
+          readExternalJobs: () =>
+            Promise.resolve(Array.from({ length: count }, (_, i) => ({ id: `possible-${i}` }))),
+        });
+        const error = await assertRejects(() => claimAssignment(epic.runId, OPUS, options), Error);
+        assertStringIncludes(error.message.toLowerCase(), "terminal origin");
+        assert(!error.message.includes("private terminal details"));
+        assertEquals(await recordOf(fx, epic.runId), before);
+      }
+    }
+    const claimed = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    assertEquals(claimed.key, KEY);
+  }));
+
 Deno.test("an unreadable or missing published record blocks claims", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);

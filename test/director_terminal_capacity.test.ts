@@ -21,6 +21,7 @@ import {
   readReservedAllowances,
   resolveTerminalOrigin,
   resolveTerminalOriginDetail,
+  sameTerminalOrigin,
   verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
@@ -155,6 +156,29 @@ Deno.test("terminal origin rejects malformed tmux identities and accepts verifie
     }),
     undefined,
   );
+});
+
+Deno.test("terminal session IDs use the same rule for resolution, comparison and capacity", async () => {
+  const resolve = (id: string) =>
+    resolveTerminalOrigin({ env: (name) => name === "TERM_SESSION_ID" ? id : undefined });
+  const origin = await resolve("w0t0p0:terminal-1");
+  assert(origin);
+  assertEquals(sameTerminalOrigin(origin, origin), true);
+  assertEquals(sameTerminalOrigin(origin, await resolve("w0t0p0:terminal-2")), false);
+  const report = await countTerminalLiveJobs({
+    currentTerminal: origin,
+    coordinatorSessionId: SESSION_A,
+    runs: [],
+    nativeListing: { "/root": "running" },
+  });
+  assertEquals(report.remaining, 3);
+  for (const malformed of ["", "  ", "bad\nname", "bad\0name"]) {
+    assertEquals(await resolve(malformed), undefined);
+    assertEquals(
+      sameTerminalOrigin(origin, { kind: "session", id: `session:${malformed}` }),
+      "unknown",
+    );
+  }
 });
 
 Deno.test("terminal origin inspects the real caller when no terminal environment is supplied", async () => {
@@ -331,6 +355,24 @@ Deno.test("native listing fallback is limited to mocked callers", () =>
       "fresh native agent listing",
     );
   }));
+
+Deno.test("unverified terminal holds even an empty job list and separates possible jobs", async () => {
+  for (const count of [0, 1, 12]) {
+    const report = await countTerminalLiveJobs({
+      terminalOriginFailure:
+        "Director cannot link this conversation to a live Codex client in the recorded pane.",
+      coordinatorSessionId: SESSION_A,
+      runs: [],
+      nativeListing: { "/root": "running" },
+      externalJobs: Array.from({ length: count }, (_, index) => ({ id: `fixture-${index}` })),
+    });
+    assertEquals(report.remaining, 0);
+    assertEquals(report.jobs.length, 0);
+    assertEquals(report.uncertainJobs.length, count);
+    assertStringIncludes(report.waitReason ?? "", "cannot link this conversation");
+    assert(!(report.waitReason ?? "").includes("in this terminal"));
+  }
+});
 
 Deno.test("terminal wait explains live, pending, uncertain and unattributed jobs", () =>
   withDirectorFixture(async (fixture) => {
@@ -1709,8 +1751,31 @@ exec "${realTmuxPath}" "$@"
         TMUX_PANE: badPane.paneId,
       });
       assertEquals(res.origin, undefined);
-      assertStringIncludes(res.failureReason ?? "", "no live interactive Codex client");
+      assertStringIncludes(res.failureReason ?? "", "cannot link this conversation");
       assertNoPrivateLeak(res.failureReason);
+      const twelve = {
+        ...sixRecordRun,
+        assignments: Array.from({ length: 12 }, (_, index) => ({
+          ...sixRecordRun.assignments[0],
+          key: `${EPIC_SCOPE.repository}#${9300 + index}`,
+          number: 9300 + index,
+          status: index === 0 ? "dispatched" : index <= 6 ? "intended" : "uncertain",
+          handoffs: [{ id: `attempt-${index}`, requestedAt: new Date().toISOString() }],
+        })),
+      };
+      const report = await countTerminalLiveJobs({
+        currentTerminal: undefined,
+        terminalOriginFailure: res.failureReason,
+        coordinatorSessionId: SESSION_A,
+        runs: [twelve as never],
+        nativeListing: { "/root": "running" },
+      });
+      assertEquals(report.remaining, 0);
+      assertEquals(report.jobs.length, 0);
+      assertEquals(report.uncertainJobs.length, 12);
+      assertStringIncludes(report.waitReason ?? "", "1 unattributed record");
+      assertStringIncludes(report.waitReason ?? "", "6 pending launches");
+      assertStringIncludes(report.waitReason ?? "", "5 uncertain launches");
     }
 
     // 3. Shared server identity alone (no TMUX/TMUX_PANE) or malformed TMUX fails closed!
@@ -1843,7 +1908,7 @@ wait "$child"
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
     assertEquals(stoppedRes?.origin, undefined);
-    assertStringIncludes(stoppedRes?.failureReason ?? "", "no live interactive Codex client");
+    assertStringIncludes(stoppedRes?.failureReason ?? "", "cannot link this conversation");
     assertNoPrivateLeak(stoppedRes?.failureReason);
 
     // 7b. Pane reuse: a NEW client starts immediately in the SAME pane 2 shell while only thread2's

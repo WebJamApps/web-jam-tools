@@ -7,7 +7,7 @@ import {
   verifyAndConsumeAgyPr,
 } from "../src/director/agy_pr_guard.ts";
 import { startRun } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -146,6 +146,60 @@ Deno.test("Antigravity PR launch binds the exact handoff, target, prompt and ref
         false,
       );
     }
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    for (
+      const [readTerminalOrigin, reason] of [
+        [
+          () => Promise.resolve({ kind: "session" as const, id: "session:elsewhere" }),
+          "The reserved terminal changed",
+        ],
+        [
+          () => Promise.reject(new Error("private failure")),
+          "Terminal origin could not be verified: supplied terminal origin could not be read",
+        ],
+      ] as const
+    ) {
+      const reports: string[] = [];
+      assertEquals(
+        await verifyAndConsumeAgyPr(
+          run.runId,
+          handoff.key,
+          handoff.handoffId,
+          model,
+          handoff.prompt,
+          target.worktree,
+          {
+            ...guard,
+            readTerminalOrigin,
+            recordRefusal: true,
+            reportTerminalFailure: (message) => reports.push(message),
+          },
+        ),
+        false,
+      );
+      assertEquals(reports, [reason]);
+      assertEquals(await readRun(run.runId, options), saved);
+    }
+    const legacy = structuredClone(saved.record);
+    delete legacy.assignments[0].handoffs[0].terminalOrigin;
+    await saveRecord(legacy, options);
+    assertEquals(
+      await verifyAndConsumeAgyPr(
+        run.runId,
+        handoff.key,
+        handoff.handoffId,
+        model,
+        handoff.prompt,
+        target.worktree,
+        guard,
+      ),
+      false,
+    );
+    const held = await readRun(run.runId, options);
+    assert("record" in held);
+    assertEquals(held.record, legacy);
+    await saveRecord(saved.record, options);
     assert(
       await verifyAndConsumeAgyPr(
         run.runId,
