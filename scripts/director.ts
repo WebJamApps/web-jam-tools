@@ -2388,8 +2388,21 @@ async function startLimitWatcher(runId: string): Promise<void> {
     const value = Deno.env.get(name);
     if (value !== undefined) env[name] = value;
   }
-  const child = new Deno.Command(Deno.execPath(), {
+  // Codex cleans up a tool command's process group when it returns. When that command has no
+  // controlling terminal, keep the observer in its own session so it survives that cleanup.
+  // Preserve a controlling terminal when one is available for local alerts. Without --fork,
+  // the child handle still controls startup failures and timeouts.
+  let separateSession = Deno.build.os === "linux" && Boolean(Deno.env.get("CODEX_THREAD_ID"));
+  if (separateSession) {
+    try {
+      const tty = await Deno.open("/dev/tty", { write: true });
+      tty.close();
+      separateSession = false;
+    } catch { /* A tool call without a controlling terminal needs its own process session. */ }
+  }
+  const child = new Deno.Command(separateSession ? "/usr/bin/setsid" : Deno.execPath(), {
     args: [
+      ...(separateSession ? [Deno.execPath()] : []),
       "task",
       "--config",
       fromFileUrl(new URL("../deno.json", import.meta.url)),
