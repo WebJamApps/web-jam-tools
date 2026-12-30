@@ -1,7 +1,13 @@
 // Opt-in Linux integration trial: the normal suite does not assume a laptop Codex installation.
 // Every request is answered by the loopback server below; no account credentials are loaded.
 // Run with: DIRECTOR_REAL_CODEX_TRIAL=1 deno test -A test/director_entry_process.test.ts
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  AssertionError,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { readRun, runPaths, runsDir, saveRecord, withFileLock } from "../src/director/store.ts";
 
@@ -172,11 +178,11 @@ Deno.test({
         "const result = await directorCommand(Deno.args, { assessmentInput, watchReady });";
       assert(script.includes(needle));
       const trace =
-        `pid=$PPID; for ((i=0; i<65 && pid>1; i++)); do name= parent=; while read -r key value rest; do case "$key" in Name:) name=$value;; PPid:) parent=$value;; esac; done < "/proc/$pid/status"; [[ $name && $parent ]] || exit 1; printf '%s,' "$name"; pid=$parent; done`;
+        `pid=$PPID; for ((i=0; i<65 && pid>1; i++)); do name= parent=; while read -r key value rest; do case "$key" in Name:) name=$value;; PPid:) parent=$value;; esac; done < "/proc/$pid/status"; [[ $name && $parent ]] || exit 1; printf '%s:%s:%s,' "$name" "$pid" "$parent"; pid=$parent; done`;
       const probe =
         `const trialOrigin = await (await import("../src/director/terminal_capacity.ts")).resolveTerminalOriginDetail();\n    const trialChain = await new Deno.Command("/bin/bash", { args: ["-c", ${
           JSON.stringify(trace)
-        }], stdout: "piped" }).output();\n    console.error("TRIAL_CHAIN=" + new TextDecoder().decode(trialChain.stdout));\n    console.error("TRIAL_ORIGIN=" + JSON.stringify(trialOrigin));\n    ${needle}`;
+        }], stdout: "piped" }).output();\n    if (!trialChain.success) throw new Error("Cannot read fixture caller ancestry");\n    console.error("TRIAL_CHAIN=" + new TextDecoder().decode(trialChain.stdout));\n    console.error("TRIAL_ORIGIN=" + JSON.stringify(trialOrigin));\n    ${needle}`;
       await Deno.writeTextFile(
         join(fixtureRepo, "scripts/director.ts"),
         script.replace(needle, probe),
@@ -303,18 +309,89 @@ Deno.test({
         await new Promise((resolve) => setTimeout(resolve, 500));
         return result;
       };
+      const paneInfo = async (target: string) => {
+        const result = await tmux(
+          "display-message",
+          "-p",
+          "-t",
+          target,
+          "#{pane_id}|#{pane_pid}|#{pane_tty}|#{pid}",
+        );
+        assertEquals(result.code, 0, "The live fixture pane must be readable");
+        const [id, pidText, tty, serverText] = result.stdout.trim().split("|");
+        assert(/^%\d+$/.test(id) && /^\d+$/.test(pidText) && /^\d+$/.test(serverText));
+        const pid = Number(pidText), server = Number(serverText);
+        return { id, pid, tty, server, start: await processStart(pid) };
+      };
+      const readChain = (output: string) => {
+        const raw = /^TRIAL_CHAIN=([^\n]+)$/m.exec(output)?.[1];
+        assert(raw, "The Director command must capture its own live ancestry");
+        const chain = raw.split(",").filter(Boolean).map((item) => {
+          const parsed = /^(.*):(\d+):(\d+)$/.exec(item);
+          assert(parsed, "Malformed caller ancestry");
+          return { name: parsed[1], pid: Number(parsed[2]), parent: Number(parsed[3]) };
+        });
+        assert(chain.length > 0);
+        for (let i = 0; i + 1 < chain.length; i++) {
+          assertEquals(chain[i].parent, chain[i + 1].pid, "Caller ancestry must be contiguous");
+        }
+        return chain;
+      };
+      const readOrigin = (output: string): unknown => {
+        const raw = /^TRIAL_ORIGIN=(\{[^\n]*\})$/m.exec(output)?.[1];
+        assert(raw, "The Director command must capture the terminal resolver result");
+        return JSON.parse(raw);
+      };
+      const assertOrigin = async (output: string, pane: Awaited<ReturnType<typeof paneInfo>>) => {
+        const socketPath = await Deno.realPath(socket);
+        assertEquals(readOrigin(output), {
+          origin: {
+            kind: "tmux",
+            id: `tmux:${socketPath}:${pane.server}:${pane.id}`,
+            tmuxSocket: socketPath,
+            tmuxServerPid: pane.server,
+            tmuxPane: pane.id,
+            tty: pane.tty,
+          },
+        });
+      };
+      const assertIndependent = async (
+        label: string,
+        output: string,
+        pane: Awaited<ReturnType<typeof paneInfo>>,
+      ) => {
+        const chain = readChain(output);
+        const codex = chain.filter((item) => item.name === "codex");
+        assertEquals(codex.length, 1, `${label} must have exactly one Codex ancestor`);
+        assert(
+          chain.some((item) => item.pid === pane.pid),
+          `${label} must descend from its live pane`,
+        );
+        assert(
+          chain.findIndex((item) => item.pid === codex[0].pid) <=
+            chain.findIndex((item) => item.pid === pane.pid),
+          `${label} Codex client must descend from the pane process`,
+        );
+        assert(
+          !chain.some((item) => item.pid === sharedPid),
+          `${label} cannot descend from the detached writer`,
+        );
+        assertEquals(await processStart(pane.pid), pane.start, `${label} pane process changed`);
+        const executable = await Deno.stat(`/proc/${codex[0].pid}/exe`);
+        const expected = await Deno.stat(installed);
+        assert(
+          executable.dev === expected.dev && executable.ino === expected.ino,
+          `${label} must use the installed standalone client`,
+        );
+        await assertOrigin(output, pane);
+        console.log(`${label} caller process names: ${chain.map((item) => item.name).join(",")},`);
+      };
+      const initialPane = await paneInfo("agents:2");
       const first = await submit("agents:2", 0);
       assertEquals(first.code, 0, first.output);
       assertStringIncludes(first.output, '"author": "Codex — GPT-6.3 Astra"');
-      const recordChain = (label: string, output: string) => {
-        const chain = /TRIAL_CHAIN=([^\n]+)/.exec(output)?.[1];
-        assert(chain?.includes("codex,"));
-        console.log(`${label} caller process names: ${chain}`);
-      };
-      recordChain("Fresh", first.output);
-      const pane = (await tmux("display-message", "-p", "-t", "agents:2", "#{pane_id}")).stdout
-        .trim();
-      assertStringIncludes(first.output, `"tmuxPane":"${pane}"`);
+      await assertIndependent("Fresh", first.output, initialPane);
+      const pane = initialPane.id;
       const session = /"sessionId": "([^"]+)"/.exec(first.output)?.[1];
       assert(session);
       const runId = /"runId": "([^"]+)"/.exec(first.output)?.[1];
@@ -326,8 +403,11 @@ Deno.test({
         shellQuote(join(fixtureRepo, "deno.json"))
       } director status ${shellQuote(runId)}`;
       const stale = await submit("agents:2", 1);
-      assertEquals(stale.code, 1, stale.output);
-      assertStringIncludes(stale.output, '"failureReason"');
+      // The later status command can fail on request ownership independently of the terminal.
+      // Judge this control solely by the resolver result captured inside the command.
+      assertEquals(readOrigin(stale.output), {
+        failureReason: "caller Codex process does not match the installed app-server executable",
+      });
       assertEquals(await Deno.readTextFile(runPaths(runId, store).state), beforeStale);
       const unreadableBin = join(root, "unreadable-bin");
       await Deno.mkdir(unreadableBin);
@@ -336,8 +416,7 @@ Deno.test({
         shellQuote(join(fixtureRepo, "deno.json"))
       } director status ${shellQuote(runId)}`;
       const unreadable = await submit("agents:2", 2);
-      assertEquals(unreadable.code, 1, unreadable.output);
-      assertStringIncludes(unreadable.output, "tmux pane lookup failed");
+      assertEquals(readOrigin(unreadable.output), { failureReason: "tmux pane lookup failed" });
       assertEquals(await Deno.readTextFile(runPaths(runId, store).state), beforeStale);
       command = `deno task --config ${
         shellQuote(join(fixtureRepo, "deno.json"))
@@ -406,9 +485,10 @@ Deno.test({
           ? true
           : undefined;
       }, "resumed transcript and prompt");
+      const resumedInfo = await paneInfo("agents:free-resume");
       const resumedTurn = await submit("agents:free-resume", 4);
       assertEquals(resumedTurn.code, 0, resumedTurn.output);
-      recordChain("Resumed", resumedTurn.output);
+      await assertIndependent("Resumed", resumedTurn.output, resumedInfo);
       const resumedRecord = JSON.parse(
         resumedTurn.output.slice(resumedTurn.output.indexOf("\n{\n")),
       );
@@ -416,21 +496,42 @@ Deno.test({
       assertEquals(resumedRecord.record.coordinator.sessionId, session);
       assertEquals(resumedRecord.record.coordinator.generation, 3);
       assertEquals(resumedRecord.record.assignments, []);
-      const resumedPane =
-        (await tmux("display-message", "-p", "-t", "agents:free-resume", "#{pane_id}")).stdout
-          .trim();
+      const resumedPane = resumedInfo.id;
       assert(resumedPane !== pane);
-      assertStringIncludes(resumedTurn.output, `"tmuxPane":"${resumedPane}"`);
 
+      const sharedInfo = await paneInfo("agents:shared");
       const sharedTurn = await submit("agents:shared", 5);
       assertEquals(sharedTurn.code, 0, sharedTurn.output);
-      recordChain("Shared writer", sharedTurn.output);
+      const sharedChain = readChain(sharedTurn.output);
+      assert(
+        sharedChain.some((item) => item.name === "codex" && item.pid === sharedPid),
+        "The shared control must descend from the detached writer",
+      );
+      assert(
+        !sharedChain.some((item) => item.pid === sharedInfo.pid),
+        "The shared writer must be outside the client pane's ancestry",
+      );
+      await assertRejects(
+        () => assertIndependent("Detached shared writer", sharedTurn.output, sharedInfo),
+        AssertionError,
+        "must descend from its live pane",
+      );
+      assertEquals(await processStart(sharedPid), sharedStart);
+      assertEquals(await processStart(sharedInfo.pid), sharedInfo.start);
+      const writerExe = await Deno.stat(`/proc/${sharedPid}/exe`);
+      const expectedWriter = await Deno.stat(installedServer);
+      assert(writerExe.dev === expectedWriter.dev && writerExe.ino === expectedWriter.ino);
+      console.log(
+        `Shared writer caller process names: ${sharedChain.map((item) => item.name).join(",")},`,
+      );
       const sharedRecord = JSON.parse(sharedTurn.output.slice(sharedTurn.output.indexOf("\n{\n")));
       assertEquals(sharedRecord.record.runId, runId);
       assertEquals(sharedRecord.record.coordinator.generation, 4);
       assertEquals(sharedRecord.record.assignments, []);
       const sharedSession = sharedRecord.record.coordinator.sessionId;
-      assertStringIncludes(sharedTurn.output, '"failureReason"');
+      assertEquals(readOrigin(sharedTurn.output), {
+        failureReason: "Codex thread has no verified terminal snapshot binding",
+      });
       const held = await tmux(
         "new-window",
         "-d",
