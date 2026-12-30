@@ -209,6 +209,7 @@ export class ClaudeSession {
       CODEX_HOME: this.fx.codexHome,
       CLAUDECODE: "1",
       CLAUDE_CODE_SESSION_ID: this.id,
+      TERM_SESSION_ID: "fixture",
     };
   }
 

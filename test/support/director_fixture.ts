@@ -170,7 +170,12 @@ export async function withDirectorFixture(
     },
     env(id) {
       if (!envs.has(id)) {
-        envs.set(id, { HOME: join(root, "home"), CODEX_HOME: codexHome, CODEX_THREAD_ID: id });
+        envs.set(id, {
+          HOME: join(root, "home"),
+          CODEX_HOME: codexHome,
+          CODEX_THREAD_ID: id,
+          TERM_SESSION_ID: "fixture",
+        });
       }
       return envs.get(id)!;
     },
@@ -183,7 +188,7 @@ export async function withDirectorFixture(
         readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
         readExternalJobs: () => Promise.resolve([]),
         ...(!extra.env && !extra.readTmuxPane && !env.TMUX && !env.TMUX_PANE && !env.TTY &&
-            !env.TERM_SESSION_ID
+            env.TERM_SESSION_ID === "fixture"
           ? {
             readTerminalOrigin: () =>
               Promise.resolve({ kind: "session" as const, id: "session:fixture" }),
