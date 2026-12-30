@@ -1729,6 +1729,29 @@ exec "${realTmuxPath}" "$@"
       assertEquals(res.origin, undefined);
       assertStringIncludes(res.failureReason ?? "", "cannot link this conversation");
       assertNoPrivateLeak(res.failureReason);
+      const twelve = {
+        ...sixRecordRun,
+        assignments: Array.from({ length: 12 }, (_, index) => ({
+          ...sixRecordRun.assignments[0],
+          key: `${EPIC_SCOPE.repository}#${9300 + index}`,
+          number: 9300 + index,
+          status: index === 0 ? "dispatched" : index <= 6 ? "intended" : "uncertain",
+          handoffs: [{ id: `attempt-${index}`, requestedAt: new Date().toISOString() }],
+        })),
+      };
+      const report = await countTerminalLiveJobs({
+        currentTerminal: undefined,
+        terminalOriginFailure: res.failureReason,
+        coordinatorSessionId: SESSION_A,
+        runs: [twelve as never],
+        nativeListing: { "/root": "running" },
+      });
+      assertEquals(report.remaining, 0);
+      assertEquals(report.jobs.length, 0);
+      assertEquals(report.uncertainJobs.length, 12);
+      assertStringIncludes(report.waitReason ?? "", "1 unattributed record");
+      assertStringIncludes(report.waitReason ?? "", "6 pending launches");
+      assertStringIncludes(report.waitReason ?? "", "5 uncertain launches");
     }
 
     // 3. Shared server identity alone (no TMUX/TMUX_PANE) or malformed TMUX fails closed!
