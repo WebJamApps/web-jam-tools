@@ -8,7 +8,7 @@ description: Local dispatch mechanics for handing work to a cheaper tier — com
 This skill exists because the routing tiers were well documented but the **handoff
 commands** weren't written anywhere executable, so the main session kept quietly
 doing mechanical work inline instead of dispatching it. Once you've decided a task
-belongs to Flash/Haiku/Sonnet/Opus (see `docs/ai-team-playbook.md` for the routing
+belongs to Flash/Haiku/Sonnet/Opus (see `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` for the routing
 table — this skill does not repeat it), use the matching section below.
 
 > "Doing mechanical work inline" above means *sizeable* work that was skipped —
@@ -16,14 +16,14 @@ table — this skill does not repeat it), use the matching section below.
 > duration, not task category: dispatch heavy/log-noisy jobs (test suites, builds,
 > migrations, multi-file scans), but do a handful-of-commands job with trivial
 > output inline — a cold subagent's fixed startup cost can exceed the work itself.
-> See the "Dispatch vs. inline" bullet in `docs/ai-team-playbook.md`.
+> See the "Dispatch vs. inline" bullet in `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md`.
 
 ## 1. Flash/agy dispatch (frontend/UI & Antigravity work)
 
 Flash work is executed by the Antigravity CLI (`agy`) via the wrapper script
 `~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`. Dispatch is
 **GitHub-issues-only** — the task must already exist as a GitHub issue labeled
-for its tier under the triage table in `docs/ai-team-playbook.md` (everyday coding
+for its tier under the triage table in `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` (everyday coding
 labeled `Flash`) before you dispatch it. (A queue-file entry point — appending a line to
 `~/Dropbox/web-jam-llms/agy-tasks.txt` — used to exist as a shortcut for quick
 tasks with no issue; Josh retired it and deleted the file, since it let a
@@ -73,7 +73,7 @@ Use the "Thin Haiku agy dispatch" example in `~/WebJamApps/web-jam-tools/docs/sk
 ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --headless [--no-land] "<Repo>#<issue-num>"
 ```
 
-**Tier routing and delegation:** Follow "The tier order", "How the order is used", "Triage: which label an issue gets", "Models on hold", and "Starting helpers" in `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`. If that path cannot be read, STOP and name it. The triage table in `docs/ai-team-playbook.md` also directs the issue label. Apply the current rules before selecting a worker or helper. Follow "Opus coding and Josh’s choice of Fable" and "Subagents and the work queue" in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`; if that path cannot be read, STOP and name it.
+**Tier routing and delegation:** Follow "The tier order", "How the order is used", "Triage: which label an issue gets", "Models on hold", and "Starting helpers" in `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`. If that path cannot be read, STOP and name it. The triage table in `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` also directs the issue label. Apply the current rules before selecting a worker or helper. Follow "Opus coding and Josh’s choice of Fable" and "Subagents and the work queue" in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`; if that path cannot be read, STOP and name it.
 
 **Setting explicit model chains via `AGY_MODELS`:**
 The default fallback chain runs `Gemini 3.8 Flash (High)`. To target a specific tier directly, set `AGY_MODELS`:
@@ -122,7 +122,7 @@ reconstruct it from the issue plus its comments — a sub-agent doesn't fetch th
 issue at all (on Claude Code, the `Agent` tool hands it only the prompt); it only
 ever sees what's in the prompt.
 
-The templates below say `package.json` "version" — that's correct for the Node
+The templates in `~/WebJamApps/web-jam-tools/docs/skills/delegate.md` say `package.json` "version" — that's correct for the Node
 repos (CollegeLutheran, JaMmusic, TimShermanMusic, web-jam-back, WebJamSocketCluster,
 and AppersonAuto's critical fixes). `web-jam-tools` itself is Deno and has no per-PR
 version bump: drop the bump line from the prompt and tell the subagent to leave
@@ -136,7 +136,7 @@ version bump: drop the bump line from the prompt and tell the subagent to leave
 > That task is a `permissions.allow` capability, so a subagent with no human present
 > completes the post; the raw `gh` review verb is what dead-ends, and
 > `hooks/block-raw-gh-write.sh` denies it on every surface. See
-> `skills/pr-review/SKILL.md` Step 3. Don't wait on the subagent in the meantime.
+> `~/WebJamApps/web-jam-tools/skills/pr-review/SKILL.md` Step 3. Don't wait on the subagent in the meantime.
 
 ### Coupling nudge (parent-side, before dispatching)
 
@@ -145,7 +145,7 @@ version bump: drop the bump line from the prompt and tell the subagent to leave
 > The coupled BE change must reach `main` via a `dev→main` PR (the merge-gate
 > check blocks direct promotion until FE #NNN is merged to its `main`).
 
-See `skills/draft-pr/SKILL.md` § FE/BE COUPLING for the full rule (backward-compat/
+See `~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md` § FE/BE COUPLING for the full rule (backward-compat/
 expand-contract, the `FE-couples:`/`Coupling-override:` conventions, and the
 merge gate) — this is the decision point where a parent session must catch it,
 before either lane is sent off.
@@ -265,7 +265,7 @@ silently skip all of that at the moment it matters most:
   conventions block above for dispatches using this mechanism — that line now
   means "run it once more, with `--update`."
 
-**Applies to:** the Sonnet, Opus, and Haiku **code-change** templates below
+**Applies to:** the Sonnet, Opus, and Haiku **code-change** templates in `~/WebJamApps/web-jam-tools/docs/skills/delegate.md`
 (anywhere a branch gets created). It's moot for a pure research/lookup Haiku
 task that creates no branch — there's no Layer-1/Layer-2 split to protect there,
 so skip the whole mechanism.
@@ -274,7 +274,7 @@ so skip the whole mechanism.
 
 If the change touches a shared BE/FE contract (a required field, a validation
 rule, or a request/response shape a front-end consumes), it must stay
-additive/non-breaking until the front-end ships — see `skills/draft-pr/SKILL.md`
+additive/non-breaking until the front-end ships — see `~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md`
 § FE/BE COUPLING for the full expand-contract rule and the venue-address
 example of what breaks when it's skipped.
 
@@ -309,7 +309,7 @@ For Sonnet or Opus, finalize the same checkpoint PR using the matching command:
 ## Non-goals (don't do these here)
 
 - Don't repeat the Opus/Sonnet/Haiku/Flash/Fable routing table — that's
-  `docs/ai-team-playbook.md` (migrating there from global CLAUDE.md per
+  `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` (migrating there from global CLAUDE.md per
   web-jam-tools#115; link there, don't duplicate).
 - Don't invent a version-bump command — the Node repos bump `package.json`
   "version" by hand, once per PR (see the `one-semver-bump-per-pr` memory);
@@ -349,4 +349,4 @@ always-loaded `AGENTS.md`.
 
 ## Description Detail & Triggers
 
-Local dispatch mechanics for handing work to a cheaper tier — the exact commands to hand a frontend/UI task to Flash via agy/Antigravity, and self-contained subagent prompt templates for Haiku/Sonnet/Opus. Does NOT decide which tier a task belongs to (that routing table lives in docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".
+Local dispatch mechanics for handing work to a cheaper tier — the exact commands to hand a frontend/UI task to Flash via agy/Antigravity, and self-contained subagent prompt templates for Haiku/Sonnet/Opus. Does NOT decide which tier a task belongs to (that routing table lives in ~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".

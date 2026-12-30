@@ -18,7 +18,7 @@ Strict rules:
 - Report back the exact script output, exit status, and created PR URL.
 ```
 
-### Haiku — mechanical / gh / research
+## Haiku — mechanical / gh / research
 
 ```
 You are doing mechanical work in the <repo> repo at ~/WebJamApps/<repo>.
@@ -56,7 +56,7 @@ Report back:
 - Anything you stopped on instead of guessing
 ```
 
-### Sonnet — ordinary contained coding
+## Sonnet — ordinary contained coding
 
 ```
 You are doing ordinary coding work in the <repo> repo at ~/WebJamApps/<repo>.
@@ -110,7 +110,7 @@ Report back:
 - Any open questions or things you couldn't verify
 ```
 
-### Opus — complex coding / multi-file judgment
+## Opus — complex coding / multi-file judgment
 
 ```
 You are doing complex/multi-file coding work in the <repo> repo at ~/WebJamApps/<repo>.

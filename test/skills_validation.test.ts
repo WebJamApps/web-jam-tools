@@ -172,7 +172,7 @@ Deno.test("every text span removed from a shortened skill description appears wo
       'filter by +- 2 months gig spacing, trigger venue-mining when density is sparse, generate voice-rule-compliant pitches, record Gate 1 venue-set approval, hold Gate 2 draft copy review loop and record fingerprints (--record-gate2), dispatch approved batches (--send --confirm-drafts), and track venue replies (--replies). Triggered by /book-gig <weekend> [location], "book gig", or "book gigs".',
     ],
     "delegate": [
-      'Does NOT decide which tier a task belongs to (that routing table lives in docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".',
+      'Does NOT decide which tier a task belongs to (that routing table lives in ~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".',
     ],
     "draft-pr": [
       '(`Closes #N` by default; `Part of #N (local step after merge)` with `--local-step` for post-merge local installer or laptop steps; `Part of #N` with `--part-of` for partial PRs or standing run-log/epic issues). Use this to finish ANY coding task in a WebJamApps repo across Claude Code, agy, or Codex instead of calling `gh pr create` directly. Triggered when the user says "open a PR", "draft PR", "finish the task", or when you\'ve completed a coding task on a feature branch.',
@@ -1756,13 +1756,31 @@ Deno.test("delegate points to current routing and complete procedural templates"
     ]
   ) {
     assertStringIncludes(skill, section);
-    assertStringIncludes(reference, `## ${section}`);
+    assert(reference.split("\n").includes(`## ${section}`), `missing exact heading: ${section}`);
   }
   assertStringIncludes(skill, "if unreadable, STOP and name the path");
   assertStringIncludes(skill, "For ambiguous mechanical work, STOP and report the ambiguity");
   assertStringIncludes(skill, "--headless [--no-land]");
   assertStringIncludes(skill, "create-draft-pr.sh --update");
   assertStringIncludes(skill, "never open a second checkpoint PR");
+  for (
+    const opening of [
+      "You are a thin dispatch runner.",
+      "You are doing mechanical work in the <repo> repo at ~/WebJamApps/<repo>.",
+      "You are doing ordinary coding work in the <repo> repo at ~/WebJamApps/<repo>.",
+      "You are doing complex/multi-file coding work in the <repo> repo at ~/WebJamApps/<repo>.",
+    ]
+  ) assertStringIncludes(reference, opening);
+  assertStringIncludes(skill, "~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md");
+  assertStringIncludes(skill, "~/WebJamApps/web-jam-tools/skills/pr-review/SKILL.md");
+  assertEquals(skill.split("~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md").length - 1, 2);
+  assertStringIncludes(skill, "§ FE/BE COUPLING");
+  assertStringIncludes(skill, "### Mandatory (code-change dispatches): Dispatch checkpoint");
+  assertStringIncludes(skill, "**Step completed** → tick its box");
+  assertStringIncludes(skill, "**Decision or blocker** → append one line");
+  assertStringIncludes(skill, "--summary-file");
+  assertStringIncludes(skill, '--author "Claude Code — Sonnet 5.5"');
+  assertStringIncludes(skill, '--author "Claude Code — Opus 4.8"');
 });
 
 // --- Historical tier-order pin in the playbook (web-jam-tools#1134) ---
@@ -1770,7 +1788,7 @@ Deno.test("delegate points to current routing and complete procedural templates"
 // The tier order across all seven model labels is:
 // Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus (Sol, Astra, and Sonnet share a rung).
 // Stated in docs/ai-team-playbook.md; delegate points to the current design.
-// Must fail on any other tier-order line in those two files.
+// Must fail on any other tier-order line in that file.
 
 const EXPECTED_TIER_ORDER = "Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus";
 const TIER_ORDER_FILES = [
