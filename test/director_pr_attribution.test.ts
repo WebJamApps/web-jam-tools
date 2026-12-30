@@ -507,6 +507,9 @@ Deno.test("a rebase needs one common base, a copy of this repository and GitHub'
     await repo.git("remote", "set-url", "--push", "origin", "https://github.com/other/fork.git");
     await check("git-objects-unavailable", {});
     await repo.git("remote", "set-url", "--push", "origin", `https://github.com/${REPO}.git`);
+    // CircleCI has Git connect to GitHub another way. The copy is still of this repository.
+    await repo.git("config", "url.ssh://git@github.com.insteadOf", "https://github.com");
+    assertEquals((await compare(repo, T2, pr, [review(B)])).scope.awaitingCommits, [C]);
 
     // Each side merged the other, so two commits are equally good common bases.
     await repo.branch("left", T1);

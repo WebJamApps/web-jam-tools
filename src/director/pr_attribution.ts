@@ -307,10 +307,9 @@ async function gitObjects(repoDir: string | undefined, repo: string): Promise<st
     return gitLine(stdout);
   };
   if (!repoDir) throw new FullReview("git-objects-unavailable");
-  const addresses = [
-    await read("remote", "get-url", "--all", "origin"),
-    await read("remote", "get-url", "--push", "--all", "origin"),
-  ].join("\n").split("\n");
+  // Nothing connects here, so read the recorded addresses. Git can rewrite them for a connection.
+  const recorded = await read("config", "--get-regexp", "^remote\\.origin\\.(push)?url$");
+  const addresses = recorded.split("\n").map((line) => line.slice(line.indexOf(" ") + 1));
   if (!addresses.every((address) => isGithubRemote(address, repo))) {
     throw new FullReview("git-objects-unavailable");
   }
