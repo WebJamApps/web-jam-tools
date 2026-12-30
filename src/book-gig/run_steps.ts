@@ -307,6 +307,7 @@ export async function verifyBackendDrafts(
   weekend: TargetWeekend,
   fetchFn: typeof fetch,
   tweaks?: VenueTweak[] | Map<string, VenueTweak>,
+  source: "preview" | "approved" = "preview",
 ) {
   if (!pitches.length) return;
   const templates = await fetchTemplates({}, fetchFn);
@@ -318,7 +319,12 @@ export async function verifyBackendDrafts(
     venues,
     weekend,
     templates,
-    verificationOptionsFromTweaks(venues, tweaks, weekend, templates),
+    source === "approved"
+      ? Object.fromEntries(pitches.map((pitch) => [pitch.venueId, {
+        customIntro: pitch.customIntro,
+        customBody: pitch.customBody,
+      }]))
+      : verificationOptionsFromTweaks(venues, tweaks, weekend, templates),
     "backend",
   );
   if (!verification.valid) {
@@ -459,7 +465,9 @@ export async function prepareApprovedSend(
     };
   });
   const reviewedWeekend = { ...weekend, label: review.targetDates };
-  await verifyBackendDrafts(pitches, due, reviewedWeekend, fetchFn, draftById);
+  // Approved copy must be verified with the inputs saved on that copy, not a new opener
+  // synthesized from touches recorded after approval.
+  await verifyBackendDrafts(pitches, due, reviewedWeekend, fetchFn, undefined, "approved");
   return {
     batchId,
     run,
