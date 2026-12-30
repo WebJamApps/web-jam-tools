@@ -758,6 +758,7 @@ Deno.test("personal confirmation trial: presentation, identity, unrelated pendin
         assert("record" in read);
         const other = addPendingQuestion(read.record, {
           id: "unrelated-q",
+          assignment: env.assignmentKey,
           from: "coordinator",
           text: "Pause after four ready PRs?",
           askedAt: new Date().toISOString(),
@@ -823,15 +824,15 @@ Deno.test("personal confirmation trial: presentation, identity, unrelated pendin
   await withPreparedRepairFixture({ scopeKind: "urgent" }, async (env) => {
     const read = await readRun(env.runId, { stateDir: env.stateDir });
     assert("record" in read);
-    const withOther = addPendingQuestion(read.record, {
+    read.record.pendingQuestions.push({
       id: "other-assignment-q",
       assignment: "WebJamApps/JaMmusic#9999",
       from: "coordinator",
       text: "Continue #9999?",
       askedAt: new Date().toISOString(),
+      savedAt: new Date().toISOString(),
     });
-    withOther.pendingQuestions.at(-1)!.savedAt = new Date().toISOString();
-    await saveRecord(withOther, { stateDir: env.stateDir });
+    await saveRecord(read.record, { stateDir: env.stateDir });
 
     const { question: q } = await directorCommand(env.askArgs(), {
       director: env.directorOptions,

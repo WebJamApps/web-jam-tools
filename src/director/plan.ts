@@ -4,7 +4,9 @@ import { modelIdentity } from "./model_identity.ts";
 import {
   allowanceForWorker,
   type Assignment,
+  hasBlockingQuestion,
   reviewerAllowances,
+  type RunRecord,
   type WorkerTool,
 } from "./record.ts";
 import { availableReviewer, CODEX_LABELS, supportedNewLaunch } from "./launch_models.ts";
@@ -51,6 +53,8 @@ export interface PlanEvidence {
   reviewerSlots: Record<string, number>;
   /** How many more assignments each measured allowance covers, whichever role draws on it. */
   allowanceSlots?: Partial<Record<PlanAllowance, number>>;
+  /** Issues that a question waiting for Josh holds; they take no place in the plan. */
+  held?: string[];
   /** Safe reason why a dependency-clear issue remains pending (e.g. failed PR history read). */
   pendingReasons?: Record<string, string>;
   /** Actual cause when no terminal place is currently available (local job, uncertain launch, etc.). */
@@ -95,6 +99,13 @@ function validTool(choice: PlanChoice): boolean {
     supportedNewLaunch(choice.tool, choice.worker);
 }
 
+const QUESTION_WAIT = "Waiting for Josh to answer a question that holds this work";
+
+/** The issues in this discovery that an open question of the run holds. */
+export const questionHeld = (record: RunRecord, snapshot: DiscoverySnapshot): string[] =>
+  snapshot.issues.map((issue) => issueKey(issue.ref))
+    .filter((key) => hasBlockingQuestion(record, key, []));
+
 /** Prioritize shared prerequisites and long remaining paths without treating the plan as authority. */
 export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidence): PlannedIssue[] {
   if (
@@ -111,6 +122,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
   if (issues.size !== snapshot.issues.length) throw new Error("Duplicate planning issue");
   const active = new Set(evidence.active.map((key) => key.toLowerCase()));
   const manual = new Set(evidence.manual.map((key) => key.toLowerCase()));
+  const held = new Set(evidence.held?.map((key) => key.toLowerCase()));
   for (const [key, issue] of issues) {
     if (
       issue.labels.some((label) => label.toLowerCase() === "josh") &&
@@ -168,7 +180,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     );
     eligiblePairs.sort((a, b) => a.minutes - b.minutes || a.worker.localeCompare(b.worker));
     if (eligiblePairs[0]) retained.set(key, eligiblePairs[0]);
-    const viable = eligiblePairs.filter(pairAvailable);
+    const viable = held.has(key) ? [] : eligiblePairs.filter(pairAvailable);
     feasible.set(key, viable);
     if (viable[0]) best.set(key, viable[0]);
   }
@@ -211,6 +223,8 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       ? "Josh's manual work remains pending"
       : !ready.has(key)
       ? "Waiting for prerequisites"
+      : held.has(key)
+      ? QUESTION_WAIT
       : !choice
       ? (evidence.pendingReasons?.[key] ?? capacityReason)
       : "Dependency-clear with independent review";

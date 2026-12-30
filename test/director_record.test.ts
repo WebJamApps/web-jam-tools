@@ -133,6 +133,8 @@ Deno.test("notice-aware runs fence older writers and never turn a worker stop in
         id: notice.id,
         askedAt: LATER,
         text: "Really?",
+        holds: "run",
+        pullRequest: null,
         from: "worker",
       }),
     notice.id,
@@ -282,6 +284,8 @@ Deno.test("recovery rejects inconsistent evidence and compares assignment identi
     {
       id: "q",
       text: "q",
+      holds: "run",
+      pullRequest: null,
       from: "worker",
       askedAt: NOW,
       answer: { text: "forged", answeredAt: NOW },
@@ -532,7 +536,7 @@ Deno.test("a worker verified never to have started frees the assignment", () => 
 });
 
 Deno.test("pending questions are kept until answered", () => {
-  const asked = addPendingQuestion(fresh(), {
+  const asked = addPendingQuestion(intended(), {
     id: "q-1",
     text: "Hand the fix to Neon?",
     from: "claude-code claude-session-1",
@@ -540,7 +544,14 @@ Deno.test("pending questions are kept until answered", () => {
     askedAt: NOW,
   });
   rule(
-    () => addPendingQuestion(asked, { id: "q-1", text: "again", from: "x", askedAt: NOW }),
+    () =>
+      addPendingQuestion(asked, {
+        id: "q-1",
+        text: "again",
+        assignment: KEY,
+        from: "x",
+        askedAt: NOW,
+      }),
     "already recorded",
   );
   assertEquals(unansweredQuestions(asked).map((q) => q.id), ["q-1"]);
@@ -786,10 +797,12 @@ Deno.test("allowance-scoped questions block dependent continuations without hold
     "has a pending question",
   );
 
-  // A global human approval (no assignment, no allowance) still blocks every continuation.
+  // A question for the whole run still blocks every continuation.
   const withGlobalQuestion = addPendingQuestion(record, {
     id: "q-global",
     text: "Approve run scope change?",
+    holds: "run",
+    pullRequest: null,
     from: `codex ${SESSION_A}`,
     askedAt: LATER,
   });

@@ -142,6 +142,8 @@ Deno.test("new assignment, question, queue refresh or takeover invalidates a wai
         await recordQuestion(id, {
           id: "q",
           text: "Decision?",
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: new Date(date).toISOString(),
         }, options);
