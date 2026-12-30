@@ -132,6 +132,7 @@ import {
   sameTerminalOrigin,
   savedTerminalFailure,
   type SharedCodexTerminalCheck,
+  siblingNativeJobs,
   type TerminalProofPurpose,
   type TmuxPaneInfo,
   verifyPendingClaimNotRunning,
@@ -571,7 +572,10 @@ async function reserveTerminalAndAllowance(input: {
   }
   let externalJobs: ExternalLocalJob[];
   try {
-    externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
+    externalJobs = [
+      ...await readExternalLocalJobs(currentTerminal, input.options),
+      ...await siblingNativeJobs(terminalResolution, input.runs),
+    ];
   } catch {
     throw new DirectorRefusal("unreadable", "External local worker activity cannot be verified");
   }
@@ -600,6 +604,7 @@ async function reserveTerminalAndAllowance(input: {
     const report = await countTerminalLiveJobs({
       currentTerminal,
       terminalOriginFailure: terminalResolution.failureReason,
+      capacityBlocked: terminalResolution.capacityBlocked,
       coordinatorSessionId: input.identity.sessionId,
       runs: input.runs,
       nativeListing,

@@ -23,6 +23,7 @@ import {
   readExternalLocalJobs,
   readLaunchBalances,
   resolveTerminalOriginDetail,
+  siblingNativeJobs,
 } from "./terminal_capacity.ts";
 import { readClaudeCapacity } from "./claude_capacity.ts";
 import { inspectToolCapacity } from "./tool_capacity.ts";
@@ -374,7 +375,7 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     key: assignmentKey(repository, number, "pr"),
     onlyIntended: true,
   });
-  const readActivity = async (sessionId: string) => {
+  const readActivity = async (sessionId: string, runs: RunRecord[]) => {
     let nativeListing: NativeListing;
     if (dependencies.nativeListing) {
       nativeListing = await dependencies.nativeListing(sessionId, options);
@@ -389,7 +390,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
     }
     const terminalResolution = await resolveTerminalOriginDetail(options, "capacity");
     const currentTerminal = terminalResolution.origin;
-    const externalJobs = await readExternalLocalJobs(currentTerminal, options);
+    const externalJobs = [
+      ...await readExternalLocalJobs(currentTerminal, options),
+      ...await siblingNativeJobs(terminalResolution, runs),
+    ];
     return { nativeListing, terminalResolution, currentTerminal, externalJobs };
   };
   const requirePlace = async (
@@ -399,10 +403,12 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
   ) => {
     const { nativeListing, terminalResolution, currentTerminal, externalJobs } = await readActivity(
       sessionId,
+      runs,
     );
     const terminalReport = await countTerminalLiveJobs({
       currentTerminal,
       terminalOriginFailure: terminalResolution.failureReason,
+      capacityBlocked: terminalResolution.capacityBlocked,
       coordinatorSessionId: sessionId,
       runs,
       nativeListing,
@@ -605,7 +611,10 @@ export function githubPrHandoffSource(runId: string, options: DirectorOptions = 
         : options.readAllowanceBalances
         ? await options.readAllowanceBalances()
         : {};
-      const { nativeListing, externalJobs } = await readActivity(record.coordinator.sessionId);
+      const { nativeListing, externalJobs } = await readActivity(
+        record.coordinator.sessionId,
+        runs,
+      );
       const reserved = await readLaunchReservations(record, options, {
         coordinatorSessionId: record.coordinator.sessionId,
         runs,

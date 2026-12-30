@@ -1733,6 +1733,103 @@ Deno.test("When another Director owns the work: Two Directors trial with finishe
     );
   }));
 
+Deno.test("unverifiable sibling activity holds planning and locked launch with no assignments", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const base = fixture.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, base);
+    const pane = {
+      socketPath: "/tmp/tmux-test/socket",
+      serverPid: 4444,
+      paneId: "%1",
+      paneTty: "/dev/pts/11",
+      panePid: 4445,
+    };
+    const opts = fixture.options(SESSION_A, {
+      env: (name) =>
+        name === "TMUX"
+          ? `${pane.socketPath},4444,0`
+          : name === "TMUX_PANE"
+          ? pane.paneId
+          : fixture.env(SESSION_A)[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([4446, 1]),
+      verifySharedCodexTerminal: () =>
+        Promise.resolve({
+          ok: true,
+          pairingKey: "fixture-pair",
+          siblingThreads: [SESSION_B],
+        }),
+      readNativeListing: () => Promise.reject(new Error("private fixture detail")),
+      readExternalJobs: () => Promise.resolve([]),
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.1 },
+    });
+    const planDeps = {
+      director: opts,
+      discover: discoverWithLabels(["Terra"]),
+      planSource: {
+        inspect: () => Promise.resolve("clean" as const),
+        nativeWorkers: () => Promise.resolve([]),
+        capacities,
+      },
+      toolCapacity: () => Promise.resolve("available" as const),
+      reviewRanks: () => Promise.resolve({ terra: 1, astra: 5 }),
+    };
+    for (
+      const action of [
+        () => directorCommand(["challenge-plan", run.runId], planDeps),
+        () =>
+          claimAssignment(run.runId, {
+            repository: repo,
+            number: 2355,
+            skill: "work-issue",
+            worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+          }, opts),
+      ]
+    ) {
+      const error = await assertRejects(
+        action,
+        Error,
+        "Sibling native worker activity cannot be verified",
+      );
+      assert(!error.message.includes(SESSION_B));
+      assert(!error.message.includes("private fixture detail"));
+    }
+    const ambiguousOpts = {
+      ...opts,
+      readNativeListing: () => Promise.resolve({ "/root": "running" as const }),
+      verifySharedCodexTerminal: () =>
+        Promise.resolve({
+          ok: false,
+          failureCode: "thread_binding_ambiguous",
+          failureReason: "Codex thread terminal snapshot binding is ambiguous",
+        }),
+    };
+    const challenge = await directorCommand(["challenge-plan", run.runId], {
+      ...planDeps,
+      director: ambiguousOpts,
+    }) as { terminalCapacity: { occupied: number; remaining: number } };
+    assertEquals([challenge.terminalCapacity.occupied, challenge.terminalCapacity.remaining], [
+      0,
+      0,
+    ]);
+    await assertRejects(
+      () =>
+        claimAssignment(run.runId, {
+          repository: repo,
+          number: 2355,
+          skill: "work-issue",
+          worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+        }, ambiguousOpts),
+      Error,
+      "No workstream place is available",
+    );
+    const saved = await readRun(run.runId, base);
+    assert("record" in saved);
+    assertEquals(saved.record.assignments.length, 0);
+  }));
+
 Deno.test("an estimated Claude Code assignment with unreadable windows waits during planning", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
