@@ -288,16 +288,21 @@ async function inspectReviewQueue(
   }
   // Preserve the last associations of legacy reservations until reconciliation verifies them.
   const older = new Set(
-    record.scope.kind === "prs" ? [] : record.repairCheckouts?.filter((claim) =>
-      claim.status === "created" && claim.linkedIssues === undefined
-    ).map((claim) => itemKey(claim.repository, claim.number)),
+    record.scope.kind === "prs"
+      ? []
+      : record.repairCheckouts?.filter((claim) =>
+        claim.status === "created" && claim.linkedIssues === undefined
+      ).map((claim) => itemKey(claim.repository, claim.number)),
   );
   const previous = new Map<string, IssuePrLink>();
   for (const link of savedLinks(record)) {
     const key = itemKey(link.repository, link.number);
     // A known change of selection ends the link once its handoff stops.
     // A missing history result alone must still be checked against the PR.
-    if (older.has(key) || inFlight.has(key) || !record.selectedIssueRefs || stillSelected(record, link)) {
+    if (
+      older.has(key) || inFlight.has(key) || !record.selectedIssueRefs ||
+      stillSelected(record, link)
+    ) {
       previous.set(key, link);
     }
   }
@@ -335,7 +340,7 @@ async function inspectReviewQueue(
       if (last) issueLinks.push({ ...last, unverified: true });
     };
     if (closed && !candidates.has(key)) {
-      if (inFlight.has(key)) retain();
+      if (inFlight.has(key) || older.has(key)) retain();
       unreadable.push({ ...target, url, action: "closed", reason: closed });
     } else if (
       read?.status === "fulfilled" && read.value?.pullRequest?.number === target.number &&
@@ -346,6 +351,21 @@ async function inspectReviewQueue(
       verifiedReads.set(key, read.value);
       const candidate = candidates.get(key);
       const link = candidate && bindIssuePr(candidate, read.value);
+      if (
+        older.has(key) && last && (!link ||
+          !last.issues.every((issue) =>
+            link.issues.some((ref) => issueKey(issue) === issueKey(ref))
+          ))
+      ) {
+        retain();
+        unreadable.push({
+          ...target,
+          url,
+          action: "blocked",
+          reason: "The reserved repair's previous issue links need verification",
+        });
+        return;
+      }
       if (inFlight.has(key) && read.value.pullRequest.state !== "open") retain();
       // Keep the original target for the guarded post and finish checks. Discovery
       // takes over again on the first refresh after the handoff ends.

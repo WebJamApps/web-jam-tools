@@ -16,7 +16,7 @@ import { toolCapacity } from "../src/director/tool_capacity.ts";
 import { EPIC_SCOPE, SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 import { discoverWithLabels } from "./support/director_discovery_fixture.ts";
 
-const available = { status: "available", remaining: [0.83, 0.97] };
+const available = { status: "available" as const, remaining: [0.83, 0.97] };
 const unknown = { status: "unknown" as const, remaining: [] };
 const exhausted = { status: "exhausted", remaining: [1, 0] };
 /** A moment at which both windows of `display` still have to reset. */
@@ -38,6 +38,12 @@ Deno.test("only a full all-models week can explain an unused session with no res
   assertObjectMatch(parseClaudeUsage(fullWeek.replace(/█.+100%/, "100%")), exhausted);
   assertObjectMatch(parseClaudeUsage(fullWeek.replace("0% used", "┃   0% used\n   ")), exhausted);
   assertObjectMatch(parseClaudeUsage(bothResets), exhausted);
+  // The omitted session reset stays unknown even when the weekly reset is known.
+  assertObjectMatch(parseClaudeUsage(fullWeek, new Date("2026-12-28T00:00:00Z")), {
+    ...exhausted,
+    resetAt: "2026-12-29T23:59:00.000Z",
+    resetUnknown: true,
+  });
   for (const usage of ["99% used", "101% used", "100% left", "100.0% used"]) {
     assertEquals(parseClaudeUsage(fullWeek.replace("100% used", usage)), unknown);
   }
@@ -294,7 +300,7 @@ Deno.test("Claude display is isolated, refreshed between passes and rechecked un
     await fx.session(SESSION_A);
     const env = fx.env(SESSION_A);
     emptyHistory(env.HOME);
-    await installClaudeUsage(env, display);
+    await installClaudeUsage(env, current());
     const director = fx.options(SESSION_A, {
       claudeCapacityCache: {},
       readCodexAccount: () => Promise.resolve(undefined),
@@ -305,7 +311,7 @@ Deno.test("Claude display is isolated, refreshed between passes and rechecked un
     assertObjectMatch((await planningCapacities(run.runId, director))["claude-code"], available);
     assertEquals(await toolCapacity(run.runId, "claude-code", director), "available");
     assertEquals(await Deno.readTextFile(env.HOME + "/calls"), "start\nstop\n");
-    await Deno.writeTextFile(env.HOME + "/screen", display.replace("3% used", "96% used"));
+    await Deno.writeTextFile(env.HOME + "/screen", current().replace("3% used", "96% used"));
     const request = {
       repository: EPIC_SCOPE.repository,
       number: 2355,
@@ -322,13 +328,13 @@ Deno.test("Claude display is isolated, refreshed between passes and rechecked un
       Error,
       "Insufficient claude-code capacity in the weekly window: 4% remaining",
     );
-    await Deno.writeTextFile(env.HOME + "/screen", display.replace("17% used", "95% used"));
+    await Deno.writeTextFile(env.HOME + "/screen", current().replace("17% used", "95% used"));
     await assertRejects(
       () => claimAssignment(run.runId, request, director),
       Error,
       "Insufficient claude-code capacity in the 5h window: 5% remaining",
     );
-    await Deno.writeTextFile(env.HOME + "/screen", display.replace("17% used", "100% used"));
+    await Deno.writeTextFile(env.HOME + "/screen", current().replace("17% used", "100% used"));
     assertEquals(
       await toolCapacity(run.runId, "claude-code", { ...director, claudeCapacityCache: {} }),
       "exhausted",
@@ -340,11 +346,14 @@ Deno.test("Claude display is isolated, refreshed between passes and rechecked un
       "The claude-code allowance is unavailable",
     );
     const fresh = { ...director, claudeCapacityCache: {} };
-    assertEquals(await directorCommand(["claude-usage"], { director: fresh }), exhausted);
-    assertEquals((await planningCapacities(run.runId, fresh))["claude-code"], exhausted);
+    assertObjectMatch(
+      await directorCommand(["claude-usage"], { director: fresh }) as object,
+      exhausted,
+    );
+    assertObjectMatch((await planningCapacities(run.runId, fresh))["claude-code"], exhausted);
     assertEquals(await toolCapacity(run.runId, "claude-code", fresh), "exhausted");
     await Deno.writeTextFile(env.HOME + "/screen", display);
-    assertEquals(await readClaudeCapacity({ env: director.env }), available);
+    assertObjectMatch(await readClaudeCapacity({ env: director.env }), available);
     await Deno.writeTextFile(env.HOME + "/screen", "Trust this folder?");
     await assertRejects(
       () => claimAssignment(run.runId, request, director),

@@ -56,15 +56,8 @@ function sameIssue(a: DiscoveryIssue, b: DiscoveryIssue | undefined): boolean {
   return [...a.labels].sort().every((label, index) => label === labels[index]);
 }
 
-/**
- * Read and check what the scope of a run holds now. Nothing is saved and no lock is taken, so that a
- * start can ask the same while it holds the locks.
- */
-export async function readDiscovery(record: RunRecord, producer: DiscoveryProducer) {
-  if (record.scope.kind === "prs") {
-    throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
-  }
-  const scope = discoveryScopeFor(record.scope, record.approvals);
+/** Validate fresh discovery without publishing selection during checkout recovery. */
+export async function readDirectorSelection(scope: DiscoveryScope, producer: DiscoveryProducer) {
   try {
     const snapshot = await producer(scope);
     if (
@@ -211,11 +204,25 @@ export async function readDiscovery(record: RunRecord, producer: DiscoveryProduc
     for (const issue of snapshot.unverified) {
       if (!issues.has(key(issue.ref))) throw new Error("invalid completion evidence");
     }
-    return { snapshot, scope, issues, reachable, ready };
+    const open = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
+    const selectedIssueRefs = open.filter((issue) =>
+      reachable.has(key(issue.ref)) &&
+      (!issue.labels.some((label) => label.toLowerCase() === "josh") ||
+        hasPostMergeManualStep(issue.body))
+    ).map((issue) => issue.ref);
+    return { snapshot, scope, issues, reachable, ready, open, selectedIssueRefs };
   } catch (error) {
     if (error instanceof DirectorRefusal) throw error;
     throw new DirectorRefusal("unreadable", "Discovery evidence is missing, stale or inconsistent");
   }
+}
+
+/** Read discovery under a run's current scope, without saving or taking a lock. */
+export async function readDiscovery(record: RunRecord, producer: DiscoveryProducer) {
+  if (record.scope.kind === "prs") {
+    throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
+  }
+  return await readDirectorSelection(discoveryScopeFor(record.scope, record.approvals), producer);
 }
 
 /** Refresh every outstanding issue, retaining the distinct dependency-clear subset for dispatch. */
@@ -233,12 +240,11 @@ export async function refreshDirectorDiscovery(
   ) {
     throw new DirectorRefusal("unreadable", "The active owned run cannot be read");
   }
-  const { snapshot, scope, issues, reachable, ready } = await readDiscovery(
+  const { snapshot, scope, issues, open, selectedIssueRefs, ready } = await readDiscovery(
     current.record,
     producer,
   );
   try {
-    const open = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
     await updateSelection(
       runId,
       (record) => {
@@ -260,11 +266,7 @@ export async function refreshDirectorDiscovery(
         return {
           ...record,
           issues: [...old.values()],
-          selectedIssueRefs: open.filter((issue) =>
-            reachable.has(key(issue.ref)) &&
-            (!issue.labels.some((label) => label.toLowerCase() === "josh") ||
-              hasPostMergeManualStep(issue.body))
-          ).map((issue) => issue.ref),
+          selectedIssueRefs,
           readyCandidates: [...ready],
           dependencies: snapshot.dependencies.map((edge) => ({
             issue: `${edge.issue.repo}#${edge.issue.number}`,

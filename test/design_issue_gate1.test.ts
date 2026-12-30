@@ -1006,7 +1006,20 @@ await defaultOpenBrowserImpl(${JSON.stringify(htmlPath)}, ":77", {
       return false;
     }
   },
-  waitMs: (ms) => new Promise((r) => setTimeout(r, Math.min(ms, 50))),
+  // Synchronize with the stub instead of squeezing six polls into 300ms on a busy CI host.
+  waitMs: async () => {
+    const deadline = performance.now() + 10_000;
+    while (performance.now() < deadline) {
+      try {
+        await Deno.stat(${JSON.stringify(logPath)});
+        return;
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error("Chrome stub did not publish its process record within 10 seconds");
+  },
 });
 `,
     );

@@ -125,7 +125,10 @@ function resetTime(
 const percentUsed = /^[\s\u2500-\u259f]*(100|[1-9]?\d)% used$/;
 const resetLine = /^Resets [^(]*\d[^\d(]*\([^)]+\)/;
 
-function usageReading(screen: string, now = new Date()): { capacity: ClaudeCapacity; evidence: string } | undefined {
+function usageReading(
+  screen: string,
+  now = new Date(),
+): { capacity: ClaudeCapacity; evidence: string } | undefined {
   if (
     /refreshing|failed to|unable to|could not|error loading|cached|last updated|trust this folder|sign in/i
       .test(screen)
@@ -150,13 +153,23 @@ function usageReading(screen: string, now = new Date()): { capacity: ClaudeCapac
   } else if (!resetLine.test(sessionReset)) return;
 
   const remaining = [sessionUsed, weekUsed].map((used) => (100 - Number(used)) / 100);
-  const resets = [sessionReset && resetTime(sessionReset, 5, now), resetTime(weekReset, 7 * 24, now)];
+  const resets = [
+    sessionReset === undefined ? undefined : resetTime(sessionReset, 5, now),
+    resetTime(weekReset, 7 * 24, now),
+  ];
   const known = resets.filter((reset) => reset !== undefined);
   return {
     capacity: {
-      status: remaining.includes(0) ? "exhausted" : "available", remaining,
-      ...(known.length ? { resetAt: new Date(Math.min(...known.map(({ time }) => time)) - MINUTE_MS).toISOString() } : {}),
-      ...(known.length < headings.length || known.some(({ ambiguous }) => ambiguous) ? { resetUnknown: true as const } : {}),
+      status: remaining.includes(0) ? "exhausted" : "available",
+      remaining,
+      ...(known.length
+        ? {
+          resetAt: new Date(Math.min(...known.map(({ time }) => time)) - MINUTE_MS).toISOString(),
+        }
+        : {}),
+      ...(known.length < headings.length || known.some(({ ambiguous }) => ambiguous)
+        ? { resetUnknown: true as const }
+        : {}),
     },
     evidence: JSON.stringify([headings, remaining, sessionReset, weekReset, marker]),
   };
