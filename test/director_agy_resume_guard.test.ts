@@ -17,6 +17,7 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
+import { countTerminalLiveJobs } from "../src/director/terminal_capacity.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import {
   EPIC_SCOPE,
@@ -236,6 +237,14 @@ Deno.test("agy resume guard binds coordinator, reservation, session, model and w
     const legacy = structuredClone(savedOrigin.record);
     delete legacy.assignments[0].continuation!.terminalOrigin;
     await saveRecord(legacy, director);
+    const count = await countTerminalLiveJobs({
+      currentTerminal: await director.readTerminalOrigin!(),
+      coordinatorSessionId: SESSION_A,
+      runs: [legacy],
+      nativeListing: { "/root": "running" },
+    });
+    assertEquals(count.jobs.length, 0);
+    assertEquals(count.uncertainJobs.length, 1);
     assertEquals(
       await check(claim.continuationId, "conversation-1", request.worker.model, fx.root),
       false,
