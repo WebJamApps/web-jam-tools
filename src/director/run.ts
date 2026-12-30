@@ -127,6 +127,7 @@ import {
   readExternalLocalJobs,
   resolveTerminalOriginDetail,
   sameTerminalOrigin,
+  savedTerminalFailure,
   type SharedCodexTerminalCheck,
   type TmuxPaneInfo,
   verifyPendingClaimNotRunning,
@@ -4151,7 +4152,7 @@ export function transitionContinuationLaunch(
   key: string,
   id: string,
   transition:
-    | { state: "delivering"; expectedTokenDigest?: string }
+    | { state: "delivering"; expectedTokenDigest?: string; expectedTerminalOrigin?: TerminalOrigin }
     | {
       state: "refused";
       refusalCode: string;
@@ -4208,6 +4209,16 @@ export function transitionContinuationLaunch(
         } else {
           if (hasBlockingQuestion(record, key, assignmentAllowances(assignment))) {
             throw new DirectorRefusal("conflict", "A pending question blocks continuation");
+          }
+          if (
+            transition.expectedTerminalOrigin &&
+            sameTerminalOrigin(continuation.terminalOrigin, transition.expectedTerminalOrigin) !==
+              true
+          ) throw new DirectorRefusal("conflict", "The saved continuation terminal changed");
+          const terminalFailure = await savedTerminalFailure(continuation.terminalOrigin, options);
+          if (terminalFailure) {
+            options.reportTerminalFailure?.(terminalFailure);
+            throw new DirectorRefusal("conflict", terminalFailure);
           }
           continuation.launch = {
             ...launch,

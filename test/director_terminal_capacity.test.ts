@@ -21,6 +21,7 @@ import {
   readReservedAllowances,
   resolveTerminalOrigin,
   resolveTerminalOriginDetail,
+  sameTerminalOrigin,
   verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
@@ -155,6 +156,29 @@ Deno.test("terminal origin rejects malformed tmux identities and accepts verifie
     }),
     undefined,
   );
+});
+
+Deno.test("terminal session IDs use the same rule for resolution, comparison and capacity", async () => {
+  const resolve = (id: string) =>
+    resolveTerminalOrigin({ env: (name) => name === "TERM_SESSION_ID" ? id : undefined });
+  const origin = await resolve("w0t0p0:terminal-1");
+  assert(origin);
+  assertEquals(sameTerminalOrigin(origin, origin), true);
+  assertEquals(sameTerminalOrigin(origin, await resolve("w0t0p0:terminal-2")), false);
+  const report = await countTerminalLiveJobs({
+    currentTerminal: origin,
+    coordinatorSessionId: SESSION_A,
+    runs: [],
+    nativeListing: { "/root": "running" },
+  });
+  assertEquals(report.remaining, 3);
+  for (const malformed of ["", "  ", "bad\nname", "bad\0name"]) {
+    assertEquals(await resolve(malformed), undefined);
+    assertEquals(
+      sameTerminalOrigin(origin, { kind: "session", id: `session:${malformed}` }),
+      "unknown",
+    );
+  }
 });
 
 Deno.test("terminal origin inspects the real caller when no terminal environment is supplied", async () => {

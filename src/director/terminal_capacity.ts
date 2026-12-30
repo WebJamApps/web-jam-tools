@@ -161,6 +161,10 @@ export interface TerminalCapacityReport {
 const TTY_PATH_RE = /^\/dev\/(?:pts\/[0-9]+|tty[A-Za-z0-9_.-]+)$/;
 const TMUX_PANE_RE = /^%[0-9]+$/;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/** Terminal session IDs are not worker conversation IDs; existing clean IDs may contain colons. */
+function validTerminalSessionId(value: string): boolean {
+  return value.length > 0 && value === value.trim() && !/[\r\n\0]/.test(value);
+}
 const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*:\d+-\d+-\d+:\d+-\d+-\d+$/;
 const DEFAULT_TERMINAL_PROBE_TIMEOUT_MS = 5_000;
@@ -1144,7 +1148,7 @@ function validOrigin(origin: TerminalOrigin | undefined): TerminalOrigin | undef
   ) return undefined;
   if (
     origin.kind === "session" &&
-    (!origin.id.startsWith("session:") || !SESSION_ID_RE.test(origin.id.slice(8)))
+    (!origin.id.startsWith("session:") || !validTerminalSessionId(origin.id.slice(8)))
   ) return undefined;
   return origin;
 }
@@ -1339,7 +1343,7 @@ export async function resolveTerminalOriginDetail(
   }
   const termSession = env("TERM_SESSION_ID");
   if (termSession !== undefined) {
-    if (termSession.trim() && !/[\r\n\0]/.test(termSession)) {
+    if (!/[\r\n\0]/.test(termSession) && validTerminalSessionId(termSession.trim())) {
       const clean = termSession.trim();
       return { origin: { kind: "session", id: `session:${clean}` } };
     }

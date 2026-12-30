@@ -12,9 +12,20 @@ import type { DirectorOptions } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { worktreeFingerprint } from "./progress.ts";
-import { digest, githubPickup, normalized, validateIssue } from "./routing.ts";
+import { digest, githubPickup, normalized, type PickupSource, validateIssue } from "./routing.ts";
 import { githubOriginMatches } from "./origin.ts";
-import { agyCheckoutIdle, savedTerminalFailure } from "./terminal_capacity.ts";
+import { agyCheckoutIdle, sameTerminalOrigin, savedTerminalFailure } from "./terminal_capacity.ts";
+
+export interface AgyTransferGuardOptions extends DirectorOptions {
+  fingerprint?: typeof worktreeFingerprint;
+  stopped?: typeof verifyStoppedWorker;
+  readIssue?: PickupSource["readIssue"];
+  command?: (
+    name: string,
+    args: string[],
+    cwd: string,
+  ) => Promise<{ success: boolean; stdout: Uint8Array }>;
+}
 
 export async function verifyAgyTransfer(
   runId: string,
@@ -22,7 +33,7 @@ export async function verifyAgyTransfer(
   transferId: string,
   model: string,
   cwd: string,
-  options: DirectorOptions = {},
+  options: AgyTransferGuardOptions = {},
 ): Promise<boolean> {
   if (!supportedNewLaunch("agy", model)) return false;
   const coordinator = await verifyCoordinator(options);
@@ -63,54 +74,37 @@ export async function verifyAgyTransfer(
   }
   if (
     await Deno.realPath(cwd) !== await Deno.realPath(intent.worktree) ||
-    await worktreeFingerprint(cwd) !== intent.worktreeDigest ||
-    !await verifyStoppedWorker(previous, options, true) ||
+    await (options.fingerprint ?? worktreeFingerprint)(cwd) !== intent.worktreeDigest ||
+    !await (options.stopped ?? verifyStoppedWorker)(previous, options, true) ||
     !await agyCheckoutIdle(cwd, handoff.started?.sessionRef, options)
   ) return false;
-  const head = await new Deno.Command("git", {
-    args: ["rev-parse", "HEAD"],
-    cwd,
-    stdout: "piped",
-    stderr: "null",
-  }).output();
+  const command = options.command ??
+    ((name: string, args: string[], dir: string) =>
+      new Deno.Command(name, { args, cwd: dir, stdin: "null", stdout: "piped", stderr: "null" })
+        .output());
+  const head = await command("git", ["rev-parse", "HEAD"], cwd);
   if (!head.success || new TextDecoder().decode(head.stdout).trim() !== intent.branchHead) {
     return false;
   }
-  const branch = await new Deno.Command("git", {
-    args: ["branch", "--show-current"],
-    cwd,
-    stdout: "piped",
-    stderr: "null",
-  }).output();
+  const branch = await command("git", ["branch", "--show-current"], cwd);
   if (!branch.success || gitLine(gitText(branch.stdout)) !== intent.localBranch) {
     return false;
   }
-  const origin = await new Deno.Command("git", {
-    args: ["remote", "get-url", "origin"],
-    cwd,
-    stdin: "null",
-    stdout: "piped",
-    stderr: "null",
-  }).output();
+  const origin = await command("git", ["remote", "get-url", "origin"], cwd);
   if (!origin.success) return false;
   if (!githubOriginMatches(new TextDecoder().decode(origin.stdout), current.repository)) {
     return false;
   }
   if (intent.pullRequest) {
-    const result = await new Deno.Command("gh", {
-      args: [
-        "pr",
-        "view",
-        String(intent.pullRequest),
-        "--repo",
-        current.repository,
-        "--json",
-        "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository",
-      ],
-      cwd,
-      stdout: "piped",
-      stderr: "null",
-    }).output();
+    const result = await command("gh", [
+      "pr",
+      "view",
+      String(intent.pullRequest),
+      "--repo",
+      current.repository,
+      "--json",
+      "number,state,headRefName,headRefOid,baseRefName,headRepository,isCrossRepository",
+    ], cwd);
     if (!result.success || result.stdout.length > 1024 * 1024) return false;
     const pr = JSON.parse(new TextDecoder().decode(result.stdout));
     if (
@@ -127,13 +121,7 @@ export async function verifyAgyTransfer(
     };
     if (await digest(JSON.stringify(metadata)) !== intent.pullRequestDigest) return false;
   }
-  const base = await new Deno.Command("git", {
-    args: ["ls-remote", "--exit-code", "origin", "refs/heads/dev"],
-    cwd,
-    stdin: "null",
-    stdout: "piped",
-    stderr: "null",
-  }).output();
+  const base = await command("git", ["ls-remote", "--exit-code", "origin", "refs/heads/dev"], cwd);
   if (
     !base.success ||
     remoteCommit(gitText(base.stdout), "refs/heads/dev") !== intent.baseCommit
@@ -148,7 +136,7 @@ export async function verifyAgyTransfer(
       home,
       () => Promise.reject(new Error("capacity is checked by the coordinator")),
     );
-    const issue = await pickup.readIssue(current.repository, current.number);
+    const issue = await (options.readIssue ?? pickup.readIssue)(current.repository, current.number);
     validateIssue(issue, current.repository, current.number);
     if (
       issue.labels.filter((label) => label === "Neon").length !== 1 ||
@@ -157,6 +145,22 @@ export async function verifyAgyTransfer(
           intent.previousLabel,
         ])) !== intent.metadataDigest
     ) return false;
+  }
+  const latest = await readRun(runId, options);
+  if (
+    !("record" in latest) || latest.record.status !== "active" ||
+    !sameCoordinator(latest.record.coordinator, coordinator)
+  ) return false;
+  const latestIntent = latest.record.transferIntents?.find((item) => item.id === transferId);
+  const latestHandoff = activeAssignment(latest.record, key)?.handoffs.at(-1);
+  if (
+    !latestIntent || latestIntent.status !== "launching" || latestHandoff?.id !== handoff.id ||
+    sameTerminalOrigin(latestHandoff.terminalOrigin, handoff.terminalOrigin) !== true
+  ) return false;
+  const finalTerminalFailure = await savedTerminalFailure(latestHandoff.terminalOrigin, options);
+  if (finalTerminalFailure) {
+    options.reportTerminalFailure?.(finalTerminalFailure);
+    return false;
   }
   return true;
 }

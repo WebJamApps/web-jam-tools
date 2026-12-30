@@ -19,7 +19,7 @@ import {
 import { type DirectorOptions, transitionContinuationLaunch } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
-import { agyWorkerIdle, savedTerminalFailure } from "./terminal_capacity.ts";
+import { agyWorkerIdle, sameTerminalOrigin, savedTerminalFailure } from "./terminal_capacity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 
 export interface AgyResumeGuardOptions extends DirectorOptions {
@@ -243,6 +243,7 @@ export async function verifyAgyResume(
         continuationId,
         {
           state: "delivering",
+          expectedTerminalOrigin: continuation.terminalOrigin,
           ...(tokenDigest ? { expectedTokenDigest: tokenDigest } : {}),
         },
         guardOptions,
@@ -261,9 +262,23 @@ export async function verifyAgyResume(
     if (!("record" in latest)) return false;
     const latestAssignment = activeAssignment(latest.record, key);
     if (
-      !latestAssignment ||
+      !latestAssignment || latestAssignment.continuation?.id !== continuationId ||
+      latestAssignment.continuation.outcome !== undefined ||
+      sameTerminalOrigin(
+          latestAssignment.continuation.terminalOrigin,
+          continuation.terminalOrigin,
+        ) !== true ||
+      sameCoordinator(latest.record.coordinator, coordinator) === false ||
       hasBlockingQuestion(latest.record, key, assignmentAllowances(latestAssignment))
     ) {
+      return false;
+    }
+    const failure = await savedTerminalFailure(
+      latestAssignment.continuation.terminalOrigin,
+      options,
+    );
+    if (failure) {
+      options.reportTerminalFailure?.(failure);
       return false;
     }
   }

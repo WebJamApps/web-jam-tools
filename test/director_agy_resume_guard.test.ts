@@ -16,7 +16,7 @@ import {
   resumeRun,
   startRun,
 } from "../src/director/run.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
+import { ownershipLockPath, readRun, saveRecord, withFileLock } from "../src/director/store.ts";
 import { countTerminalLiveJobs } from "../src/director/terminal_capacity.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 import {
@@ -480,6 +480,56 @@ Deno.test("agy resume guard enforces nested route, single-use token, refusal rec
     saved = await readRun(run.runId, director);
     assert("record" in saved);
     assertEquals(saved.record.assignments[0].continuation?.launch?.state, "reserved");
+
+    // Change or lose the origin while the delivery decision waits for the ownership lock.
+    for (const changed of ["other", "unreadable"] as const) {
+      let state: "original" | "other" | "unreadable" = "original";
+      let ready!: () => void;
+      const checked = new Promise<void>((resolve) => ready = resolve);
+      let delivery!: Promise<boolean>;
+      await withFileLock(ownershipLockPath(director), async () => {
+        delivery = verifyAgyResume(
+          run.runId,
+          result.key,
+          claim.continuationId,
+          "conv-neon-1",
+          model,
+          worktree,
+          {
+            ...director,
+            prompt,
+            launchToken: token,
+            enforceNestedRoute: true,
+            recordLaunchState: true,
+            readProcessChain: () => Promise.resolve(validChain(claim.continuationId)),
+            readAgyProcesses: () => Promise.resolve([]),
+            readTerminalOrigin: () =>
+              state === "unreadable"
+                ? Promise.reject(new Error("private fixture"))
+                : Promise.resolve({
+                  kind: "session",
+                  id: `session:${state === "original" ? "fixture" : "other"}`,
+                }),
+            fingerprint: () => Promise.resolve(digest),
+            verifySession: () => {
+              ready();
+              return Promise.resolve(true);
+            },
+          },
+        );
+        await Promise.race([
+          checked,
+          delivery.then(() => {
+            throw new Error("Delivery stopped before the session check");
+          }),
+        ]);
+        state = changed;
+      }, director);
+      assertEquals(await delivery, false);
+      const held = await readRun(run.runId, director);
+      assert("record" in held);
+      assertEquals(held.record.assignments[0].continuation?.launch?.state, "reserved");
+    }
 
     // 3. Eligible nested invocation with an UNRELATED running agy worker in another checkout succeeds
     //    and atomically records "delivering".
