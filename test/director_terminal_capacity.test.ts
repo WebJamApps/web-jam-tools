@@ -6,6 +6,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
+import { reconcileAllowances } from "../src/director/automatic_release.ts";
 import {
   activeAllowanceReservations,
   agyCheckoutIdle,
@@ -4140,6 +4141,81 @@ Deno.test("unknown or conflicting activity holds a stopped turn until its new ow
       coordinatorGeneration: owned.coordinator.generation,
     }]);
   }));
+
+Deno.test("settled delivered continuations retry unverified activity without releasing reviewer shares", async () => {
+  const stopped = {
+    inspectAllowanceWorker: () =>
+      Promise.resolve({ worker: "stopped" as const, worktree: "changed" as const }),
+    readExternalJobs: () => Promise.resolve([]),
+    readTerminalOrigin: () => Promise.resolve(undefined),
+  };
+  const evidence = {
+    sessionRef: "conversation-1",
+    reportedModel: NEON.model,
+    turnStatus: "finished" as const,
+  };
+  for (const claimState of ["running", "unknown"] as const) {
+    let run = continuedRun(
+      reservation({ "agy-gemini": 0.15, codex: 0.12 }),
+      reservation({ "agy-gemini": 0.1, codex: 0.05 }),
+    );
+    run.assignments[0].issueReviewer = "Astra";
+    run = observeContinuation(run, OTHER_KEY, "continuation-1", evidence, true, true, AFTER);
+    const blocked = (worker: "running" | "unknown") => ({
+      ...stopped,
+      inspectAllowanceWorker: () => Promise.resolve({ worker, worktree: "changed" as const }),
+    });
+    run = await reconcileAllowances(run, blocked("running"), AFTER);
+    assertEquals(run.assignments[0].continuation?.allowanceReservation?.activityUnverified, true);
+    run = await reconcileAllowances(run, blocked(claimState), AFTER);
+    run = proceed(run, "continuation-2", reservation({ "agy-gemini": 0.1, codex: 0.05 }), AFTER);
+    run = observeContinuation(run, OTHER_KEY, "continuation-2", evidence, true, true, AFTER);
+
+    const stillUnknown = await reconcileAllowances(run, blocked("unknown"), AFTER);
+    assertEquals(
+      stillUnknown.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+    assertEquals(activeAllowanceReservations([stillUnknown]).minimums["agy-gemini"], 0.2);
+    const conflicting = await reconcileAllowances(run, {
+      ...stopped,
+      readExternalJobs: () =>
+        Promise.resolve([{ id: "live", tool: "agy" as const, continuationId: "continuation-1" }]),
+    }, AFTER);
+    assertEquals(
+      conflicting.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+
+    const wrongOwner = structuredClone(run);
+    wrongOwner.assignments[0].previousContinuations![0].coordinatorGeneration = 999;
+    const unverifiedOwner = await reconcileAllowances(wrongOwner, stopped, AFTER);
+    assertEquals(
+      unverifiedOwner.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+    const ambiguous = structuredClone(run);
+    ambiguous.assignments[0].previousContinuations!.push(
+      structuredClone(ambiguous.assignments[0].previousContinuations![0]),
+    );
+    const unverifiedAttempt = await reconcileAllowances(ambiguous, stopped, AFTER);
+    assertEquals(
+      unverifiedAttempt.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+    assertEquals(activeAllowanceReservations([unverifiedAttempt]).minimums["agy-gemini"], 0.1);
+
+    for (let i = 0; i < 3; i++) run = await reconcileAllowances(run, stopped, AFTER);
+    const assignment = run.assignments[0];
+    const releases = assignment.settledContinuations![0].allowanceReservation.releases;
+    assertEquals(releases?.map((item) => [item.allowance, item.amount, item.roles, item.basis]), [
+      ["agy-gemini", 0.1, ["worker"], "turn-ended"],
+    ]);
+    assertEquals(assignment.previousContinuations![0].allowanceReservation?.releases, releases);
+    assertEquals(activeAllowanceReservations([run]).counts["agy-gemini"], 0);
+    assertEquals(activeAllowanceReservations([run]).minimums.codex, 0.05);
+  }
+});
 
 Deno.test("pickup racing a successor cannot spend or release its fresh reservation", () =>
   withDirectorFixture(async (fixture) => {

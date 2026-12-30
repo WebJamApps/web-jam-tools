@@ -4,6 +4,7 @@ import {
   type AllowanceReservation,
   type Assignment,
   attemptReservation,
+  type ContinuationRecord,
   isActive,
   prestartRefusalReason,
   releaseAllowanceShares,
@@ -29,6 +30,10 @@ function candidates(record: RunRecord, assignment: Assignment) {
     !knownOwner(handoff.launchRefusal?.coordinatorGeneration)
   ) return [];
   const { worker, continuation, worktree } = assignment;
+  const knownContinuation = (item: ContinuationRecord) =>
+    knownOwner(item.coordinatorGeneration) &&
+    (!item.native || (item.native.sessionId === worker.sessionRef && !!item.native.delivery)) &&
+    (!item.external || item.external.sessionId === worker.sessionRef);
   const { outcome, started } = handoff;
   const refusal = prestartRefusalReason(assignment);
   const verified = assignment.status === "dispatched" && outcome?.status === "dispatched" &&
@@ -78,10 +83,7 @@ function candidates(record: RunRecord, assignment: Assignment) {
   // Resolve an inherited estimate before changing the original that supplied it.
   const observed = continuation?.outcome;
   if (
-    continuation && knownOwner(continuation.coordinatorGeneration) &&
-    (!continuation.native || (continuation.native.sessionId === worker.sessionRef &&
-      !!continuation.native.delivery)) &&
-    (!continuation.external || continuation.external.sessionId === worker.sessionRef) &&
+    continuation && knownContinuation(continuation) &&
     observed?.status === "observed" &&
     (!observed.attempted || observed.turnStatus)
   ) {
@@ -90,6 +92,9 @@ function candidates(record: RunRecord, assignment: Assignment) {
   // A refusal can reserve its successor atomically. Only the archived receipt proves
   // that the predecessor was refused, never the mere existence of its successor.
   for (const prior of assignment.previousContinuations ?? []) {
+    if (assignment.previousContinuations!.filter((item) => item.id === prior.id).length !== 1) {
+      continue;
+    }
     const saved = assignment.settledContinuations?.find((item) => item.id === prior.id);
     if (
       saved && knownOwner(prior.coordinatorGeneration) && !saved.attempted &&
@@ -97,6 +102,13 @@ function candidates(record: RunRecord, assignment: Assignment) {
       !prior.outcome.attempted && prior.recovery?.decision === "refused-before-delivery"
     ) {
       consider(prior.id, true, prior.outcome.recordedAt, saved.allowanceReservation);
+    } else if (
+      saved?.attempted && saved.allowanceReservation.activityUnverified &&
+      knownContinuation(prior) &&
+      prior.outcome?.status === "observed" && prior.outcome.attempted &&
+      prior.outcome.turnStatus
+    ) {
+      consider(prior.id, false, prior.outcome.recordedAt, saved.allowanceReservation);
     }
   }
   if (refusal && handoff.launchRefusal) consider(undefined, true, handoff.launchRefusal.recordedAt);
