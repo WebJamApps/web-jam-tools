@@ -28,6 +28,38 @@ import type {
   TargetWeekend,
 } from "../src/book-gig/types.ts";
 
+Deno.test("dispatchBatchOutreach: first pitch pauses on 502 without another attempt", async () => {
+  const message =
+    "dispatch paused: Blue Hall: Mail service unavailable. Check Sent mail before any resend.";
+  let sends = 0;
+  const fetchFn: typeof fetch = (url) => {
+    if (String(url).endsWith("/preflight")) {
+      return Promise.resolve(Response.json({ dispatchId: "paused" }));
+    }
+    sends++;
+    return Promise.resolve(Response.json({
+      message,
+      unsentVenues: ["Blue Hall", "Red Hall"],
+      detail: "internal-marker",
+    }, { status: 502 }));
+  };
+  const err = await assertRejects(
+    () =>
+      dispatchBatchOutreach({
+        weekend: UPCOMING_WEEKEND,
+        venueIds: ["blue", "red"],
+        venueNames: { blue: "Blue Hall", red: "Red Hall" },
+      }, fetchFn),
+    BatchDispatchError,
+  );
+  assertEquals(sends, 1);
+  assertEquals(err.status, 502);
+  assertEquals(err.partialResult, { requested: 2, sent: 0, skipped: [], records: [] });
+  assertEquals(err.unsentVenues.map((v) => v.venueName), ["Blue Hall", "Red Hall"]);
+  assertStringIncludes(err.message, message);
+  assertEquals(err.message.includes("internal-marker"), false);
+});
+
 Deno.test("resolveVenueStage: resolves to cold when relationshipStage is set but no linked past gig exists", () => {
   // Venue with relationshipStage: "returning" but reason.lastGigDate unset
   const venueNoReason: CandidateVenue = {
