@@ -418,7 +418,7 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
       sessionRef: SESSION_B,
       turnStatus: "blocked",
     }, director);
-    const path = fixture.root + "/repo";
+    let path = fixture.root + "/repo";
     await Deno.mkdir(path);
     const git = async (...args: string[]) => {
       const out = await new Deno.Command("git", {
@@ -432,7 +432,7 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
       return new TextDecoder().decode(out.stdout).trim();
     };
     await git("init", "-b", "dev");
-    const file = path + "/file";
+    let file = path + "/file";
     async function commit(name: string) {
       await Deno.writeTextFile(file, name);
       await git("add", "file");
@@ -450,6 +450,12 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     const base = await commit("base");
     await git("switch", "-c", branch);
     const first = await commit("one"), head = await commit("two");
+    await git("switch", "dev");
+    const linkedPath = fixture.root + "/linked";
+    await git("worktree", "add", linkedPath, branch);
+    path = linkedPath;
+    file = path + "/file";
+    const gitDir = await git("rev-parse", "--absolute-git-dir");
     const origin = "https://github.com/" + repo + ".git";
     await git("remote", "add", "origin", origin);
     await git("config", `url.${origin}.insteadOf`, origin);
@@ -535,7 +541,7 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     const snapshot = async () => [
       await git("show-ref", "--head"),
       await git("ls-remote", remotePath),
-      await Deno.readFile(path + "/.git/index"),
+      await Deno.readFile(gitDir + "/index"),
       await worktreeFingerprint(path),
       await readRun(runId, director),
     ];
@@ -556,28 +562,33 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     await assertRejects(inspect, Error, "active writer or is unreadable");
     sources.checkoutIdle = () => Promise.reject(new Error("probe unreadable"));
     await assertRejects(inspect, Error, "probe unreadable");
-    // Open the unchanged index only at the final check, after both inspections.
-    // If lsof cannot inspect this host, its false result is itself a hold.
-    const probeAvailable = await checkoutIdle(path);
-    let probeCount = 0;
-    let writer: Deno.FsFile | undefined;
-    sources.checkoutIdle = async (checkout) => {
-      if (++probeCount < 4) return true;
-      writer = await Deno.open(path + "/.git/index", { write: true });
-      return await checkoutIdle(checkout);
-    };
-    try {
-      await assertRejects(inspect, Error, "active writer or is unreadable");
-    } finally {
-      writer?.close();
+    // Exercise the real probe on the linked checkout's separate Git directory,
+    // both during inspection and at the final recheck, then retry after close.
+    const probeAvailable = await checkoutIdle(path) && await checkoutIdle(gitDir);
+    for (const openAt of [2, 8]) {
+      let probeCount = 0;
+      let writer: Deno.FsFile | undefined;
+      sources.checkoutIdle = async (checkout) => {
+        if (++probeCount !== openAt) return true;
+        assertEquals(checkout, gitDir);
+        writer = await Deno.open(gitDir + "/index", { write: true });
+        if (probeAvailable) {
+          assertEquals(await checkoutIdle(path), true);
+          assertEquals(await checkoutIdle(gitDir), false);
+        }
+        return await checkoutIdle(checkout);
+      };
+      try {
+        await assertRejects(inspect, Error, "active writer or is unreadable");
+      } finally {
+        writer?.close();
+      }
+      assertEquals(probeCount, openAt);
+      sources.checkoutIdle = async (checkout) =>
+        checkout === gitDir ? await checkoutIdle(checkout) : true;
+      if (probeAvailable) assertEquals(await inspect(), "verified");
+      else await assertRejects(inspect, Error, "active writer or is unreadable");
     }
-    assertEquals(probeCount, 4);
-    sources.checkoutIdle = async (checkout) => {
-      if (++probeCount % 4 !== 0) return true;
-      return await checkoutIdle(checkout);
-    };
-    if (probeAvailable) assertEquals(await inspect(), "verified");
-    else await assertRejects(inspect, Error, "active writer or is unreadable");
     sources.checkoutIdle = () => Promise.resolve(true);
     tip = pr.baseRefOid = candidate.base = "c".repeat(40);
     assertEquals(await inspect(), "target-changed");
@@ -764,7 +775,8 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     await assertRejects(inspect, Error, "stash on the issue branch");
     await git("stash", "drop", "stash@{0}");
 
-    await Deno.writeTextFile(path + "/.git/info/exclude", "*.patch\n*.diff\n");
+    const exclude = await git("rev-parse", "--path-format=absolute", "--git-path", "info/exclude");
+    await Deno.writeTextFile(exclude, "*.patch\n*.diff\n");
     for (const extension of ["patch", "diff"]) {
       const ignoredPatch = path + "/hidden." + extension;
       await Deno.writeTextFile(ignoredPatch, "pending");

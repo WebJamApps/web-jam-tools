@@ -74,15 +74,22 @@ function stashBranch(subject: string): string | undefined {
   return /^(?:On|WIP on) ([^:]+): /.exec(subject)?.[1];
 }
 
+async function requireIdle(path: string, source: DraftSources) {
+  const gitDir = await git(path, "rev-parse", "--absolute-git-dir");
+  if (!gitDir.startsWith("/")) throw new Error("Local Git directory is unreadable");
+  const idle = source.checkoutIdle ?? checkoutIdle;
+  if (!await idle(path) || !await idle(gitDir)) {
+    throw new Error("Issue checkout may have an active writer or is unreadable");
+  }
+}
+
 async function checkLocal(a: Assignment, source: DraftSources) {
   if (!a.worktree || !a.worktreeDigest || !await source.checkout.stopped(a)) {
     throw new Error("The stopped worker and saved checkout are required");
   }
   const { path, digest } = await source.checkout.inspect(a);
   if (path !== a.worktree) throw new Error("Issue checkout changed");
-  if (!await (source.checkoutIdle ?? checkoutIdle)(path)) {
-    throw new Error("Issue checkout may have an active writer or is unreadable");
-  }
+  await requireIdle(path, source);
   // A saved inventory may include changes no longer present in Git. Never
   // assume that an older inventory was published just because HEAD matches.
   if ("inventory" in a && a.inventory !== undefined) {
@@ -258,9 +265,7 @@ export async function checkIssueDraft(
     JSON.stringify(activeAssignment(final, key)) !== JSON.stringify(a) ||
     !await source.pr.stopped(a)
   ) throw new Error("Issue draft evidence changed during inspection");
-  if (!await (source.checkoutIdle ?? checkoutIdle)(a.worktree!)) {
-    throw new Error("Issue checkout may have an active writer or is unreadable");
-  }
+  await requireIdle(a.worktree!, source);
   const { turn: _turn, ...result } = second;
   return result;
 }
