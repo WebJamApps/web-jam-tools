@@ -22,6 +22,9 @@ import {
   resolveTerminalOrigin,
   resolveTerminalOriginDetail,
   sameTerminalOrigin,
+  savedTerminalFailure,
+  siblingNativeJobs,
+  type TerminalOriginResolution,
   verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "../src/director/terminal_capacity.ts";
@@ -817,14 +820,22 @@ Deno.test("shared Codex background server verifies live tmux panes on Linux and 
   const probeScript = join(root, "probe.ts");
   await Deno.writeTextFile(
     probeScript,
-    `import { resolveTerminalOriginDetail } from ${JSON.stringify(terminalCapacityUrl)};
+    `import { resolveTerminalOriginDetail, siblingNativeJobs } from ${
+      JSON.stringify(terminalCapacityUrl)
+    };
 const fixtureDelay = Number(Deno.env.get("TEST_FIXTURE_DELAY_MS") || "0");
 if (fixtureDelay) await new Promise((resolve) => setTimeout(resolve, fixtureDelay));
 const timeoutRaw = Deno.env.get("TEST_PROBE_TIMEOUT_MS");
-const result = await resolveTerminalOriginDetail(
-  timeoutRaw ? { terminalProbeTimeoutMs: Number(timeoutRaw) } : {},
-);
-console.log(JSON.stringify(result));
+try {
+  const result = await resolveTerminalOriginDetail(
+    timeoutRaw ? { terminalProbeTimeoutMs: Number(timeoutRaw) } : {},
+    Deno.env.get("TEST_UNIQUE_CALLER") ? "unique" : "capacity",
+  );
+  const siblingJobs = await siblingNativeJobs(result, []);
+  console.log(JSON.stringify({ origin: result.origin, failureReason: result.failureReason, capacityBlocked: result.capacityBlocked, siblingJobs }));
+} catch (error) {
+  console.log(JSON.stringify({ refusal: { name: error?.name, kind: error?.kind, message: error?.message } }));
+}
 `,
   );
 
@@ -1303,7 +1314,9 @@ sleep 120`,
       extraEnv: Record<string, string | undefined>,
       // Allow for contention between coverage workers. Stall tests use a short deadline.
       probeTimeoutMs = 10_000,
-    ): Promise<{ origin?: { id: string; tmuxPane?: string }; failureReason?: string }> => {
+    ): Promise<
+      TerminalOriginResolution & { refusal?: { name: string; kind: string; message: string } }
+    > => {
       const id = reqIndex++;
       const env: Record<string, string> = {
         ...cleanEnv,
@@ -1388,6 +1401,142 @@ sleep 120`,
         result.failureReason ?? "expected verified origin for the connected pane",
       );
       assertEquals(result.failureReason, undefined);
+    }
+
+    // One live client can keep two conversations open after a third has closed.
+    const paneRequest = {
+      TMUX: `${p1.socketPath},${p1.serverPid},0`,
+      TMUX_PANE: p1.paneId,
+    };
+    const sessionsDir = join(home, ".codex/sessions");
+    await Deno.mkdir(sessionsDir, { recursive: true });
+    const writeListing = async (
+      thread: string,
+      workers: string[],
+      stamp = new Date().toISOString(),
+    ) => {
+      const events = [
+        {
+          type: "session_meta",
+          payload: { id: thread, source: "cli", originator: "codex-tui", thread_source: "user" },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "function_call",
+            namespace: "collaboration",
+            name: "list_agents",
+            status: "completed",
+            call_id: "one",
+            arguments: "{}",
+          },
+        },
+        {
+          type: "response_item",
+          timestamp: stamp,
+          payload: {
+            type: "function_call_output",
+            call_id: "one",
+            output: JSON.stringify({
+              agents: ["/root", ...workers].map((agent_name) => ({
+                agent_name,
+                agent_status: "running",
+              })),
+            }),
+          },
+        },
+      ];
+      await Deno.writeTextFile(
+        join(sessionsDir, `rollout-${thread}.jsonl`),
+        events.map((event) => JSON.stringify(event)).join("\n"),
+      );
+    };
+    const siblingTime = nowNs();
+    const sibling = await writeSnapshot(threadAmbiguous, p1, siblingTime);
+    const historical = await writeSnapshot("cccccccc-aaaa-4bbb-8ccc-deadbeef0012", p1);
+    try {
+      for (const thread of [thread1, threadAmbiguous, thread1]) {
+        await writeListing(thread1, []);
+        await writeListing(threadAmbiguous, []);
+        const result = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread });
+        assertEquals(
+          result.origin?.id,
+          `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+          result.failureReason,
+        );
+        const shared = {
+          currentTerminal: result.origin,
+          coordinatorSessionId: thread,
+          runs: [sixRecordRun as never],
+          nativeListing: { "/root": "running" as const },
+        };
+        const report = await countTerminalLiveJobs(shared);
+        assertEquals([report.elsewhereCount, report.occupied, report.remaining], [5, 1, 2]);
+        const full = await countTerminalLiveJobs({
+          ...shared,
+          nativeListing: { ...shared.nativeListing, "/root/a": "running" },
+          externalJobs: [
+            { id: "a", nativePath: "/root/a", terminalOrigin: result.origin },
+            { id: "b", terminalOrigin: result.origin },
+          ],
+        });
+        assertEquals([full.elsewhereCount, full.occupied, full.remaining], [5, 3, 0]);
+      }
+      await writeListing(threadAmbiguous, ["/root/unrecorded"]);
+      const withHelper = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
+      const siblingJobs =
+        (withHelper as typeof withHelper & { siblingJobs: ExternalLocalJob[] }).siblingJobs;
+      const report = await countTerminalLiveJobs({
+        currentTerminal: withHelper.origin,
+        coordinatorSessionId: thread1,
+        runs: [],
+        nativeListing: { "/root": "running", "/root/unrecorded": "running" },
+        externalJobs: siblingJobs,
+      });
+      assertEquals([report.occupied, report.remaining], [2, 1]);
+      await writeListing(threadAmbiguous, [], "2020-01-01T00:00:00Z");
+      const stale = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
+      assertEquals(stale.refusal, {
+        name: "DirectorRefusal",
+        kind: "unreadable",
+        message: "Sibling native worker activity cannot be verified",
+      });
+      assertNoPrivateLeak(stale.refusal?.message);
+      await Deno.writeTextFile(join(sessionsDir, `rollout-${threadAmbiguous}.jsonl`), "invalid\n");
+      const malformed = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
+      assertEquals(malformed.refusal, stale.refusal);
+      await Deno.remove(join(sessionsDir, `rollout-${threadAmbiguous}.jsonl`));
+      const absent = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
+      assertEquals(absent.refusal, stale.refusal);
+      await writeListing(threadAmbiguous, []);
+      const strict = await probeFromServer({ ...paneRequest, TEST_UNIQUE_CALLER: "1" });
+      assertStringIncludes(strict.failureReason ?? "", "binding is ambiguous");
+      await assertCountsAllSix(strict);
+      for (const [pane, stamp] of [[p2, nowNs()], [p1, siblingTime.slice(0, -6)]] as const) {
+        const conflict = await writeSnapshot(threadAmbiguous, pane, stamp);
+        try {
+          const refused = await probeFromServer(paneRequest);
+          assertStringIncludes(refused.failureReason ?? "", "binding is ambiguous");
+          assertNoPrivateLeak(refused.failureReason);
+          assertEquals(refused.capacityBlocked, true);
+          const empty = await countTerminalLiveJobs({
+            coordinatorSessionId: thread1,
+            runs: [],
+            nativeListing: { "/root": "running" },
+            terminalOriginFailure: refused.failureReason,
+            capacityBlocked: refused.capacityBlocked,
+          });
+          assertEquals([empty.occupied, empty.remaining], [0, 0]);
+          await assertCountsAllSix(refused);
+        } finally {
+          await Deno.remove(conflict);
+        }
+      }
+      await Deno.utime(sibling, 1, 1);
+      await assertCountsAllSix(await probeFromServer(paneRequest));
+    } finally {
+      await Deno.remove(sibling);
+      await Deno.remove(historical);
     }
 
     // 1b. Swapping pane claims between two live connected clients fails closed on BOTH sides!
@@ -1479,6 +1628,10 @@ f.close();`,
       assertStringIncludes(competingRes.failureReason ?? "", "competing lock");
       assertNoPrivateLeak(competingRes.failureReason);
       await assertCountsAllSix(competingRes);
+      const blockedSibling = await probeFromServer(paneRequest);
+      assertStringIncludes(blockedSibling.failureReason ?? "", "competing lock");
+      assertNoPrivateLeak(blockedSibling.failureReason);
+      await assertCountsAllSix(blockedSibling);
     } finally {
       await Deno.writeTextFile(competingStop, "1").catch(() => {});
       await competingHolder.status.catch(() => {});
@@ -1489,6 +1642,39 @@ f.close();`,
     const realTmuxPath = new TextDecoder().decode(
       (await new Deno.Command("which", { args: ["tmux"], stdout: "piped" }).output()).stdout,
     ).trim();
+    // Both observations would succeed alone. Replacing the sibling, removing it
+    // or creating its previously absent lock file must invalidate the pair.
+    const changeDir = join(root, "change-tmux");
+    await Deno.mkdir(changeDir);
+    const historicalId = "cccccccc-aaaa-4bbb-8ccc-deadbeef0012";
+    for (const change of ["replace", "remove", "lock"]) {
+      const path = await writeSnapshot(historicalId, p1);
+      const lock = join(locksDir, `${historicalId}.lock`);
+      const marker = join(changeDir, change);
+      await Deno.writeTextFile(
+        join(changeDir, "tmux"),
+        `#!/bin/sh
+set -e
+if [ -e "${marker}" ]; then
+  case "${change}" in
+    replace) cp -p "${path}" "${marker}" && mv "${marker}" "${path}" ;;
+    remove) mv "${path}" "${marker}" ;;
+    lock) touch "${lock}" ;;
+  esac
+else
+  touch "${marker}"
+fi
+exec "${realTmuxPath}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      const changed = await probeFromServer({ ...paneRequest, PATH: `${changeDir}:${basePath}` });
+      assertStringIncludes(changed.failureReason ?? "", "changed during check");
+      assertNoPrivateLeak(changed.failureReason);
+      await assertCountsAllSix(changed);
+      if (change !== "remove") await Deno.remove(path);
+      if (change === "lock") await Deno.remove(lock);
+    }
     const releaseTmuxDir = join(root, "release-tmux");
     await Deno.mkdir(releaseTmuxDir);
     const releaseCountFile = join(root, "release-tmux-count");
@@ -1575,6 +1761,7 @@ exec "${realTmuxPath}" "$@"
     // do not establish a different pane and must fail closed as ambiguous while keeping all 6 jobs counted.
     for (
       const malformedPaneLine of [
+        "",
         `declare -x TMUX_PANE=""`,
         `declare -x TMUX_PANE="%1`,
       ]
@@ -2194,6 +2381,73 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
     assertEquals(okReport.occupied, 1);
     assertEquals(okReport.remaining, 2);
     assertEquals(okReport.elsewhereCount, 5);
+    assertEquals(okReport.uncertainJobs.length, 1);
+
+    // Delivery checks the reserved pane for capacity, without relaxing recipient lookup.
+    const delivery = fixture.options(SESSION_A, {
+      env: (name) => sharedEnv[name],
+      readTmuxPane: () => Promise.resolve(pane),
+      readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+      verifySharedCodexTerminal: (_pane, _key, thread, purpose) =>
+        Promise.resolve({
+          ok: thread === SESSION_A && purpose === "capacity",
+          pairingKey: "shared-pair",
+          siblingThreads: [SESSION_B],
+        }),
+      readNativeListing: () => Promise.resolve({ "/root": "running" as const }),
+    });
+    assertEquals(await savedTerminalFailure(verified.origin, delivery), undefined);
+    assertEquals(
+      await savedTerminalFailure(otherOrigin, delivery),
+      "The reserved terminal changed",
+    );
+    assertEquals(await resolveTerminalOrigin(delivery), undefined);
+
+    for (
+      const scenario of [
+        "pane-unreadable",
+        "pane-changed",
+        "verifier-throws",
+        "missing-pair",
+      ] as const
+    ) {
+      let paneReads = 0;
+      let verificationReads = 0;
+      const result = await resolveTerminalOriginDetail({
+        env: (name) => sharedEnv[name],
+        readTmuxPane: () => {
+          paneReads++;
+          if (paneReads > 1 && scenario === "pane-unreadable") return Promise.resolve(undefined);
+          return Promise.resolve(
+            paneReads > 1 && scenario === "pane-changed"
+              ? { ...pane, panePid: pane.panePid + 1 }
+              : pane,
+          );
+        },
+        readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+        verifySharedCodexTerminal: () => {
+          verificationReads++;
+          if (verificationReads > 1 && scenario === "verifier-throws") {
+            return Promise.reject(new Error(`private ${SESSION_B}`));
+          }
+          return Promise.resolve({
+            ok: true,
+            ...(scenario === "missing-pair" ? {} : { pairingKey: "stable-pair" }),
+            siblingThreads: [SESSION_B],
+          });
+        },
+      }, "capacity");
+      assertEquals(result.capacityBlocked, true, scenario);
+      assert(!(result.failureReason ?? "").includes(SESSION_B));
+      const emptyReport = await countTerminalLiveJobs({
+        coordinatorSessionId: SESSION_A,
+        runs: [],
+        nativeListing: { "/root": "running" },
+        terminalOriginFailure: result.failureReason,
+        capacityBlocked: result.capacityBlocked,
+      });
+      assertEquals([emptyReport.occupied, emptyReport.remaining], [0, 0], scenario);
+    }
 
     // 2. Client reconnects between passes (same PIDs/PPIDs, new socket inodes) -> fails closed, counts all 6!
     let reconnectPass = 0;
@@ -2968,6 +3222,72 @@ Deno.test("verifyPendingClaimNotRunning refuses exact running native or external
         TERRA.model,
         TERRA.effort,
       );
+
+      const origin = { kind: "tty" as const, id: "tty:/dev/pts/9", tty: "/dev/pts/9" };
+      saved.record.assignments[0].handoffs[0].terminalOrigin = {
+        kind: "tty",
+        id: "tty:/dev/pts/8",
+        tty: "/dev/pts/8",
+      };
+      const siblingJobs = await siblingNativeJobs({
+        origin,
+        siblingListings: new Map([[SESSION_A, {
+          "/root": "running",
+          [`/root/${task}`]: "running",
+        }]]),
+      }, [saved.record]);
+      const siblingInput = {
+        currentTerminal: origin,
+        coordinatorSessionId: SESSION_B,
+        runs: [saved.record],
+        nativeListing: { "/root": "running" as const },
+        externalJobs: siblingJobs,
+      };
+      const siblingReport = await countTerminalLiveJobs(siblingInput);
+      assertEquals(siblingReport.occupied, 1);
+      assertEquals(siblingReport.remaining, 2);
+      assertEquals(siblingReport.uncertainJobs.length, 1);
+      assertEquals(siblingReport.elsewhereCount, 0);
+
+      const elsewhere = await countTerminalLiveJobs({ ...siblingInput, externalJobs: [] });
+      assertEquals([elsewhere.occupied, elsewhere.elsewhereCount], [0, 1]);
+
+      const sameTerminal = structuredClone(saved.record);
+      sameTerminal.assignments[0].handoffs[0].terminalOrigin = origin;
+      const local = await countTerminalLiveJobs({ ...siblingInput, runs: [sameTerminal] });
+      assertEquals([local.occupied, local.jobs.length, local.uncertainJobs.length], [1, 1, 0]);
+
+      const takeover = structuredClone(saved.record);
+      takeover.previousCoordinators.push({
+        ...takeover.coordinator,
+        sessionId: SESSION_B,
+        endedAt: new Date().toISOString(),
+      });
+      const listing = { "/root": "running" as const, [`/root/${task}`]: "running" as const };
+      const twoSiblings = await siblingNativeJobs({
+        origin,
+        siblingListings: new Map([[SESSION_A, listing], [SESSION_B, listing]]),
+      }, [takeover]);
+      const twoSiblingsReport = await countTerminalLiveJobs({
+        currentTerminal: origin,
+        coordinatorSessionId: "another-coordinator",
+        runs: [takeover],
+        nativeListing: { "/root": "running" },
+        externalJobs: twoSiblings,
+      });
+      assertEquals([twoSiblingsReport.occupied, twoSiblingsReport.remaining], [2, 1]);
+      const oneSibling = await siblingNativeJobs({
+        origin,
+        siblingListings: new Map([[SESSION_B, listing]]),
+      }, [takeover]);
+      const callerAndSibling = await countTerminalLiveJobs({
+        currentTerminal: origin,
+        coordinatorSessionId: SESSION_A,
+        runs: [takeover],
+        nativeListing: listing,
+        externalJobs: oneSibling,
+      });
+      assertEquals([callerAndSibling.occupied, callerAndSibling.remaining], [2, 1]);
 
       // Unrelated native and external workers are allowed.
       await verifyPendingClaimNotRunning({

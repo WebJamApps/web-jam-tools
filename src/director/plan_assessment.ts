@@ -32,6 +32,7 @@ import {
   readExternalLocalJobs,
   readReservedAllowances,
   resolveTerminalOriginDetail,
+  siblingNativeJobs,
   verifyPendingClaimNotRunning,
   verifyPendingReservation,
 } from "./terminal_capacity.ts";
@@ -461,12 +462,16 @@ export async function challengePlan(
     throw new Error("A Director run is unreadable");
   }
   const runRecords = allRuns.flatMap((item) => "record" in item ? [item.record] : []);
-  const terminalResolution = await resolveTerminalOriginDetail(options);
+  const terminalResolution = await resolveTerminalOriginDetail(options, "capacity");
   const currentTerminal = terminalResolution.origin;
-  const externalJobs = await readExternalLocalJobs(currentTerminal, options);
+  const externalJobs = [
+    ...await readExternalLocalJobs(currentTerminal, options),
+    ...await siblingNativeJobs(terminalResolution, runRecords),
+  ];
   const terminalCapacity = await countTerminalLiveJobs({
     currentTerminal,
     terminalOriginFailure: terminalResolution.failureReason,
+    capacityBlocked: terminalResolution.capacityBlocked,
     coordinatorSessionId: identity.sessionId,
     runs: runRecords,
     nativeListing,
@@ -805,9 +810,12 @@ export async function readAssessedPlan(
   if (await nativeListingDigest(nativeListing) !== current.nativeDigest) {
     throw new Error("Native worker evidence changed");
   }
-  const terminalResolution = await resolveTerminalOriginDetail(options);
+  const terminalResolution = await resolveTerminalOriginDetail(options, "capacity");
   const currentTerminal = terminalResolution.origin;
-  const externalJobs = await readExternalLocalJobs(currentTerminal, options);
+  const externalJobs = [
+    ...await readExternalLocalJobs(currentTerminal, options),
+    ...await siblingNativeJobs(terminalResolution, runRecords),
+  ];
   let exclude: ReturnType<typeof verifyPendingReservation> | undefined;
   if (pendingClaim) {
     exclude = verifyPendingReservation({
@@ -843,6 +851,7 @@ export async function readAssessedPlan(
   const terminalReport = await countTerminalLiveJobs({
     currentTerminal,
     terminalOriginFailure: terminalResolution.failureReason,
+    capacityBlocked: terminalResolution.capacityBlocked,
     coordinatorSessionId: record.coordinator.sessionId,
     runs: runRecords,
     nativeListing,

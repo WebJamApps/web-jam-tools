@@ -591,13 +591,12 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
 
 Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review atomically, releases finished repair and keeps direct review place-free", () =>
   withDirectorFixture(async (fixture) => {
-    const terminalA = {
-      kind: "tmux" as const,
-      id: "tmux:/tmp/tmux-1000/default:101:%1",
-      tmuxSocket: "/tmp/tmux-1000/default",
-      tmuxServerPid: 101,
-      tmuxPane: "%1",
-      tty: "/dev/pts/1",
+    const pane = {
+      socketPath: "/tmp/tmux-1000/default",
+      serverPid: 101,
+      paneId: "%1",
+      panePid: 102,
+      paneTty: "/dev/pts/1",
     };
     const terminalB = {
       kind: "tmux" as const,
@@ -626,14 +625,26 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
         Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
       allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
     };
-    const optsA = fixture.options(SESSION_A, {
-      ...allowanceEvidence,
-      readTerminalOrigin: () => Promise.resolve(terminalA),
-    });
-    const optsB = fixture.options(SESSION_B, {
-      ...allowanceEvidence,
-      readTerminalOrigin: () => Promise.resolve(terminalA), // Same terminal for race!
-    });
+    const sharedPane = (session: string) => {
+      const env: Record<string, string | undefined> = {
+        ...fixture.env(session),
+        TMUX: `${pane.socketPath},${pane.serverPid},0`,
+        TMUX_PANE: pane.paneId,
+      };
+      return fixture.options(session, {
+        ...allowanceEvidence,
+        env: (name) => env[name],
+        readTmuxPane: () => Promise.resolve(pane),
+        readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+        verifySharedCodexTerminal: (_pane, _key, thread, purpose) =>
+          Promise.resolve({
+            ok: thread === session && purpose === "capacity",
+            pairingKey: "667199:4517:103:102:2992040-2994729",
+          }),
+      });
+    };
+    const optsA = sharedPane(SESSION_A);
+    const optsB = sharedPane(SESSION_B);
     const optsOtherTerminal = fixture.options(SESSION_B, {
       ...allowanceEvidence,
       readTerminalOrigin: () => Promise.resolve(terminalB),
