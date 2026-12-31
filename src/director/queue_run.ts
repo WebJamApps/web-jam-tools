@@ -481,7 +481,7 @@ export async function refreshReviewQueue(
       hasBlockingQuestion(saved.record, key, []);
     if (item.action !== "closed" && item.action !== "active" && (hold || question)) {
       if (item.action === "ready") evaluated.ready--;
-      if (item.action !== "blocked") evaluated.uncertain++;
+      if (hold && item.action !== "blocked") evaluated.uncertain++;
       item.action = "blocked";
       item.reason = hold
         ? "Restart reconciliation holds this pull request"

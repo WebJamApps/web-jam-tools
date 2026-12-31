@@ -178,7 +178,7 @@ import { spelled } from "./pr_reading.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
-import { replyToQuestion } from "./question_reply.ts";
+import { plainQuestion, replyToQuestion } from "./question_reply.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "./repair_args.ts";
 import {
   authorizesForcePush,
@@ -1832,7 +1832,9 @@ export async function requestDecision(
       if (record.pendingQuestions.some(matches)) return;
       if (!add) throw new DirectorRefusal("conflict", "The saved question changed; ask again");
       // Josh's reply could not be matched to either of two questions with the same wording.
-      const twin = record.pendingQuestions.find((item) => item.text === text && !item.answer);
+      const twin = record.pendingQuestions.find((item) =>
+        plainQuestion(item.text) === plainQuestion(text) && !item.answer
+      );
       if (twin) {
         throw new DirectorRefusal(
           "conflict",

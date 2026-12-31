@@ -2171,6 +2171,39 @@ async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
 }
 
 for (const tool of QUESTION_HOSTS) {
+  Deno.test(`normalized duplicate questions are refused without a write (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const run = await questionTrial(tool, fx);
+      const first = `${ORDERED_REPO}#1`, second = `${ORDERED_REPO}#2`;
+      const text = "Rebase now?\n1. Rebase\n2. Hold";
+      const { question } = await run.ask("--pr", first, text);
+      const before = await snapshot(fx.stateDir);
+      assertEquals(await run.ask("--pr", first, text), { question, created: false });
+      await assertRejects(
+        () => run.ask("--pr", second, "**Rebase now?**\n1. Rebase\n2. Hold"),
+        DirectorRefusal,
+        "unanswered question with this wording",
+      );
+      assertEquals(await snapshot(fx.stateDir), before);
+      const distinct = await run.ask("--pr", second, "Rebase the second PR?\n1. Rebase\n2. Hold");
+      assert(distinct.created);
+      for (
+        const [pr, pending, choice] of [
+          [first, question, "1"],
+          [second, distinct.question, "2"],
+        ] as const
+      ) {
+        await run.show(pending.text);
+        const reply = await run.say(choice);
+        assertObjectMatch(
+          await run.command("answer", "--pr", pr, pending.id, reply) as PendingQuestion,
+          {
+            answer: { text: choice },
+          },
+        );
+      }
+    }));
+
   Deno.test(`a question about one pull request holds only that one (${tool})`, () =>
     withDirectorFixture(async (fx) => {
       const run = await questionTrial(tool, fx);
