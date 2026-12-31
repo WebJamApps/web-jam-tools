@@ -372,6 +372,7 @@ function buildAgyConversation(
             text,
             messageId,
             timestamp,
+            ...(outcome?.kind === "matched" ? { typedAt: outcome.entry.timestampMs } : {}),
             ...(beforeCall !== undefined ? { beforeCall } : {}),
           },
         },

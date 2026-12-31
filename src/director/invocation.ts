@@ -478,7 +478,7 @@ export async function verifyListRequest(
     const { arguments: _, ...request } = invocation;
     const restriction = laterLimit(
       sessions,
-      saved,
+      { sessionKey: session, messageId: saved.messageId, timestamp: saved.timestamp },
       run.coordinator.invocation!.timestamp,
     );
     return { ...request, generation: owner.generation, ...(restriction ? { restriction } : {}) };
@@ -489,15 +489,18 @@ export async function verifyListRequest(
 /** Refuse work that Josh called off after his latest request, and return every limit on pushing. */
 function laterLimit(
   sessions: Map<string, HumanMessage[]>,
-  request: { messageId: string; timestamp: string },
+  request: { sessionKey: string; messageId: string; timestamp: string },
   controlledAt: string,
 ): string | undefined {
   const limits: { at: number; text: string }[] = [];
-  for (const messages of sessions.values()) {
+  for (const [sessionKey, messages] of sessions.entries()) {
     for (const message of saidToDirector(messages)) {
       const at = Date.parse(message.timestamp);
       // The request itself was read in full when it was matched with the run.
-      if (message.messageId === request.messageId || at < Date.parse(request.timestamp)) continue;
+      if (
+        (sessionKey === request.sessionKey && message.messageId === request.messageId) ||
+        at < Date.parse(request.timestamp)
+      ) continue;
       const text = skillCallIn(message)?.arguments ?? message.text;
       if (at >= Date.parse(controlledAt) && callsOff(text)) {
         throw new Error("Josh called off this pull request run after his latest request");

@@ -1138,7 +1138,7 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
           type: "USER_INPUT",
           status: "DONE",
           created_at: new Date(delayStopBase).toISOString(),
-          content: "<USER_REQUEST>\n/director prs WebJamPg\n</USER_REQUEST>",
+          content: "<USER_REQUEST>\n/director prs TimShermanMusic\n</USER_REQUEST>",
         },
         {
           step_index: 1,
@@ -1163,7 +1163,7 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
       historyPath,
       [
         {
-          display: "/director prs WebJamPg",
+          display: "/director prs TimShermanMusic",
           timestamp: delayStopBase + 200,
           workspace: home,
           conversationId: convDelayStop,
@@ -1215,4 +1215,233 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
       DirectorRefusal,
       "missing, changed or cancelled",
     );
+
+    // Must Fix 1 (typing-time verification): a `1` typed at +2s BEFORE the question was saved
+    // (+6s) and shown (+7s) must be refused even when delivered at +40s, while a `1` typed at +10s
+    // (after saved and shown) and delivered at +40s succeeds above.
+    const earlyBase = baseMs + 600_000;
+    const convEarly = "conv-early-typed-reply";
+    const earlyLogs = join(brainRoot, convEarly, ".system_generated", "logs");
+    await Deno.mkdir(earlyLogs, { recursive: true });
+    const earlyTranscript = join(earlyLogs, "transcript_full.jsonl");
+    const earlyQuestion = "Choose how to handle TimShermanMusic PRs:\n1. Proceed";
+    const earlyOptionsAt = (atMs: number) => ({
+      env: (name: string) =>
+        ({
+          HOME: home,
+          AGY_CONVERSATION_ID: convEarly,
+          AGY_MODEL_NAME: "gemini-4-neon-high",
+          AGY_TRANSCRIPT_PATH: earlyTranscript,
+        })[name],
+      stateDir: fx.stateDir,
+      identityDir,
+      now: () => new Date(atMs),
+      readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+      readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
+      readAgyCallShells: () =>
+        Promise.resolve([{ launchedAt: atMs, args: `/bin/bash -c ${command} ` }]),
+    });
+    await Deno.writeTextFile(
+      earlyTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(earlyBase).toISOString(),
+          content: "<USER_REQUEST>\n/director prs TimShermanMusic\n</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(earlyBase + 5_000).toISOString(),
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      historyPath,
+      JSON.stringify({
+        display: "/director prs TimShermanMusic",
+        timestamp: earlyBase + 200,
+        workspace: home,
+        conversationId: convEarly,
+      }) + "\n",
+      { append: true },
+    );
+    assertEquals(
+      (await publishAgyIdentity(
+        {
+          conversationId: convEarly,
+          modelName: "gemini-4-neon-high",
+          transcriptPath: earlyTranscript,
+        },
+        { identityDir, expectedUid, now: () => new Date(earlyBase + 6_000) },
+      )).ok,
+      true,
+    );
+    const earlyRun = await startRun(
+      { kind: "prs", repository: "WebJamApps/TimShermanMusic", goal: "Early reply PRs" },
+      earlyOptionsAt(earlyBase + 6_000),
+    );
+    await recordQuestion(
+      earlyRun.runId,
+      {
+        id: "q-early",
+        text: earlyQuestion,
+        holds: "run",
+        pullRequest: null,
+        from: "coordinator",
+        askedAt: new Date(earlyBase + 6_000).toISOString(),
+      },
+      earlyOptionsAt(earlyBase + 6_000),
+    );
+    await Deno.writeTextFile(
+      earlyTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(earlyBase).toISOString(),
+          content: "<USER_REQUEST>\n/director prs TimShermanMusic\n</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(earlyBase + 7_000).toISOString(),
+          content: earlyQuestion,
+        },
+        {
+          step_index: 2,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(earlyBase + 40_000).toISOString(),
+          content: "<USER_REQUEST>\n1\n</USER_REQUEST>",
+        },
+        {
+          step_index: 3,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(earlyBase + 42_000).toISOString(),
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      historyPath,
+      JSON.stringify({
+        display: "1",
+        timestamp: earlyBase + 2_000,
+        workspace: home,
+        conversationId: convEarly,
+      }) + "\n",
+      { append: true },
+    );
+    await assertRejects(
+      () => recordAnswer(earlyRun.runId, "q-early", "2", earlyOptionsAt(earlyBase + 43_000)),
+      DirectorRefusal,
+      "cannot be verified",
+    );
   }));
+
+Deno.test("verifyListRequest excludes the request only by matching tool, session, and messageId across takeovers", async () => {
+  const t0 = "2026-12-31T12:00:00.000Z";
+  const t1 = "2026-12-31T12:05:00.000Z";
+  const t2 = "2026-12-31T12:10:00.000Z";
+  const cmd = "/director prs web-jam-tools";
+  const digest = await invocationDigest(cmd);
+  const run = {
+    schema: 1 as const,
+    runId: "20261231T120000Z-takeover",
+    status: "active" as const,
+    scope: {
+      kind: "prs" as const,
+      repository: "WebJamApps/web-jam-tools",
+      goal: "Review PRs",
+    },
+    coordinator: {
+      tool: "agy" as const,
+      sessionId: "conv-b",
+      author: "agy — Gemini Neon",
+      generation: 2,
+      since: t1,
+      invocation: { messageId: "4", timestamp: t1, digest },
+    },
+    previousCoordinators: [{
+      tool: "agy" as const,
+      sessionId: "conv-a",
+      author: "agy — Gemini Neon",
+      generation: 1,
+      since: t0,
+      endedAt: t1,
+      invocation: { messageId: "0", timestamp: t0, digest },
+    }],
+    issues: [],
+    dependencies: [],
+    assignments: [],
+    pendingQuestions: [],
+    decisions: [],
+    approvals: [],
+    createdAt: t0,
+    updatedAt: t1,
+  };
+
+  // Colliding step "4" in earlier session conv-a carrying a later "stop" MUST halt generation 2.
+  await assertRejects(
+    () =>
+      verifyListRequest(run, (owner) =>
+        Promise.resolve(
+          owner.sessionId === "conv-b" ? [{ text: cmd, messageId: "4", timestamp: t1 }] : [
+            { text: cmd, messageId: "0", timestamp: t0 },
+            { text: "stop", messageId: "4", timestamp: t2 },
+          ],
+        )),
+    Error,
+    "called off",
+  );
+
+  // Colliding step "4" in earlier session conv-a carrying a later push restriction MUST apply.
+  const restricted = await verifyListRequest(run, (owner) =>
+    Promise.resolve(
+      owner.sessionId === "conv-b" ? [{ text: cmd, messageId: "4", timestamp: t1 }] : [
+        { text: cmd, messageId: "0", timestamp: t0 },
+        { text: "review only, do not push", messageId: "4", timestamp: t2 },
+      ],
+    ));
+  assertEquals(restricted.generation, 2);
+  assertEquals(restricted.restriction, "review only, do not push");
+
+  // Even when a different tool shares the exact same sessionId AND step "4", it must not be skipped.
+  const crossToolRun = {
+    ...run,
+    previousCoordinators: [{
+      ...run.previousCoordinators[0],
+      tool: "claude-code" as const,
+      sessionId: "conv-b",
+    }],
+  };
+  await assertRejects(
+    () =>
+      verifyListRequest(crossToolRun, (owner) =>
+        Promise.resolve(
+          owner.tool === "agy" ? [{ text: cmd, messageId: "4", timestamp: t1 }] : [
+            { text: cmd, messageId: "0", timestamp: t0 },
+            { text: "stop", messageId: "4", timestamp: t2 },
+          ],
+        )),
+    Error,
+    "called off",
+  );
+});

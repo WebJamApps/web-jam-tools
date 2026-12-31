@@ -2609,7 +2609,8 @@ export function recordAnswer(
         }
       }
       if (
-        !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since)
+        !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since) ||
+        !((reply.typedAt ?? Date.parse(reply.timestamp)) >= since)
       ) throw unverified();
       return answerQuestion(record, id, reply.text, nowIso(options), {
         tool,
