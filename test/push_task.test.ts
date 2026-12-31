@@ -22,9 +22,11 @@ import { assertEquals, assertStringIncludes } from "@std/assert";
 import {
   AGY_IDENTITIES,
   AGY_NEGATIVE_CONTROLS,
+  CLEAN_DIAGNOSTIC_LOG_ROW,
   NEON_XHIGH,
   withAgySigningFixture,
 } from "./support/agy_signing_fixture.ts";
+import { identityDirForRecordPath, publishAgyIdentity } from "../hooks/lib/agy_identity.ts";
 
 for (const identity of AGY_IDENTITIES) {
   Deno.test(`agy ${identity.conversationId}: recorded identity allows plain pushes but grants no force approval`, () =>
@@ -142,7 +144,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
       assertEquals(help.code, 0, help.stderr);
       assertStringIncludes(help.stdout, "--fix-comment");
       const initial = await Deno.readTextFile(fixture.sessionPath);
-      const initialRecord = surface === "agy" ? await Deno.readTextFile(fixture.recordPath) : "";
+      const initialRecord = surface === "agy" ? await Deno.readTextFile(fixture.identityPath) : "";
       for (
         const body of [
           "",
@@ -162,7 +164,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
         assertEquals(await remoteRefs(fixture.bareDir), "refs/heads/dev\nrefs/heads/main");
       }
       await Deno.writeTextFile(comment, fixBody("Codex — GPT"));
-      const recordedFile = surface === "agy" ? fixture.recordPath : fixture.sessionPath;
+      const recordedFile = surface === "agy" ? fixture.identityPath : fixture.sessionPath;
       const recordedText = surface === "agy" ? initialRecord : initial;
       const slug = surface === "codex"
         ? "gpt-6-luna"
@@ -184,7 +186,7 @@ for (const surface of ["claude", "agy", "codex"] as const) {
           model === "missing-model"
             ? recordedFile
             : surface === "agy"
-            ? "Contradictory context: modelName"
+            ? "modelName mismatch"
             : "roster entry",
         );
       }
@@ -1492,6 +1494,8 @@ async function createFixFixture(surface: Surface) {
   await Deno.chmod(`${toolsDir}/git`, 0o755);
   await Deno.chmod(`${toolsDir}/gh`, 0o755);
   const recordPath = `${fixture.tempDir}/agy-record.jsonl`;
+  const identityPath = `${identityDirForRecordPath(recordPath)}/${fixtureThread}.json`;
+  const expectedUid = (await Deno.lstat(fixture.tempDir)).uid;
   const shellEnv = {
     HOME: userHome,
     CODEX_HOME: codexHome,
@@ -1571,6 +1575,20 @@ async function createFixFixture(surface: Surface) {
           modelName: "gemini-4-hydrogen-high",
         }) + "\n",
       );
+      const published = await publishAgyIdentity(
+        {
+          conversationId: fixtureThread,
+          transcriptPath: sessionPath,
+          modelName: "gemini-4-hydrogen-high",
+        },
+        {
+          recordPath,
+          ...(expectedUid !== null ? { expectedUid } : {}),
+        },
+      );
+      if (!published.ok) {
+        throw new Error(`Failed to publish agy fixture identity: ${published.reason}`);
+      }
       const parent = `${userHome}/.gemini/antigravity-cli/brain/parent/.system_generated/subagents`;
       await Deno.mkdir(parent, { recursive: true });
       const childFile = `${parent}/${fixtureThread}.json`;
@@ -1586,7 +1604,7 @@ async function createFixFixture(surface: Surface) {
     `${fixture.repoDir}/c.md`,
     "Fixed formatting.\n\n🤖 Fixed by Codex — GPT\n",
   );
-  return { ...fixture, shellEnv, writeSession, sessionPath, recordPath };
+  return { ...fixture, shellEnv, writeSession, sessionPath, recordPath, identityPath };
 }
 
 for (const surface of ["claude", "agy", "codex"] as const) {
@@ -2212,6 +2230,39 @@ Deno.test("agy Neon XHigh fix push signs its comment as Gemini Neon", () =>
     await Deno.writeTextFile(comment, fixBody("agy — Gemini Flash"));
     assertEquals(await neonFixPush(signing, comment), { code: 0, pushes: 1, posts: 1 });
     assertEquals(await Deno.readTextFile(comment), fixBody("agy — Gemini Neon"));
+  }, NEON_XHIGH));
+
+Deno.test("agy Neon XHigh plain and fix pushes keep signing when diagnostic log has a damaged first line", () =>
+  withAgySigningFixture(async (signing, env, identityPath) => {
+    await Deno.writeTextFile(
+      env.AGY_HOOK_RECORD_PATH,
+      `{bad\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n`,
+    );
+    let pushes = 0;
+    assertEquals(
+      await pushWithContext([], undefined, {
+        signing,
+        branch: "feature-fixture",
+        readSkillCall: () => Promise.resolve(null),
+        spawnPush: () => {
+          pushes++;
+          return Promise.resolve(0);
+        },
+      }),
+      0,
+    );
+    assertEquals(pushes, 1);
+    const comment = `${env.HOME}/fix.md`;
+    await Deno.writeTextFile(comment, fixBody("agy — Gemini Flash"));
+    assertEquals(await neonFixPush(signing, comment), { code: 0, pushes: 1, posts: 1 });
+    assertEquals(await Deno.readTextFile(comment), fixBody("agy — Gemini Neon"));
+    // Conversely, a damaged own identity with a clean diagnostic log must refuse.
+    await Deno.writeTextFile(
+      env.AGY_HOOK_RECORD_PATH,
+      `${CLEAN_DIAGNOSTIC_LOG_ROW}\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n`,
+    );
+    await Deno.writeTextFile(identityPath, "{bad", { mode: 0o600 });
+    assertEquals(await neonFixPush(signing, comment), { code: 1, pushes: 0, posts: 0 });
   }, NEON_XHIGH));
 
 for (const control of AGY_NEGATIVE_CONTROLS) {

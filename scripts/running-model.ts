@@ -11,6 +11,7 @@ import {
   type TranscriptEntry,
 } from "../hooks/lib/select_transcript_entry.ts";
 import { agyModelLabel } from "../hooks/lib/check_agy_model.ts";
+import { verifyAgyIdentity } from "../hooks/lib/agy_identity.ts";
 import { SessionGoneError } from "../hooks/lib/codex_session_reader.ts";
 
 function uniqueRosterModel(model: string, matches: string[]): string {
@@ -123,74 +124,6 @@ function safeEnv(env: (name: string) => string | undefined, name: string): strin
   }
 }
 
-/** Parse the shared log, passing over rows that name no conversation without reading the rest. */
-function agyRecords(text: string, path: string): Record<string, unknown>[] {
-  const lines = text.split("\n").filter((line) => line.trim());
-  if (!lines.length) throw new Error(`The agy hook record is empty: ${path}`);
-  const records: Record<string, unknown>[] = [];
-  for (const line of lines) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch (error) {
-      throw new Error(`Cannot read the agy model record ${path}: ${error}`);
-    }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error(`The agy hook record is not an object in ${path}`);
-    }
-    const record = parsed as Record<string, unknown>;
-    if (typeof record.conversationId !== "string" || !record.conversationId.trim()) {
-      continue;
-    }
-    records.push(record);
-  }
-  return records;
-}
-
-function agyRecordedAuthor(
-  records: Record<string, unknown>[],
-  context: NonNullable<RunningModelOptions["invocationContext"]>,
-  roster: string[],
-  path: string,
-): string {
-  const { conversationId, modelName, transcriptPath } = context;
-  if (typeof conversationId !== "string" || !conversationId.trim()) {
-    throw new Error("Missing calling conversation identity");
-  }
-  if (typeof modelName !== "string" || !modelName.trim()) {
-    throw new Error("Invocation context has missing model");
-  }
-  const conversation = records.filter((record) => record.conversationId === conversationId);
-  if (!conversation.length) {
-    throw new Error(`No agy hook record matches conversation ${conversationId}`);
-  }
-  if (
-    conversation.some((record) => typeof record.modelName !== "string" || !record.modelName.trim())
-  ) {
-    throw new Error(`The agy hook record has no recorded model in ${path}`);
-  }
-  if (typeof transcriptPath !== "string" || !transcriptPath.trim()) {
-    throw new Error("Invocation context has missing transcriptPath");
-  }
-  // A row missing the second identity key cannot be safely attributed to either collision.
-  if (
-    conversation.some((record) =>
-      typeof record.transcriptPath !== "string" || !record.transcriptPath.trim()
-    )
-  ) {
-    throw new Error("The agy hook record has no recorded transcriptPath");
-  }
-  const latest = conversation.findLast((record) => record.transcriptPath === transcriptPath);
-  if (!latest) {
-    throw new Error("Contradictory context: no hook record matches the calling transcriptPath");
-  }
-  // The raw model, effort included, must match before the lookup: two efforts of one model conflict.
-  if (latest.modelName !== modelName) {
-    throw new Error("Contradictory context: modelName does not match the recorded model");
-  }
-  return uniqueRosterModel(modelName, roster.filter((entry) => matchesAgyModel(modelName, entry)));
-}
-
 /** Resolve the current surface's recorded model, never falling back from an identified session. */
 export async function resolveRunningModel(options: RunningModelOptions = {}): Promise<string> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
@@ -215,43 +148,32 @@ export async function resolveRunningModel(options: RunningModelOptions = {}): Pr
     });
   }
 
-  const recordPath = env("AGY_HOOK_RECORD_PATH") || "/tmp/agy-hook-invocations.jsonl";
-  let recordText: string;
-  try {
-    recordText = await Deno.readTextFile(recordPath);
-  } catch (error) {
-    throw new Error(`Cannot read the agy model record ${recordPath}: ${error}`);
-  }
-
-  const records = agyRecords(recordText, recordPath);
-
   if (options.invocationContext === null) {
     throw new Error("Missing trusted invocation context");
   }
 
-  const contextConversationId = options.invocationContext !== undefined
-    ? options.invocationContext.conversationId
-    : safeEnv(env, "AGY_CONVERSATION_ID");
-  const contextModelName = options.invocationContext !== undefined
-    ? options.invocationContext.modelName
-    : safeEnv(env, "AGY_MODEL_NAME");
-  const contextTranscriptPath = options.invocationContext !== undefined
-    ? options.invocationContext.transcriptPath
-    : safeEnv(env, "AGY_TRANSCRIPT_PATH");
-
-  if (contextConversationId === undefined) {
+  const context = options.invocationContext ?? {
+    conversationId: safeEnv(env, "AGY_CONVERSATION_ID"),
+    modelName: safeEnv(env, "AGY_MODEL_NAME"),
+    transcriptPath: safeEnv(env, "AGY_TRANSCRIPT_PATH"),
+  };
+  if (context.conversationId === undefined) {
     throw new Error("Missing trusted invocation context");
   }
-  return agyRecordedAuthor(
-    records,
-    {
-      conversationId: contextConversationId,
-      modelName: contextModelName,
-      transcriptPath: contextTranscriptPath,
-    },
-    roster,
-    recordPath,
-  );
+  // A partial explicit call must fail, even if the shell has a complete identity.
+  const verified = await verifyAgyIdentity({
+    env,
+    conversationId: context.conversationId,
+    modelName: context.modelName ?? "",
+    transcriptPath: context.transcriptPath ?? "",
+    now: options.now,
+  });
+  if (!verified.ok) {
+    throw new Error(verified.reason);
+  }
+
+  const modelName = verified.record.modelName;
+  return uniqueRosterModel(modelName, roster.filter((entry) => matchesAgyModel(modelName, entry)));
 }
 
 export async function runRunningModel(
