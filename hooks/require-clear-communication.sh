@@ -6,7 +6,7 @@
 # chat-communication rule that has ever reliably held is the one enforced by
 # a Stop hook, not the one written down in CLAUDE.md/docs. This hook reads
 # the transcript path from stdin (same Stop-hook payload shape), extracts
-# the LAST assistant message's text, and mechanically checks five rules
+# the LAST assistant message's text, and mechanically checks six rules
 # that are decidable without a judgment call (see the detector's docstring
 # for the full rationale, including the deliberate decision on "rhetorical
 # questions"):
@@ -22,6 +22,14 @@
 #      list, however long, is one topic; list items never count as leads.
 #   5. Pointing Josh to an earlier message for a pending decision instead of
 #      laying the decision out in full in this reply.
+#   6. Asking Josh to approve a design without the two numbered choices that
+#      every Gate 1 presentation offers: approve it, or have the other model
+#      review it first (hooks/lib/detect_missing_gate1_choices.ts).
+#
+# The reply comes from the payload's last_assistant_message whenever it is
+# there. Claude Code writes the transcript asynchronously, so at Stop time the
+# file can still end at an earlier message of the same turn, and grading that
+# one lets the real reply through. The transcript is the fallback.
 #
 # Detection lives in hooks/lib/detect_clear_communication_violations.ts so
 # the string/regex logic is independently unit-testable (same split as
@@ -76,6 +84,7 @@ set -euo pipefail
 HOOK_DIR=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 DETECTOR="$HOOK_DIR/lib/detect_clear_communication_violations.ts"
 SELECTOR="$HOOK_DIR/lib/select_transcript_entry.ts"
+GATE1_DETECTOR="$HOOK_DIR/lib/detect_missing_gate1_choices.ts"
 CONFIG="$HOOK_DIR/clear-communication.yaml"
 # DETECTOR imports bare "@std/path"/"@std/yaml" specifiers, which only resolve
 # via an import map — but `deno run` auto-discovers the nearest deno.json from
@@ -131,7 +140,10 @@ if ! tp="$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>"$TMP_ERR"
   cannot_evaluate "extract transcript_path" "$(<"$TMP_ERR")"
 fi
 
-if [ -n "$tp" ]; then
+reply="$(printf '%s' "$input" | jq -r '.last_assistant_message | strings' 2>/dev/null || true)"
+if [ -n "$reply" ]; then
+  msg="$reply"
+elif [ -n "$tp" ]; then
   if [ ! -f "$tp" ]; then
     cannot_evaluate "verify transcript file" "transcript file does not exist: $tp"
   fi
@@ -176,6 +188,27 @@ if [ -s "$NOTE_FILE" ]; then
   exit 0
 fi
 
+# Reading the transcript costs a second Deno start, so only a reply or a session that could be
+# presenting a design pays for it. A failure here never hides what the other rules found.
+gate1=""
+if printf '%s' "$msg" | grep -qiE 'approv|sign off' ||
+  { [ -f "$tp" ] && grep -qF '[design:gate1] Gate 1 record opened' "$tp"; }; then
+  if ! gate1="$(printf '%s' "$input" | MSG_FOR_PY="$msg" "$HOOK_DIR/lib/run_hook.sh" --group workflow --name require-clear-communication --event Stop --note-file "$NOTE_FILE" deno run --config "$DENO_HOOK_CONFIG" --no-lock --allow-env --allow-read "$GATE1_DETECTOR" 2>"$TMP_ERR")"; then
+    [ -n "$report" ] || cannot_evaluate "check the choices offered with a design" "$(<"$TMP_ERR")"
+    gate1=""
+  fi
+  if [ -s "$NOTE_FILE" ] && [ -z "$report" ]; then
+    cat "$NOTE_FILE"
+    exit 0
+  fi
+fi
+
+if [ -n "$gate1" ]; then
+  report="${report:+$report
+
+}$gate1"
+fi
+
 if [ -z "$report" ]; then
   exit 0
 fi
@@ -186,7 +219,7 @@ fi
   echo
   printf '%s\n' "$report"
   echo
-  echo "Rewrite the message so it satisfies all three rules, then send it again."
+  echo "Rewrite the message so it satisfies every rule, then send it again."
   echo "(rules and thresholds configured in hooks/clear-communication.yaml)"
 } >&2
 
