@@ -6,8 +6,9 @@ import type { ConversationMessage, HumanMessage, ShownText } from "./human_messa
 import type { RunRecord } from "./record.ts";
 import { authorizesForcePush, type ForceTarget } from "./repair_imperative.ts";
 
-/** Looser wording, used only to notice that some other question was shown as well. */
-const plain = (text: string) => text.replace(/[*_`\\"“”]/g, "").replace(/\s+/g, " ").trim();
+/** Looser wording used to identify questions in the displayed conversation. */
+export const plainQuestion = (text: string) =>
+  text.replace(/[*_`\\"“”]/g, "").replace(/\s+/g, " ").trim();
 
 const COURTESY = /\b(?:please|thanks|thank you|ok|okay)\b/g;
 const YES = /^(?:(?:yes|yeah|yep|approved|proceed|go ahead|do it)(?: |$))+$/;
@@ -116,7 +117,7 @@ export function replyToQuestion(
     }))
   );
   const question = questions.find((item) => item.wanted)?.question;
-  if (!question || !plain(question.text)) return undefined;
+  if (!question || !plainQuestion(question.text)) return undefined;
   const isBoundRepair = question.repairPush !== undefined;
   if (isBoundRepair && !options.repairForcePush) return undefined;
   const from = Math.max(since, Date.parse(question.savedAt ?? ""));
@@ -135,10 +136,12 @@ export function replyToQuestion(
       continue;
     }
     const message = item.josh, last = texts.at(-1), alone = texts.length === 1;
-    const shown = plain(texts.map((text) => text.shown).join("\n"));
-    const others = shown.replaceAll(plain(question.text), " ");
+    const shown = plainQuestion(texts.map((text) => text.shown).join("\n"));
+    const others = shown.replaceAll(plainQuestion(question.text), " ");
     const asked = questions.filter(({ question: { text, answer } }) =>
-      (plain(text) === plain(question.text) ? shown : others).includes(plain(text)) &&
+      (plainQuestion(text) === plainQuestion(question.text) ? shown : others).includes(
+        plainQuestion(text),
+      ) &&
       !(answer && Date.parse(answer.answeredAt) <= time(message))
     );
     // Whatever Josh sends concerns this question until he is shown another one.

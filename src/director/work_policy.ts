@@ -3,10 +3,10 @@ import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_se
 import { reviewerAllowanceFor } from "./capacity_plan.ts";
 import { exactReviewer, sameReviewer } from "./launch_models.ts";
 import { modelIdentity } from "./model_identity.ts";
-import { planDiscovery, type PlanEvidence } from "./plan.ts";
+import { planDiscovery, type PlanEvidence, questionHeld } from "./plan.ts";
 import { type QueueSource, refreshReviewQueue } from "./queue_run.ts";
 import { activeAssignment, allowanceForWorker, isActive, type WorkerRef } from "./record.ts";
-import { type DirectorOptions } from "./run.ts";
+import { type DirectorOptions, requireNoQuestion } from "./run.ts";
 import { readRun } from "./store.ts";
 import { DirectorRefusal } from "./identity.ts";
 import type { PendingReservationRef } from "./terminal_capacity.ts";
@@ -43,6 +43,7 @@ export async function verifyNewWorkPolicy(
   const plan = planDiscovery(snapshot, {
     ...evidence,
     active: [...new Set([...evidence.active, ...tracked.inside])],
+    held: questionHeld(run.record, snapshot),
   });
   const candidate = plan.find((item) => item.key === key);
   if (
@@ -87,6 +88,12 @@ export async function verifyNewWorkPolicy(
   if (!queue.mayAssignNewIssues) {
     throw new DirectorRefusal("conflict", "The review queue is at its limit or unreadable");
   }
+  // Josh may have been asked something while the queue was read.
+  const latest = await readRun(runId, options);
+  if (!("record" in latest)) {
+    throw new DirectorRefusal("unreadable", "The active run cannot be read");
+  }
+  requireNoQuestion(latest.record, key);
   // The exact model keeps the tool and version that this capacity was reserved for.
   const reviewer = candidate.choice.reviewer;
   if (pending) {

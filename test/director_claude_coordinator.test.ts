@@ -32,8 +32,15 @@ import {
   useApproval,
 } from "../src/director/run.ts";
 import type { DirectorOptions } from "../src/director/run.ts";
-import { type RunScope, unansweredQuestions } from "../src/director/record.ts";
-import { runPaths } from "../src/director/store.ts";
+import { preparePrHandoff } from "../src/director/pr_handoff.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
+import {
+  type PendingQuestion,
+  type RunScope,
+  unansweredQuestions,
+} from "../src/director/record.ts";
+import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { directorCommand } from "../scripts/director.ts";
 import { confirmAnswer } from "../src/director/question_reply.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
@@ -51,6 +58,7 @@ import {
   type DirectorFixture,
   EPIC_SCOPE,
   FIXTURE_ROSTER,
+  openPullRequest,
   SESSION_A,
   SESSION_B,
   SESSION_C,
@@ -58,6 +66,12 @@ import {
   URGENT_SCOPE,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+import { ORDERED_REPO, orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
+import {
+  QUESTION_HOSTS,
+  questionHost,
+  type QuestionHostTool,
+} from "./support/question_host_fixture.ts";
 
 const OPUS: CoordinatorIdentity = {
   tool: "claude-code",
@@ -95,6 +109,8 @@ async function refusesEverywhere(
   await recordQuestion(saved.runId, {
     id: "q",
     text: "Proceed?",
+    holds: "run",
+    pullRequest: null,
     from: "worker",
     askedAt: "2026-12-22T09:00:00Z",
   }, fx.options(SESSION_B));
@@ -905,6 +921,8 @@ opus("only what Josh sent to this session is read as his", async (claude) => {
 
 opus("ownership moves between the tools and the earlier owner cannot act", async (claude, fx) => {
   const question = (id: string) => ({
+    holds: "run" as const,
+    pullRequest: null,
     id,
     text: "Proceed?",
     from: "worker",
@@ -1051,7 +1069,7 @@ for (const tool of ["claude-code", "codex"] as const) {
     await show(question.text);
     const id = await say("1");
     const answer = (assignment: string) =>
-      recordAnswer(runId, question.id, id, options, assignment);
+      recordAnswer(runId, question.id, id, options, { assignment });
     const before = await snapshot(fx.stateDir);
     await assertRejects(() => answer("other"), DirectorRefusal);
     assertEquals(await snapshot(fx.stateDir), before);
@@ -1078,6 +1096,8 @@ for (const tool of ["claude-code", "codex"] as const) {
       for (const update of updates) await show(update);
       const saved = await recordQuestion(runId, {
         id: "q",
+        holds: "run",
+        pullRequest: null,
         from: "agy worker",
         text: question,
         askedAt: new Date().toISOString(),
@@ -1173,6 +1193,8 @@ for (const tool of ["claude-code", "codex"] as const) {
       const { options, show, say, showAt, showAs } = await urgentHost(tool, claude, fx);
       const { runId } = await startRun(URGENT_SCOPE, options);
       const question = {
+        holds: "run" as const,
+        pullRequest: null,
         id: "q",
         from: "agy worker",
         text: BRANCH_QUESTION,
@@ -1227,6 +1249,8 @@ for (const tool of ["claude-code", "codex"] as const) {
         await recordQuestion(run.runId, {
           id,
           text,
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: new Date().toISOString(),
         }, options);
@@ -1323,7 +1347,14 @@ for (const tool of ["claude-code", "codex"] as const) {
       let saved = false;
       const save = async () => {
         saved = true;
-        await recordQuestion(run.runId, { id, text, from: "worker", askedAt }, options);
+        await recordQuestion(run.runId, {
+          id,
+          text,
+          holds: "run",
+          pullRequest: null,
+          from: "worker",
+          askedAt,
+        }, options);
         await tick();
       };
       const messageId = await reply(text, save);
@@ -1576,7 +1607,14 @@ opus("both messages behind a confirmed answer must be unique in Codex", async (_
   const run = await startRun(URGENT_SCOPE, options);
   const early = await fx.human(SESSION_A, "No");
   const text = "Push the branch?", askedAt = new Date().toISOString();
-  await recordQuestion(run.runId, { id: "q", text, from: "worker", askedAt }, options);
+  await recordQuestion(run.runId, {
+    id: "q",
+    text,
+    holds: "run",
+    pullRequest: null,
+    from: "worker",
+    askedAt,
+  }, options);
   await new Promise((resolve) => setTimeout(resolve, 2));
   await fx.shown(SESSION_A, text);
   const reply = await fx.human(SESSION_A, "Only after tests");
@@ -1667,7 +1705,14 @@ opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
   const wording = (name: string) => `Proceed with ${name.replace("'", "")}?`;
   for (const [id] of cases) {
     const askedAt = new Date().toISOString();
-    await recordQuestion(run.runId, { id, text: wording(id), from: "worker", askedAt }, options);
+    await recordQuestion(run.runId, {
+      id,
+      text: wording(id),
+      holds: "run",
+      pullRequest: null,
+      from: "worker",
+      askedAt,
+    }, options);
   }
   await new Promise((resolve) => setTimeout(resolve, 2));
   const base = await Deno.readTextFile(fx.sessionPath(SESSION_A));
@@ -1704,7 +1749,14 @@ opus("Codex must show one permitted model for the turn that changes a run", asyn
   const SOL = "gpt-6.2-sol", start = event("task_started", "R");
   const malformed = row("turn_context", { turn_id: null, model: ASTRA_MODEL });
   const askedAt = new Date().toISOString();
-  await recordQuestion(run.runId, { id: "q", text: "Push it?", from: "worker", askedAt }, options);
+  await recordQuestion(run.runId, {
+    id: "q",
+    text: "Push it?",
+    holds: "run",
+    pullRequest: null,
+    from: "worker",
+    askedAt,
+  }, options);
   await new Promise((resolve) => setTimeout(resolve, 2));
   const append = (text: string) => Deno.writeTextFile(path, text, { append: true });
   await append(event("task_started", "shows") + context("shows"));
@@ -1770,7 +1822,14 @@ opus("an older Codex record is trusted only when it leaves out the turn ID", asy
   await fx.invocation(SESSION_A, "urgent issues web-jam-back");
   const options = fx.options(SESSION_A), path = fx.sessionPath(SESSION_A);
   const run = await startRun(URGENT_SCOPE, options), askedAt = new Date().toISOString();
-  await recordQuestion(run.runId, { id: "q", text: "Push it?", from: "worker", askedAt }, options);
+  await recordQuestion(run.runId, {
+    id: "q",
+    text: "Push it?",
+    holds: "run",
+    pullRequest: null,
+    from: "worker",
+    askedAt,
+  }, options);
   await new Promise((resolve) => setTimeout(resolve, 2));
   const start = await Deno.readTextFile(path);
   await fx.shown(SESSION_A, "Push it?");
@@ -1817,7 +1876,7 @@ opus(
     const run = await startRun(URGENT_SCOPE, options), askedAt = new Date().toISOString();
     await recordQuestion(
       run.runId,
-      { id: "q", text: "Push it?", from: "worker", askedAt },
+      { id: "q", text: "Push it?", holds: "run", pullRequest: null, from: "worker", askedAt },
       options,
     );
     await new Promise((resolve) => setTimeout(resolve, 2));
@@ -1841,6 +1900,8 @@ for (
     await recordQuestion(run.runId, {
       id,
       text,
+      holds: "run",
+      pullRequest: null,
       from: "worker",
       askedAt: new Date().toISOString(),
     }, options);
@@ -1865,6 +1926,8 @@ opus("one reply cannot answer the questions of two runs", async (claude, fx) => 
   const options = claude.options();
   const run = await startRun(EPIC_SCOPE, options);
   const question = () => ({
+    holds: "run" as const,
+    pullRequest: null,
     id: "q",
     text: "Proceed?",
     from: "worker",
@@ -1889,6 +1952,8 @@ opus("an answer needs Josh's own message in this conversation", async (claude, f
   await recordQuestion(run.runId, {
     id: "q",
     text: "Proceed?",
+    holds: "run",
+    pullRequest: null,
     from: "worker",
     askedAt: new Date().toISOString(),
   }, options);
@@ -2059,4 +2124,218 @@ for (const tool of ["claude-code", "codex"] as const) {
       assertEquals(await snapshot(fx.stateDir), before);
     },
   );
+}
+
+const ORDERED = "prs web-jam-tools oldest first";
+const PR_QUESTION = "Update the branch?\n1. Rebase\n2. Hold";
+
+/** An oldest-first run over three open pull requests, asked and answered with the commands. */
+async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
+  const reads: number[] = [];
+  const host = await questionHost(tool, fx, ORDERED, {
+    allowanceMinimums: { codex: 0.1 },
+    readAllowanceBalances: () => Promise.resolve({ codex: [1] }),
+    readPullRequest: (repository, number) => {
+      reads.push(number);
+      return Promise.resolve(openPullRequest(repository, number));
+    },
+  });
+  const { source } = orderedQueueSource();
+  const { runId } = await startRun({
+    kind: "prs",
+    repository: ORDERED_REPO,
+    goal: "PRs",
+    order: "oldest-first",
+  }, host.options);
+  const actions = async () =>
+    (await refreshReviewQueue(runId, source, undefined, host.options)).items
+      .map((item) => [item.number, item.action]);
+  const command = (name: string, ...args: string[]) =>
+    directorCommand([name, runId, ...args], { director: host.options });
+  const ask = (...args: string[]) =>
+    command("ask", ...args) as Promise<{ question: PendingQuestion; created: boolean }>;
+  /** Every wrong form is refused, names the right one and leaves every saved file alone. */
+  const mismatched = async (forms: string[][], question: string, reply: string, right: string) => {
+    const before = await snapshot(fx.stateDir);
+    for (const form of forms) {
+      await assertRejects(
+        () => command("answer", ...form, question, reply),
+        DirectorRefusal,
+        `answer ${runId} ${right} ${question} <reply-id>`,
+      );
+    }
+    assertEquals(await snapshot(fx.stateDir), before);
+  };
+  assertEquals(await actions(), [[1, "review"], [2, "review"], [3, "review"]]);
+  return { ...host, runId, source, reads, actions, command, ask, mismatched };
+}
+
+for (const tool of QUESTION_HOSTS) {
+  Deno.test(`normalized duplicate questions are refused without a write (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const run = await questionTrial(tool, fx);
+      const first = `${ORDERED_REPO}#1`, second = `${ORDERED_REPO}#2`;
+      const text = "Rebase now?\n1. Rebase\n2. Hold";
+      const { question } = await run.ask("--pr", first, text);
+      const before = await snapshot(fx.stateDir);
+      assertEquals(await run.ask("--pr", first, text), { question, created: false });
+      await assertRejects(
+        () => run.ask("--pr", second, "**Rebase now?**\n1. Rebase\n2. Hold"),
+        DirectorRefusal,
+        "unanswered question with this wording",
+      );
+      assertEquals(await snapshot(fx.stateDir), before);
+      const distinct = await run.ask("--pr", second, "Rebase the second PR?\n1. Rebase\n2. Hold");
+      assert(distinct.created);
+      for (
+        const [pr, pending, choice] of [
+          [first, question, "1"],
+          [second, distinct.question, "2"],
+        ] as const
+      ) {
+        await run.show(pending.text);
+        const reply = await run.say(choice);
+        assertObjectMatch(
+          await run.command("answer", "--pr", pr, pending.id, reply) as PendingQuestion,
+          {
+            answer: { text: choice },
+          },
+        );
+      }
+    }));
+
+  Deno.test(`a question about one pull request holds only that one (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const run = await questionTrial(tool, fx);
+      const pr = `${ORDERED_REPO}#1`;
+      const { question, created } = await run.ask("--pr", pr, PR_QUESTION);
+      assert(created);
+      assertObjectMatch(question, {
+        holds: "pull-request",
+        pullRequest: { repository: ORDERED_REPO, number: 1 },
+      });
+      const saved = await snapshot(fx.stateDir);
+      // The same question again is the saved one. It sends no alert and reads nothing again.
+      assertEquals(await run.ask("--pr", pr.toLowerCase(), PR_QUESTION), {
+        question,
+        created: false,
+      });
+      assertEquals(await snapshot(fx.stateDir), saved);
+      assertEquals(run.reads, [1]);
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+      await assertRejects(
+        () => preparePrHandoff(run.runId, reviewTarget(1), run.source, run.options),
+        Error,
+      );
+
+      await run.show(question.text);
+      const reply = await run.say("1");
+      await run.mismatched(
+        [
+          ["pr:" + pr],
+          ["--pr", `${ORDERED_REPO}#2`],
+          ["--pr", "WebJamApps/JaMmusic#1"],
+          ["--whole-run"],
+        ],
+        question.id,
+        reply,
+        `--pr ${pr}`,
+      );
+      const answered = await run.command("answer", "--pr", pr, question.id, reply);
+      assertObjectMatch(answered as PendingQuestion, { answer: { text: "1" } });
+      const after = await snapshot(fx.stateDir);
+      assertEquals(await run.command("answer", "--pr", pr, question.id, reply), answered);
+      assertEquals(await snapshot(fx.stateDir), after);
+      assertEquals(await run.actions(), [[1, "review"], [2, "review"], [3, "review"]]);
+    }));
+
+  Deno.test(`a question for the whole run holds every pull request (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const run = await questionTrial(tool, fx);
+      const pr = `${ORDERED_REPO}#1`;
+      const { question, created } = await run.ask("--whole-run", "--about", pr, PR_QUESTION);
+      assert(created);
+      assertObjectMatch(question, {
+        holds: "run",
+        pullRequest: { repository: ORDERED_REPO, number: 1 },
+      });
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "blocked"]]);
+      await run.show(question.text);
+      const reply = await run.say("1");
+      await run.mismatched(
+        [["pr:" + pr], ["--pr", pr]],
+        question.id,
+        reply,
+        "--whole-run",
+      );
+      const answered = await run.command("answer", "--whole-run", question.id, reply);
+      assertObjectMatch(answered as PendingQuestion, { answer: { text: "1" } });
+      assertEquals(await run.actions(), [[1, "review"], [2, "review"], [3, "review"]]);
+    }));
+
+  Deno.test(`a question saved without what it holds is answered for the whole run (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const run = await questionTrial(tool, fx);
+      const read = await readRun(run.runId, run.options);
+      assert("record" in read);
+      const old = {
+        id: "49259a6c-0000-4000-8000-000000000000",
+        text: PR_QUESTION,
+        from: "coordinator",
+        askedAt: new Date().toISOString(),
+      };
+      read.record.pendingQuestions.push(old);
+      await saveRecord(read.record, run.options);
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "blocked"]]);
+      await run.show(old.text);
+      const reply = await run.say("1");
+      // Nothing says which pull request it is about, so none is guessed.
+      await run.mismatched(
+        [["--pr", `${ORDERED_REPO}#1`], [`pr:${ORDERED_REPO}#1`]],
+        old.id,
+        reply,
+        "--whole-run",
+      );
+      const answered = await run.command("answer", "--whole-run", old.id, reply);
+      assertObjectMatch(answered as PendingQuestion, { ...old, answer: { text: "1" } });
+      assertEquals(await run.actions(), [[1, "review"], [2, "review"], [3, "review"]]);
+    }));
+
+  Deno.test(`a question that cannot be held is refused before saving (${tool})`, () =>
+    withDirectorFixture(async (fx) => {
+      const run = await questionTrial(tool, fx);
+      const before = await snapshot(fx.stateDir);
+      const refused = async (args: string[], message: string) => {
+        await assertRejects(() => run.ask(...args), Error, message);
+        assertEquals(await snapshot(fx.stateDir), before);
+      };
+      const pr = `${ORDERED_REPO}#1`;
+      await refused([PR_QUESTION], "Say what the question holds");
+      await refused(["--pr", PR_QUESTION], "Say what the question holds");
+      await refused(["--whole-run", PR_QUESTION], "--about none");
+      await refused(["--whole-run", "--about", "1", PR_QUESTION], "<owner/repo>#<number>");
+      await refused(["--pr", "web-jam-tools#1", PR_QUESTION], "<owner/repo>#<number>");
+      await refused([`pr:${pr}`, PR_QUESTION], "not an active assignment");
+      // The same number in another repository is not this run's pull request.
+      await refused(
+        ["--pr", "WebJamApps/JaMmusic#1", PR_QUESTION],
+        "JaMmusic#1 is not one of this run's pull requests",
+      );
+      await refused(
+        ["--whole-run", "--about", "WebJamApps/JaMmusic#1", PR_QUESTION],
+        "JaMmusic#1 is not one of this run's pull requests",
+      );
+      assertEquals(run.reads, []);
+      for (const state of ["closed", "merged"] as const) {
+        run.options.readPullRequest = (repository, number) =>
+          Promise.resolve({ ...openPullRequest(repository, number), state });
+        await refused(["--pr", pr, PR_QUESTION], `${pr} is already ${state}`);
+        await refused(["--whole-run", "--about", pr, PR_QUESTION], `${pr} is already ${state}`);
+      }
+      run.options.readPullRequest = () => Promise.reject(new Error("offline"));
+      await refused(["--pr", pr, PR_QUESTION], "GitHub did not show whether");
+      // About nothing in particular, it needs no pull request at all.
+      const { created } = await run.ask("--whole-run", "--about", "none", PR_QUESTION);
+      assert(created);
+    }));
 }

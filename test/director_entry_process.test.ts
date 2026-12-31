@@ -343,6 +343,7 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
       args: string[],
       input?: unknown,
       mode: "pair" | "single" = launchMode,
+      refused = false,
     ) => {
       const path = join(fx.root, `pr-result-${counter++}.json`);
       const inputPath = `${path}.input`;
@@ -368,13 +369,50 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
         }
       }
       assert(response);
-      assertEquals(response.code, 0, `${args[0]}: ${response.stderr}`);
-      return JSON.parse(response.stdout);
+      assertEquals(response.code, refused ? 1 : 0, `${args[0]}: ${response.stderr}`);
+      return refused ? response.stderr : JSON.parse(response.stdout);
+    };
+    /** Add the row that the fixture just wrote to the conversation the installed command reads. */
+    const converse = async <T>(write: Promise<T>): Promise<T> => {
+      const result = await write;
+      const rows = (await Deno.readTextFile(fx.sessionPath(SESSION_A))).trimEnd().split("\n");
+      await Deno.writeTextFile(transcript, rows.at(-1) + "\n", { append: true });
+      return result;
     };
     try {
       await execute(["refresh-prs", run.runId]);
       const queue = await execute(["queue", run.runId], undefined, "single");
       assertEquals(queue.items[0].action, "review");
+
+      // Josh is asked about this pull request before anyone is assigned to it.
+      const state = () => Deno.readTextFile(runPaths(run.runId, store).state);
+      const ask = (target: string[], refused = false) =>
+        execute(["ask", run.runId, ...target, "Review this now?"], undefined, launchMode, refused);
+      const unasked = await state();
+      assert((await ask([], true)).includes("Say what the question holds"));
+      assert(
+        (await ask(["--pr", "WebJamApps/JaMmusic#7"], true)).includes("not one of this run's"),
+      );
+      assertEquals(await state(), unasked);
+      const { question, created } = await ask(["--pr", `${repo}#7`]);
+      assert(created);
+      assertEquals((await ask(["--pr", `${repo}#7`])).created, false);
+      assertEquals((await execute(["queue", run.runId])).items[0].action, "blocked");
+      await converse(fx.shown(SESSION_A, question.text));
+      const reply = await converse(fx.human(SESSION_A, "yes"));
+      const answer = (target: string[], refused = false) =>
+        execute(
+          ["answer", run.runId, ...target, question.id, reply],
+          undefined,
+          launchMode,
+          refused,
+        );
+      const unanswered = await state();
+      assert((await answer(["--whole-run"], true)).includes(`answer ${run.runId} --pr ${repo}#7`));
+      assertEquals(await state(), unanswered);
+      assertEquals((await answer(["--pr", `${repo}#7`])).answer.text, "yes");
+      assertEquals((await execute(["queue", run.runId])).items[0].action, "review");
+
       const authors = await execute(["challenge-pr-authors", run.runId, repo, "7"]);
       await execute(["attest-pr-authors", run.runId, repo, "7"], {
         digest: authors.digest,
@@ -1130,7 +1168,7 @@ for (
             try {
               await waitFor(join(fx.root, "claude-ready"));
               let sequence = 0;
-              const executeClaude = async (args: string[]) => {
+              const executeClaude = async (args: string[], refused = false) => {
                 const quote = (s: string) => `'${s.replaceAll("'", `'"'"'`)}'`;
                 const command = [
                   Deno.execPath(),
@@ -1149,10 +1187,26 @@ for (
                 const result = JSON.parse(
                   await waitFor(join(fx.root, `claude-result-${index}.json`)),
                 );
-                assertEquals(result.code, 0, `${args[0]}: ${result.stderr}`);
-                return JSON.parse(result.stdout);
+                assertEquals(result.code, refused ? 1 : 0, `${args[0]}: ${result.stderr}`);
+                return refused ? result.stderr : JSON.parse(result.stdout);
               };
               await executeClaude(["queue", run.runId]);
+
+              // A question for the whole run, about the pull request this issue is linked to.
+              const linked = `${repo}#${prNumber}`;
+              const { question, created } = await executeClaude(
+                ["ask", run.runId, "--whole-run", "--about", linked, "Keep going?"],
+              );
+              assert(created);
+              assertEquals(question.pullRequest, { repository: repo, number: prNumber });
+              await claude.reply([{ type: "text", text: question.text }]);
+              const reply = await claude.sayMidTurn("yes");
+              const answer = (target: string[], refused = false) =>
+                executeClaude(["answer", run.runId, ...target, question.id, reply], refused);
+              const unanswered = (await read()).pendingQuestions;
+              assert((await answer(["--pr", linked], true)).includes("--whole-run"));
+              assertEquals((await read()).pendingQuestions, unanswered);
+              assertEquals((await answer(["--whole-run"])).answer.text, "yes");
               await Deno.writeTextFile(calls, "");
               const recoveredByClaude = await executeClaude([
                 "reconcile-repair-checkout",

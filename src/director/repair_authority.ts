@@ -5,8 +5,7 @@ import {
   activeAssignment,
   assignmentAllowances,
   assignmentKey,
-  blocksAssignmentQuestion,
-  hasBlockingQuestion,
+  blocksRunningWork,
   observedRepairWorkerSession,
   type RunRecord,
   type VerifiedRepairTarget,
@@ -83,14 +82,8 @@ export function verifyRepairAssignment(
     throw new Error("The repair assignment is held for recovery reconciliation");
   }
   const assignment = activeAssignment(run, key);
-  const openQuestionBlocks = assignment
-    ? (identity.allowOpenQuestionId !== undefined
-      ? run.pendingQuestions.some((question) =>
-        question.id !== identity.allowOpenQuestionId &&
-        blocksAssignmentQuestion(question, key, assignmentAllowances(assignment))
-      )
-      : hasBlockingQuestion(run, key, assignmentAllowances(assignment)))
-    : false;
+  const openQuestionBlocks = !!assignment &&
+    blocksRunningWork(run, key, assignmentAllowances(assignment), identity.allowOpenQuestionId);
   if (assignment && (workerRestriction(assignment) || openQuestionBlocks)) {
     throw new Error("The repair action needs its original permission check");
   }

@@ -66,7 +66,8 @@ Deno.test("ordered queue skips a pending decision and hands off the oldest eligi
       id: "hold-first",
       text: "Hold this PR?",
       from: `codex ${SESSION_A}`,
-      assignment: `pr:${repo}#1`,
+      holds: "pull-request",
+      pullRequest: { repository: repo, number: 1 },
       askedAt: new Date().toISOString(),
     }, options);
     const queue = await refreshReviewQueue(run.runId, source, undefined, options);

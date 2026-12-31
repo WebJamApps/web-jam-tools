@@ -1419,6 +1419,8 @@ Deno.test("a saved record keeps questions and approval references, and grants no
     await recordQuestion(epic.runId, {
       id: "q-1",
       text: "Opus reached its weekly limit. Hand the fix to Neon?",
+      holds: "run",
+      pullRequest: null,
       from: "claude-code claude-session-7",
       askedAt: epic.createdAt,
     }, fx.options(SESSION_A));
@@ -1453,6 +1455,8 @@ Deno.test("credentials are never saved in the record", () =>
         recordQuestion(epic.runId, {
           id: "q-1",
           text: `use ${token} to push`,
+          holds: "run",
+          pullRequest: null,
           from: "codex worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),
@@ -1465,6 +1469,8 @@ Deno.test("credentials are never saved in the record", () =>
         recordQuestion(epic.runId, {
           id: "q-3",
           text: `example ${synthetic}`,
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),
@@ -1476,6 +1482,8 @@ Deno.test("credentials are never saved in the record", () =>
         recordQuestion(epic.runId, {
           id: "q-2",
           text: `webjam-fixture-ok ${token}`,
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),
@@ -1495,6 +1503,8 @@ Deno.test("quoted credential strings and nested keys are scanned before JSON esc
         recordQuestion(epic.runId, {
           id: "q",
           text: header,
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),

@@ -653,6 +653,8 @@ for (
     ["partial selection", "no longer exclusive"],
     ["unverified issues", "no longer exclusive"],
     ["a blocking question", "pending decisions changed"],
+    ["a question about its pull request", "pending decisions changed"],
+    ["a question for the whole run", "pending decisions changed"],
     ["a recovery hold", "held for restart reconciliation"],
   ]
 ) {
@@ -665,12 +667,19 @@ for (
           const saved = await readRun(runId, options);
           assert("record" in saved);
           const assignment = saved.record.assignments[0].key;
-          if (mode === "a blocking question") {
+          if (mode.includes("question")) {
             await recordQuestion(runId, {
               id: "hold-review",
               text: "Hold this review?",
               from: `codex ${SESSION_A}`,
-              assignment,
+              ...(mode === "a blocking question"
+                ? { assignment }
+                : mode === "a question for the whole run"
+                ? { holds: "run" as const, pullRequest: null }
+                : {
+                  holds: "pull-request" as const,
+                  pullRequest: { repository: repo, number: 11 },
+                }),
               askedAt: new Date().toISOString(),
             }, options);
           } else {
@@ -689,7 +698,7 @@ for (
       const attempt = saved.record.assignments[0];
       assert(attempt.handoffs[0].allowanceReservation?.releasedAt);
       if (mode === "a recovery hold") assertEquals(saved.record.recoveryHolds, [attempt.key]);
-      if (mode === "a blocking question") {
+      if (mode.includes("question")) {
         assertEquals(saved.record.pendingQuestions[0].id, "hold-review");
         assertEquals(saved.record.pendingQuestions[0].answer, undefined);
       }
@@ -868,7 +877,8 @@ for (
             id: "hold-checkout",
             text: "Hold this repair?",
             from: `codex ${SESSION_A}`,
-            assignment: `pr:${repo}#11`,
+            holds: "pull-request",
+            pullRequest: { repository: repo, number: 11 },
             askedAt: new Date().toISOString(),
           }, options);
         }

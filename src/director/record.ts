@@ -521,7 +521,15 @@ export interface PendingQuestion {
   text: string;
   /** Who asked: the coordinator or a worker, named by tool and session. */
   from: string;
+  /** The question holds this assignment. */
   assignment?: string;
+  /**
+   * What a question without an assignment holds. An older one has neither this nor an allowance. It
+   * holds the whole run, and what it is about is unknown.
+   */
+  holds?: "pull-request" | "run";
+  /** The pull request it is about. A question for the whole run saves null when there is none. */
+  pullRequest?: { repository: string; number: number } | null;
   /** When set, this capacity question is shared across retries for one allowance in the run. */
   allowance?: "codex" | "claude-code" | "agy-gemini" | "agy-claude-gpt";
   /** Bound prepared-repair force-push request; separate from the single-use push receipt. */
@@ -2539,6 +2547,24 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.askedAt, `pendingQuestions[${index}].askedAt`);
     optionalText(item.savedAt, `pendingQuestions[${index}].savedAt`);
     optionalText(item.assignment, `pendingQuestions[${index}].assignment`);
+    if (item.holds !== undefined) {
+      const where = `pendingQuestions[${index}].holds`;
+      oneOf(item.holds, ["pull-request", "run"], where);
+      if (item.assignment !== undefined || item.allowance !== undefined) {
+        fail(where, "cannot combine with an assignment or allowance");
+      }
+      if (
+        item.pullRequest === undefined || (item.holds === "pull-request" && !item.pullRequest)
+      ) fail(where, "must name the pull request it is about");
+    }
+    if (item.pullRequest !== undefined && item.pullRequest !== null) {
+      const where = `pendingQuestions[${index}].pullRequest`;
+      if (!isObj(item.pullRequest)) fail(where, "must be an object");
+      if (!REPOSITORY_RE.test(text(item.pullRequest.repository, `${where}.repository`))) {
+        fail(`${where}.repository`, "must be Owner/Repo");
+      }
+      positiveInt(item.pullRequest.number, `${where}.number`);
+    }
     if (item.allowance !== undefined) {
       oneOf(
         item.allowance,
@@ -4574,14 +4600,26 @@ export function releaseAllowanceShares(
   }
 }
 
+type AllowanceFilter =
+  | Assignment["allowance"]
+  | readonly NonNullable<Assignment["allowance"]>[];
+
 export function blocksAssignmentQuestion(
   question: PendingQuestion,
   key: string,
-  allowance?: Assignment["allowance"] | readonly NonNullable<Assignment["allowance"]>[],
+  allowance?: AllowanceFilter,
+  /** The pull request an issue assignment works on, when it has one. */
+  pullRequest?: { repository: string; number: number },
 ): boolean {
   if (question.answer) return false;
   if (question.assignment) {
     return question.assignment.toLowerCase() === key.toLowerCase();
+  }
+  if (question.holds === "pull-request" && question.pullRequest) {
+    const { repository, number } = question.pullRequest;
+    return assignmentKey(repository, number, "pr").toLowerCase() === key.toLowerCase() ||
+      pullRequest?.number === number &&
+        pullRequest.repository.toLowerCase() === repository.toLowerCase();
   }
   if (question.allowance) {
     if (allowance === undefined) return true;
@@ -4591,20 +4629,128 @@ export function blocksAssignmentQuestion(
   return true;
 }
 
+/** Whether a question stops new work on this key: planning, reserving, launching or resuming it. */
 export function hasBlockingQuestion(
+  record: Pick<RunRecord, "pendingQuestions"> & Partial<Pick<RunRecord, "assignments">>,
+  key: string,
+  allowance?: AllowanceFilter,
+): boolean {
+  const owner = record.assignments?.findLast((item) =>
+    item.key.toLowerCase() === key.toLowerCase()
+  );
+  const pullRequest = owner?.pullRequest &&
+    { repository: owner.repository, number: owner.pullRequest.number };
+  return record.pendingQuestions.some((question) =>
+    blocksAssignmentQuestion(question, key, allowance, pullRequest)
+  );
+}
+
+/**
+ * Whether a question stops work that is already running. Questions about a pull request or the whole
+ * run hold only what starts later, so a running worker can still publish and finish.
+ */
+export function blocksRunningWork(
   record: Pick<RunRecord, "pendingQuestions">,
   key: string,
-  allowance?: Assignment["allowance"] | readonly NonNullable<Assignment["allowance"]>[],
+  allowance?: AllowanceFilter,
+  /** A question whose own command makes this check. */
+  exceptId?: string,
 ): boolean {
   return record.pendingQuestions.some((question) =>
+    question.id !== exceptId && !!(question.assignment || question.allowance) &&
     blocksAssignmentQuestion(question, key, allowance)
   );
+}
+
+const pullRequestName = ({ repository, number }: { repository: string; number: number }) =>
+  `${repository}#${number}`;
+
+/** What a saved question holds, in the words of the `ask` and `answer` commands. */
+export function questionHold(question: PendingQuestion): string {
+  if (question.assignment) return question.assignment;
+  if (question.holds === "pull-request" && question.pullRequest) {
+    return `--pr ${pullRequestName(question.pullRequest)}`;
+  }
+  return question.allowance ? `${question.allowance} capacity` : "--whole-run";
+}
+
+/** One of this run's pull requests, whatever its state. The run's own handoffs prove nothing. */
+function runPullRequest(
+  record: RunRecord,
+  { repository, number }: { repository: string; number: number },
+): { repository: string; number: number } | undefined {
+  const queue = record.reviewQueue as
+    | { issueLinks?: { repository: string; number: number }[] }
+    | undefined;
+  const known = record.scope.kind === "prs"
+    ? record.pullRequests?.map((item) => item.pullRequest) ?? []
+    : [
+      ...queue?.issueLinks ?? [],
+      ...record.assignments.flatMap((item) =>
+        item.targetKind !== "pr" && item.pullRequest
+          ? [{ repository: item.repository, number: item.pullRequest.number }]
+          : []
+      ),
+    ];
+  const match = known.find((item) =>
+    item.number === number && item.repository.toLowerCase() === repository.toLowerCase()
+  );
+  return match && { repository: match.repository, number };
+}
+
+/** The pull request a new question is about, from its review or repair assignment or the caller. */
+export function questionPullRequest(
+  record: RunRecord,
+  question: Omit<PendingQuestion, "answer">,
+): PendingQuestion["pullRequest"] {
+  if (!question.assignment) {
+    return question.pullRequest &&
+      (runPullRequest(record, question.pullRequest) ?? question.pullRequest);
+  }
+  const assignment = activeAssignment(record, question.assignment);
+  return assignment?.pullRequest && ["fix-pr", "pr-review"].includes(assignment.skill)
+    ? { repository: assignment.repository, number: assignment.pullRequest.number }
+    : undefined;
+}
+
+/** Refuse a question that does not say what it holds or names a pull request outside this run. */
+function checkQuestionHold(record: RunRecord, question: Omit<PendingQuestion, "answer">): void {
+  const { assignment, allowance, holds, pullRequest } = question;
+  if ([assignment, allowance, holds].filter((item) => item !== undefined).length !== 1) {
+    throw new RecordRuleError(
+      "Say what the question holds: one assignment, one pull request or the whole run",
+    );
+  }
+  if (assignment !== undefined) {
+    if (activeAssignment(record, assignment)?.key !== assignment) {
+      throw new RecordRuleError(
+        `${assignment} is not an active assignment; name one, or a pull request with --pr`,
+      );
+    }
+    return;
+  }
+  if (allowance !== undefined) return;
+  if (pullRequest === undefined || (holds === "pull-request" && !pullRequest)) {
+    throw new RecordRuleError(
+      holds === "run"
+        ? "Say which pull request the question is about, or that there is none"
+        : "Name the pull request that the question holds",
+    );
+  }
+  if (pullRequest && !runPullRequest(record, pullRequest)) {
+    throw new RecordRuleError(
+      `${
+        pullRequestName(pullRequest)
+      } is not one of this run's pull requests; refresh the queue or name one that is`,
+    );
+  }
 }
 
 export function addPendingQuestion(
   record: RunRecord,
   question: Omit<PendingQuestion, "answer">,
 ): RunRecord {
+  checkQuestionHold(record, question);
   if (
     record.pendingQuestions.some((item) => item.id === question.id) ||
     record.assignments.some((item) =>
@@ -4635,12 +4781,14 @@ export function addPendingQuestion(
       throw new RecordRuleError("Repair force-push binding is incomplete or invalid");
     }
   }
-  const next = copy(record);
+  const next = copy(record), pullRequest = questionPullRequest(record, question);
   next.pendingQuestions.push({
     id: question.id,
     text: question.text,
     from: question.from,
-    assignment: question.assignment,
+    ...(question.assignment ? { assignment: question.assignment } : {}),
+    ...(question.holds ? { holds: question.holds } : {}),
+    ...(pullRequest !== undefined ? { pullRequest } : {}),
     ...(question.allowance ? { allowance: question.allowance } : {}),
     ...(question.repairPush ? { repairPush: { ...question.repairPush } } : {}),
     askedAt: question.askedAt,

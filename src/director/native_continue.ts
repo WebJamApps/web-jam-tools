@@ -24,7 +24,7 @@ import {
   activeAssignment,
   type Assignment,
   assignmentAllowances,
-  hasBlockingQuestion,
+  blocksRunningWork,
   hasPendingWriteForPr,
   isActive,
   nativeDeliveryOwner,
@@ -556,7 +556,7 @@ async function checkIssueClaims(
       assignment.pullRequest.verifiedHead,
     )) ||
     !reservation?.allowances.includes("codex") || reservationReleased(reservation) ||
-    hasBlockingQuestion(record, key, assignmentAllowances(assignment)) ||
+    blocksRunningWork(record, key, assignmentAllowances(assignment)) ||
     record.transferIntents?.some((intent) =>
       intent.assignment.toLowerCase() === key && intent.status !== "completed"
     ) ||

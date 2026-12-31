@@ -26,7 +26,7 @@ import { ownershipLockPath, readRun, runPaths, saveRecord, withFileLock } from "
 import {
   activeAssignment,
   assignmentAllowances,
-  hasBlockingQuestion,
+  blocksRunningWork,
   observedRepairWorkerSession,
   reportedTurn,
   type RunRecord,
@@ -230,7 +230,7 @@ export async function finishPrHandoff(
   const prNumber = assignment.pullRequest.number;
   if (
     "record" in saved &&
-    hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))
+    blocksRunningWork(saved.record, key, assignmentAllowances(assignment))
   ) {
     throw new DirectorRefusal(
       "conflict",

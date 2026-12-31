@@ -460,7 +460,7 @@ Deno.test("a changed head counts even when the answer that shows it names no bra
     await save(captured);
   }));
 
-Deno.test("an agy allowance question does not stop an unrelated Codex review while blocking a dependent agy review and retaining global approvals", () =>
+Deno.test("an agy allowance question does not stop an unrelated Codex review while blocking a dependent agy review, and a question for the whole run lets a running review post", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
@@ -670,23 +670,31 @@ Deno.test("an agy allowance question does not stop an unrelated Codex review whi
     await recordQuestion(run.runId, {
       id: "q-global-approval",
       text: "Approve continuing this run?",
+      holds: "run",
+      pullRequest: null,
       from: `codex ${SESSION_A}`,
       askedAt: "2026-12-20T18:15:00.000Z",
     }, options);
-    await assertRejects(
-      () =>
-        captureReviewPost(
-          run.runId,
-          codexHandoff2,
-          repo,
-          13,
-          prC.head,
-          codexBody,
-          options,
-          sourceC,
-          codexIdentity,
-        ),
-      Error,
-      "pending questions",
-    );
+    const post = () =>
+      captureReviewPost(
+        run.runId,
+        codexHandoff2,
+        repo,
+        13,
+        prC.head,
+        codexBody,
+        options,
+        sourceC,
+        codexIdentity,
+      );
+    // A question for the whole run holds what starts later. This review is running, so it posts.
+    await post();
+    await recordQuestion(run.runId, {
+      id: "q-this-review",
+      text: "Keep this review?",
+      assignment: codexClaim2.key,
+      from: `codex ${SESSION_A}`,
+      askedAt: "2026-12-20T18:16:00.000Z",
+    }, options);
+    await assertRejects(post, Error, "pending questions");
   }));
