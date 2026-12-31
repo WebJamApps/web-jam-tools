@@ -1,10 +1,24 @@
 /** Read-only discovery of a Director scope. All evidence must be freshly read on each call. */
+import type { OperationalBlocker } from "./record.ts";
 import { matchesSelection } from "./urgent_selection.ts";
 
 export interface IssueRef {
   /** Full Owner/Repo name. */
   repo: string;
   number: number;
+}
+
+export interface VerifiedOperationalLink {
+  /** Saved operational blocker identifier when sourced from a run record. */
+  id?: string;
+  /** Affected issue in the run. */
+  issue: IssueRef;
+  /** Verified upstream tooling issue blocking `issue`. */
+  blockedBy: IssueRef;
+  /** Stopped Director operation that triggered this blocker. */
+  operation?: string;
+  /** Concise single-line rationale explaining why this upstream issue is needed. */
+  reason: string;
 }
 
 export interface DirectorIssue {
@@ -39,6 +53,158 @@ export function issueKey(ref: IssueRef): string {
   return `${ref.repo.toLowerCase()}#${ref.number}`;
 }
 
+export function parseIssueRef(value: string): IssueRef {
+  if (typeof value !== "string") throw new Error("Invalid issue reference");
+  const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9][0-9]*)$/.exec(value.trim());
+  if (!match) throw new Error("Invalid issue reference");
+  const ref = { repo: match[1], number: Number(match[2]) };
+  issueKey(ref);
+  return ref;
+}
+
+function validOperationalLink(link: VerifiedOperationalLink): VerifiedOperationalLink {
+  if (!link || typeof link !== "object" || Array.isArray(link)) {
+    throw new Error("Invalid operational blocker link");
+  }
+  issueKey(link.issue);
+  issueKey(link.blockedBy);
+  if (
+    typeof link.reason !== "string" || !link.reason.trim() ||
+    link.reason !== link.reason.trim() || /[\r\n]/.test(link.reason)
+  ) {
+    throw new Error("Invalid operational blocker reason");
+  }
+  if (link.id !== undefined && (typeof link.id !== "string" || !link.id.trim())) {
+    throw new Error("Invalid operational blocker identifier");
+  }
+  if (
+    link.operation !== undefined &&
+    (typeof link.operation !== "string" || !link.operation.trim())
+  ) {
+    throw new Error("Invalid operational blocker operation");
+  }
+  return {
+    ...(link.id !== undefined ? { id: link.id } : {}),
+    issue: { repo: link.issue.repo, number: link.issue.number },
+    blockedBy: { repo: link.blockedBy.repo, number: link.blockedBy.number },
+    ...(link.operation !== undefined ? { operation: link.operation } : {}),
+    reason: link.reason,
+  };
+}
+
+/** Validate and normalize active verified operational links for dependency traversal. */
+export function normalizeOperationalLinks(
+  links: readonly VerifiedOperationalLink[] | undefined,
+): VerifiedOperationalLink[] {
+  if (links === undefined) return [];
+  if (!Array.isArray(links)) throw new Error("Invalid operational blocker list");
+  const seenIds = new Set<string>();
+  const normalized = links.map((link) => {
+    const valid = validOperationalLink(link);
+    if (valid.id !== undefined) {
+      const idKey = valid.id.toLowerCase();
+      if (seenIds.has(idKey)) throw new Error(`Duplicate operational blocker id: ${valid.id}`);
+      seenIds.add(idKey);
+    }
+    return valid;
+  });
+  normalized.sort((a, b) =>
+    issueKey(a.issue).localeCompare(issueKey(b.issue)) ||
+    issueKey(a.blockedBy).localeCompare(issueKey(b.blockedBy)) ||
+    (a.operation ?? "").localeCompare(b.operation ?? "") ||
+    (a.id ?? "").localeCompare(b.id ?? "") ||
+    a.reason.localeCompare(b.reason)
+  );
+  return normalized;
+}
+
+/** Extract active verified operational links from a run record (retired links stay out). */
+export function verifiedOperationalLinks(
+  blockers: readonly OperationalBlocker[] | undefined,
+): VerifiedOperationalLink[] {
+  if (!blockers?.length) return [];
+  const active: VerifiedOperationalLink[] = [];
+  for (const blocker of blockers) {
+    if (!blocker || typeof blocker !== "object") {
+      throw new Error("Invalid operational blocker record");
+    }
+    if (blocker.nextStep === "retired") continue;
+    active.push({
+      id: blocker.id,
+      issue: parseIssueRef(blocker.issue),
+      blockedBy: parseIssueRef(blocker.blockerIssue),
+      operation: blocker.operation,
+      reason: blocker.reason,
+    });
+  }
+  return normalizeOperationalLinks(active);
+}
+
+/** Attach active verified operational links from a run record to its discovery scope. */
+export function withOperationalBlockers(
+  scope: DiscoveryScope,
+  blockers: readonly OperationalBlocker[] | undefined,
+): DiscoveryScope {
+  const links = verifiedOperationalLinks(blockers);
+  return links.length ? { ...scope, operationalBlockers: links } : scope;
+}
+
+export function operationalLinkSignature(link: VerifiedOperationalLink): string {
+  return [
+    issueKey(link.issue),
+    issueKey(link.blockedBy),
+    link.id ?? "",
+    link.operation ?? "",
+    link.reason,
+  ].join("\0");
+}
+
+/** Verify that a discovery snapshot reflects every reachable operational blocker without forgery. */
+export function validateOperationalSnapshot(
+  scope: DiscoveryScope,
+  snapshot: Pick<
+    DiscoverySnapshot,
+    "dependencies" | "dependencyClear" | "operationalDependencies"
+  >,
+  issues: ReadonlyMap<string, DirectorIssue>,
+  reachable: ReadonlySet<string>,
+): void {
+  const declared = normalizeOperationalLinks(scope.operationalBlockers);
+  const declaredSigs = new Set(declared.map(operationalLinkSignature));
+  const dependencyEdges = new Set(
+    snapshot.dependencies.map((edge) => `${issueKey(edge.issue)}\0${issueKey(edge.blockedBy)}`),
+  );
+  const readyIds = new Set(snapshot.dependencyClear.map((issue) => issueKey(issue.ref)));
+  const reported = snapshot.operationalDependencies === undefined
+    ? []
+    : normalizeOperationalLinks(snapshot.operationalDependencies);
+  const reportedSigs = new Set<string>();
+  for (const link of reported) {
+    const sig = operationalLinkSignature(link);
+    const from = issueKey(link.issue);
+    const to = issueKey(link.blockedBy);
+    if (
+      !declaredSigs.has(sig) || !reachable.has(from) || !issues.has(from) || !issues.has(to) ||
+      !dependencyEdges.has(`${from}\0${to}`) || readyIds.has(from)
+    ) {
+      throw new Error("Invalid operational blocker discovery evidence");
+    }
+    reportedSigs.add(sig);
+  }
+  for (const link of declared) {
+    const from = issueKey(link.issue);
+    if (!reachable.has(from)) continue;
+    const to = issueKey(link.blockedBy);
+    const sig = operationalLinkSignature(link);
+    if (
+      !issues.has(to) || !dependencyEdges.has(`${from}\0${to}`) || !reportedSigs.has(sig) ||
+      readyIds.has(from)
+    ) {
+      throw new Error("Missing verified operational blocker in discovery snapshot");
+    }
+  }
+}
+
 /** The caller evaluates descriptions and linked designs; do not guess when several match. */
 export async function resolveEpic(
   source: DiscoverySource,
@@ -58,13 +224,20 @@ export async function resolveEpic(
   return { kind: candidates.length ? "ambiguous" : "none", candidates };
 }
 
-export type DiscoveryScope = { kind: "epic"; ref: IssueRef } | {
+export type DiscoveryScope = {
+  kind: "epic";
+  ref: IssueRef;
+  /** Active verified operational blocker links belonging to this run only. */
+  operationalBlockers?: VerifiedOperationalLink[];
+} | {
   kind: "urgent";
   repo: string;
   /** An exact label that narrows the starting issues; prerequisites ignore it. */
   label?: string;
   /** Epic references explicitly approved for expansion in this run. */
   expandedEpics?: string[];
+  /** Active verified operational blocker links belonging to this run only. */
+  operationalBlockers?: VerifiedOperationalLink[];
 };
 
 export interface DiscoverySnapshot {
@@ -74,6 +247,8 @@ export interface DiscoverySnapshot {
   issues: DirectorIssue[];
   children: Array<{ parent: IssueRef; child: IssueRef }>;
   dependencies: Array<{ issue: IssueRef; blockedBy: IssueRef }>;
+  /** Verified operational blocker links included in this snapshot, retaining every reason. */
+  operationalDependencies?: VerifiedOperationalLink[];
   /** Dependency-clear candidates, which still require the individual work-issue checks. */
   dependencyClear: DirectorIssue[];
   cycles: IssueRef[][];
@@ -104,12 +279,31 @@ export async function discover(
   const expanded = new Set<string>();
   const expandedEpics = new Set<string>();
   const dependencies: DiscoverySnapshot["dependencies"] = [];
+  const seenDependencies = new Set<string>();
+  const operationalDependencies: VerifiedOperationalLink[] = [];
+  const seenOperationalReasons = new Set<string>();
   const children: DiscoverySnapshot["children"] = [];
   const visited = new Set<string>();
   const stack: string[] = [];
   const cycles: IssueRef[][] = [];
   const unverified: DirectorIssue[] = [];
   const heldEpics: DirectorIssue[] = [];
+
+  const operationalByIssue = new Map<string, VerifiedOperationalLink[]>();
+  for (const link of normalizeOperationalLinks(scope.operationalBlockers)) {
+    const key = issueKey(link.issue);
+    const list = operationalByIssue.get(key) ?? [];
+    list.push(link);
+    operationalByIssue.set(key, list);
+  }
+
+  function recordDependency(edge: { issue: IssueRef; blockedBy: IssueRef }, explicit: boolean) {
+    const edgeKey = `${issueKey(edge.issue)}\0${issueKey(edge.blockedBy)}`;
+    if (explicit) explicitEdges.push(edge);
+    if (seenDependencies.has(edgeKey)) return;
+    seenDependencies.add(edgeKey);
+    dependencies.push(edge);
+  }
 
   async function read(ref: IssueRef): Promise<DirectorIssue> {
     const key = issueKey(ref);
@@ -182,7 +376,7 @@ export async function discover(
         const child = await read(childRef);
         children.push({ parent: issue.ref, child: child.ref });
         if (child.state === "open") {
-          dependencies.push({ issue: issue.ref, blockedBy: child.ref });
+          recordDependency({ issue: issue.ref, blockedBy: child.ref }, false);
           await follow(child);
         } else {
           if (!await verifyClosed(child)) unverified.push(child);
@@ -192,13 +386,37 @@ export async function discover(
     }
     if (!expanded.has(key)) {
       expanded.add(key);
+      // Native GitHub blockers are validated separately before combining verified tool failures.
+      const seenNative = new Set<string>();
       for (const ref of await source.blockers(issue.ref)) {
+        const blockerKey = issueKey(ref);
+        if (seenNative.has(blockerKey)) {
+          throw new Error(`Duplicate native dependency for ${key}`);
+        }
+        seenNative.add(blockerKey);
         const blocker = await read(ref);
         if (blocker.state !== "open") continue;
-        const edge = { issue: issue.ref, blockedBy: blocker.ref };
-        explicitEdges.push(edge);
-        dependencies.push(edge);
+        recordDependency({ issue: issue.ref, blockedBy: blocker.ref }, true);
         await follow(blocker);
+      }
+      for (const link of operationalByIssue.get(key) ?? []) {
+        const blocker = await read(link.blockedBy);
+        const normalized: VerifiedOperationalLink = {
+          ...(link.id !== undefined ? { id: link.id } : {}),
+          issue: issue.ref,
+          blockedBy: blocker.ref,
+          ...(link.operation !== undefined ? { operation: link.operation } : {}),
+          reason: link.reason,
+        };
+        const sig = operationalLinkSignature(normalized);
+        if (!seenOperationalReasons.has(sig)) {
+          seenOperationalReasons.add(sig);
+          operationalDependencies.push(normalized);
+        }
+        recordDependency({ issue: issue.ref, blockedBy: blocker.ref }, true);
+        if (blocker.state === "open") {
+          await follow(blocker);
+        }
       }
     }
     stack.pop();
@@ -254,6 +472,7 @@ export async function discover(
     issues: [...issues.values()],
     children,
     dependencies,
+    ...(operationalDependencies.length ? { operationalDependencies } : {}),
     dependencyClear,
     cycles,
     unverified,
@@ -261,7 +480,8 @@ export async function discover(
       [...selected.values()].every((issue) =>
         (scope.kind === "epic" && issueKey(issue.ref) === issueKey(scope.ref)) ||
         issue.state === "closed"
-      ) && unverified.length === 0 && dependencies.length === 0 && heldEpics.length === 0,
+      ) && unverified.length === 0 && dependencies.length === 0 && heldEpics.length === 0 &&
+      operationalDependencies.length === 0,
     ...(heldEpics.length ? { heldEpics } : {}),
   };
 }

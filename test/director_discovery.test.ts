@@ -7,6 +7,7 @@ import {
   type IssueRef,
   rememberDiscovery,
   resolveEpic,
+  type VerifiedOperationalLink,
 } from "../src/director/discovery.ts";
 import { githubDiscovery } from "../src/director/discovery_github.ts";
 import type { CommandRunner } from "../src/shared/repos.ts";
@@ -403,6 +404,360 @@ Deno.test("Priority requires complete and consistent selected option evidence", 
     (await read({ value: 2, single_select_option: { id: 2, name: "Urgent" } })).priority,
     "Urgent",
   );
+});
+
+Deno.test("When a tool blocks a run: literal dependency discovery fixtures across Epic and filtered Urgent", async () => {
+  const orgA = (number: number): IssueRef => ({ repo: "org/a", number });
+  const orgB = (number: number): IssueRef => ({ repo: "org/b", number });
+  const mkOp = (
+    from: IssueRef,
+    to: IssueRef,
+    extra: Partial<VerifiedOperationalLink> = {},
+  ): VerifiedOperationalLink => ({
+    issue: from,
+    blockedBy: to,
+    operation: "repair",
+    reason: `verified failure on ${issueKey(from)} waiting on ${issueKey(to)}`,
+    ...extra,
+  });
+
+  // 1. {"native":[17],"observed":[17]} — GitHub counts validate native links only; combined graph deduplicates edge & keeps reason.
+  {
+    const fx = { native: [17], observed: [17] };
+    const parentRaw = {
+      ...raw(orgA(11)),
+      issue_dependencies_summary: {
+        blocked_by: fx.native.length,
+        total_blocked_by: fx.native.length,
+      },
+    };
+    const depRaw = raw(orgA(17));
+    const epicRaw = { ...raw(orgA(1)), type: { name: "Epic" }, sub_issues_summary: { total: 1 } };
+    const runner: CommandRunner = (args) => {
+      const path = args[1];
+      if (path.includes("/issues/1/sub_issues")) {
+        return Promise.resolve({ code: 0, stdout: JSON.stringify([[parentRaw]]), stderr: "" });
+      }
+      if (path.includes("/issues/11/dependencies/blocked_by")) {
+        return Promise.resolve({ code: 0, stdout: JSON.stringify([[depRaw]]), stderr: "" });
+      }
+      if (path.includes("/dependencies/blocked_by")) {
+        return Promise.resolve({ code: 0, stdout: JSON.stringify([[]]), stderr: "" });
+      }
+      const single = path.endsWith("/issues/1")
+        ? epicRaw
+        : path.endsWith("/issues/17")
+        ? depRaw
+        : parentRaw;
+      return Promise.resolve({ code: 0, stdout: JSON.stringify(single), stderr: "" });
+    };
+    const snapshot = await discover(
+      githubDiscovery(runner),
+      {
+        kind: "epic",
+        ref: orgA(1),
+        operationalBlockers: fx.observed.map((n, i) => mkOp(orgA(11), orgA(n), { id: `op-${i}` })),
+      },
+      yes,
+      yes,
+    );
+    assertEquals(snapshot.dependencies, [{ issue: orgA(11), blockedBy: orgA(17) }]);
+    assertEquals(snapshot.operationalDependencies?.length, 1);
+    assertEquals(snapshot.dependencyClear.map((item) => item.ref), [orgA(17)]);
+  }
+
+  // 2. {"native":[17,17]} — duplicate native edge fails closed in both githubDiscovery and discover.
+  {
+    const fx = { native: [17, 17] };
+    const parentRaw = {
+      ...raw(orgA(11)),
+      issue_dependencies_summary: { blocked_by: 2, total_blocked_by: 2 },
+    };
+    const dupGh = githubDiscovery((args) =>
+      Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify(
+          args.includes("--slurp") ? [fx.native.map((n) => raw(orgA(n)))] : parentRaw,
+        ),
+        stderr: "",
+      })
+    );
+    await assertRejects(() => dupGh.blockers(orgA(11)), Error, "inconsistent");
+    const dupSource = fixture(
+      [issue(orgA(1), { epic: true }), issue(orgA(11)), issue(orgA(17))],
+      { [issueKey(orgA(1))]: [orgA(11)] },
+      { [issueKey(orgA(11))]: fx.native.map(orgA) },
+    );
+    await assertRejects(
+      () => discover(dupSource, { kind: "epic", ref: orgA(1) }, yes, yes),
+      Error,
+      "Duplicate native dependency",
+    );
+  }
+
+  // 3. {"observed":[17,17]} — two distinct observed reasons on same edge deduplicate dependency while preserving both reasons; duplicate IDs fail closed.
+  {
+    const fx = { observed: [17, 17] };
+    const source = fixture(
+      [issue(orgA(1), { epic: true }), issue(orgA(11)), issue(orgA(17))],
+      { [issueKey(orgA(1))]: [orgA(11)] },
+    );
+    const snapshot = await discover(
+      source,
+      {
+        kind: "epic",
+        ref: orgA(1),
+        operationalBlockers: [
+          mkOp(orgA(11), orgA(fx.observed[0]), {
+            id: "op-repair",
+            operation: "repair",
+            reason: "repair checkout check failed",
+          }),
+          mkOp(orgA(11), orgA(fx.observed[1]), {
+            id: "op-checkout",
+            operation: "checkout",
+            reason: "checkout reuse check failed",
+          }),
+        ],
+      },
+      yes,
+      yes,
+    );
+    assertEquals(snapshot.dependencies, [{ issue: orgA(11), blockedBy: orgA(17) }]);
+    assertEquals(snapshot.operationalDependencies?.length, 2);
+    assertEquals(snapshot.dependencyClear.map((item) => item.ref), [orgA(17)]);
+    await assertRejects(
+      () =>
+        discover(
+          source,
+          {
+            kind: "epic",
+            ref: orgA(1),
+            operationalBlockers: [
+              mkOp(orgA(11), orgA(17), { id: "dup-id" }),
+              mkOp(orgA(11), orgA(17), { id: "dup-id" }),
+            ],
+          },
+          yes,
+          yes,
+        ),
+      Error,
+      "Duplicate operational blocker id",
+    );
+  }
+
+  // 4. {"tasks":[["org/a",17],["org/b",17]]} — equal issue numbers in different repositories stay distinct.
+  {
+    const fx = { tasks: [["org/a", 17], ["org/b", 17]] as const };
+    const refs = fx.tasks.map(([repo, number]) => ({ repo, number }));
+    const source = fixture(
+      [
+        issue(orgA(1), { epic: true }),
+        issue(orgA(11)),
+        issue(refs[0]),
+        issue(refs[1]),
+      ],
+      { [issueKey(orgA(1))]: [orgA(11)] },
+      { [issueKey(orgA(11))]: [refs[0]] },
+    );
+    const snapshot = await discover(
+      source,
+      {
+        kind: "epic",
+        ref: orgA(1),
+        operationalBlockers: [mkOp(orgA(11), refs[1], { id: "op-cross-repo" })],
+      },
+      yes,
+      yes,
+    );
+    assertEquals(
+      snapshot.dependencyClear.map((item) => issueKey(item.ref)).sort(),
+      ["org/a#17", "org/b#17"],
+    );
+    assertEquals(snapshot.dependencies.length, 2);
+  }
+
+  // 5. {"waits":[[11,17],[12,17],[17,18]]} — shared upstream task tracked once across Epic and filtered Urgent, plus independent task and unrelated sibling excluded.
+  {
+    const fx = { waits: [[11, 17], [12, 17], [17, 18]] as const };
+    const items = [
+      issue(orgA(1), { epic: true }),
+      issue(orgA(11), { priority: "Urgent", labels: ["Terra"] }),
+      issue(orgA(12), { priority: "Urgent", labels: ["Terra"] }),
+      issue(orgA(13), { priority: "Urgent", labels: ["Terra"] }), // independent
+      issue(orgB(17), { labels: ["Neon"] }), // shared upstream in another repo / different label
+      issue(orgB(18), { labels: ["Opus"] }), // transitive upstream
+      issue(orgB(19), { labels: ["Opus"] }), // unrelated sibling — must stay out
+    ];
+    const source = fixture(
+      items,
+      { [issueKey(orgA(1))]: [orgA(11), orgA(12), orgA(13)] },
+      { [issueKey(orgB(fx.waits[2][0]))]: [orgB(fx.waits[2][1])] },
+    );
+    const opLinks = [
+      mkOp(orgA(fx.waits[0][0]), orgB(fx.waits[0][1]), {
+        id: "op-11",
+        reason: "task 11 blocked by tool bug",
+      }),
+      mkOp(orgA(fx.waits[1][0]), orgB(fx.waits[1][1]), {
+        id: "op-12",
+        reason: "task 12 blocked by same tool bug",
+      }),
+    ];
+    for (
+      const scope of [
+        { kind: "epic" as const, ref: orgA(1), operationalBlockers: opLinks },
+        {
+          kind: "urgent" as const,
+          repo: "org/a",
+          label: "Terra",
+          operationalBlockers: opLinks,
+        },
+      ]
+    ) {
+      const snapshot = await discover(source, scope, yes, yes);
+      assertEquals(
+        snapshot.issues.filter((item) => issueKey(item.ref) === "org/b#17").length,
+        1,
+      );
+      assertEquals(
+        snapshot.issues.some((item) => issueKey(item.ref) === "org/b#19"),
+        false,
+      );
+      assertEquals(snapshot.operationalDependencies?.length, 2);
+      assertEquals(
+        snapshot.dependencyClear.map((item) => issueKey(item.ref)).sort(),
+        ["org/a#13", "org/b#18"],
+      );
+    }
+  }
+
+  // 6. {"waits":[[11,17],[17,11]]} — cycle across verified operational blocker holds its chain while independent task stays clear.
+  {
+    const fx = { waits: [[11, 17], [17, 11]] as const };
+    const source = fixture(
+      [
+        issue(orgA(1), { epic: true }),
+        issue(orgA(11)),
+        issue(orgA(13)),
+        issue(orgB(17)),
+      ],
+      { [issueKey(orgA(1))]: [orgA(11), orgA(13)] },
+      { [issueKey(orgB(fx.waits[1][0]))]: [orgA(fx.waits[1][1])] },
+    );
+    const snapshot = await discover(
+      source,
+      {
+        kind: "epic",
+        ref: orgA(1),
+        operationalBlockers: [
+          mkOp(orgA(fx.waits[0][0]), orgB(fx.waits[0][1]), { id: "op-cycle" }),
+        ],
+      },
+      yes,
+      yes,
+    );
+    assertEquals(snapshot.cycles.length, 1);
+    assertEquals(
+      snapshot.cycles[0].map((ref) => issueKey(ref)),
+      ["org/a#11", "org/b#17", "org/a#11"],
+    );
+    assertEquals(snapshot.dependencyClear.map((item) => issueKey(item.ref)), ["org/a#13"]);
+  }
+
+  // 7. {"page":null} — incomplete/null page fails closed in githubDiscovery (and PR rows in blockers fail closed).
+  {
+    const fx = { page: null };
+    const nullPage = githubDiscovery((args) =>
+      Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify(args.includes("--slurp") ? [fx.page] : raw(orgA(11))),
+        stderr: "",
+      })
+    );
+    await assertRejects(() => nullPage.blockers(orgA(11)), Error, "paginated");
+    const objectPage = githubDiscovery((args) =>
+      Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify(args.includes("--slurp") ? fx : raw(orgA(11))),
+        stderr: "",
+      })
+    );
+    await assertRejects(() => objectPage.blockers(orgA(11)), Error, "paginated");
+    const prBlocker = githubDiscovery((args) =>
+      Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify(
+          args.includes("--slurp")
+            ? [[{ ...raw(orgB(17)), pull_request: { url: "https://api.github.com/..." } }]]
+            : {
+              ...raw(orgA(11)),
+              issue_dependencies_summary: { blocked_by: 1, total_blocked_by: 1 },
+            },
+        ),
+        stderr: "",
+      })
+    );
+    await assertRejects(() => prBlocker.blockers(orgA(11)), Error, "pull request");
+  }
+
+  // 8. {"labels":["Josh"]} — manual upstream prerequisite reached via verified tool failure stays tracked and holds dependent;
+  // closed operational blocker still holds dependent pending verified tool recheck, and unreachable links stay out.
+  {
+    const fx = { labels: ["Josh"] };
+    const source = fixture(
+      [
+        issue(orgA(1), { epic: true }),
+        issue(orgA(11)),
+        issue(orgB(17), { labels: fx.labels }),
+        issue(orgB(99)),
+      ],
+      { [issueKey(orgA(1))]: [orgA(11)] },
+    );
+    const snapshot = await discover(
+      source,
+      {
+        kind: "epic",
+        ref: orgA(1),
+        operationalBlockers: [
+          mkOp(orgA(11), orgB(17), { id: "op-manual" }),
+          mkOp(orgA(404), orgB(99), { id: "op-unreachable" }),
+        ],
+      },
+      yes,
+      yes,
+    );
+    assertEquals(snapshot.issues.map((item) => issueKey(item.ref)), [
+      "org/a#1",
+      "org/a#11",
+      "org/b#17",
+    ]);
+    assertEquals(snapshot.dependencyClear.map((item) => issueKey(item.ref)), ["org/b#17"]);
+    assertEquals(snapshot.selectedComplete, false);
+
+    // Closed tooling issue with active (unretired) operational blocker still holds dependent pending recheck.
+    const closedTooling = fixture(
+      [
+        issue(orgA(1), { epic: true }),
+        issue(orgA(11)),
+        issue(orgB(17), { state: "closed" }),
+      ],
+      { [issueKey(orgA(1))]: [orgA(11)] },
+    );
+    const pendingRecheck = await discover(
+      closedTooling,
+      {
+        kind: "epic",
+        ref: orgA(1),
+        operationalBlockers: [mkOp(orgA(11), orgB(17), { id: "op-recheck" })],
+      },
+      yes,
+      yes,
+    );
+    assertEquals(pendingRecheck.dependencyClear, []);
+    assertEquals(pendingRecheck.selectedComplete, false);
+    assertEquals(pendingRecheck.dependencies, [{ issue: orgA(11), blockedBy: orgB(17) }]);
+  }
 });
 
 Deno.test("one issue is looked at again without reading what does not decide about it", async () => {

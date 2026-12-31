@@ -72,6 +72,13 @@ export interface PlanEvidence {
   ownedByOtherRun?: Record<string, string>;
 }
 
+export interface PlannedOperationalReason {
+  issue: string;
+  blockedBy: string;
+  operation?: string;
+  reason: string;
+}
+
 export interface PlannedIssue {
   key: string;
   status: "active" | "manual" | "waiting" | "candidate";
@@ -82,6 +89,8 @@ export interface PlannedIssue {
   manualPending?: boolean;
   /** Open prerequisite keys blocking this issue when status is waiting on prerequisites. */
   blockedBy?: string[];
+  /** Verified operational blocker reasons explaining why this task is needed or waiting. */
+  operationalReasons?: PlannedOperationalReason[];
   /** Another Director run currently owning this issue (read-only). */
   ownedByRun?: string;
   /** Detailed cause when waiting for a terminal place. */
@@ -115,7 +124,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     evidence.places > DIRECTOR_TERMINAL_LIMIT ||
     !Array.isArray(evidence.active) || !Array.isArray(evidence.manual) ||
     !evidence.choices || !evidence.contributors || !evidence.reviewerSlots ||
-    snapshot.cycles.length ||
+    !Array.isArray(snapshot.cycles) ||
     Object.values(evidence.reviewerSlots).some((count) => !Number.isSafeInteger(count) || count < 0)
   ) {
     throw new Error("Planning evidence is missing or cyclic");
@@ -135,6 +144,40 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
   if ([...active, ...manual, ...ready].some((key) => !issues.has(key))) {
     throw new Error("Planning refers to an unknown issue");
   }
+  const cyclicKeys = new Set<string>();
+  for (const group of snapshot.cycles) {
+    if (!Array.isArray(group) || !group.length) {
+      throw new Error("Planning evidence is missing or cyclic");
+    }
+    for (const ref of group) {
+      const id = issueKey(ref);
+      if (!issues.has(id)) throw new Error("Planning refers to an unknown issue");
+      cyclicKeys.add(id);
+    }
+  }
+  if ([...ready].some((key) => cyclicKeys.has(key))) {
+    throw new Error("Planning evidence is missing or cyclic");
+  }
+  const operationalEdges = new Set<string>();
+  const operationalReasonsByKey = new Map<string, PlannedOperationalReason[]>();
+  const pushReason = (target: string, entry: PlannedOperationalReason) => {
+    const list = operationalReasonsByKey.get(target) ?? [];
+    list.push(entry);
+    operationalReasonsByKey.set(target, list);
+  };
+  for (const link of snapshot.operationalDependencies ?? []) {
+    const from = issueKey(link.issue), to = issueKey(link.blockedBy);
+    if (!issues.has(from) || !issues.has(to)) throw new Error("Unknown dependency");
+    operationalEdges.add(`${from}\0${to}`);
+    const entry: PlannedOperationalReason = {
+      issue: from,
+      blockedBy: to,
+      ...(link.operation !== undefined ? { operation: link.operation } : {}),
+      reason: link.reason,
+    };
+    pushReason(to, entry);
+    if (from !== to) pushReason(from, entry);
+  }
   const dependents = new Map<string, Set<string>>();
   const blockersByIssue = new Map<string, Set<string>>();
   for (const edge of snapshot.dependencies) {
@@ -143,10 +186,24 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
     const children = dependents.get(blocker) ?? new Set<string>();
     children.add(issue);
     dependents.set(blocker, children);
-    if (issues.get(blocker)?.state === "open") {
+    if (
+      issues.get(blocker)?.state === "open" || operationalEdges.has(`${issue}\0${blocker}`)
+    ) {
       const openBlockers = blockersByIssue.get(issue) ?? new Set<string>();
       openBlockers.add(blocker);
       blockersByIssue.set(issue, openBlockers);
+    }
+  }
+  // Any issue in a cycle or waiting on a cycle stays held while independent work proceeds.
+  const cycleAffected = new Set<string>(cyclicKeys);
+  const queue = [...cyclicKeys];
+  while (queue.length) {
+    const current = queue.shift()!;
+    for (const dep of dependents.get(current) ?? []) {
+      if (!cycleAffected.has(dep)) {
+        cycleAffected.add(dep);
+        queue.push(dep);
+      }
     }
   }
   const best = new Map<string, PlanChoice>();
@@ -190,7 +247,10 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
   const visiting = new Set<string>();
   function critical(key: string): number {
     if (distances.has(key)) return distances.get(key)!;
-    if (visiting.has(key)) throw new Error("Cyclic planning dependencies");
+    if (visiting.has(key)) {
+      if (cyclicKeys.has(key)) return 0;
+      throw new Error("Cyclic planning dependencies");
+    }
     visiting.add(key);
     const duration = best.get(key)?.minutes ?? 0;
     const value = duration + Math.max(0, ...[...(dependents.get(key) ?? [])].map(critical));
@@ -202,12 +262,14 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
   for (const [key, issue] of issues) {
     if (issue.epic || issue.state !== "open") continue;
     const choice = best.get(key);
-    const heldPair = !choice && ready.has(key) ? retained.get(key) : undefined;
+    const heldPair = !choice && ready.has(key) && !cycleAffected.has(key)
+      ? retained.get(key)
+      : undefined;
     const status = active.has(key)
       ? "active"
       : manual.has(key)
       ? "manual"
-      : ready.has(key) && choice
+      : !cycleAffected.has(key) && ready.has(key) && choice
       ? "candidate"
       : "waiting";
     const capacityReason = heldPair
@@ -219,10 +281,21 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
         ? "Waiting for verified worker capacity"
         : "Waiting for sufficient capacity through review")
       : "No verified available worker and independent reviewer";
+    const openBlockers = !ready.has(key) && status === "waiting"
+      ? [...(blockersByIssue.get(key) ?? [])].sort()
+      : [];
+    const awaitingToolRecheck = openBlockers.length > 0 &&
+      openBlockers.every((blocker) =>
+        issues.get(blocker)?.state === "closed" && operationalEdges.has(`${key}\0${blocker}`)
+      );
     const reason = status === "active"
       ? "Existing work remains owned"
       : status === "manual"
       ? "Josh's manual work remains pending"
+      : cycleAffected.has(key)
+      ? "Waiting on a dependency cycle"
+      : awaitingToolRecheck
+      ? "Waiting for tool recheck"
       : !ready.has(key)
       ? "Waiting for prerequisites"
       : held.has(key)
@@ -230,10 +303,8 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
       : !choice
       ? (evidence.pendingReasons?.[key] ?? capacityReason)
       : "Dependency-clear with independent review";
-    const openBlockers = !ready.has(key) && status === "waiting"
-      ? [...(blockersByIssue.get(key) ?? [])].sort()
-      : [];
     const ownedByRun = status === "active" ? evidence.ownedByOtherRun?.[key] : undefined;
+    const reasons = operationalReasonsByKey.get(key);
     result.push({
       key,
       status,
@@ -244,6 +315,7 @@ export function planDiscovery(snapshot: DiscoverySnapshot, evidence: PlanEvidenc
         ? { manualPending: true }
         : {}),
       ...(openBlockers.length ? { blockedBy: openBlockers } : {}),
+      ...(reasons?.length ? { operationalReasons: reasons } : {}),
       ...(ownedByRun ? { ownedByRun } : {}),
       ...(choice ? { choice } : heldPair ? { choice: heldPair } : {}),
     });

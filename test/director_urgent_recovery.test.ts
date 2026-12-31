@@ -5,14 +5,14 @@ import { replanRun } from "../src/director/plan_run.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
 import { resumeAndReconcile } from "../src/director/recovery.ts";
-import { parseRunRecord } from "../src/director/record.ts";
+import { type OperationalBlocker, parseRunRecord } from "../src/director/record.ts";
 import {
   claimAssignment,
   recordAssignmentProgress,
   recordOutcome,
   startRun,
 } from "../src/director/run.ts";
-import { readRun } from "../src/director/store.ts";
+import { readRun, saveRecord } from "../src/director/store.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
 
@@ -218,3 +218,140 @@ Deno.test("implementation restriction refuses both Claude and agy, including pre
       );
     }
   }));
+
+// Task 1 waits on tooling task 3, which only a verified tool failure links to it. Task 2 is unrelated.
+for (
+  const { name, started, elsewhere, checked, allowed, relabelled } of [
+    {
+      name: "an unrelated task recovers while the tooling issue is started",
+      started: [3, 2],
+      checked: 2,
+      allowed: true,
+    },
+    { name: "the started tooling issue recovers", started: [3], checked: 3, allowed: true },
+    {
+      name: "an unrelated task recovers while another run owns the tooling issue",
+      started: [2],
+      elsewhere: [3],
+      checked: 2,
+      allowed: true,
+    },
+    { name: "the task waiting on the tool stays held", started: [1], checked: 1, allowed: false },
+    {
+      name: "a task outside the filtered queue stays held by its tool failure",
+      started: [1],
+      checked: 1,
+      allowed: false,
+      relabelled: true,
+    },
+  ]
+) {
+  Deno.test(`restart recovery with a verified tool failure: ${name}`, () =>
+    withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const repo = "WebJamApps/web-jam-tools", key = (number: number) => `${repo}#${number}`;
+      const request = relabelled
+        ? `https://github.com/${repo}/issues?q=is%3Aissue+state%3Aopen+field.priority%3AUrgent+label%3ATerra`
+        : "urgent issues web-jam-tools";
+      await fx.invocation(SESSION_A, request);
+      const options = fx.options(SESSION_A, {
+        allowanceMinimums: { codex: 0.1 },
+        readNativeListing: () => Promise.resolve({ "/root": "running" as const }),
+        readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      });
+      const run = await startRun(urgentScopeFor(repo, "tooling", request), options);
+      const items = [1, 2, 3].map((number) => ({
+        ref: { repo, number },
+        title: `Task ${number}`,
+        body: "",
+        state: "open" as const,
+        epic: false,
+        priority: number === 3 ? "Low" : "Urgent",
+        labels: ["Terra"],
+      }));
+      const source: DiscoverySource = {
+        issue: (ref) => Promise.resolve(items[ref.number - 1]),
+        openIssues: () => Promise.resolve(items),
+        openEpics: () => Promise.resolve([]),
+        children: () => Promise.resolve([]),
+        blockers: () => Promise.resolve([]),
+      };
+      const producer = (scope: Parameters<typeof discover>[1]) =>
+        discover(source, scope, () => Promise.resolve(true), () => Promise.resolve(true));
+      const start = async (number: number) => {
+        if (!started.includes(number)) return;
+        const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
+        const claim = await claimAssignment(
+          run.runId,
+          { repository: repo, number, skill: "work-issue", worker },
+          options,
+        );
+        await recordOutcome(run.runId, key(number), claim.handoffId, {
+          reportedModel: worker.model,
+          observedEffort: "high",
+          sessionRef: `worker-${number}`,
+        }, options);
+      };
+      await refreshDirectorDiscovery(run.runId, producer, options);
+      await start(1);
+      await start(2);
+
+      const loaded = await readRun(run.runId, options);
+      assert("record" in loaded);
+      const now = "2026-12-31T05:00:00Z";
+      const blocker: OperationalBlocker = {
+        id: "ob-1",
+        issue: key(1),
+        operation: "issue",
+        observation: {
+          ref: "check:ob-1",
+          check: "pr_worktree_progress.baseTip",
+          target: key(1),
+          observedAt: now,
+          digest: "1".repeat(64),
+        },
+        toolRevision: "a".repeat(40),
+        blockerIssue: key(3),
+        reason: "task waits on a tooling fix",
+        judgmentDigest: "2".repeat(64),
+        coordinatorSessionId: SESSION_A,
+        coordinatorGeneration: 1,
+        lastCheckedAt: now,
+        nextStep: "follow-upstream",
+      };
+      loaded.record.operationalBlockers = [blocker];
+      await saveRecord(loaded.record, options);
+      await refreshDirectorDiscovery(run.runId, producer, options);
+      await start(3);
+      // The task leaves the filtered queue, so only the tracked-work read still sees it.
+      if (relabelled) items[0].priority = "Low";
+
+      const queue = await refreshReviewQueue(
+        run.runId,
+        { inspect: () => Promise.reject(new Error("no pull request is linked")) },
+        undefined,
+        options,
+      );
+      const saved = await readRun(run.runId, options);
+      assert("record" in saved);
+      const check = liveRecoveryPlan(
+        run.runId,
+        producer,
+        () =>
+          Promise.resolve({
+            places: 1,
+            active: (elsewhere ?? []).map((number) => key(number).toLowerCase()),
+            manual: [],
+            contributors: {},
+            choices: {},
+            reviewerSlots: {},
+          }),
+        queue,
+        () => Promise.resolve("available"),
+        options,
+        undefined,
+        () => Promise.resolve({ issue: items[0], clear: true }),
+      );
+      assertEquals(await check(saved.record, key(checked)), allowed);
+    }));
+}

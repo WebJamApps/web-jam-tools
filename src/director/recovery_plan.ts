@@ -4,7 +4,7 @@ import { hasRemoteActivitySinceAttempt } from "./pr_reading.ts";
 export { hasRemoteActivitySinceAttempt } from "./pr_reading.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
-import { type DirectorIssue, issueKey } from "./discovery.ts";
+import { type DirectorIssue, issueKey, withOperationalBlockers } from "./discovery.ts";
 import {
   availableReviewer,
   CLAUDE_LABELS,
@@ -83,7 +83,10 @@ export function liveRecoveryPlan(
         ...(heldForRecovery ? { reconcilingHold: true as const } : {}),
       }
       : undefined;
-    const scope = discoveryScopeFor(record.scope, record.approvals);
+    const scope = withOperationalBlockers(
+      discoveryScopeFor(record.scope, record.approvals),
+      record.operationalBlockers,
+    );
     const [snapshot, evidence, runs] = await Promise.all([
       discover(scope),
       plan(pending),
@@ -126,7 +129,9 @@ export function liveRecoveryPlan(
     if (
       !issue || issueKey(issue.ref) !== key.toLowerCase() || issue.state !== "open" || issue.epic ||
       (outside
-        ? !fresh?.clear
+        // The tracked-work read sees GitHub blockers only.
+        ? !fresh?.clear ||
+          scope.operationalBlockers?.some((link) => issueKey(link.issue) === key.toLowerCase())
         : !snapshot.dependencyClear.some((item) => issueKey(item.ref) === key.toLowerCase())) ||
       issue.labels.includes("Blocked") ||
       (issue.labels.includes("Josh") && !hasPostMergeManualStep(issue.body))

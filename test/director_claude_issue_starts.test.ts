@@ -1,7 +1,12 @@
 /** Codex workers that a Claude Code coordinator starts for a corrected or rerouted issue. */
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
-import { discover, type DiscoverySource } from "../src/director/discovery.ts";
+import {
+  discover,
+  type DiscoverySource,
+  rememberDiscovery,
+  verifiedOperationalLinks,
+} from "../src/director/discovery.ts";
 import { refreshDirectorDiscovery } from "../src/director/discovery_seam.ts";
 import { type CodexExecTurn, runCodexExecTurn } from "../src/director/codex_exec.ts";
 import { activeAssignment, type Assignment } from "../src/director/record.ts";
@@ -932,4 +937,86 @@ exec "${realGit}" "$@"
     } finally {
       Deno.env.set("PATH", origPath);
     }
+  }));
+
+Deno.test("the last look holds an issue that a verified tool failure now blocks", () =>
+  withDirectorFixture(async (fx) => {
+    const claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start("epic 2352");
+    const director = claude.options({});
+    const { runId } = await startRun(EPIC_SCOPE, director);
+    await claimAssignment(runId, {
+      repository: REPO,
+      number: 2355,
+      skill: "work-issue",
+      worker: { tool: "codex", model: "gpt-6.1-terra", effort: "high" },
+    }, director);
+    const upstream = { repo: "WebJamApps/web-jam-back", number: 17 };
+    const items = [
+      { ref: { repo: REPO, number: 2352 }, title: "Epic", epic: true, labels: [] },
+      { ref: { repo: REPO, number: 2355 }, title: "Task", epic: false, labels: ["Terra"] },
+      { ref: upstream, title: "Upstream fix", epic: false, labels: ["Neon"] },
+    ].map((item) => ({ ...item, body: "", state: "open" as const, priority: null }));
+    const asked: number[] = [];
+    const source: DiscoverySource = {
+      issue: (ref) => {
+        asked.push(ref.number);
+        return Promise.resolve(items.find((item) => item.ref.number === ref.number)!);
+      },
+      children: () => Promise.resolve([items[1].ref]),
+      blockers: () => Promise.resolve([]),
+      openIssues: () => Promise.resolve([]),
+      openEpics: () => Promise.resolve([]),
+    };
+    const own = rememberDiscovery(
+      source,
+      () => Promise.resolve(true),
+      () => Promise.resolve(true),
+    );
+    const saved = await readRun(runId, director);
+    assert("record" in saved);
+    const { record } = saved;
+    record.readyCandidates = [KEY.toLowerCase()];
+    record.selectedIssueRefs = [{ repo: REPO, number: 2355 }];
+    record.issues = [{ key: KEY, status: "outstanding" }] as typeof record.issues;
+    const readiness = selectedReadiness({
+      issue: () =>
+        Promise.resolve({
+          state: "OPEN",
+          labels: ["Terra"],
+          body: "",
+          totalBlockedBy: 0,
+          openBlockedBy: 0,
+        }),
+      blockers: () => Promise.resolve([]),
+      existingWork: () => Promise.resolve(false),
+      modelLabels: loadModelLabels,
+    });
+    await readiness.issue(REPO, 2355);
+    const look = () => issueTarget(readiness, { discover: own.recheck })(record, KEY);
+    await look();
+    // A tool failure verified after selection holds the start, though GitHub shows no blocker.
+    record.operationalBlockers = [
+      {
+        id: "ob-active",
+        issue: KEY,
+        operation: "repair",
+        blockerIssue: `${upstream.repo}#${upstream.number}`,
+        reason: "verified tool failure",
+        nextStep: "follow-upstream",
+      } as NonNullable<typeof record.operationalBlockers>[number],
+    ];
+    await assertRejects(look, Error, "not an outstanding candidate");
+    // The recheck keeps what the refreshed discovery read under the same verified links.
+    await own.discover({
+      kind: "epic",
+      ref: items[0].ref,
+      operationalBlockers: verifiedOperationalLinks(record.operationalBlockers),
+    });
+    asked.length = 0;
+    await assertRejects(look, Error, "not an outstanding candidate");
+    assertEquals(asked.toSorted((a, b) => a - b), [2352, 2355]);
+    // A retired link no longer holds it.
+    record.operationalBlockers[0].nextStep = "retired";
+    await look();
   }));
