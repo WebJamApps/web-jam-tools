@@ -1971,11 +1971,24 @@ Deno.test("skills/memory-cleanup/SKILL.md scan helper hands Josh back to main se
     "telling Josh to apply the edits by hand",
   );
 
-  // Hard rules section contains matching rule
-  assertStringIncludes(
-    text,
-    "Scan helper hands Josh back to main session.",
-  );
+  // The helper rule stays inline in Phase 1.
+  assertStringIncludes(text, "Messages from Josh (include word for word");
+});
+
+Deno.test("memory-cleanup points to its design and procedural reference within the size cap", async () => {
+  const text = await Deno.readTextFile(`${SKILLS_DIR}memory-cleanup/SKILL.md`);
+  assert(new TextEncoder().encode(text).length <= 23_000);
+  for (
+    const required of [
+      "~/Dropbox/web-jam-llms/Token_Savings/standing-preamble-design-2026-08-08.md",
+      "If it cannot be read, STOP and name that path",
+      '"What `/memory-cleanup` does"',
+      '"The rules files"',
+      "~/WebJamApps/web-jam-tools/docs/skills/memory-cleanup.md",
+      "Then **STOP and wait for explicit approval.**",
+      "memory-cleanup:rules-cuts --dry-run",
+    ]
+  ) assertStringIncludes(text, required);
 });
 
 Deno.test("skills/memory-cleanup/SKILL.md opens with session-load report and ends audit with part-size list (web-jam-tools#1828)", async () => {
