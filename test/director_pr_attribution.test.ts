@@ -1,5 +1,12 @@
-import { assertEquals, assertRejects } from "@std/assert";
+import {
+  assertEquals,
+  assertMatch,
+  assertNotEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
+import { createHash } from "node:crypto";
 import { directorCommand } from "../scripts/director.ts";
 import { checkReviewForm } from "../scripts/gh-write/guard.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
@@ -15,14 +22,32 @@ import {
   githubPrAttributionSource,
   type PrAttributionFacts,
   type PrAttributionSource,
+  type RepairDependencies,
+  type RepairSequence,
   reviewScope,
   type ReviewScopeOptions,
   signedClaudeModel,
+  verifyRepairs,
 } from "../src/director/pr_attribution.ts";
+import { githubRepairSource } from "../src/director/queue_github.ts";
 import { refreshPullRequestRun, startRun } from "../src/director/run.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
-import { ClaudeSession } from "./support/claude_fixture.ts";
-import { SESSION_A, SESSION_B, withDirectorFixture } from "./support/director_fixture.ts";
+import { assignmentKey } from "../src/director/record.ts";
+import { type listRuns, readRun, saveRecord } from "../src/director/store.ts";
+import { ClaudeSession, OPUS_MODEL } from "./support/claude_fixture.ts";
+import {
+  type DirectorFixture,
+  SESSION_A,
+  SESSION_B,
+  SESSION_C,
+  withDirectorFixture,
+} from "./support/director_fixture.ts";
+import {
+  rebase,
+  REPAIR_AUTHORS,
+  REPAIR_FOLDER,
+  type RepairAuthor,
+  repairFixture,
+} from "./support/repair_fixture.ts";
 import { disposableRepo, signedReview } from "./support/review_history_fixture.ts";
 
 async function trackPullRequest(
@@ -2025,3 +2050,776 @@ Deno.test("words about unread commits count the same in every section", () => {
     "The rebase resolved it, leaving one clean commit.",
   ], ["another row"]);
 });
+
+type RepairFixture = Awaited<ReturnType<typeof repairFixture>>;
+
+const verify = (fixture: RepairFixture, dependencies: RepairDependencies = {}) =>
+  verifyRepairs(
+    fixture.pr,
+    fixture.from,
+    {
+      read: githubRepairSource(fixture.read).read,
+      label: (author) =>
+        author.endsWith("Nobody")
+          ? Promise.reject(new Error("Not on the roster"))
+          : Promise.resolve(author.split(" — ")[1]),
+    },
+    fixture.options,
+    { runs: () => Promise.resolve([]), ...dependencies },
+  );
+
+/** The result in one line: every author and route, or the first check that failed and where. */
+const verdict = (result: RepairSequence) =>
+  result.verified
+    ? result.repairs.map(({ author, route }) => `${author}, ${route}`)
+    : `${result.gap.check} ${result.gap.kind} at ${
+      result.gap.update?.after.slice(0, 8) ?? "no update"
+    }: ${result.gap.reason}`;
+
+const addsLine = (name: string) => ({ commit }: Pick<RepairFixture, "commit">) =>
+  commit(name, `${name}\n`);
+
+for (const [tool, newAuthor] of Object.entries(REPAIR_AUTHORS)) {
+  Deno.test(`${tool}: every later repair is matched to its author, in order`, () =>
+    withDirectorFixture(async (fx) => {
+      const author = await newAuthor(fx), fixture = await repairFixture(fx, author);
+      const { git, from } = fixture;
+      const pushed = await fixture.publish("direct", addsLine("second.txt"));
+      const moved = await fixture.publish("helper", async (repo) => {
+        await rebase(repo);
+        await repo.commit("third.txt", "third\n");
+      });
+      const again = await fixture.publish("retried comment", rebase);
+      const before = await Promise.all([
+        git("for-each-ref"),
+        git("count-objects", "-v"),
+        Deno.readTextFile(author.path),
+      ]);
+
+      const result = await verify(fixture);
+
+      const own = `${author.signature}, guarded`;
+      assertEquals(verdict(result), [own, own, own]);
+      if (!result.verified) return;
+      const [first, second, third] = result.repairs;
+      assertEquals([result.from, result.head], [from, again.after]);
+      assertEquals(
+        result.repairs.map(({ before, after, kind, comment }) => [before, after, kind, comment]),
+        [
+          [from, pushed.after, "push", "IC_1"],
+          [pushed.after, moved.after, "rewrite", "IC_2"],
+          [moved.after, again.after, "rewrite", "IC_3"],
+        ],
+      );
+      // Moved commits stay with the authors who wrote them. Only new ones belong to the repair.
+      assertEquals([first.added, first.replayed], [[pushed.after], []]);
+      assertEquals([second.added, second.replayed.length], [[moved.after], 3]);
+      assertEquals(second.replayed.map(({ from }) => from).slice(1), [from, pushed.after]);
+      assertEquals([third.added, third.replayed.length, third.adjusted], [[], 4, []]);
+      assertMatch(third.evidence, new RegExp(SESSION_B));
+      // Nothing that was read has changed.
+      assertEquals(
+        await Promise.all([
+          git("for-each-ref"),
+          git("count-objects", "-v"),
+          Deno.readTextFile(author.path),
+        ]),
+        before,
+      );
+      // The same evidence gives the same digest, and a later comment gives another.
+      const digest = async () => {
+        const result = await verify(fixture);
+        return result.verified && result.digest;
+      };
+      assertEquals(await digest(), result.digest);
+      await fixture.trial(
+        () => fixture.github.comments.push({ ...pushed.comment, id: "IC_9", body: "Thanks" }),
+        async () => assertNotEquals(await digest(), result.digest),
+      );
+    }));
+
+  Deno.test(`${tool}: one missing or conflicting fact about a push holds it`, () =>
+    withDirectorFixture(async (fx) => {
+      const author = await newAuthor(fx), fixture = await repairFixture(fx, author);
+      const first = await fixture.publish("direct", addsLine("second.txt"));
+      const second = await fixture.publish("helper", rebase);
+      const third = await fixture.publish("retried comment", rebase);
+      const { github } = fixture, own = `${author.signature}, guarded`;
+      const [one, two, three] = [first, second, third].map(({ after }) => after.slice(0, 8));
+      const near = ({ at }: { at: number }, output = "") => ({
+        start: at * 1000 - 3_000,
+        end: at * 1000 + 5_000,
+        cwd: REPAIR_FOLDER,
+        output,
+      });
+      const push = "deno task push --repo-dir " + REPAIR_FOLDER;
+      const other = "feature/other";
+
+      const trials: Array<[string, () => unknown, string]> = [
+        [
+          "the result names another commit",
+          () => fixture.rewriteSession(`..${one}`, "..0123abcd"),
+          `session missing at ${one}: no ${tool} session shows the command that pushed`,
+        ],
+        [
+          "the result starts from another commit",
+          () => fixture.rewriteSession(fixture.from.slice(0, 8) + "..", "0123abcd.."),
+          `session missing at ${one}: no ${tool} session shows the command that pushed`,
+        ],
+        [
+          "the result names another branch",
+          () => fixture.rewriteSession(`HEAD -> ${fixture.pr.headBranch}`, `HEAD -> ${other}`),
+          `session missing at ${one}: no ${tool} session shows the command that pushed`,
+        ],
+        [
+          "the result names another repository",
+          () =>
+            fixture.rewriteSession(
+              "To https://github.com/WebJamApps/web-jam-tools",
+              "To https://github.com/WebJamApps/web-jam-back",
+            ),
+          `session missing at ${one}: no ${tool} session shows the command that pushed`,
+        ],
+        [
+          "another push ran at the same time",
+          () => author.ran(push, near(first)),
+          `session conflict at ${one}: two commands in the session could both have pushed`,
+        ],
+        [
+          "an unguarded push ran instead",
+          () =>
+            fixture.rewriteSession(
+              /deno task --config \S+ push --repo-dir \/tmp\/fix-pr-7 --fix-comment \S+?(?=["\\])/,
+              `git push origin HEAD:${fixture.pr.headBranch}`,
+            ),
+          `session conflict at ${one}: the session did not use only the guarded push`,
+        ],
+        [
+          "the command that pushed failed",
+          () => fixture.rewriteSession(...failure[tool]),
+          `session conflict at ${one}: the command that pushed this commit did not succeed`,
+        ],
+        [
+          "the terminal helper worked in another repository",
+          () => fixture.rewriteSession("web-jam-tools worktree add", "web-jam-back worktree add"),
+          `session conflict at ${two}: the session does not show which repository`,
+        ],
+        [
+          "the terminal helper returned a failure",
+          () => fixture.rewriteSession("push task exited 0", "push task exited 1"),
+          `session conflict at ${two}: the session does not show that its push published`,
+        ],
+        [
+          "the terminal helper worked on another pull request",
+          () => fixture.rewriteSession("webjam-fix-pr-pane 7", "webjam-fix-pr-pane 8"),
+          `session missing at ${two}: no ${tool} session shows the command that pushed`,
+        ],
+        [
+          "the retried comment went to another pull request",
+          () => fixture.rewriteSession("--pr 7 --body-file", "--pr 8 --body-file"),
+          `session conflict at ${three}: the session does not show that it posted a fix comment`,
+        ],
+        [
+          "the comment was posted at another time",
+          () => github.comments[2].createdAt = new Date(third.at * 1000 + 90_000).toISOString(),
+          `session conflict at ${three}: the session did not post the signed comment`,
+        ],
+        [
+          "Git fetched the commit and has no push",
+          async () => {
+            const text = await Deno.readTextFile(fixture.reflog), rows = text.trimEnd().split("\n");
+            rows[1] = rows[1].replace("update by push", "fetch origin: forced-update");
+            await Deno.writeTextFile(fixture.reflog, rows.join("\n") + "\n");
+          },
+          `git-record missing at ${two}: Git on this computer fetched ${two}`,
+        ],
+        [
+          "Git's push was at another time",
+          () => github.activity[1].timestamp = new Date(second.at * 1000 - 65_000).toISOString(),
+          `git-record conflict at ${two}: Git's time for this push does not match GitHub's`,
+        ],
+        [
+          "only the signature names the author",
+          () => Deno.writeTextFile(author.path, ""),
+          `session missing at ${one}: no ${tool} session shows the command that pushed`,
+        ],
+        [
+          "the signature names another model of the same tool",
+          () => {
+            const { [tool]: signed } = {
+              Codex: "Codex — GPT-6.1 Terra",
+              "Claude Code": "Claude Code — Sonnet 5.6",
+              agy: "agy — Gemini Helium",
+            } as Record<string, string>;
+            github.comments[0].body = github.comments[0].body.replace(author.signature, signed);
+          },
+          `session conflict at ${one}: neither the session that pushed nor its helper`,
+        ],
+        [
+          "the session is still working on the repair",
+          () =>
+            Deno.writeTextFile(author.path, unfinished[tool](`cd ${REPAIR_FOLDER} && deno test`), {
+              append: true,
+            }),
+          `session conflict at ${one}: the session that pushed is still working on this repair`,
+        ],
+      ];
+      assertEquals(verdict(await verify(fixture)), [own, own, own]);
+      for (const [name, change, expected] of trials) {
+        const found = await fixture.trial(change, async () => verdict(await verify(fixture)));
+        assertStringIncludes(String(found), expected, name);
+      }
+      assertEquals(verdict(await verify(fixture)), [own, own, own], "every trial was undone");
+    }));
+}
+
+/** How each tool records that the first command of a session failed. */
+const failure: Record<string, [string, string]> = {
+  Codex: ['"status":"completed","exit_code":0', '"status":"failed","exit_code":1'],
+  "Claude Code": ['"tool_use_id":"toolu_past1",', '"tool_use_id":"toolu_past1","is_error":true,'],
+  agy: ["exited with code 0", "exited with code 1"],
+};
+
+/** A command that has started and has no result yet, as each tool records it. */
+const unfinished: Record<string, (command: string) => string> = {
+  Codex: (input) =>
+    JSON.stringify({
+      type: "response_item",
+      payload: { type: "custom_tool_call", call_id: "open", name: "exec", input },
+    }) + "\n",
+  "Claude Code": (command) =>
+    JSON.stringify({
+      type: "assistant",
+      sessionId: SESSION_B,
+      uuid: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      isSidechain: false,
+      message: {
+        role: "assistant",
+        model: OPUS_MODEL,
+        content: [{ type: "tool_use", id: "toolu_open", name: "Bash", input: { command } }],
+      },
+    }) + "\n",
+  agy: (CommandLine) =>
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      source: "MODEL",
+      status: "DONE",
+      step_index: 900,
+      created_at: new Date().toISOString(),
+      model: "gemini-4-neon-high",
+      tool_calls: [{ name: "run_command", args: { CommandLine } }],
+    }) + "\n",
+};
+
+/** A session's own fixture with one repair of each kind that a trial can change. */
+const withRepairs = (
+  test: (fixture: RepairFixture, fx: DirectorFixture, author: RepairAuthor) => Promise<void>,
+  tool = "Codex",
+) =>
+  withDirectorFixture(async (fx) => {
+    const author = await REPAIR_AUTHORS[tool](fx);
+    await test(await repairFixture(fx, author), fx, author);
+  });
+
+Deno.test("one missing or conflicting fact on GitHub or this computer holds the update", () =>
+  withRepairs(async (fixture, fx, author) => {
+    const first = await fixture.publish("direct", addsLine("second.txt"));
+    const second = await fixture.publish("direct", rebase);
+    const { github, git, pr } = fixture, own = `${author.signature}, guarded`;
+    const [one, two] = [first, second].map(({ after }) => after.slice(0, 8));
+    const edit = (index: number, change: (body: string) => string) =>
+      github.comments[index].body = change(github.comments[index].body);
+    const path = fx.sessionPath(SESSION_C);
+    const copySession = async (change: (text: string) => string) =>
+      await Deno.writeTextFile(
+        path,
+        change((await Deno.readTextFile(author.path)).replaceAll(SESSION_B, SESSION_C)),
+      );
+    const trials: Array<[string, () => unknown, string | string[]]> = [
+      [
+        "an update is missing from the middle",
+        () => github.activity.splice(1, 1),
+        `history missing at no update: GitHub's branch history has no update from ${
+          fixture.from.slice(0, 8)
+        } to ${one}`,
+      ],
+      [
+        "the newest update is missing",
+        () => github.activity.shift(),
+        `history missing at no update: GitHub's branch history ends at ${one}`,
+      ],
+      [
+        "the saved commit was never on the branch",
+        () => github.activity.pop(),
+        "history missing at no update: GitHub's branch history does not hold",
+      ],
+      [
+        "the branch was deleted and made again",
+        () => github.activity[0].activity_type = "branch_creation",
+        "history conflict at no update: the branch was not only pushed to",
+      ],
+      [
+        "GitHub calls the rewrite an ordinary push",
+        () => github.activity[0].activity_type = "push",
+        `history conflict at ${two}: GitHub calls a rewritten branch an ordinary push`,
+      ],
+      [
+        "nobody signed a comment",
+        () => github.comments.shift(),
+        `comment missing at ${one}: no signed fix comment names ${one}`,
+      ],
+      [
+        "the comment names another commit",
+        () => edit(0, (body) => body.replace(first.after, "0123456789".repeat(4))),
+        `comment missing at ${one}: no signed fix comment names ${one}`,
+      ],
+      [
+        "the comment is there twice",
+        () => github.comments.push({ ...github.comments[1], id: "IC_again" }),
+        `comment conflict at ${two}: two signed fix comments name ${two}`,
+      ],
+      [
+        "the comment was edited",
+        () => github.comments[0].includesCreatedEdit = true,
+        `comment conflict at ${one}: the signed fix comment was edited`,
+      ],
+      [
+        "a stranger wrote the comment",
+        () => github.comments[0].authorAssociation = "NONE",
+        `comment missing at ${one}: no signed fix comment names ${one}`,
+      ],
+      [
+        "the comment came before the push",
+        () => github.comments[1].createdAt = github.comments[0].createdAt,
+        `comment conflict at ${two}: the signed fix comment is older than the push`,
+      ],
+      [
+        "a unique short ID names the commit",
+        () => edit(0, (body) => body.replace(first.after, first.after.slice(0, 9))),
+        [own, own],
+      ],
+      [
+        "the signature names no known model",
+        () => edit(0, (body) => body.replace(author.signature, "Codex — Nobody")),
+        `comment conflict at ${one}: the signature names no model on the author roster`,
+      ],
+      [
+        "GitHub does not answer in time",
+        () => github.respond = (asked) => asked.includes("/activity?") ? timeout : undefined,
+        "github unreadable at no update: GitHub's evidence for this pull request cannot be read",
+      ],
+      [
+        "the target branch cannot be read",
+        () => github.respond = (asked) => asked.endsWith("/commits/dev") ? timeout : undefined,
+        "target-branch unreadable at no update: the target branch cannot be compared",
+      ],
+      [
+        "a session that names the repair cannot be read",
+        () =>
+          Deno.writeTextFile(author.path, `{"type":"item_completed" fix-pr/7\n`, { append: true }),
+        `session unreadable at ${one}: a Codex session for this repair cannot be read`,
+      ],
+      [
+        "two sessions show the same push",
+        () => copySession((text) => text),
+        `session conflict at ${one}: two sessions could both have pushed this commit`,
+      ],
+      [
+        "another session ran a push that shows no result",
+        () => copySession((text) => text.replaceAll(" -> ", " to ")),
+        `session conflict at ${one}: `,
+      ],
+      [
+        "the repair branch has a commit that was not published",
+        async () => {
+          const tree = await git("rev-parse", "HEAD^{tree}");
+          await git("branch", "fix-pr/7", await git("commit-tree", tree, "-p", "HEAD", "-m", "x"));
+        },
+        "local-work conflict at no update: the local branch fix-pr/7 holds commits",
+      ],
+      [
+        "the checkout has an unsaved change",
+        () => Deno.writeTextFile(join(fixture.dir, "unsaved.txt"), "later\n"),
+        `local-work conflict at no update: the checkout ${fixture.dir} holds unpublished work`,
+      ],
+      [
+        "a commit of this repair is not on this computer",
+        () => git("pack-refs", "--all").then(() => fixture.removeObject(first.after)).then(keep),
+        "changes unreadable at no update: ",
+      ],
+    ];
+    let restore: (() => Promise<void>) | undefined;
+    function keep(undo: () => Promise<void>) {
+      restore = undo;
+    }
+    assertEquals(verdict(await verify(fixture)), [own, own]);
+    for (const [name, change, expected] of trials) {
+      const found = await fixture.trial(change, async () => verdict(await verify(fixture)));
+      await restore?.();
+      restore = undefined;
+      await Deno.remove(path).catch(() => {});
+      await Deno.remove(join(fixture.dir, "unsaved.txt")).catch(() => {});
+      if ((await git("branch", "--list", "fix-pr/7")) !== "") await git("branch", "-D", "fix-pr/7");
+      if (Array.isArray(expected)) assertEquals(found, expected, name);
+      else assertStringIncludes(String(found), expected, name);
+    }
+    assertEquals(verdict(await verify(fixture)), [own, own], "every trial was undone");
+
+    // The pull request has to be the one that was saved, and the commit has to be on it.
+    for (
+      const changed of [
+        { head: first.after },
+        { headBranch: "feature/other" },
+        { baseBranch: "main" },
+        { headRepository: "WebJamApps/web-jam-back" },
+      ]
+    ) {
+      const result = await verify({ ...fixture, pr: { ...pr, ...changed } });
+      assertMatch(String(verdict(result)), /^github (?:conflict|changed) at no update/);
+    }
+    assertEquals(verdict(await verify({ ...fixture, from: second.after })), []);
+    assertStringIncludes(
+      String(verdict(await verify({ ...fixture, from: "0".repeat(40) }))),
+      "history missing",
+    );
+  }));
+
+const timeout = { code: 1, stdout: "" };
+
+Deno.test("evidence that moves while it is read is read again, then held", () =>
+  withRepairs(async (fixture, _fx, author) => {
+    await fixture.publish("direct", addsLine("second.txt"));
+    const { github } = fixture;
+    const later = { ...github.comments[0], body: "Thanks", createdAt: new Date().toISOString() };
+    let reads = 0;
+    const arrivesOn = (...numbers: number[]) => () => {
+      reads = 0;
+      github.respond = (path) => {
+        if (path === "pr view" && numbers.includes(++reads)) {
+          github.comments.push({ ...later, id: `IC_later${reads}` });
+        }
+        return undefined;
+      };
+    };
+    const check = async () => verdict(await verify(fixture));
+    assertEquals(await fixture.trial(arrivesOn(2), check), [`${author.signature}, guarded`]);
+    assertEquals(reads, 4, "one change is read again");
+    assertEquals(
+      await fixture.trial(arrivesOn(2, 4), check),
+      "github changed at no update: the evidence changed while it was being read",
+    );
+  }));
+
+Deno.test("a rewrite has to keep every earlier change", async (t) => {
+  const line = (number: number, text: string) => async ({ commit, dir }: RepairFixture) => {
+    const lines = (await Deno.readTextFile(join(dir, "shared.txt"))).split("\n");
+    return await commit("shared.txt", lines.with(number - 1, text).join("\n"));
+  };
+  const cases: Array<[
+    string,
+    (fixture: RepairFixture) => Promise<unknown>,
+    { lost: true } | { added?: number; replayed: number; adjusted?: number },
+  ]> = [
+    ["leaves out a commit", async ({ git, commit }) => {
+      await git("reset", "-q", "--hard", "HEAD~1");
+      await commit("fourth.txt", "fourth\n");
+    }, { lost: true }],
+    ["takes back part of a commit", async ({ git, dir }) => {
+      await Deno.writeTextFile(
+        join(dir, "shared.txt"),
+        (await Deno.readTextFile(join(dir, "shared.txt"))).replace("a second place", "line 25"),
+      );
+      await git("commit", "-q", "-a", "--amend", "--no-edit");
+    }, { lost: true }],
+    ["changes a moved commit further", async ({ git, dir }) => {
+      await Deno.writeTextFile(
+        join(dir, "shared.txt"),
+        (await Deno.readTextFile(join(dir, "shared.txt"))).replace("a second place", "better"),
+      );
+      await git("commit", "-q", "-a", "--amend", "--no-edit");
+    }, { replayed: 1, adjusted: 1 }],
+    ["resolves a conflict with the target", async (fixture) => {
+      const { git, dir } = fixture;
+      await git("checkout", "-q", "dev");
+      await line(5, "the target's own words")(fixture);
+      await git("checkout", "-q", fixture.pr.headBranch);
+      await git("rebase", "-q", "dev").catch(() => {});
+      const text = await Deno.readTextFile(join(dir, "shared.txt"));
+      await Deno.writeTextFile(
+        join(dir, "shared.txt"),
+        text.replace(/<{7}[^]*?>{7}[^\n]*\n/, "both of them\n"),
+      );
+      await git("-c", "core.editor=true", "commit", "-q", "-a", "--no-edit");
+      await git("-c", "core.editor=true", "rebase", "--continue");
+    }, { replayed: 3, adjusted: 1 }],
+    ["rebases and leaves out a clean merge of the target", async (fixture) => {
+      await fixture.git("reset", "-q", "--hard", "HEAD");
+      await rebase(fixture);
+      await fixture.commit("fourth.txt", "fourth\n");
+    }, { added: 1, replayed: 3 }],
+  ];
+  for (const [name, change, expected] of cases) {
+    await t.step(name, () =>
+      withRepairs(async (fixture, _fx, author) => {
+        const { git } = fixture;
+        const first = await fixture.publish("direct", async () => {
+          if (name.includes("clean merge")) {
+            await git("checkout", "-q", "dev");
+            await fixture.commit("target.txt", "target\n");
+            await git("checkout", "-q", fixture.pr.headBranch);
+            await git("merge", "-q", "--no-ff", "--no-edit", "dev");
+          }
+          await line(15, "a first place")(fixture);
+          await line(25, "a second place")(fixture);
+          await git("reset", "-q", "--soft", "HEAD~2");
+          await git("commit", "-q", "-m", "Two places");
+        });
+        const second = await fixture.publish("direct", () => change(fixture));
+        const result = await verify(fixture);
+        if ("lost" in expected) {
+          assertEquals(
+            verdict(result),
+            `changes conflict at ${second.after.slice(0, 8)}: ` +
+              `the rewrite lost a change from commit ${first.after.slice(0, 8)}`,
+          );
+          return;
+        }
+        assertEquals(verdict(result), Array(2).fill(`${author.signature}, guarded`));
+        if (!result.verified) return;
+        const [, { kind, added, replayed, adjusted }] = result.repairs;
+        assertEquals(
+          [kind, added.length, replayed.length, adjusted.length],
+          ["rewrite", expected.added ?? 0, expected.replayed, expected.adjusted ?? 0],
+        );
+      }));
+  }
+});
+
+Deno.test("a short ID that two commits of the history share names neither", () =>
+  withRepairs(async (fixture, _fx, author) => {
+    const { git, dir } = fixture;
+    // Commit objects that differ only in their message, until two begin with the same 7 digits.
+    const [tree, parent] = [await git("rev-parse", "HEAD^{tree}"), await git("rev-parse", "HEAD")];
+    const person = "Worker <worker@example.com> 1700000000 +0000";
+    const seen = new Map<string, string>();
+    let pair: string[] = [];
+    for (let number = 0; !pair.length && number < 400_000; number++) {
+      const body = `tree ${tree}\nparent ${parent}\nauthor ${person}\ncommitter ${person}\n\n` +
+        `Repair ${number}\n`;
+      const short = createHash("sha1").update(`commit ${body.length}\0${body}`).digest("hex")
+        .slice(0, 7);
+      const other = seen.get(short);
+      if (other) pair = [other, body];
+      seen.set(short, body);
+    }
+    const commits: string[] = [];
+    for (const body of pair) {
+      await Deno.writeTextFile(join(dir, ".git/repair"), body);
+      commits.push(await git("hash-object", "-t", "commit", "-w", ".git/repair"));
+    }
+    assertEquals([commits.length, commits[0].slice(0, 7)], [2, commits[1].slice(0, 7)]);
+    await fixture.publish("direct", () => git("reset", "-q", "--hard", commits[0]));
+    await fixture.publish("direct", () => git("reset", "-q", "--hard", commits[1]));
+    const own = `${author.signature}, guarded`;
+    assertEquals(verdict(await verify(fixture)), [own, own]);
+    const { github } = fixture, short = commits[0].slice(0, 7);
+    const shorten = (index: number) => () =>
+      github.comments[index].body = github.comments[index].body.replace(commits[index], short);
+    const check = async () => String(verdict(await verify(fixture)));
+    assertEquals(
+      await fixture.trial(shorten(0), check),
+      `comment conflict at ${
+        commits[0].slice(0, 8)
+      }: the short ID ${short} names more than one commit`,
+    );
+    // The later comment then names only the commit that it started from.
+    assertMatch(await fixture.trial(shorten(1), check), /^comment conflict at /);
+  }));
+
+for (const tool of ["Codex", "Claude Code"]) {
+  Deno.test(`${tool}: a fix signed for a helper needs that helper's own work on it`, () =>
+    withRepairs(async (fixture, fx, author) => {
+      const signature = tool === "Codex" ? "Codex — GPT-6.1 Terra" : "Claude Code — Sonnet 5.6";
+      const model = tool === "Codex" ? "gpt-6.1-terra" : "claude-sonnet-5-6";
+      const update = await fixture.publish("direct", addsLine("second.txt"), { signature });
+      const held = `session conflict at ${update.after.slice(0, 8)}: ` +
+        `neither the session that pushed nor its helper for this repair ran as ${signature}`;
+      const start = update.at * 1000 - 60_000;
+      const helper = async (
+        { parent = SESSION_B, command = `cd ${REPAIR_FOLDER} && deno test`, ran = model } = {},
+      ) => {
+        if (tool === "Claude Code") {
+          const row = { sessionId: parent, isSidechain: true, parentUuid: null };
+          const rows = [{
+            ...row,
+            type: "assistant",
+            uuid: crypto.randomUUID(),
+            timestamp: new Date(start).toISOString(),
+            message: {
+              role: "assistant",
+              model: ran,
+              content: [{ type: "tool_use", id: "toolu_help", name: "Bash", input: { command } }],
+            },
+          }, {
+            ...row,
+            type: "user",
+            uuid: crypto.randomUUID(),
+            timestamp: new Date(start + 900).toISOString(),
+            toolUseResult: { stdout: "" },
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "toolu_help", content: "" }],
+            },
+          }];
+          const folder = join(author.path.slice(0, -".jsonl".length), "subagents");
+          await Deno.mkdir(folder, { recursive: true });
+          await Deno.writeTextFile(
+            join(folder, "agent-a1.jsonl"),
+            rows.map((item) => JSON.stringify(item) + "\n").join(""),
+          );
+          return;
+        }
+        const spawn = { depth: 1, parent_thread_id: parent };
+        const meta = { source: { subagent: { thread_spawn: spawn } } };
+        const path = await fx.session(SESSION_C, { model: ran, meta });
+        const item = {
+          type: "CommandExecution",
+          id: "help",
+          command: ["/bin/bash", "-lc", command],
+          status: "completed",
+          exit_code: 0,
+          aggregated_output: "",
+        };
+        const turn = { turn_id: "turn-help" };
+        const rows = [
+          { type: "event_msg", payload: { type: "task_started", ...turn } },
+          { type: "turn_context", payload: { ...turn, model: ran } },
+          {
+            type: "event_msg",
+            payload: {
+              type: "item_completed",
+              ...turn,
+              thread_id: SESSION_C,
+              started_at_ms: start,
+              completed_at_ms: start + 900,
+              item,
+            },
+          },
+          { type: "event_msg", payload: { type: "task_complete", ...turn } },
+        ];
+        await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row) + "\n").join(""), {
+          append: true,
+        });
+      };
+      assertEquals(verdict(await verify(fixture)), held, "no helper");
+      await helper();
+      assertEquals(verdict(await verify(fixture)), [`${signature}, guarded`]);
+      await helper({ command: "deno test" });
+      assertEquals(verdict(await verify(fixture)), held, "a helper with other work");
+      await helper({ ran: author.signature.includes("Codex") ? "gpt-6.2-sol" : OPUS_MODEL });
+      assertEquals(verdict(await verify(fixture)), held, "a helper on another model");
+      await helper({ parent: SESSION_A });
+      assertEquals(verdict(await verify(fixture)), held, "another session's helper");
+    }, tool));
+}
+
+Deno.test("a delegated repair needs its own saved result, and others stay with their session", () =>
+  withRepairs(async (fixture, fx, author) => {
+    const signature = "Codex — GPT-6.1 Terra", { pr } = fixture;
+    const own = await fixture.publish("direct", addsLine("second.txt"));
+    const given = await fixture.publish("delegated", addsLine("third.txt"), { signature });
+    await fx.session(SESSION_C, { model: "gpt-6.1-terra" });
+    const at = given.after.slice(0, 8);
+    const assignment = () => ({
+      key: assignmentKey(pr.repository, pr.number, "pr"),
+      skill: "fix-pr",
+      targetKind: "pr",
+      status: "completed",
+      endedReason: "Verified PR action result",
+      worker: { tool: "codex", model: "gpt-6.1-terra", sessionRef: SESSION_C },
+      pullRequest: { number: pr.number, verifiedHead: given.after },
+      prAction: { head: own.after, headBranch: pr.headBranch, baseBranch: "dev" },
+      handoffs: [{
+        id: "handoff-1",
+        outcome: { status: "dispatched", sessionRef: SESSION_C },
+        verifiedTarget: {
+          head: own.after,
+          branch: pr.headBranch,
+          workerSession: SESSION_C,
+          workerAuthor: signature,
+        },
+      }],
+    });
+    type Saved = ReturnType<typeof assignment>;
+    const check = async (change: (saved: Saved) => unknown = () => {}, copies = 1) => {
+      const saved = assignment();
+      change(saved);
+      const record = { runId: "run-1", assignments: Array(copies).fill(saved) };
+      const runs = [{ record }] as unknown as Awaited<ReturnType<typeof listRuns>>;
+      return await verify(fixture, { runs: () => Promise.resolve(runs) });
+    };
+    const result = await check();
+    assertEquals(verdict(result), [`${author.signature}, guarded`, `${signature}, delegated`]);
+    if (!result.verified) return;
+    // Each author keeps only their own commit.
+    assertEquals(result.repairs.map(({ added }) => added), [[own.after], [given.after]]);
+    assertEquals(
+      result.repairs[1].evidence,
+      `run-1 ${assignmentKey(pr.repository, pr.number, "pr")} handoff-1`,
+    );
+
+    const mismatch = `repair-result conflict at ${at}: the saved repair does not match this update`;
+    const trials: Array<[string, (saved: Saved) => unknown, string]> = [
+      ["no result", (saved) => saved.endedReason = "Stopped", mismatch],
+      ["another start", (saved) => saved.prAction.head = fixture.from, mismatch],
+      ["another branch", (saved) => saved.prAction.headBranch = "feature/other", mismatch],
+      ["another target", (saved) => saved.prAction.baseBranch = "main", mismatch],
+      ["a failed handoff", (saved) => saved.handoffs[0].outcome.status = "failed", mismatch],
+      ["another worker", (saved) => saved.handoffs[0].outcome.sessionRef = SESSION_A, mismatch],
+      [
+        "the repair is still active",
+        (saved) => saved.status = "dispatched",
+        "repair-result conflict at no update: a Director repair of this pull request is active",
+      ],
+      [
+        "another signed model",
+        (saved) => saved.handoffs[0].verifiedTarget.workerAuthor = author.signature,
+        `repair-result conflict at ${at}: the signed comment names another model's repair`,
+      ],
+      [
+        "the worker's record shows another model",
+        (saved) => saved.worker.model = "gpt-6.2-sol",
+        `repair-result unreadable at ${at}: the repair worker's own record cannot be verified`,
+      ],
+      [
+        "the result is for another commit",
+        (saved) => saved.pullRequest.verifiedHead = own.before,
+        `session missing at ${at}: no Codex session shows the command that pushed`,
+      ],
+    ];
+    for (const [name, change, expected] of trials) {
+      assertStringIncludes(String(verdict(await check(change))), expected, name);
+    }
+    assertEquals(
+      verdict(await check(undefined, 2)),
+      `repair-result conflict at ${at}: two saved repairs claim the same commit`,
+    );
+    // A worker's own push is not a repair that a session made for itself.
+    assertStringIncludes(
+      String(
+        verdict(
+          await check((saved) => {
+            saved.pullRequest.verifiedHead = own.before;
+            saved.worker.sessionRef = SESSION_B;
+          }),
+        ),
+      ),
+      `at ${own.after.slice(0, 8)}: Director's own worker pushed without a saved result`,
+    );
+    const unreadable = [{ runId: "run-1", unreadable: "damaged" }];
+    assertEquals(
+      verdict(await verify(fixture, { runs: () => Promise.resolve(unreadable) })),
+      "repair-result unreadable at no update: a saved Director run cannot be read",
+    );
+  }));

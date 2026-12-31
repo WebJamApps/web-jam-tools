@@ -4,15 +4,33 @@
  */
 import { join } from "@std/path";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
-import { verifyDraftAuthor } from "./draft_author.ts";
-import { DraftHold, isGithubRemote } from "./draft_publication.ts";
+import { parseTranscriptJsonl } from "../../hooks/lib/select_transcript_entry.ts";
+import { agyLaunchAuthor } from "../../scripts/running-model.ts";
+import { findSessionFiles, readAuthorRoster } from "../shared/codex_running_model.ts";
+import { claudeCommands, readClaudeRecord } from "./claude_session.ts";
+import { completedAgyEvidence } from "./completed_agy.ts";
+import { readEnv, signedBy, verifyDraftAuthor } from "./draft_author.ts";
+import {
+  agyCommands,
+  codexCommands,
+  codexPending,
+  DraftHold,
+  isGithubRemote,
+  namesRepair,
+  repairedBefore,
+  repairPushedBy,
+  type SessionCommand,
+  stillRepairing,
+} from "./draft_publication.ts";
 import { checkReviewForm } from "../../scripts/gh-write/guard.ts";
 import { isoTimestampMs, stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import {
+  BranchCheckError,
   ChangedEvidenceError,
   compareBaseToTip,
   compareTipToHead,
+  evidenceChanged,
   extractCompareCommits,
   isBranchName,
   isCommitSha,
@@ -32,10 +50,12 @@ import {
   verifyIssueLink,
 } from "./issue_pr_links.ts";
 import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
-import type { RunRecord } from "./record.ts";
+import { type Assignment, assignmentKey, isActive, type RunRecord } from "./record.ts";
+import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { signedReviewer } from "./review_decision.ts";
 import { statedRange } from "./review_range.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
+import { listRuns } from "./store.ts";
 
 const ID_RE = /^[A-Za-z0-9_=-]{1,200}$/;
 const TRUSTED_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
@@ -349,6 +369,8 @@ interface SeriesCommit {
   sha: string;
   parents: string[];
   tree: string;
+  /** When Git says that the change was first made. A rebase keeps it. */
+  date: string;
   /** The author and co-authors that Git records. */
   authors: string;
 }
@@ -372,12 +394,12 @@ async function readSeries(
     "--no-show-signature",
     "--reverse",
     "--topo-order",
-    "--format=%H%x1f%P%x1f%T%x1f%an%x1f%ae%x1f%(trailers:key=Co-authored-by,separator=%x1e)",
+    "--format=%H%x1f%P%x1f%T%x1f%at%x1f%an%x1f%ae%x1f%(trailers:key=Co-authored-by,separator=%x1e)",
     `${base}..${tip}`,
   ]);
   const commits = log.stdout.split("\0").filter(Boolean).map((row) => {
-    const [sha, parents, tree, ...authors] = row.split("\x1f");
-    return { sha, parents: parents?.split(" "), tree, authors: authors.join("\x1f") };
+    const [sha, parents, tree, date, ...authors] = row.split("\x1f");
+    return { sha, parents: parents?.split(" "), tree, date, authors: authors.join("\x1f") };
   });
   if (
     log.code !== 0 ||
@@ -395,6 +417,64 @@ async function changedObjects(gitDir: string, commits: string[]): Promise<string
   if (code !== 0) throw new FullReview("missing-git-object");
   return stdout.split("\0").filter((row) => row.startsWith(":"))
     .flatMap((row) => row.split(" ").slice(2, 4)).filter((id) => !/^0+$/.test(id));
+}
+
+/** Replays commits and compares trees without writing to the repository. */
+interface Replayer {
+  /** The tree that a three-way merge gives, and whether Git had to leave a conflict in it. */
+  merge(base: string | undefined, onto: string, commit: string): Promise<
+    { tree: string; conflict: boolean }
+  >;
+  diff(from: string, to: string): Promise<string>;
+}
+
+/** Git writes the replayed trees to a temporary directory and leaves the repository alone. */
+async function withReplayer<T>(gitDir: string, use: (replay: Replayer) => Promise<T>): Promise<T> {
+  const scratch = await Deno.makeTempDir({ prefix: "review-replay-" });
+  const run = (args: string[]) =>
+    runGit(["-c", "core.attributesFile=/dev/null", ...args], {
+      cwd: scratch,
+      env: {
+        GIT_DIR: gitDir,
+        GIT_OBJECT_DIRECTORY: scratch,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: join(gitDir, "objects"),
+      },
+    });
+  try {
+    return await use({
+      async merge(base, onto, commit) {
+        const { code, stdout } = await run([
+          "merge-tree",
+          "--write-tree",
+          "--no-messages",
+          ...(base ? [`--merge-base=${base}`] : []),
+          onto,
+          commit,
+        ]);
+        const tree = stdout.split("\n")[0];
+        if (code > 1 || !isCommitSha(tree)) throw new FullReview("missing-git-object");
+        return { tree, conflict: code === 1 };
+      },
+      async diff(from, to) {
+        const { code, stdout } = await run([
+          "diff-tree",
+          "-r",
+          "-p",
+          "-U0",
+          "--no-renames",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-color",
+          from,
+          to,
+        ]);
+        if (code !== 0) throw new FullReview("missing-git-object");
+        return stdout;
+      },
+    });
+  } finally {
+    await Deno.remove(scratch, { recursive: true });
+  }
 }
 
 /**
@@ -435,35 +515,14 @@ async function rebasedPrefix(
     ...steps.flatMap((step) => [step.old.tree, step.new.tree]),
     ...await changedObjects(gitDir, steps.flatMap((step) => [step.old.sha, step.new.sha])),
   ]);
-  const scratch = await Deno.makeTempDir({ prefix: "review-replay-" });
-  try {
+  await withReplayer(gitDir, async (replay) => {
     for (const step of steps) {
       if (step.old.authors !== step.new.authors) throw new FullReview("replay-author-mismatch");
-      // Git writes the replayed trees to a temporary directory and leaves the repository alone.
-      const { code, stdout } = await runGit([
-        "-c",
-        "core.attributesFile=/dev/null",
-        "merge-tree",
-        "--write-tree",
-        "--no-messages",
-        `--merge-base=${step.oldParent}`,
-        step.newParent,
-        step.old.sha,
-      ], {
-        cwd: scratch,
-        env: {
-          GIT_DIR: gitDir,
-          GIT_OBJECT_DIRECTORY: scratch,
-          GIT_ALTERNATE_OBJECT_DIRECTORIES: join(gitDir, "objects"),
-        },
-      });
-      if (code === 1) throw new FullReview("replay-conflict");
-      if (code !== 0) throw new FullReview("missing-git-object");
-      if (gitLine(stdout) !== step.new.tree) throw new FullReview("replay-tree-mismatch");
+      const { tree, conflict } = await replay.merge(step.oldParent, step.newParent, step.old.sha);
+      if (conflict) throw new FullReview("replay-conflict");
+      if (tree !== step.new.tree) throw new FullReview("replay-tree-mismatch");
     }
-  } finally {
-    await Deno.remove(scratch, { recursive: true });
-  }
+  });
   return {
     base: before.base,
     commits: facts.commits.slice(0, steps.length),
@@ -1302,4 +1361,912 @@ export async function releasedDraftCheckout(
     throw new DraftHold(JUDGE_AGAIN);
   }
   return await verifyDraftAuthor(pr, author.author, options);
+}
+
+/** One move of a branch, as GitHub recorded it. */
+export interface BranchUpdate {
+  id: number;
+  at: string;
+  /** GitHub's own word for the move, such as "push" or "force_push". */
+  kind: string;
+  before: string;
+  after: string;
+}
+
+export interface RepairComment {
+  id: string;
+  body: string;
+  createdAt: string;
+  edited: boolean;
+  /** Whether a member of the repository wrote it. Anyone can comment on a public repository. */
+  trusted: boolean;
+}
+
+/** What GitHub says about the pull request, its target and its branch, from one consistent read. */
+export interface RepairFacts {
+  head: string;
+  headBranch: string;
+  baseBranch: string;
+  /** The live tip of the target branch, which the reported base has to lead to. */
+  baseTip: string;
+  /** Every recorded move of the source branch, newest first. */
+  updates: BranchUpdate[];
+  comments: RepairComment[];
+}
+
+export interface RepairSource {
+  read(pr: PullRequest): Promise<RepairFacts>;
+  /** The model label of a signed author. It refuses a name that is not on the roster. */
+  label(author: string): Promise<string>;
+}
+
+export type RepairCheck =
+  | "github"
+  | "target-branch"
+  | "history"
+  | "changes"
+  | "comment"
+  | "repair-result"
+  | "git-record"
+  | "session"
+  | "local-work";
+
+/** The first thing that could not be verified. Every kind holds the update. */
+export interface RepairGap {
+  check: RepairCheck;
+  /** `missing` evidence was read and is not there. `unreadable` evidence could not be read. */
+  kind: "conflict" | "missing" | "unreadable" | "changed";
+  reason: string;
+  update?: { before: string; after: string };
+}
+
+/** One update of the branch with the author who published it. */
+export interface VerifiedRepair {
+  before: string;
+  after: string;
+  at: string;
+  kind: "push" | "rewrite";
+  author: string;
+  label: string;
+  comment: string;
+  /** A Director assignment, or a session's own guarded push. */
+  route: "delegated" | "guarded";
+  /** The assignment and handoff, or the session and command, that published it. */
+  evidence: string;
+  /** Commits that this author added, oldest first. */
+  added: string[];
+  /** Earlier commits that a rewrite moved. Their changes stay with their own authors. */
+  replayed: Array<{ from: string; to: string }>;
+  /** Moved commits, by their new IDs, in which this author changed or resolved something. */
+  adjusted: string[];
+}
+
+export type RepairSequence =
+  | { verified: true; from: string; head: string; repairs: VerifiedRepair[]; digest: string }
+  | { verified: false; from: string; head: string; gap: RepairGap };
+
+/** Test seams for evidence that a fixture cannot hold. */
+export interface RepairDependencies {
+  runs?: typeof listRuns;
+  workerAuthor?: (assignment: Assignment, options: DirectorOptions) => Promise<string>;
+}
+
+class Gap extends Error {
+  constructor(
+    readonly check: RepairCheck,
+    readonly kind: RepairGap["kind"],
+    reason: string,
+  ) {
+    super(reason);
+  }
+}
+
+/** GitHub and this computer's clock can disagree by this much about one push. */
+const CLOCK_SECONDS = 60;
+const brief = (commit: string) => commit.slice(0, 8);
+
+/** The updates from a saved commit to the live head, oldest first, with none left out. */
+function updatesSince(from: string, { head, updates }: RepairFacts): BranchUpdate[] {
+  if (from === head && updates[0]?.after !== head) {
+    throw new Gap("history", "conflict", "GitHub's branch history does not end at the live head");
+  }
+  // The oldest arrival at the saved commit, so nothing that happened after it is passed over.
+  const start = updates.findLastIndex(({ after }) => after === from);
+  if (start < 0) {
+    throw new Gap("history", "missing", `GitHub's branch history does not hold ${brief(from)}`);
+  }
+  const since = updates.slice(0, start).reverse();
+  let at = from;
+  for (const { kind, before, after } of since) {
+    if (before !== at) {
+      throw new Gap(
+        "history",
+        "missing",
+        `GitHub's branch history has no update from ${brief(at)} to ${brief(before)}`,
+      );
+    }
+    if (kind !== "push" && kind !== "force_push") {
+      throw new Gap("history", "conflict", `the branch was not only pushed to after ${brief(at)}`);
+    }
+    at = after;
+  }
+  if (at !== head) {
+    throw new Gap("history", "missing", `GitHub's branch history ends at ${brief(at)}`);
+  }
+  return since;
+}
+
+interface PathChange {
+  mode?: string;
+  /** Line ranges of the older file, or nothing when the whole file changed as one. */
+  ranges?: Array<[number, number]>;
+}
+
+/** Where a zero-context diff changed each file, in the lines of its older side. */
+function changedRanges(diff: string): Map<string, PathChange> {
+  const files = new Map<string, PathChange>();
+  let file: PathChange = {};
+  for (const line of diff.split("\n")) {
+    // Every line of a file's own text begins with a sign, so these can only be Git's headers.
+    if (line.startsWith("diff --git ")) files.set(line, file = {});
+    else if (/^(?:new|deleted)(?: file)? mode /.test(line)) file.mode = line;
+    const [, first, count = "1"] = /^@@ -(\d+)(?:,(\d+))? \+/.exec(line) ?? [];
+    if (first === undefined) continue;
+    const start = Number(first), length = Number(count);
+    // An addition replaces no line. It sits between the line that it names and the next one.
+    (file.ranges ??= []).push(length ? [start, start + length - 1] : [start + 0.5, start + 0.5]);
+  }
+  return files;
+}
+
+/** Whether some place that `expected` changes was left exactly as it was before. */
+function losesChange(expected: string, actual: string): boolean {
+  const kept = changedRanges(actual);
+  return [...changedRanges(expected)].some(([path, change]) => {
+    const other = kept.get(path);
+    if (!other || (change.mode && change.mode !== other.mode)) return true;
+    return other.ranges !== undefined &&
+      change.ranges?.some(([start, end]) =>
+        !other.ranges!.some(([from, to]) => from <= end + 1 && to >= start - 1)
+      );
+  });
+}
+
+/**
+ * What one update did to the pull request. An ordinary push only adds commits. A rewrite has to
+ * hold every earlier commit again, and each is replayed to see what the rewrite made of it. A
+ * change that is gone without a commit that removes it is a loss, and nobody can say who meant it.
+ */
+async function updateChanges(
+  gitDir: string,
+  baseTip: string,
+  { before, after }: BranchUpdate,
+): Promise<Pick<VerifiedRepair, "kind" | "added" | "replayed" | "adjusted">> {
+  const old = await readSeries(gitDir, baseTip, before);
+  const now = await readSeries(gitDir, baseTip, after);
+  const ancestry = await runGit([
+    "--git-dir",
+    gitDir,
+    "merge-base",
+    "--is-ancestor",
+    before,
+    after,
+  ]);
+  if (ancestry.code > 1) throw new FullReview("missing-git-object");
+  if (ancestry.code === 0) {
+    const known = new Set(old.commits.map(({ sha }) => sha));
+    const added = now.commits.map(({ sha }) => sha).filter((sha) => !known.has(sha));
+    return { kind: "push", added, replayed: [], adjusted: [] };
+  }
+  // The target's own commit in each merge that brought the target into the branch.
+  const merged = new Map<string, string>();
+  for (const { sha, parents } of [...old.commits, ...now.commits]) {
+    if (parents.length !== 2) continue;
+    for (const parent of parents) {
+      const { code } = await runGit(
+        ["--git-dir", gitDir, "merge-base", "--is-ancestor", parent, baseTip],
+      );
+      if (code > 1) throw new FullReview("missing-git-object");
+      if (code === 0) merged.set(sha, parent);
+    }
+  }
+  return await withReplayer(gitDir, async (replay) => {
+    const replayed: VerifiedRepair["replayed"] = [], adjusted: string[] = [];
+    const remaining = [...now.commits], kept = new Set<string>();
+    let tip = now.base;
+    for (const commit of old.commits) {
+      const same = remaining.findIndex(({ sha }) => sha === commit.sha);
+      if (same >= 0) {
+        // A rewrite can begin after this commit and leave it as it was.
+        remaining.splice(0, same + 1);
+        tip = commit.sha;
+        kept.add(tip);
+        continue;
+      }
+      const lost = () =>
+        new Gap(
+          "changes",
+          "conflict",
+          `the rewrite lost a change from commit ${brief(commit.sha)}`,
+        );
+      // A merge is compared with the target that it merged, which covers its own resolutions.
+      const parent = commit.parents.length > 1 ? merged.get(commit.sha) : commit.parents[0];
+      const at = remaining.findIndex((item) =>
+        commit.parents.length > 1
+          ? parent !== undefined && merged.has(item.sha)
+          : item.parents.length === 1 && item.date === commit.date &&
+            item.authors === commit.authors
+      );
+      if (at < 0) {
+        const [first, second, ...others] = commit.parents;
+        if (others.length) throw lost();
+        // A rebase leaves out a merge, or a commit that the target already holds. Neither is a
+        // loss when Git made the whole merge itself, or when the commit would change nothing.
+        const result = second
+          ? await replay.merge(undefined, first, second)
+          : await replay.merge(first, tip, commit.sha);
+        const unchanged = second
+          ? result.tree === commit.tree
+          : await replay.diff(tip, result.tree) === "";
+        if (result.conflict || !unchanged) throw lost();
+        continue;
+      }
+      const moved = remaining[at];
+      const onto = merged.get(moved.sha) ?? moved.parents[0];
+      remaining.splice(0, at + 1);
+      const { tree } = await replay.merge(parent, onto, commit.sha);
+      if (tree !== moved.tree) {
+        const [expected, actual] = await Promise.all(
+          [tree, moved.tree].map((result) => replay.diff(onto, result)),
+        );
+        if (losesChange(expected, actual)) throw lost();
+        adjusted.push(moved.sha);
+      }
+      replayed.push({ from: commit.sha, to: moved.sha });
+      kept.add(moved.sha);
+      tip = moved.sha;
+    }
+    const added = now.commits.map(({ sha }) => sha).filter((sha) => !kept.has(sha));
+    return { kind: "rewrite", added, replayed, adjusted };
+  });
+}
+
+/** The one signed comment for each update, found by the full commit IDs that it names. */
+function signedComments(
+  updates: readonly BranchUpdate[],
+  history: ReadonlySet<string>,
+  comments: readonly RepairComment[],
+) {
+  const signed = comments.flatMap((comment) => {
+    const author = comment.trusted ? signature(comment.body, "Fixed") : undefined;
+    if (!author) return [];
+    const named = [...comment.body.matchAll(/(?<![\w-])[0-9a-f]{7,40}(?![\w-])/gi)].map(([id]) => ({
+      id,
+      commits: [...history].filter((commit) => commit.startsWith(id.toLowerCase())),
+    }));
+    // A comment can also name the commit that it started from, so its latest update is its own.
+    const own = updates.findLastIndex(({ after }) =>
+      named.some(({ commits }) => commits.length === 1 && commits[0] === after)
+    );
+    return [{ comment, author, named, own }];
+  });
+  return (index: number) => {
+    const { after, at } = updates[index];
+    const found = signed.filter(({ own }) => own === index);
+    if (!found.length) {
+      const unclear = signed.flatMap(({ named }) => named)
+        .find(({ commits }) => commits.length > 1 && commits.includes(after));
+      if (unclear) {
+        throw new Gap(
+          "comment",
+          "conflict",
+          `the short ID ${unclear.id} names more than one commit`,
+        );
+      }
+      throw new Gap("comment", "missing", `no signed fix comment names ${brief(after)}`);
+    }
+    if (found.length > 1) {
+      throw new Gap("comment", "conflict", `two signed fix comments name ${brief(after)}`);
+    }
+    const [{ comment, author }] = found;
+    if (comment.edited) throw new Gap("comment", "conflict", "the signed fix comment was edited");
+    if (Date.parse(comment.createdAt) < Date.parse(at) - CLOCK_SECONDS * 1000) {
+      throw new Gap("comment", "conflict", "the signed fix comment is older than the push");
+    }
+    return { comment, author };
+  };
+}
+
+/** When this computer's Git says that it pushed a commit to the branch, in whole seconds. */
+async function recordedPush(gitDir: string, branch: string, update: BranchUpdate): Promise<number> {
+  const { code, stdout } = await runGit([
+    "--git-dir",
+    gitDir,
+    "log",
+    "--walk-reflogs",
+    "--no-show-signature",
+    "--date=unix",
+    "--format=%H%x00%gd%x00%gs",
+    `refs/remotes/origin/${branch}`,
+    "--",
+  ]);
+  const entries = (code === 0 ? stdout : "").split("\n").map((line) => line.split("\0"))
+    .filter(([commit]) => commit === update.after);
+  const pushes = entries.filter(([, , action]) => action === "update by push")
+    .map(([, name]) => Number(/@\{(\d+)\}$/.exec(name)?.[1] ?? NaN));
+  if (!pushes.length) {
+    throw new Gap(
+      "git-record",
+      "missing",
+      entries.length
+        ? `Git on this computer fetched ${brief(update.after)} and has no record of pushing it`
+        : `Git on this computer has no record of ${brief(update.after)} on this branch`,
+    );
+  }
+  const near = pushes.filter((time) =>
+    Math.abs(time - Date.parse(update.at) / 1000) <= CLOCK_SECONDS
+  );
+  if (near.length !== 1) {
+    throw new Gap("git-record", "conflict", "Git's time for this push does not match GitHub's");
+  }
+  return near[0];
+}
+
+const SURFACES = ["Codex", "Claude Code", "agy"] as const;
+type Surface = typeof SURFACES[number];
+
+interface RepairSession {
+  id: string;
+  path: string;
+  /** Missing when the record names this repair and cannot be read. */
+  commands?: SessionCommand[];
+  /** Calls that have no result yet, for a tool that lists only finished commands. */
+  pending: string[];
+}
+
+const codexHome = (options: DirectorOptions) => {
+  const env = readEnv(options);
+  return join(env("CODEX_HOME") ?? join(env("HOME") ?? "", ".codex"), "sessions");
+};
+
+/** Codex names each record for the local day on which it began. A day is allowed for the zone. */
+const codexRecords = async (options: DirectorOptions, startedBy: number): Promise<string[]> =>
+  (await findSessionFiles(codexHome(options), ".jsonl")).filter((path) => {
+    const [, day] = /rollout-(\d{4}-\d\d-\d\d)T[^/]*$/.exec(path) ?? [];
+    return !day || Date.parse(day) <= (startedBy + 86_400) * 1000;
+  });
+
+const recordId = (path: string) =>
+  /([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.jsonl$/.exec(path)?.[1] ??
+    path.split("/").at(-1)!.slice(0, -".jsonl".length);
+
+/** The complete lines of a record. One that is still being written can end in part of a line. */
+async function recordText(path: string): Promise<string> {
+  const text = await Deno.readTextFile(path);
+  return text.slice(0, text.lastIndexOf("\n") + 1);
+}
+
+/** Every main session record that this tool keeps on this computer. */
+async function sessionRecords(
+  surface: Surface,
+  until: number,
+  options: DirectorOptions,
+): Promise<string[]> {
+  if (surface === "Codex") return await codexRecords(options, until);
+  const home = readEnv(options)("HOME") ?? "";
+  const root = join(home, surface === "agy" ? ".gemini/antigravity-cli/brain" : ".claude/projects");
+  const paths: string[] = [];
+  for await (const { name, isDirectory } of Deno.readDir(root)) {
+    if (!isDirectory) continue;
+    if (surface === "Claude Code") {
+      for await (const file of Deno.readDir(join(root, name))) {
+        if (file.isFile && file.name.endsWith(".jsonl")) paths.push(join(root, name, file.name));
+      }
+      continue;
+    }
+    // The full transcript keeps text that the ordinary one shortens.
+    for (const file of ["transcript_full.jsonl", "transcript.jsonl"]) {
+      const path = join(root, name, ".system_generated/logs", file);
+      if (!await Deno.stat(path).catch(() => undefined)) continue;
+      paths.push(path);
+      break;
+    }
+  }
+  return paths;
+}
+
+/** This tool's sessions that name the repair and were written to between two times. */
+async function repairSessions(
+  surface: Surface,
+  [since, until]: readonly [number, number],
+  pr: PullRequest,
+  options: DirectorOptions,
+): Promise<RepairSession[]> {
+  const target = { repository: pr.repository, branch: pr.headBranch!, number: pr.number };
+  const sessions: RepairSession[] = [];
+  for (const path of await sessionRecords(surface, until, options)) {
+    const { mtime } = await Deno.stat(path);
+    if (mtime && mtime.getTime() < since * 1000) continue;
+    const text = await recordText(path);
+    if (!namesRepair(text, target)) continue;
+    const id = surface === "agy"
+      ? path.slice(0, path.indexOf("/.system_generated/")).split("/").at(-1)!
+      : recordId(path);
+    try {
+      // The Codex reader passes over rows of other kinds, so a damaged row is looked for here.
+      if (/^(?!\{.*\}$)./m.test(text)) throw new Error("The session record is damaged");
+      const commands = surface === "Codex"
+        ? codexCommands(text, id)
+        : surface === "agy"
+        ? agyCommands(text, id)
+        : claudeCommands(await readClaudeRecord(id, readEnv(options)));
+      sessions.push({
+        id,
+        path,
+        commands,
+        pending: surface === "Codex" ? codexPending(text) : [],
+      });
+    } catch {
+      sessions.push({ id, path, pending: [] });
+    }
+  }
+  return sessions;
+}
+
+/** The first line of a record, which can be long, without the rest of a large file. */
+async function firstLine(path: string): Promise<string> {
+  const file = await Deno.open(path);
+  let text = "";
+  for await (const part of file.readable.pipeThrough(new TextDecoderStream())) {
+    const end = part.indexOf("\n");
+    if (end >= 0) return text + part.slice(0, end);
+    text += part;
+  }
+  return text;
+}
+
+/** The helpers that a session started before a time, each with its own commands and models. */
+async function sessionHelpers(
+  surface: Surface,
+  { id, path }: RepairSession,
+  pushedAt: number,
+  options: DirectorOptions,
+): Promise<Array<RepairSession & { models: string[] }>> {
+  // Antigravity signs only for the conversation itself.
+  if (surface === "agy") return [];
+  const helpers = [];
+  if (surface === "Codex") {
+    for (const file of await codexRecords(options, pushedAt)) {
+      const head = await firstLine(file).then(JSON.parse).catch(() => undefined);
+      const meta = head?.type === "session_meta" ? head.payload : undefined;
+      const parent = meta?.source?.subagent?.thread_spawn?.parent_thread_id;
+      if (parent !== id || (meta.parent_thread_id ?? parent) !== id) continue;
+      const text = await recordText(file);
+      helpers.push({
+        id: String(meta.id),
+        path: file,
+        commands: codexCommands(text, String(meta.id)),
+        pending: codexPending(text),
+      });
+    }
+  } else {
+    const folder = join(path.slice(0, -".jsonl".length), "subagents");
+    const files = await findSessionFiles(folder, ".jsonl").catch((error) => {
+      if (error instanceof Deno.errors.NotFound) return [];
+      throw error;
+    });
+    for (const file of files) {
+      const rows = parseTranscriptJsonl(await recordText(file), true)
+        .filter((row) => row.sessionId === id).map((row) => ({ ...row, isSidechain: false }));
+      const commands = claudeCommands({ sessionId: id, path: file, rows });
+      helpers.push({ id: recordId(file), path: file, commands, pending: [] });
+    }
+  }
+  return helpers.map((helper) => ({
+    ...helper,
+    models: [...new Set(helper.commands.map(({ model }) => model ?? ""))],
+  }));
+}
+
+/** Whether this model is the one that a signature names, on the tool that it names. */
+async function ranAs(
+  surface: Surface,
+  author: string,
+  model: string,
+  options: DirectorOptions,
+): Promise<boolean> {
+  if (surface !== "agy") return await signedBy(author, model, options);
+  const roster = await (options.readRoster ?? readAuthorRoster)();
+  try {
+    return agyLaunchAuthor(model, roster) === author;
+  } catch {
+    return false;
+  }
+}
+
+interface GuardedEvidence {
+  gitDir: string;
+  /** Sessions that Director gave a repair of this pull request. */
+  assigned: ReadonlySet<string>;
+  /** Each tool's sessions that name the repair. They are read once for the whole sequence. */
+  sessions(surface: Surface): Promise<RepairSession[]>;
+}
+
+/**
+ * Verify that one session's own guarded push published this update and its comment. A session can
+ * sign for a helper that made the fix. Then the helper has to be one that it started, whose own
+ * record shows work on this repair before the push, on the signed model alone.
+ */
+async function guardedRepair(
+  pr: PullRequest,
+  update: BranchUpdate,
+  { comment, author }: { comment: RepairComment; author: string },
+  { gitDir, assigned, sessions: read }: GuardedEvidence,
+  options: DirectorOptions,
+): Promise<string> {
+  const pushedAt = await recordedPush(gitDir, pr.headBranch!, update);
+  const surface = SURFACES.find((name) => author.startsWith(`${name} — `));
+  if (!surface) throw new Gap("comment", "conflict", "the signature names no known tool");
+  const repair = {
+    repository: pr.repository,
+    branch: pr.headBranch!,
+    number: pr.number,
+    before: update.before,
+    head: update.after,
+  };
+  const unreadable = () =>
+    new Gap("session", "unreadable", `a ${surface} session for this repair cannot be read`);
+  const sessions = await read(surface).catch(() => {
+    throw unreadable();
+  });
+  const found = [];
+  let hold: DraftHold | undefined;
+  for (const session of sessions) {
+    if (!session.commands) continue;
+    try {
+      const home = readEnv(options)("HOME") ?? "";
+      const pushed = repairPushedBy(session.commands, pushedAt, home, repair);
+      if (pushed) found.push({ session, commands: session.commands, ...pushed });
+    } catch (error) {
+      if (!(error instanceof DraftHold)) throw error;
+      hold ??= error;
+    }
+  }
+  if (hold) throw new Gap("session", "conflict", hold.message);
+  if (sessions.some(({ commands }) => !commands)) throw unreadable();
+  if (!found.length) {
+    throw new Gap(
+      "session",
+      "missing",
+      `no ${surface} session shows the command that pushed ${brief(update.after)}`,
+    );
+  }
+  if (found.length > 1) {
+    throw new Gap("session", "conflict", "two sessions could both have pushed this commit");
+  }
+  const [{ session, commands, command, posts }] = found;
+  if (assigned.has(session.id)) {
+    throw new Gap(
+      "repair-result",
+      "missing",
+      "Director's own worker pushed without a saved result",
+    );
+  }
+  if (!command.model) {
+    throw new Gap("session", "missing", "the session does not show which model pushed this commit");
+  }
+  let helper: RepairSession | undefined;
+  if (!await ranAs(surface, author, command.model, options)) {
+    const helpers = await sessionHelpers(surface, session, pushedAt, options).catch(() => {
+      throw unreadable();
+    });
+    for (const item of helpers) {
+      if (!repairedBefore(item.commands!, pushedAt, repair)) continue;
+      const signed = await Promise.all(
+        item.models.map((model) => ranAs(surface, author, model, options)),
+      );
+      if (signed.every(Boolean)) helper = item;
+    }
+    if (!helper) {
+      throw new Gap(
+        "session",
+        "conflict",
+        `neither the session that pushed nor its helper for this repair ran as ${author}`,
+      );
+    }
+  }
+  const created = Math.floor(Date.parse(comment.createdAt) / 1000);
+  const posted = posts.filter(({ start, end }) =>
+    Math.floor(start / 1000) <= created && created <= Math.floor(end! / 1000)
+  );
+  if (posted.length !== 1) {
+    throw new Gap(
+      "session",
+      "conflict",
+      "the session did not post the signed comment that GitHub has",
+    );
+  }
+  if (
+    stillRepairing(commands, session.pending, repair) ||
+    (helper && stillRepairing(helper.commands!, helper.pending, repair))
+  ) {
+    throw new Gap("session", "conflict", "the session that pushed is still working on this repair");
+  }
+  const by = helper ? ` for helper ${helper.id}` : "";
+  return `${surface} ${session.id} ${command.id} ${posted[0].id}${by}`;
+}
+
+interface DelegatedRepair {
+  run: string;
+  assignment: Assignment;
+}
+
+/** Match one saved Director result to an update, or nothing when no assignment published it. */
+async function delegatedRepair(
+  pr: PullRequest,
+  update: BranchUpdate,
+  author: string,
+  repairs: readonly DelegatedRepair[],
+  options: DirectorOptions,
+  { workerAuthor }: RepairDependencies,
+): Promise<string | undefined> {
+  const found = repairs.filter(({ assignment }) =>
+    assignment.pullRequest?.verifiedHead === update.after
+  );
+  if (!found.length) return undefined;
+  if (found.length > 1) {
+    throw new Gap("repair-result", "conflict", "two saved repairs claim the same commit");
+  }
+  const [{ run, assignment }] = found;
+  const handoff = assignment.handoffs.at(-1), target = handoff?.verifiedTarget;
+  const { prAction: action, worker } = assignment;
+  if (
+    !["Verified PR action result", "Verified repair checks failed"]
+      .includes(assignment.endedReason ?? "") ||
+    action?.head !== update.before || action.headBranch !== pr.headBranch ||
+    action.baseBranch !== pr.baseBranch || handoff?.outcome?.status !== "dispatched" ||
+    handoff.outcome.sessionRef !== worker.sessionRef ||
+    (target &&
+      (target.head !== update.before || target.branch !== pr.headBranch ||
+        target.workerSession !== worker.sessionRef))
+  ) {
+    throw new Gap("repair-result", "conflict", "the saved repair does not match this update");
+  }
+  const read = workerAuthor ??
+    (async () =>
+      worker.tool === "agy"
+        ? (await completedAgyEvidence(assignment, options)).author
+        : await verifiedWorkerAuthor(worker, options));
+  const verified = await read(assignment, options).catch(() => {
+    throw new Gap(
+      "repair-result",
+      "unreadable",
+      "the repair worker's own record cannot be verified",
+    );
+  });
+  if (verified !== author || (target && target.workerAuthor !== author)) {
+    throw new Gap("repair-result", "conflict", "the signed comment names another model's repair");
+  }
+  return `${run} ${assignment.key} ${handoff.id}`;
+}
+
+/** Refuse work on this computer that belongs to the branch and that no update published. */
+async function settledLocally(
+  gitDir: string,
+  { headBranch, number }: PullRequest,
+  published: readonly string[],
+): Promise<string> {
+  const unreadable = () =>
+    new Gap("local-work", "unreadable", "Git cannot read the local work for this branch");
+  const branches = [`refs/heads/fix-pr/${number}`, `refs/heads/${headBranch}`];
+  const refs = await runGit([
+    "--git-dir",
+    gitDir,
+    "for-each-ref",
+    "--format=%(refname)%00%(objectname)",
+    ...branches,
+  ]);
+  const listing = await runGit(["--git-dir", gitDir, "worktree", "list", "--porcelain", "-z"]);
+  if (refs.code !== 0 || listing.code !== 0) throw unreadable();
+  for (const line of refs.stdout.split("\n").filter(Boolean)) {
+    const [ref, tip] = line.split("\0");
+    if (!branches.includes(ref)) continue;
+    const inside = await Promise.all(
+      published.map(async (commit) =>
+        (await runGit(["--git-dir", gitDir, "merge-base", "--is-ancestor", tip, commit])).code === 0
+      ),
+    );
+    if (!inside.includes(true)) {
+      throw new Gap(
+        "local-work",
+        "conflict",
+        `the local branch ${ref.slice("refs/heads/".length)} holds commits that were not published`,
+      );
+    }
+  }
+  const checkouts = listing.stdout.split("\0\0").filter(Boolean).map((row) => row.split("\0"))
+    .filter((row) =>
+      row[0] === `worktree /tmp/fix-pr-${number}` ||
+      branches.some((ref) => row.includes(`branch ${ref}`))
+    ).filter((row) => !row.some((field) => field.startsWith("prunable")));
+  for (const row of checkouts) {
+    const path = row[0].slice("worktree ".length);
+    const status = await runGit(
+      ["-C", path, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      { env: { GIT_OPTIONAL_LOCKS: "0" } },
+    );
+    if (status.code !== 0) throw unreadable();
+    if (status.stdout || !published.some((commit) => row.includes(`HEAD ${commit}`))) {
+      throw new Gap("local-work", "conflict", `the checkout ${path} holds unpublished work`);
+    }
+  }
+  return JSON.stringify([refs.stdout, checkouts]);
+}
+
+/** Read GitHub, and say which check failed when it does not answer or the answer conflicts. */
+async function readRepairs(pr: PullRequest, source: RepairSource): Promise<RepairFacts> {
+  try {
+    return await source.read(pr);
+  } catch (error) {
+    if (evidenceChanged(error)) {
+      throw new Gap("github", "changed", "the pull request changed while it was being read");
+    }
+    const code = error instanceof BranchCheckError ? error.code : undefined;
+    const target = code?.startsWith("base");
+    throw new Gap(
+      target ? "target-branch" : "github",
+      code === "baseUnrelatedHistory" || code === "baseCompareInconsistent"
+        ? "conflict"
+        : "unreadable",
+      target
+        ? `the target branch cannot be compared: ${(error as Error).message}`
+        : "GitHub's evidence for this pull request cannot be read",
+    );
+  }
+}
+
+/**
+ * Say who published each update of a pull request after a saved commit ("A finished draft with
+ * later repairs" in `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`). The
+ * answer is the complete sequence, or the first check that failed. It reads GitHub, Git, Director's
+ * runs and the sessions on this computer, and it changes none of them.
+ *
+ * A verified sequence says who published what. It is not an approval, and the caller still checks
+ * the saved commit's own author.
+ */
+export async function verifyRepairs(
+  pr: PullRequest,
+  from: string,
+  source: RepairSource,
+  options: DirectorOptions = {},
+  dependencies: RepairDependencies = {},
+): Promise<RepairSequence> {
+  let update: BranchUpdate | undefined;
+  try {
+    for (let attempt = 0;; attempt++) {
+      update = undefined;
+      const facts = await readRepairs(pr, source);
+      const read = await repairsIn(facts);
+      const again = await readRepairs(pr, source);
+      update = undefined;
+      const local = await settledLocally(read.gitDir, pr, [
+        from,
+        ...read.repairs.map(({ after }) => after),
+      ]);
+      if (JSON.stringify(again) === JSON.stringify(facts) && local === read.local) {
+        const { repairs } = read;
+        const digest = await invocationDigest(JSON.stringify([from, facts, local, repairs]));
+        return { verified: true, from, head: facts.head, repairs, digest };
+      }
+      if (attempt) {
+        throw new Gap("github", "changed", "the evidence changed while it was being read");
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof Gap)) throw error;
+    const { check, kind, message: reason } = error;
+    const at = update && { before: update.before, after: update.after };
+    return {
+      verified: false,
+      from,
+      head: pr.head,
+      gap: { check, kind, reason, ...(at ? { update: at } : {}) },
+    };
+  }
+
+  async function repairsIn(facts: RepairFacts) {
+    const home = readEnv(options)("HOME");
+    if (
+      !home || !isCommitSha(from) || facts.head !== pr.head || facts.headBranch !== pr.headBranch ||
+      facts.baseBranch !== pr.baseBranch ||
+      pr.headRepository?.toLowerCase() !== pr.repository.toLowerCase()
+    ) throw new Gap("github", "conflict", "this is not the pull request that was saved");
+    const updates = updatesSince(from, facts);
+    const objects = async <T>(read: () => Promise<T>): Promise<T> => {
+      try {
+        return await read();
+      } catch (error) {
+        if (!(error instanceof FullReview)) throw error;
+        const conflict = error.code === "ambiguous-merge-base";
+        throw new Gap("changes", conflict ? "conflict" : "unreadable", error.message);
+      }
+    };
+    const gitDir = await objects(() =>
+      gitObjects(join(home, "WebJamApps", pr.repository.split("/")[1]), pr.repository)
+    );
+    const history = new Set([facts.baseTip]);
+    await objects(async () => {
+      const tips = [from, ...updates.map(({ after }) => after)];
+      await requireObjects(gitDir, [facts.baseTip, ...tips]);
+      for (const tip of tips) {
+        const { base, commits } = await readSeries(gitDir, facts.baseTip, tip);
+        for (const id of [base, tip, ...commits.map(({ sha }) => sha)]) history.add(id);
+      }
+    });
+    const runs = await (dependencies.runs ?? listRuns)(options).catch(() => undefined);
+    if (!runs || runs.some((run) => !("record" in run))) {
+      throw new Gap("repair-result", "unreadable", "a saved Director run cannot be read");
+    }
+    const key = assignmentKey(pr.repository, pr.number, "pr").toLowerCase();
+    const tracked = runs.flatMap((run) =>
+      "record" in run
+        ? run.record.assignments.filter((item) =>
+          item.key.toLowerCase() === key && item.skill === "fix-pr"
+        ).map((assignment) => ({ run: run.record.runId, assignment }))
+        : []
+    );
+    if (tracked.some(({ assignment }) => isActive(assignment))) {
+      throw new Gap(
+        "repair-result",
+        "conflict",
+        "a Director repair of this pull request is active",
+      );
+    }
+    const assigned = new Set(
+      tracked.flatMap(({ assignment }) => assignment.worker.sessionRef ?? []),
+    );
+    const commentFor = signedComments(updates, history, facts.comments);
+    const seconds = (at: string) => Math.floor(Date.parse(at) / 1000);
+    const cache = new Map<Surface, Promise<RepairSession[]>>();
+    const guarded: GuardedEvidence = {
+      gitDir,
+      assigned,
+      sessions(surface) {
+        const span = [
+          seconds(updates[0].at) - CLOCK_SECONDS,
+          seconds(updates.at(-1)!.at) + CLOCK_SECONDS,
+        ] as const;
+        const read = cache.get(surface) ?? repairSessions(surface, span, pr, options);
+        cache.set(surface, read);
+        return read;
+      },
+    };
+    const repairs: VerifiedRepair[] = [];
+    for (const [index, next] of updates.entries()) {
+      update = next;
+      const changes = await objects(() => updateChanges(gitDir, facts.baseTip, next));
+      if (next.kind === "push" && changes.kind === "rewrite") {
+        throw new Gap("history", "conflict", "GitHub calls a rewritten branch an ordinary push");
+      }
+      const signed = commentFor(index), { author, comment } = signed;
+      const label = await source.label(author).catch(() => {
+        throw new Gap("comment", "conflict", "the signature names no model on the author roster");
+      });
+      const delegated = await delegatedRepair(pr, next, author, tracked, options, dependencies);
+      repairs.push({
+        before: next.before,
+        after: next.after,
+        at: next.at,
+        author,
+        label,
+        comment: comment.id,
+        route: delegated ? "delegated" : "guarded",
+        evidence: delegated ?? await guardedRepair(pr, next, signed, guarded, options),
+        ...changes,
+      });
+    }
+    update = undefined;
+    const published = [from, ...updates.map(({ after }) => after)];
+    return { gitDir, repairs, local: await settledLocally(gitDir, pr, published) };
+  }
 }

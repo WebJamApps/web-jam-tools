@@ -1,8 +1,10 @@
-import { assertEquals, assertRejects } from "@std/assert";
-import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
+import { assert, assertEquals, assertNotEquals, assertRejects } from "@std/assert";
+import { githubQueueFacts, type QueueRead, verifiedRepairs } from "../src/director/queue_github.ts";
 import { reviewQueue } from "../src/director/review_queue.ts";
 import type { RunRecord } from "../src/director/record.ts";
 import { join } from "@std/path";
+import { withDirectorFixture } from "./support/director_fixture.ts";
+import { rebase, REPAIR_AUTHORS, repairFixture } from "./support/repair_fixture.ts";
 
 Deno.test("queue ownership recognizes only the exact independently observed repair commit", async () => {
   const root = await Deno.makeTempDir(), repository = "WebJamApps/web-jam-tools";
@@ -400,3 +402,116 @@ Deno.test("Node repository queue decisions compare package versions at the verif
   };
   assertEquals(reviewQueue([staleInspected]).items[0].action, "repair-base");
 });
+
+for (const [tool, newAuthor] of Object.entries(REPAIR_AUTHORS)) {
+  Deno.test(`${tool}: later repairs are read through every page and against the live target`, () =>
+    withDirectorFixture(async (fx) => {
+      const author = await newAuthor(fx), fixture = await repairFixture(fx, author);
+      const { github, git, pr, from, requests } = fixture;
+      const pushed = await fixture.publish("direct", ({ commit }) => commit("two.txt", "two\n"));
+      const moved = await fixture.publish("helper", rebase);
+      const check = () =>
+        verifiedRepairs(pr, from, fixture.options, fixture.read, {
+          runs: () => Promise.resolve([]),
+        });
+      const held = async (change: () => unknown) => {
+        const result = await fixture.trial(change, check);
+        return result.verified ? "verified" : `${result.gap.check} ${result.gap.kind}`;
+      };
+
+      // The pull request still reports the base that it was opened on, and the target has moved.
+      assertNotEquals(await git("rev-parse", "dev"), pr.base);
+      const result = await check();
+      assertEquals(
+        result.verified && result.repairs.map(({ after, author, label }) => [after, author, label]),
+        [pushed, moved].map(({ after }) => [
+          after,
+          author.signature,
+          { Codex: "Sol", "Claude Code": "Opus", agy: "Neon" }[tool]!,
+        ]),
+      );
+      const activity = requests.filter(([, path]) => path?.includes("/activity?"));
+      for (const request of activity) {
+        assertEquals(request.slice(1), [
+          `repos/${pr.repository}/activity?ref=refs%2Fheads%2Ffeature%2Frepaired&per_page=100`,
+          "--method",
+          "GET",
+          "--paginate",
+          "--slurp",
+        ]);
+      }
+      // GitHub is only read: a view of the pull request, or a request that says GET.
+      for (const request of requests) {
+        assert(request[1] === "view" || request.join(" ").includes("--method GET"));
+      }
+
+      // One page or many make no difference, and a page that is left out does.
+      assertEquals(await held(() => github.perPage = 1), "verified");
+      const answer = (change: (pages: unknown[][]) => unknown) => () =>
+        github.respond = (path) =>
+          path.includes("/activity?")
+            ? {
+              code: 0,
+              stdout: JSON.stringify(change(github.activity.map((item) => [{ ...item }]))),
+            }
+            : undefined;
+      assertEquals(await held(answer((pages) => pages)), "verified");
+      assertEquals(await held(answer((pages) => pages.slice(0, 2))), "history missing");
+      const row = (change: Record<string, unknown>) =>
+        answer((pages) => [[{ ...pages[0][0] as object, ...change }], ...pages.slice(1)]);
+      for (
+        const damaged of [
+          answer((pages) => pages[0][0]),
+          answer((pages) => pages.flat()),
+          answer((pages) => [...pages, pages[0]]),
+          row({ after: "main" }),
+          row({ timestamp: "yesterday" }),
+          row({ id: undefined }),
+          row({ ref: "refs/heads/feature/other" }),
+        ]
+      ) assertEquals(await held(damaged), "github unreadable");
+
+      // "Checking the target branch": every tool holds on the same answers about the target.
+      const compare = (stdout: string, code = 0) => () =>
+        github.respond = (path) => path.includes("/compare/") ? { code, stdout } : undefined;
+      const tip = await git("rev-parse", "dev");
+      const ahead = await fixture.compare(pr.repository, pr.base, tip);
+      assertEquals(await held(compare(JSON.stringify(ahead))), "verified");
+      assertEquals(await held(compare("", 1)), "target-branch unreadable");
+      assertEquals(
+        await held(compare(JSON.stringify({ ...ahead, status: "diverged" }))),
+        "target-branch conflict",
+      );
+      assertEquals(
+        await held(() =>
+          github.respond = (path) =>
+            path.endsWith("/commits/dev") ? { code: 0, stdout: '{"sha":"dev"}' } : undefined
+        ),
+        "target-branch unreadable",
+      );
+
+      // A comment list that can be incomplete, or that does not say who wrote what, is not used.
+      const comment = github.comments[0];
+      assertEquals(
+        await held(() => github.comments = Array(100).fill(comment)),
+        "github unreadable",
+      );
+      for (const field of ["includesCreatedEdit", "authorAssociation", "createdAt"]) {
+        assertEquals(
+          await held(() => github.comments[0] = { ...comment, [field]: undefined as never }),
+          "github unreadable",
+          field,
+        );
+      }
+
+      // The head moved between the caller's own read and this one.
+      const stale = await verifiedRepairs(
+        { ...pr, head: pushed.after },
+        from,
+        fixture.options,
+        fixture.read,
+        { runs: () => Promise.resolve([]) },
+      );
+      assertEquals(!stale.verified && [stale.gap.check, stale.gap.kind], ["github", "changed"]);
+    }));
+}

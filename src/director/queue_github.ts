@@ -18,7 +18,18 @@ import {
 import type { QueueItemEvidence } from "./review_queue.ts";
 import type { PullRequest } from "./pull_requests.ts";
 import type { Assignment, RunRecord } from "./record.ts";
-import { signature } from "./pr_attribution.ts";
+import {
+  type BranchUpdate,
+  githubPrAttributionSource,
+  type RepairComment,
+  type RepairDependencies,
+  type RepairSequence,
+  type RepairSource,
+  signature,
+  verifyRepairs,
+} from "./pr_attribution.ts";
+import type { DirectorOptions } from "./run.ts";
+import { isoTimestampMs } from "../fix-pr/review_findings.ts";
 import { referencesIssue } from "./pr_history.ts";
 import { remoteCommit } from "./git_output.ts";
 import { checkoutPublicationHold } from "./checkout_publication.ts";
@@ -462,3 +473,118 @@ export async function githubQueueFacts(
     },
   };
 }
+
+/** Every move of a branch that GitHub recorded, newest first, through the last page. */
+async function branchUpdates(
+  run: QueueRead,
+  repo: string,
+  branch: string,
+): Promise<BranchUpdate[]> {
+  const ref = `refs/heads/${branch}`;
+  const result = await run("gh", [
+    "api",
+    `repos/${repo}/activity?ref=${encodeURIComponent(ref)}&per_page=100`,
+    "--method",
+    "GET",
+    "--paginate",
+    "--slurp",
+  ]);
+  if (result.code !== 0) throw new BranchCheckError("githubQueueUnavailable");
+  const pages: unknown = JSON.parse(result.stdout);
+  if (!Array.isArray(pages) || !pages.every(Array.isArray)) {
+    throw new Error("The branch history is malformed");
+  }
+  const updates = pages.flat().map((raw): BranchUpdate => {
+    const { id, timestamp, activity_type: kind, before, after, ref: named } = object(raw);
+    if (
+      typeof id !== "number" || typeof timestamp !== "string" ||
+      isoTimestampMs(timestamp) === undefined || typeof kind !== "string" ||
+      !isCommitSha(before) || !isCommitSha(after) || named !== ref
+    ) throw new Error("The branch history is malformed");
+    return { id, at: timestamp, kind, before, after };
+  });
+  if (new Set(updates.map(({ id }) => id)).size !== updates.length) {
+    throw new Error("The branch history repeats an update");
+  }
+  return updates;
+}
+
+function repairComment(raw: unknown): RepairComment {
+  const { id, body, createdAt, includesCreatedEdit, authorAssociation } = object(raw);
+  if (
+    typeof id !== "string" || typeof body !== "string" || typeof createdAt !== "string" ||
+    isoTimestampMs(createdAt) === undefined || typeof includesCreatedEdit !== "boolean" ||
+    typeof authorAssociation !== "string"
+  ) throw new BranchCheckError("prMetadataIncomplete");
+  return {
+    id,
+    body,
+    createdAt,
+    edited: includesCreatedEdit,
+    trusted: ["OWNER", "MEMBER", "COLLABORATOR"].includes(authorAssociation),
+  };
+}
+
+/** GitHub's side of the check on later repairs, with the pull request and its target read apart. */
+export function githubRepairSource(run: QueueRead = runRead): RepairSource {
+  return {
+    label: githubPrAttributionSource().label,
+    async read(pr) {
+      const details = await json(run, [
+        "pr",
+        "view",
+        String(pr.number),
+        "--repo",
+        pr.repository,
+        "--json",
+        "number,state,headRefOid,headRefName,headRepository,baseRefName,baseRefOid,comments",
+      ]);
+      const reading = readDetails(details), { head, headBranch, base, baseBranch } = reading.fields;
+      const found = compareReadings(readPullRequest(pr), reading);
+      if (found === "changed" || reading.fields.state !== "OPEN") {
+        throw new BranchCheckError("prRefsChanged");
+      }
+      if (
+        found === "unreadable" || !head || !headBranch || !base || !baseBranch ||
+        !Array.isArray(details.comments) || details.comments.length >= 100
+      ) throw new BranchCheckError("prMetadataIncomplete");
+      const tip = await json(run, [
+        "api",
+        `repos/${pr.repository}/commits/${encodeURIComponent(baseBranch)}`,
+        "--method",
+        "GET",
+      ], "baseCompareUnavailable");
+      if (!isCommitSha(tip.sha)) throw new BranchCheckError("baseCompareUnreadable");
+      if (base !== tip.sha) {
+        const compare = await json(run, [
+          "api",
+          `repos/${pr.repository}/compare/${base}...${tip.sha}`,
+          "--method",
+          "GET",
+        ], "baseCompareUnavailable");
+        compareBaseToTip(compare, base, tip.sha);
+      }
+      return {
+        head,
+        headBranch,
+        baseBranch,
+        baseTip: tip.sha,
+        updates: await branchUpdates(run, pr.repository, headBranch),
+        comments: details.comments.map(repairComment),
+      };
+    },
+  };
+}
+
+/**
+ * Who published each update of this pull request after `from`, or the first gap. The queue and the
+ * checkout readers share this one check, and it writes nothing.
+ */
+export const verifiedRepairs = (
+  pr: PullRequest,
+  from: string,
+  options: DirectorOptions = {},
+  run?: QueueRead,
+  dependencies?: RepairDependencies,
+): Promise<RepairSequence> =>
+  verifyRepairs(pr, from, githubRepairSource(run), options, dependencies);

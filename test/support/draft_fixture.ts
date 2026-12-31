@@ -97,6 +97,7 @@ async function claudeDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
     ran: async (command, how) => {
       const id = `toolu_past${++count}`, model = session.model;
       const cwd = how.cwd ? { cwd: how.cwd } : {};
+      const failure = `Exit code 1\n${how.output ?? ""}`;
       session.model = how.model ?? model;
       await session.reply(
         [{ type: "tool_use", id, name: "Bash", input: { command } }],
@@ -107,10 +108,15 @@ async function claudeDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
         type: "user",
         timestamp: new Date(how.end ?? how.start + 1200).toISOString(),
         ...cwd,
-        toolUseResult: how.failed ? "Error: Exit code 1" : { stdout: how.output ?? "" },
+        toolUseResult: how.failed ? `Error: ${failure}` : { stdout: how.output ?? "" },
         message: {
           role: "user",
-          content: [{ type: "tool_result", tool_use_id: id, content: "", is_error: how.failed }],
+          content: [{
+            type: "tool_result",
+            tool_use_id: id,
+            content: how.failed ? failure : "",
+            is_error: how.failed,
+          }],
         },
       });
       await session.reply();
