@@ -13,7 +13,7 @@ import {
   reservedInspection,
   sameInspection,
 } from "./pr_reading.ts";
-import { issueKey } from "./discovery.ts";
+import { issueKey, withOperationalBlockers } from "./discovery.ts";
 import { type DiscoveryProducer, readDirectorSelection } from "./discovery_seam.ts";
 import { discoveryScopeFor } from "./urgent_selection.ts";
 import { savedLink, savedLinksFor, verifyIssueLink } from "./issue_pr_links.ts";
@@ -669,7 +669,10 @@ export async function reconcileRepairCheckout(
     try {
       if (!dependencies.discover) throw new Error("Fresh issue discovery is unavailable");
       const { selectedIssueRefs, snapshot, ready } = await readDirectorSelection(
-        discoveryScopeFor(record.scope, record.approvals),
+        withOperationalBlockers(
+          discoveryScopeFor(record.scope, record.approvals),
+          record.operationalBlockers,
+        ),
         dependencies.discover,
       );
       const keys = savedIssueLink.issues.map(issueKey).sort();

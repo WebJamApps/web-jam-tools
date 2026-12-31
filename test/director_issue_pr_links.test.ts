@@ -1,7 +1,7 @@
 import { directorCommand } from "../scripts/director.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import type { RunRecord } from "../src/director/record.ts";
+import type { OperationalBlocker, RunRecord } from "../src/director/record.ts";
 import { type QueueSource, refreshReviewQueue } from "../src/director/queue_run.ts";
 import { savedLinks, verifyLinkedAction } from "../src/director/issue_pr_links.ts";
 import { openPrHistory, type PrHistoryEntry, referencesIssue } from "../src/director/pr_history.ts";
@@ -14,7 +14,12 @@ import {
   challengeSmallFix,
   smallFixWorkers,
 } from "../src/director/small_fix_assessment.ts";
-import { issueKey } from "../src/director/discovery.ts";
+import {
+  discover as discoverGraph,
+  type DiscoverySource,
+  issueKey,
+  type IssueRef,
+} from "../src/director/discovery.ts";
 import { finishPrHandoff, launchPrHandoff, preparePrHandoff } from "../src/director/pr_handoff.ts";
 import {
   prepareRepairCheckout,
@@ -362,6 +367,51 @@ Deno.test("a draft with a linked issue worker in another run stays with that own
     );
     assertEquals(saved.record.assignments, []);
   }));
+
+/** A verified tool failure on the local issue, with the discovery that honors it. */
+function toolFailure(blockedBy: IssueRef, nativeBlockers: IssueRef[]) {
+  const now = "2026-12-31T05:00:00Z";
+  const blocker: OperationalBlocker = {
+    id: "ob-1",
+    issue: `${local.repo}#${local.number}`,
+    operation: "repair",
+    observation: {
+      ref: "check:ob-1",
+      check: "pr_worktree_progress.baseTip",
+      target: `${local.repo}#${local.number}`,
+      observedAt: now,
+      digest: "1".repeat(64),
+    },
+    toolRevision: "a".repeat(40),
+    blockerIssue: `${blockedBy.repo}#${blockedBy.number}`,
+    reason: "the repair waits on a tooling fix",
+    judgmentDigest: "2".repeat(64),
+    coordinatorSessionId: SESSION_A,
+    coordinatorGeneration: 1,
+    lastCheckedAt: now,
+    nextStep: "follow-upstream",
+  };
+  const issue = (ref: IssueRef) =>
+    Promise.resolve({
+      ref,
+      title: "Task",
+      body: "",
+      state: "open" as const,
+      epic: ref.number === EPIC_SCOPE.epic,
+      priority: null,
+      labels: [],
+    });
+  const source: DiscoverySource = {
+    issue,
+    children: (ref) => Promise.resolve(ref.number === EPIC_SCOPE.epic ? [local] : []),
+    blockers: (ref) => Promise.resolve(issueKey(ref) === issueKey(local) ? nativeBlockers : []),
+    openIssues: () => Promise.resolve([]),
+    openEpics: () => Promise.resolve([]),
+  };
+  const discover: DiscoveryProducer = (scope) =>
+    discoverGraph(source, scope, () => Promise.resolve(true), () => Promise.resolve(true));
+  return { blocker, discover };
+}
 
 async function linkedReview(fx: DirectorFixture, { claude = false, draft = false } = {}) {
   const session = new ClaudeSession(fx, SESSION_A);
@@ -2648,6 +2698,8 @@ for (
     ["legacy-obsolete", "released"],
     ["legacy-late-discovery", "Discovery evidence is missing"],
     ["legacy-missing-association", "previously associated issue"],
+    ["legacy-tool-link", "created"],
+    ["legacy-tool-held", "dependencies could not be verified"],
     ["obsolete-repair-ready", "no longer needed"],
     ["obsolete-repair-review", "no longer needed"],
     ["obsolete-repair-closed", "no longer needed"],
@@ -3026,6 +3078,14 @@ for (
           savedLinks(saved.record)[0].issues = [remote];
         }
         if (deniedCase === "legacy-lost-selection") saved.record.selectedIssueRefs = [local];
+        // The draft either links the tooling issue itself, or only the task that waits on it.
+        if (deniedCase === "legacy-tool-link" || deniedCase === "legacy-tool-held") {
+          const tool = deniedCase === "legacy-tool-link"
+            ? toolFailure(remote, [])
+            : toolFailure({ repo: "WebJamApps/web-jam-back", number: 17 }, [remote]);
+          saved.record.operationalBlockers = [tool.blocker];
+          deps.discover = tool.discover;
+        }
       } else if (deniedCase === "obsolete-repair-ready") {
         branchState = "current";
         reviewApproved = true;
@@ -3076,7 +3136,7 @@ for (
       }
       const stateBefore = await Deno.readTextFile(runPaths(runId, director).state);
 
-      if (deniedCase === "legacy-unchanged") {
+      if (deniedCase === "legacy-unchanged" || deniedCase === "legacy-tool-link") {
         const result = await reconcileRepairCheckout(
           runId,
           claim.claimId,
@@ -3086,7 +3146,7 @@ for (
         );
         assertEquals(result.status, "created");
         assert(result.claimId !== claim.claimId);
-        assertEquals(result.baseTip, oldTip);
+        assertEquals(result.baseTip, data.tip);
         return;
       }
       if (
