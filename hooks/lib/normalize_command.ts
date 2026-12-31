@@ -396,7 +396,8 @@ function readAnsiCEscape(text: string, index: number): { value: string; next: nu
     const end = digitsEnd(/[0-9A-Fa-f]/, index + 1, ch === "x" ? 2 : ch === "u" ? 4 : 8);
     const code = parseInt(text.slice(index + 1, end), 16);
     if (end > index + 1 && code <= 0x10ffff) {
-      return { value: String.fromCodePoint(code), next: end };
+      // Half of a surrogate pair is not a character, and no filename read as text can hold one.
+      return { value: String.fromCodePoint(code).toWellFormed(), next: end };
     }
   }
   if (ch === "c" && index + 1 < text.length) {

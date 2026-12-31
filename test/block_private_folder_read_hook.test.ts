@@ -1845,6 +1845,8 @@ interface Revision110Case {
   buildCommand: (dir: string) => string;
   /** Run the hook with the case's own directory as the home folder. */
   homeInDir?: boolean;
+  /** The command's directory inside the case's own directory, instead of this repository. */
+  commandDir?: string;
   outcome: "allow" | "refuse-dropbox" | "cannot-tell" | "unreadable-script";
   expectedText?: string;
 }
@@ -2101,6 +2103,21 @@ const REVISION_130_CASES: Revision110Case[] = [
     outcome: "refuse-dropbox",
     expectedText: "'financial'",
   },
+  {
+    name: "a relative symlink really named $link is found in the command's own directory",
+    buildCommand: (dir) => {
+      const secret = path.join(dir, "Dropbox/financial/a.txt");
+      fixtureIO("mkdir", [path.dirname(secret)]);
+      fixtureIO("mkdir", [path.join(dir, "work")]);
+      writeFixture(secret, "synthetic fixture");
+      fixtureIO("symlink", [secret, path.join(dir, "work/$link")]);
+      return 'cat "./\\$link"';
+    },
+    commandDir: "work",
+    homeInDir: true,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  },
 ];
 
 for (
@@ -2113,11 +2130,16 @@ for (
     const tempDir = createFixtureDir({ prefix: "pfr-110-" });
     try {
       const command = entry.buildCommand(tempDir);
-      const cwd = path.resolve(new URL("..", import.meta.url).pathname);
+      const cwd = entry.commandDir
+        ? path.join(tempDir, entry.commandDir)
+        : path.resolve(new URL("..", import.meta.url).pathname);
 
       for (const surface of ["claude", "agy", "codex"] as const) {
         const payload = surface === "agy"
           ? { toolCall: { name: "run_command", args: { CommandLine: command, Cwd: cwd } } }
+          : surface === "codex"
+          // The session's directory differs from the command's, which is the one that counts.
+          ? { tool_name: "Bash", cwd: tempDir, tool_input: { command, workdir: cwd } }
           : { tool_name: "Bash", cwd, tool_input: { command } };
         const child = new Deno.Command("bash", {
           args: surface === "agy"
@@ -2186,6 +2208,13 @@ Deno.test("private-folder escaped characters keep bash's word and value boundari
     'V=abc; sed "s/$V\\$/x/" /tmp/x.md',
     'V=abc; sed "s/$V\\`/x/" /tmp/x.md',
     'V=abc; ls "/tmp/$V\\$x/a"',
+    // Text like the guard's own markers is an ordinary part of a name.
+    'FILE__WJT_SQ_TMP=abc; ls "/tmp/$FILE__WJT_SQ_TMP/a"',
+    'FILE__WJT_SQ_TMP=abc; sed "s/$FILE__WJT_SQ_TMP/x/" /tmp/x.md',
+    'FILE__WJT_SQ_TMP=abc; sed "s/$FILE__WJT_SQ_TMP\\$/x/" /tmp/x.md',
+    // The inner shell expands an inherited value once, so the `$` in it stays literal.
+    "V='foo$UNSET_THING'; export V; bash -c 'ls \"/tmp/$V/a\"'",
+    "V='$UNSET_THING'; export V; bash -c 'ls \"$V/a\"'",
   ];
   const refused = [
     'V=..; D=Dropbox; W=financial; cat "/tmp/$V\\$x/../../home/joshua/$D/$W/a.txt"',
@@ -2197,15 +2226,71 @@ Deno.test("private-folder escaped characters keep bash's word and value boundari
     'V="\\$Dropbox"; W=financial; cat "/home/joshua/${V:1}/$W/a.txt"',
     'V="\\$Dropbox"; W=financial; cat "/home/joshua/${V#?}/$W/a.txt"',
     // The outer shell pastes the value into the text `bash -c` then expands.
-    'export V=Dropbox W=financial; C="/home/joshua/\\$V/\\$W/a.txt"; bash -c "cat $C"',
-    "export V=Dropbox W=financial; C='/home/joshua/$V/$W/a.txt'; bash -c \"cat $C\"",
-    'export V=Dropbox W=financial; C=/home/joshua/$V\\$V$V$V/$W; bash -c "cat $C"',
+    'V=Dropbox; W=financial; export V W; C="/home/joshua/\\$V/\\$W/a.txt"; bash -c "cat $C"',
+    "V=Dropbox; W=financial; export V W; C='/home/joshua/$V/$W/a.txt'; bash -c \"cat $C\"",
   ];
+  // The pasted text joins into a name nobody set (`$VDropboxDropbox`), and the guard says so.
+  const unset =
+    'V=Dropbox; W=financial; export V W; C=/home/joshua/$V\\$V$V$V/$W; bash -c "cat $C"';
+  assertStringIncludes(
+    checkPrivateFolderCommand(unset, EXPECTED_16_FOLDERS) ?? "allowed",
+    "unresolved path variable",
+  );
   for (const command of allowed) {
     assertEquals(checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS), null, command);
   }
   for (const command of refused) {
-    assert(checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS) !== null, command);
+    assertStringIncludes(
+      checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS) ?? "allowed",
+      "financial",
+      command,
+    );
+  }
+});
+
+Deno.test("the private-folder guard looks up exactly the name bash opens", () => {
+  const dir = createFixtureDir({ prefix: "pfr-130-names-" });
+  try {
+    const secret = path.join(dir, "Dropbox/financial/a.txt");
+    fixtureIO("mkdir", [path.dirname(secret)]);
+    writeFixture(secret, "synthetic fixture");
+    // `@` is the folder holding one symlink to the private file. Bash opens the first name; the
+    // second is a different file, which the command never reads.
+    const rows: [command: string, name: string, other: string][] = [
+      ['ls "@/pr-\\${sample}.txt"', "pr-${sample}.txt", "pr-$sample.txt"],
+      ["ls @/pr-\\${sample}.txt", "pr-${sample}.txt", "pr-$sample.txt"],
+      ["ls '@/pr-${sample}.txt'", "pr-${sample}.txt", "pr-$sample.txt"],
+      ['V=a; ls "@/${V}.txt"', "a.txt", "${V}.txt"],
+      ['V=a; ls "@/${V}"b', "ab", "a"],
+      ['V=a; ls "@/$V"b', "ab", "a"],
+      ["V=a; ls @/$V\\b", "ab", "a"],
+      ["V='a$UNSET_THING'; export V; bash -c 'ls \"@/$V\"'", "a$UNSET_THING", "a"],
+      ["V='x\ue000y'; ls \"@/${V:1}\"", "\ue000y", "$y"],
+      ["V='x\ue000y'; ls \"@/${V#x}\"", "\ue000y", "$y"],
+      ["V='\ue003y'; ls \"@/${V%y}\"", "\ue003", "?"],
+      // The second half of this character is the marker for a literal `$`.
+      ["V='\u{1f400}y'; ls \"@/${V:1}\"", "y", "$y"],
+      ["V='\u{1f400}y'; ls \"@/${V%y}\"", "\u{1f400}", "$"],
+      ["V='\u{1f400}y'; ls \"@/${V#?}\"", "y", "$y"],
+      ['FILE__WJT_SQ_TMP=abc; ls "@/$FILE__WJT_SQ_TMP"', "abc", "__WJT_SQ_TMP"],
+      ['V=a; ls "@/$V\\$"', "a$", "a"],
+    ];
+    for (const [index, [command, name, other]] of rows.entries()) {
+      for (const [folder, link] of [["hit", name], ["miss", other]]) {
+        const links = path.join(dir, `${folder}${index}`);
+        fixtureIO("mkdir", [links]);
+        fixtureIO("symlink", [secret, path.join(links, link)]);
+        const said = checkPrivateFolderCommand(
+          command.replaceAll("@", links),
+          EXPECTED_16_FOLDERS,
+          dir,
+          dir,
+        );
+        assertEquals(said, folder === "hit" ? "financial" : null, `${folder}: ${command}`);
+      }
+    }
+  } finally {
+    removeFixture(dir, { recursive: true });
   }
 });
 
