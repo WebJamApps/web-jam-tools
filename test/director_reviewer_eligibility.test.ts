@@ -11,6 +11,16 @@ import {
   OPUS_56_ROW as row,
 } from "./support/model_label_cases.ts";
 
+Deno.test("the published tier design supplies usable ranks for original and repaired heads", async () => {
+  const document = await Deno.readTextFile("publications/model-tier-order-1.32.0.md");
+  const ranks = parseReviewRanks(document, loadModelLabels());
+  assertEquals(reviewerEligible("Astra", "claude-opus-5-6", [], ranks), true);
+  assertEquals(reviewerEligible("Astra", "Terra", [], ranks), false);
+  assertEquals(reviewerEligible("Haiku", "Terra", ["Astra"], ranks), false);
+  assertEquals(reviewerEligible("Astra", "Opus", ["Opus"], ranks), false);
+  assertEquals(reviewerEligible("Haiku", "Sonnet", ["Sonnet"], ranks), false);
+});
+
 Deno.test("Opus 5.6 and Astra can review independent peers across both rollout orders", () => {
   const labels = loadModelLabels();
   for (const name of ["Hydrogen", "Helium"]) {

@@ -653,7 +653,7 @@ Deno.test("checkFixRun ends a terminal PR only when its number matches the typed
 });
 
 // --- Shared /fix-pr target parser and CircleCI resolution (web-jam-tools#1920) ---
-// Design: fix-pr-design-2026-10-10.md rev 1.10.0, "Parsing the pull request target anywhere in the
+// Design: skills/fix-pr/design.md rev 1.10.0, "Parsing the pull request target anywhere in the
 // call" and "Accepting CircleCI build and job links".
 
 const CHECKOUT = "WebJamApps/web-jam-tools";

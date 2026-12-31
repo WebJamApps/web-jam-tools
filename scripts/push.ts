@@ -9,7 +9,7 @@
  * before the push flags to select that repo explicitly.
  * Inside a verified fix-pr run, --fix-comment <file> is required. The comment is validated and signed before pushing,
  * then posted through the shared post-pr-comment command only after a successful push.
- * Standalone pushes follow "The push" in fix-pr-design-2026-10-10.md.
+ * Standalone pushes follow "The push" in skills/fix-pr/design.md.
  * The typed call's target is found anywhere in its arguments by the shared parser in
  * `hooks/lib/fix_pr_target.ts`; a CircleCI build or job link is resolved to its open pull request
  * through CircleCI's API (`--allow-net=circleci.com`, optional `CIRCLECI_TOKEN`). A link the command

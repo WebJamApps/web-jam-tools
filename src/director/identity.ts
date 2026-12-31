@@ -1,6 +1,6 @@
 /**
  * src/director/identity.ts — the coordinator check in "Both surfaces"
- * (`~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * (`skills/director/design.md`).
  *
  * Before a run is started, resumed or changed, the running model is read from the current turn in
  * Codex or Claude Code, matched to the author roster and checked against the permitted coordinators.

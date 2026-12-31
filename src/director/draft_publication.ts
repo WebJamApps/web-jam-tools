@@ -1,7 +1,7 @@
 /**
  * src/director/draft_publication.ts — which command in an author's own session published a draft
  * ("Handing over a standalone draft" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * Claude Code and Codex both record what each command ran, where, when and how it ended. Git records
  * when it pushed a commit. A session published the commit when exactly one of its commands could have

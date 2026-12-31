@@ -109,7 +109,7 @@ skill.
   job) starts in the same session, the agent must WARN Josh first and propose a separate terminal —
   never comply silently. **Director exception:** Only a verified Director launch may use the
   Director terminal limit; see "Counting live work in a terminal" in
-  `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`. Other workflows keep
+  `~/WebJamApps/web-jam-tools/skills/director/design.md`. Other workflows keep
   the cap of two and count every live background job in that terminal. - **ISSUE CITATIONS ALWAYS CARRY REPO + NUMBER + TITLE**: Every mention of a GitHub issue or PR — in
   chat, in a commit message, in an issue/PR body, in a memory or queue file — must be written as
   `repo#number "title"`, e.g.
@@ -161,12 +161,12 @@ skill.
   stored in application configuration files (web-jam-tools#344 "Human-only credentials register and
   guard hook").
 - **Remote branches.** For skill-based pushes follow “The push” in
-  `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`, including its Director reference.
+  `~/WebJamApps/web-jam-tools/skills/fix-pr/design.md`, including its Director reference.
   Outside a skill, follow [the standing safety rules](safety-rules.md#2-no-deleting-or-force-pushing-a-remote-branch).
   A push instruction never authorizes deletion. Keep the deletion rules in `permissions.deny` intact.
 
 - **POST-MERGE MANUAL STEPS BECOME THEIR OWN `Josh` ISSUE:** Replaced by the canonical design
-  document [Designing and filing issues](../publications/design-issue-2.55.0.md#manual-steps-and-runbooks)
+  document [Designing and filing issues](../publications/design-issue-2.56.0.md#manual-steps-and-runbooks)
   (revision 2.14.0) in the sections "Manual Steps and Runbooks" and "How a pull request names its issue".
   A `Josh` issue and a runbook are for repeatable operations setup and extensive manual testing;
   a simple or one-time local step after a merge is acceptance criteria on the agent's own issue

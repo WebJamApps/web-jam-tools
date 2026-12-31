@@ -8,28 +8,21 @@
 
 ## The team
 
-Think of it as a small scrum team: one Product Owner (Josh), several specialist AI tiers that handle work in their lane, and a future System Architect (Fable, not yet GA). Josh approves at the checkpoints; the AIs deliver the work between them.
-
-**GitHub issues are model-labeled** (`Haiku` / `Luna` / `Flash` / `Sol` / `Astra` / `Sonnet` / `Opus`) to route each issue to the right tier.
+Josh owns decisions and approvals. Check the [active roster](../publications/model-tier-order-1.32.0.md#the-tier-order) and [models on hold](../publications/model-tier-order-1.32.0.md#models-on-hold) before assigning work.
 
 | # | Member | Where | Role | Best at | Task queue |
 |---|--------|-------|------|---------|------------|
 | 1 | **Josh** | Everywhere | Product Owner | Decisions, approvals, sending the actual emails, talking to venues, final say on every workflow checkpoint | — |
-| 2 | **Fable** *(Claude Code)* | Laptop *(planned — not yet GA)* | System Architect | Requirements discussion, specs, GitHub issue writing. Never execution work a cheaper model could handle. | `claude-fable-tasks.txt` |
-| 3 | **Opus** *(Claude Code)* | Laptop | Judgment / Tech Lead | Deciding what to do, multi-file design and architecture, reviewing subagent output, conversations with Josh. Not for mechanical work — hand that to Haiku or Sonnet. | `claude-opus-tasks.txt` |
-| 4 | **Sonnet** *(Claude Code subagent)* | Laptop | Coder (Claude-side) | Coding work that needs a Claude-side capability Flash lacks. **Not the default coder** — Flash is the default implementation lane because it bills to Google rather than the constrained Anthropic budget (a cost decision; Sonnet ranks above Flash, see "Tier order" below), so route here only for a named Claude-specific reason. | *(issued via GitHub label)* |
-| 5 | **Haiku** *(Claude Code subagent)* | Laptop | Mechanic | Lookups, web research, scans, single-file/single-field edits, typo & data fixes, running tests/builds + reporting, screenshots. | *(issued via GitHub label)* |
-| 6 | **Flash** *(Gemini Flash via agy/Antigravity)* | Laptop | Primary Coder | Full-stack coding (FE, BE, APIs, tooling) across all 8 repos + general agy lane, and now **the default implementation tier** (default lane; bills to Google rather than the constrained Anthropic budget) — see "Tier order" below. Invoked via `/work-issue` or interactive `agy`. | *(issued via GitHub label — `agy-tasks.txt` retired, web-jam-tools#249)* |
-| 7 | **Codex** *(Luna / Sol / Astra via Codex CLI)* | Laptop | Logic Coder / Reviewer / REAPER Specialist | Logic- and safety-heavy coding (`Sol`), PR reviews (`Sol`), mechanical one-offs (`Luna`), and REAPER recording sessions (`Astra`). Third AI-team surface beside Claude Code and agy; runs at high reasoning effort on ChatGPT Plus. | *(issued via GitHub label)* |
-| 8 | **Sonnet** *(web, claude.ai)* | Web browser | Data Annotation / General tasks | Used mostly by **Maria** for data annotation and general Claude tasks. (Josh's web Sonnet is limited access; see row 9 for Josh's phone expansion.) | — |
-| 9 | **Claude Mobile** *(Sonnet)* | Phone (Claude Android app) | Mobile Strategist / GitHub Agent | On-the-go reading, thoughtful drafting, planning. **Expanding**: GitHub interaction (issues, PRs) via GitHub remote MCP connector (web-jam-tools#179/#112); moving Drive items to trash (web-jam-tools#180). Drops task files at Drive root for laptop pickup. | `claude-sonnet-tasks.txt` |
-| 10 | **Gemini Mobile** | Phone (Gemini app) | Field Assistant | Voice Q&A, Calendar/Tasks entries, Maps, Hotels/Flights lookups, capturing notes during a venue phone call. Not agentic. | — |
-| 11 | **Claude Code** *(Sonnet/Opus)* | Windows 11 (Maria's desktop) | Co-worker / Data Annotation | Part of the team; syncs cross-instance knowledge via Dropbox (`web-jam-llms/windows-desktop-notes.md`). Handles data annotation, code review, and collaborative tasks. | — |
+| 2 | Coding and design models | Claude Code, Antigravity and Codex | Implementation, design and review | [Assignments and handoffs](../publications/model-tier-order-1.32.0.md#how-the-order-is-used) | GitHub issues and pull requests |
+| 3 | **Sonnet** *(web, claude.ai)* | Web browser | Data Annotation / General tasks | Used mostly by **Maria** for data annotation and general Claude tasks. (Josh's web Sonnet is limited access; see row 4 for Josh's phone expansion.) | — |
+| 4 | **Claude Mobile** *(Sonnet)* | Phone (Claude Android app) | Mobile Strategist / GitHub Agent | On-the-go reading, thoughtful drafting, planning. **Expanding**: GitHub interaction (issues, PRs) via GitHub remote MCP connector (web-jam-tools#179/#112); moving Drive items to trash (web-jam-tools#180). Drops task files at Drive root for laptop pickup. | `claude-sonnet-tasks.txt` |
+| 5 | **Gemini Mobile** | Phone (Gemini app) | Field Assistant | Voice Q&A, Calendar/Tasks entries, Maps, Hotels/Flights lookups, capturing notes during a venue phone call. Not agentic. | — |
+| 6 | **Claude Code** *(Sonnet/Opus)* | Windows 11 (Maria's desktop) | Co-worker / Data Annotation | Part of the team; syncs cross-instance knowledge via Dropbox (`web-jam-llms/windows-desktop-notes.md`). Handles data annotation, code review, and collaborative tasks. | — |
 
 ### How work flows
 
 1. A task originates from Josh — either typed at the laptop, dropped via phone (Claude Mobile or Gemini Mobile), or surfaced by `/drive-cleanup` or `/memory-cleanup`.
-2. Josh (or an AI on Josh's behalf) writes it up as a GitHub issue and applies the model-tier label (`Haiku` / `Luna` / `Flash` / `Sol` / `Astra` / `Sonnet` / `Opus`) that should execute it.
+2. Choose the issue label from the [triage table](../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets).
 3. If it came from the phone, Claude Mobile drops a task file at Drive root (`for-opus-<name>.txt` or `for-agy-<name>.txt`). Next laptop session, `/drive-cleanup` picks it up, appends it to the Dropbox-resident canonical queue, then renames the Drive original to `processed-YYYY-MM-DD-<name>.txt`.
 4. The owning tier executes the issue and opens a draft PR. Follow [draft-pr](../skills/draft-pr/SKILL.md) for the base branch, issue links and who handles readiness. Only Josh merges.
 5. Josh approves at the checkpoints listed in the [Human-in-the-loop](#human-in-the-loop--where-josh-approves) section. Only then does the task close and the next one start.
@@ -39,29 +32,11 @@ Think of it as a small scrum team: one Product Owner (Josh), several specialist 
 - **Josh handles all venue contact.** No AI emails or calls a venue directly.
 - **Reviews are lean, not rewrites.** When Opus reviews a draft, the job is to flag specific issues — not redo the work.
 - **Phone apps drop only at Drive root.** They can't target a folder. Cleanup is the laptop's job via `/drive-cleanup`.
-- **Tier order, weakest to strongest: Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus.** Sol, Astra and Sonnet share a rung. Coding on that rung goes to `Sol` or `Sonnet`, or both, leaving the choice to Josh at dispatch; Astra is kept for REAPER recording. Opus keeps the top slot: abstract, multi-step unguided agent work (Terminal-Bench 4.0) is what open-ended design and review actually are. Automatic reviewer selection follows “How the order is used”, item 3, in `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`; direct named requests follow the authorization rule in [`skills/pr-review/SKILL.md`](../skills/pr-review/SKILL.md#purpose--model-pairing). This ordering does **not** decide the default lane for everyday work: that stays a cost decision (Flash bills to Google; Sol and Astra bill to Plus; Sonnet and Opus bill to the constrained Anthropic budget), so Flash remains the default implementation tier even though Sol, Astra and Sonnet rank above it.
-- **Codex surface & label-to-model names:** Codex is the third AI-team surface on the laptop alongside Claude Code and agy. Codex runs each model at high reasoning effort with the following label-to-model mapping: `Luna` → `gpt-6-luna`, `Terra` → `gpt-6.1-terra`, `Sol` → `gpt-6.2-sol`, `Astra` → `gpt-6.2-astra`.
-- **Triage: which label an issue gets.** An issue gets the label of the cheapest lane that can do it right the first time. Everyday coding stays on `Flash` because it has its own allowance.
-
-  | Kind of work | Label |
-  |---|---|
-  | Mechanical one-off: a typo, a one-line change, a single-field data fix, a link update | `Luna` or `Haiku` |
-  | Logic- and safety-heavy coding | `Sol` or `Sonnet` |
-  | All other coding of about 150 non-test changed lines or fewer: screens, styling, wording, documentation, configuration, small contained features | `Flash` or `Terra`; either model may work the issue |
-  | All other coding over about 150 non-test changed lines | Any one of `Sol`, `Sonnet` or `Argon`; any of those three models may work the issue |
-  | Design, and coding whose list of cases cannot be closed when the issue is written | `Opus` |
-  | Recording | `Astra`, only when Josh names it |
-
-  Coding is logic- or safety-heavy when any one of these is true:
-  - it changes a guard, hook, matcher, filter, regular expression or permission rule;
-  - it changes code that sends, writes or deletes something outside the repo: an email or outreach dispatch, a database write or migration, a payment, a write to GitHub;
-  - it changes login, permissions or the handling of credentials;
-  - its acceptance criteria list cases that a resolver, a classifier or a change of state has to get right.
-
-  See [Sizing](../publications/design-issue-2.55.0.md#sizing) for how to count non-test lines and check the size of an everyday issue.
+- Use the [tier order](../publications/model-tier-order-1.32.0.md#the-tier-order), [model names](../publications/model-tier-order-1.32.0.md#label-to-model-names) and [triage table](../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets) for assignment.
+- Automatic reviewer selection follows “How the order is used”, item 3, in `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. See [review workflow](../publications/pr-review-2.14.0.md#review-workflow) for the review itself.
 - **Dispatch vs. inline — judge by output volume and duration, not by task category.** **Dispatch** to a Haiku/Sonnet subagent when the job is long-running or produces heavy tool output: test suites, builds, migrations, multi-file scans or edits, anything log-noisy. This keeps that output out of the Opus session's context, which is the scarce resource. **Do it inline** when it is a handful of commands with trivial output (a few lines) — e.g. pruning a merged branch, removing a stray worktree, one `gh issue view`. A cold subagent pays its own system prompt, tool schemas and briefing before running anything, and still returns a report into the Opus context; for a job this small that fixed cost exceeds the work itself. The purpose is saving money and context. **If applying the rule would cost more than ignoring it, the rule does not apply** — say so plainly rather than following it into the more expensive path.
 - **Credential & MCP Server Authorization:** See [cross-ai-rules.md](cross-ai-rules.md) for the operational hard rule requiring Josh's explicit authorization before connecting any new account, credential, or MCP server.
-- **Adaptive Escalation Rule (Flash → Subagent Boost):** Antigravity (agy) sessions should use **`Flash`** as the standard tier for full-stack coding and interactive work; trivial edits go to Luna or Haiku. If a subtask encounters complex multi-file refactoring, difficult type/lint errors, or intricate REAPER routing/composition, the session automatically dispatches a subagent with `Model: "inherit"` (`invoke_subagent` inheriting `gemini-3.8-flash-high`) to solve that specific block and report back. When delegating subagent tasks via `invoke_subagent`, `Model: "flash"` runs as `gemini-3.8-flash-tiered` and passes the model guard.
+- For a handoff, follow [Starting helpers](../publications/model-tier-order-1.32.0.md#starting-helpers).
 - **The issue BODY is the spec agy reads — comments are for humans.** `handle-agy-tasks.sh` composes the Flash/agy prompt from the issue title + body, and (since web-jam-tools#154) also folds in the issue's comments (chronological, newest last, clearly delimited). Comments still aren't a substitute: fold every locked decision into the BODY before dispatching, or Flash may miss it. If the BODY still contains a `BLOCKED` / `DO NOT START` marker, the script refuses to dispatch and exits non-zero — clear the marker in the body first.
 - **Laptop Dropbox Scope & Security Guardrails:** See [cross-ai-rules.md](cross-ai-rules.md) for the canonical list of approved Dropbox folders, denied paths, and operational hard rules.
 
@@ -226,13 +201,7 @@ Several workflows are built around **Josh approving each step** before the next 
 | Add a Google Task from voice | Gemini Mobile |
 | Draft a pitch email or careful text | Claude Mobile (then review later from laptop) |
 | Take notes during a venue phone call | Gemini Mobile |
-| Frontend / UI coding task | **Flash** (agy/Antigravity) via `/work-issue` |
-| Ordinary contained coding task | **Flash** (agy/Antigravity) via `/work-issue` (or `Sol` / `Sonnet` if logic- or safety-heavy; see triage table above) |
-| Multi-file refactor or complex backend coding | **Flash** — default lane (or `Sol` / `Sonnet` if logic- or safety-heavy; see triage table above); bills to Google rather than the constrained Anthropic budget |
-| Coding that needs a Claude-side capability Flash lacks | **Sonnet** subagent (via Opus) — name the capability |
-| Mechanical one-off (lookup, data fix, typo, scan) | **Haiku** subagent (via Opus) |
-| ↳ but if the job is a few commands with trivial output (prune a branch, one lookup) | **Inline** — a cold subagent costs more than the work; see "Dispatch vs. inline" above |
-| Design, architecture, multi-file judgment | **Opus** (Claude Code) |
+| Assign coding, design or maintenance work | [Triage](../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets) and [work-issue](../skills/work-issue/SKILL.md) |
 | Modify, move, or delete a Drive file | Claude Code on laptop (Drive MCP) or the web Drive app |
 | Save something into a Drive folder | Don't do this on phone — use the laptop |
 

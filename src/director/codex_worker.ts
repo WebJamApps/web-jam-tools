@@ -1,7 +1,7 @@
 /**
  * src/director/codex_worker.ts — start, continue and reconcile the Codex workers of a run that a
  * Claude Code session coordinates ("Starting Director with Astra or Opus" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * A Codex coordinator starts native children and never comes through here to start one. Either tool
  * may continue a session that `codex exec` started, because a saved session has no parent.

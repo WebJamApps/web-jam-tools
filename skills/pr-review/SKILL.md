@@ -10,16 +10,16 @@ metadata:
 
 ## Authoritative rules
 
-Requirements: `~/WebJamApps/web-jam-tools/publications/pr-review-2.13.0.md`.
+Requirements: `~/WebJamApps/web-jam-tools/publications/pr-review-2.14.0.md`.
 Before reviewing, read these sections from the local checkout. If any required file is unreadable, STOP, name
 its full path, and do not reconstruct its rules from memory or examples.
 
-- [Pull request review](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/pr-review-2.13.0.md)
+- [Pull request review](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/pr-review-2.14.0.md)
   covers “Review workflow”, “Named-model eligibility” and its subsections including fix attribution
   and Codex identity, “Guarded GitHub writes”, “Review post form”, “Findings and repository checks”,
   and “The version check”.
-- [Model tier order](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/model-tier-order-1.31.0.md)
-  lives at `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.31.0.md`. Read “How the order is
+- [Model tier order](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/model-tier-order-1.32.0.md)
+  lives at `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. Read “How the order is
   used”, especially item 3 for reviewer selection, and “Label-to-model names” for historical author
   footers.
 

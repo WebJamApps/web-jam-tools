@@ -5,6 +5,8 @@ description: Audit all 8 active WebJamApps repos for model-label drift, native d
 
 # backlog-groom — cross-repo backlog health audit
 
+Requirements: `~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md`. Read the [backlog design](./design.md) and stop if it is unavailable or conflicts with the skill.
+
 Audits all 8 active WebJamApps repositories for backlog drift, label hygiene, dependency alignment, issue spec executability, untyped issues, milestone coverage drift, and stale/completed issues.
 
 Josh types `/backlog-groom` (or on Codex `$backlog-groom`).
@@ -58,8 +60,8 @@ and passes his per-item approvals back to that same helper. The helper makes onl
 The audit inspects every open issue across all 8 repositories against six core categories:
 
 ### 1. Model-Label Drift
-- **Missing or Misaligned Model Label:** Issue has no model-tier label from `skills/fix-labels/model-labels.json` (unless it is a `Josh` manual step) or carries a label that differs from the triage table in `docs/ai-team-playbook.md`. The skill compares each open coding issue's label with the triage table and proposes a relabel per issue, asking Josh per item. It does not apply any single model label by default.
-- **Multiple Model Labels:** Check each set against "How the order is used" in `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`. Preserve permitted sets.
+- **Missing or Misaligned Model Label:** Issue has no model-tier label from `skills/fix-labels/model-labels.json` (unless it is a `Josh` manual step) or carries a label that differs from the triage table in `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. The skill compares each open coding issue's label with the triage table and proposes a relabel per issue, asking Josh per item. It does not apply any single model label by default.
+- **Multiple Model Labels:** Check each set against "How the order is used" in `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. Preserve permitted sets.
 - **Retired / Deprecated Labels:** Issue carries retired or non-canonical model labels (e.g. retired `Flash`, `Flash-lane`, `GPT-4`, `Claude-2` or mismatched tier spellings).
 
 ### 2. Native Dependencies & Blocked Label Drift
@@ -84,7 +86,7 @@ The audit inspects every open issue across all 8 repositories against six core c
 ### 4. Native Issue Types, Epic & Untyped Issue Detection
 - **Untyped Issue Detection:** Flag every OPEN issue with an unset native `Type` field (i.e. native `Type` is missing/null/empty). Report the per-repo untyped ratio (e.g. "web-jam-tools: 38 of 44 open issues untyped") and provide suggested native types (`Task`, `Bug`, `Feature`, `Epic`) for each untyped issue based on context.
 - **Native Epic Type Checks:** Verify that parent tracking issues or feature umbrellas have their native GitHub `Type` field set to `Epic`.
-- **Sub-Issue Desync:** Verify native parent/child sub-issue relationships. Flag child issues whose parent Epic is `CLOSED` but child remains `OPEN` without context, or child issues listed in Epic descriptions that are not linked natively.
+- **Sub-Issue Desync:** Apply [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy) before suggesting changes. Verify native parent/child sub-issue relationships. Flag child issues whose parent Epic is `CLOSED` but child remains `OPEN` without context, or child issues listed in Epic descriptions that are not linked natively.
 
 ### 5. Stale / Duplicate / Completed Issues
 - **Completed Issues:** Open issue whose linked pull request is already merged or whose stated acceptance criteria are fully satisfied in code.
@@ -105,8 +107,8 @@ The level each issue carries, checked against the spread with a focus milestone 
 - **Focus Argument:** Takes `focus <milestone>` in the call (`/backlog-groom focus gig-outreach`, and `$backlog-groom focus gig-outreach` on Codex) and passes it to the ranking for that run only.
 - **One Batch per Repository:** Proposed Priority moves are shown as one batch for each repository.
 - **Where Rules Live (No Restatement):** The skill does not restate the level tests, the shares or the ranking:
-  - what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md` (the design-issue and file-issue design);
-  - the shares, the ranking, and the focus are in "The Priority check" in `~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md` (the backlog-groom design).
+  - what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md` (the design-issue and file-issue design);
+  - the shares, the ranking, and the focus are in "The Priority check" in `~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md` (the backlog-groom design).
 - **Model Judgment on Two Facts & Small-Repo Input Contract:** The model doing the run judges the two facts no GitHub field records:
   1. something live is broken, exposed or losing data;
   2. it is a defect that costs something every time it is hit.

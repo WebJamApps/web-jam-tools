@@ -1,7 +1,7 @@
 /**
  * src/director/claude_session.ts — what a Claude Code session records about a Director caller
  * ("Starting Director with Astra or Opus" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * A helper runs its commands under the main session's process and session ID, so neither one shows
  * who called. Claude Code lists each command of the main conversation in its record just before it

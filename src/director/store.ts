@@ -1,7 +1,7 @@
 /**
  * src/director/store.ts — where the private run record lives and how it is saved ("Where things
  * live" and "Recovery after interruptions" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * `~/.local/state/web-jam-tools/director/runs/<run-id>/state.json` is replaced only by renaming a
  * complete `state.tmp` over it while `run.lock` is held, so an interrupted save leaves the last

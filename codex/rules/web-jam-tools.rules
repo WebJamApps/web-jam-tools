@@ -5,7 +5,7 @@
 # Prompts for gh api and deno task push --force-with-lease.
 # Leaves plain deno task push and read-only commands untouched (allowed).
 # For the shared helper, including shared-config and --repo-dir forms, see “The push”
-# in ~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md and its Director reference.
+# in ~/WebJamApps/web-jam-tools/skills/fix-pr/design.md and its Director reference.
 #
 # Known limit: a rule matches only the leading words of a command, so this file
 # is a backstop for the plain and common wrapped forms. A git command carrying a

@@ -727,7 +727,7 @@ const F1_REVIEWER = "🤖 Reviewed by agy — Gemini Neon";
 const BAD_ROW = "**Scope**: Clean without icon.";
 
 // web-jam-tools#2153: the post-pr-review rows of "Review form case list" in
-// pr-review-self-posting-design-2026-08-22.md, as literal inputs. A refused row
+// publications/pr-review-2.14.0.md, as literal inputs. A refused row
 // names the structural element that is missing or malformed, and nothing
 // reaches gh.
 const REVIEW_FORM_CASES: ReadonlyArray<readonly [string, string, string | null]> = [

@@ -134,7 +134,7 @@ depend on agy-native payload fields Claude Code's hook payload doesn't carry):
   **in-session**, using the `modelName` field agy's own payload carries (finding 7), against the
   shared table of approved models in `hooks/lib/check_agy_model.ts`. Which models and efforts
   pass, and which inputs are refused, is set in
-  `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, "The agy model
+  `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, "The agy model
   guard" and "Choosing reasoning effort"; this guide keeps no copy of that list.
   `hooks/block-agy-non-flash-model.sh` reads the same table for an `agy --model ...` Bash
   invocation from Claude Code, including one behind `timeout`, `sudo`, `bash -c` and the like,

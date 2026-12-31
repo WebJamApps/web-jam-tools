@@ -14,7 +14,7 @@
 #
 # Design: ~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md, "Opus coding and Josh’s
 # choice of Fable" and "The delegation gate's Bash writes".
-# Typed fix-pr approval: ~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md.
+# Typed fix-pr approval: ~/WebJamApps/web-jam-tools/skills/fix-pr/design.md.
 #
 # Allow/Refuse Sequence:
 #   Step 1: Subagent call (agent_id present) AND permission_mode != "auto" -> allow (exit 0)
@@ -60,7 +60,7 @@
 # that real model; since revision 1.3.0 it refuses only a Fable subagent Josh did not ask for.
 #
 # agy/Antigravity reaches this script through agy-hook-shim.sh. Its payload carries modelName
-# and cannot run Fable, while Opus coding proceeds directly on agy (model-tier-order-design-2026-10-02.md,
+# and cannot run Fable, while Opus coding proceeds directly on agy (publications/model-tier-order-1.32.0.md,
 # "The agy model guard"), so any payload with a non-empty modelName exits 0 silently before
 # tool-branch or Claude transcript checks run.
 set -euo pipefail

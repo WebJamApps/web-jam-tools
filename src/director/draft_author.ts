@@ -1,7 +1,7 @@
 /**
  * src/director/draft_author.ts — whether the author of a standalone draft released it to Director
  * ("Handing over a standalone draft" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * The author's session can go on to other work, so nothing here depends on it being quiet.
  */

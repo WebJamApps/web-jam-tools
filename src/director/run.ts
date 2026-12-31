@@ -1,7 +1,7 @@
 /**
  * src/director/run.ts — one coordinator per run and one owner per assignment, across processes
  * ("Both surfaces" and "Recovery after interruptions" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * Every operation first verifies the running Codex session as a permitted coordinator, then
  * changes the record only under the run's lock. Only the session recorded as the run's

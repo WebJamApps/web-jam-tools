@@ -6,7 +6,7 @@
  * (`## PR Review Summary` + standalone `🤖 Reviewed by <tool> — <model>` outside fenced code
  * blocks), failing closed on malformed payloads or missing/unparseable timestamps.
  *
- * Design: ~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md,
+ * Design: ~/WebJamApps/web-jam-tools/skills/fix-pr/design.md,
  * "Reading current review findings".
  */
 

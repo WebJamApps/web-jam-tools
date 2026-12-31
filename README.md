@@ -15,9 +15,11 @@ project directories that live alongside it on the same machine.
 
 ## What's in here
 
-- [Designing and filing issues](publications/design-issue-2.55.0.md) — the December 2026 public edition of the shared design for `/design-issue` and `/file-issue`
-- [Model tier order](publications/model-tier-order-1.31.0.md) — how the team assigns issues, selects independent reviewers and handles handoffs
-- [Pull request review](publications/pr-review-2.13.0.md) — reviewer eligibility, follow-up reviews after rebases, and verified GitHub posting
+- [Designing and filing issues](publications/design-issue-2.56.0.md) — the December 2026 public edition of the shared design for `/design-issue` and `/file-issue`
+- [Fix PR](skills/fix-pr/design.md) — target verification, repairs and signed publication
+- [Director](skills/director/design.md) — issue and pull request coordination, recovery and review handoffs
+- [Model tier order](publications/model-tier-order-1.32.0.md) — how the team assigns issues, selects independent reviewers and handles handoffs
+- [Pull request review](publications/pr-review-2.14.0.md) — reviewer eligibility, follow-up reviews after rebases, and verified GitHub posting
 - **`docs/`** — system-setup and integration documentation (rclone, Google APIs, etc.)
 - **`scripts/`** — workspace bootstrapping, environment checks, and example scraping/data-prep utilities
 - **`src/`** — Deno TypeScript tools: task-queue (CLI), gig-scraper (Playwright + xlsx), devotional (daily email sender), dropbox-link (share-link CLI for Setlist play links)

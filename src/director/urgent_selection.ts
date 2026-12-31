@@ -1,6 +1,6 @@
 /**
  * Filtered Urgent queues ("Choosing the Urgent queue" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * A GitHub issue-list link narrows the Urgent queue to one exact label. Anything this parser cannot
  * read exactly is refused, never dropped: a discarded filter would widen the queue to the whole

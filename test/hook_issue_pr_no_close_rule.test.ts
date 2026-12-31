@@ -28,7 +28,7 @@ Deno.test("skills/draft-pr/SKILL.md carries the hook issue rule and points to th
   // Pointer to design document and sections
   assertStringIncludes(
     normalized,
-    "Replaced by the canonical design document `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`",
+    "Replaced by the canonical design document `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`",
   );
   assertStringIncludes(
     normalized,

@@ -5,13 +5,9 @@ description: Local dispatch mechanics for handing work to a cheaper tier — com
 
 # delegate — dispatch mechanics (not routing)
 
-This skill exists because the routing tiers were well documented but the **handoff
-commands** weren't written anywhere executable, so the main session kept quietly
-doing mechanical work inline instead of dispatching it. Once you've decided a task
-belongs to Flash/Haiku/Sonnet/Opus (see `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` for the routing
-table — this skill does not repeat it), use the matching section below.
+Choose the worker under **Tier routing and delegation** below, then use the matching handoff procedure.
 
-> "Doing mechanical work inline" above means *sizeable* work that was skipped —
+> "Doing mechanical work inline" means *sizeable* work that was skipped —
 > not every small command. Dispatch vs. inline is judged by output volume and
 > duration, not task category: dispatch heavy/log-noisy jobs (test suites, builds,
 > migrations, multi-file scans), but do a handful-of-commands job with trivial
@@ -23,8 +19,7 @@ table — this skill does not repeat it), use the matching section below.
 Flash work is executed by the Antigravity CLI (`agy`) via the wrapper script
 `~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh`. Dispatch is
 **GitHub-issues-only** — the task must already exist as a GitHub issue labeled
-for its tier under the triage table in `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` (everyday coding
-labeled `Flash`) before you dispatch it. (A queue-file entry point — appending a line to
+for its tier under the triage table referenced in **Tier routing and delegation** before dispatch. (A queue-file entry point — appending a line to
 `~/Dropbox/web-jam-llms/agy-tasks.txt` — used to exist as a shortcut for quick
 tasks with no issue; Josh retired it and deleted the file, since it let a
 session dispatch work with no durable record — see web-jam-tools#249. A quick
@@ -73,7 +68,7 @@ Use the "Thin Haiku agy dispatch" example in `~/WebJamApps/web-jam-tools/docs/sk
 ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --headless [--no-land] "<Repo>#<issue-num>"
 ```
 
-**Tier routing and delegation:** Follow "The tier order", "How the order is used", "Triage: which label an issue gets", "Models on hold", and "Starting helpers" in `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`. If that path cannot be read, STOP and name it. The triage table in `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` also directs the issue label. Apply the current rules before selecting a worker or helper. Follow "Opus coding and Josh’s choice of Fable" and "Subagents and the work queue" in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`; if that path cannot be read, STOP and name it.
+**Tier routing and delegation:** Follow "The tier order", "How the order is used", "Triage: which label an issue gets", "Models on hold", and "Starting helpers" in `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. If that path cannot be read, STOP and name it. Apply the current rules before selecting a worker or helper. Follow "Opus coding and Josh’s choice of Fable" and "Subagents and the work queue" in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`; if that path cannot be read, STOP and name it.
 
 **Setting explicit model chains via `AGY_MODELS`:**
 The default fallback chain runs `Gemini 3.8 Flash (High)`. To target a specific tier directly, set `AGY_MODELS`:
@@ -308,9 +303,7 @@ For Sonnet or Opus, finalize the same checkpoint PR using the matching command:
 
 ## Non-goals (don't do these here)
 
-- Don't repeat the Opus/Sonnet/Haiku/Flash/Fable routing table — that's
-  `~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md` (migrating there from global CLAUDE.md per
-  web-jam-tools#115; link there, don't duplicate).
+- Use the publication linked in **Tier routing and delegation** for assignments.
 - Don't invent a version-bump command — the Node repos bump `package.json`
   "version" by hand, once per PR (see the `one-semver-bump-per-pr` memory);
   web-jam-tools does not bump `deno.json` per PR.
@@ -349,4 +342,4 @@ always-loaded `AGENTS.md`.
 
 ## Description Detail & Triggers
 
-Local dispatch mechanics for handing work to a cheaper tier — the exact commands to hand a frontend/UI task to Flash via agy/Antigravity, and self-contained subagent prompt templates for Haiku/Sonnet/Opus. Does NOT decide which tier a task belongs to (that routing table lives in ~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".
+Local dispatch mechanics for handing work to a cheaper tier — the exact commands to hand a frontend/UI task to Flash via agy/Antigravity, and self-contained subagent prompt templates for Haiku/Sonnet/Opus. Use the handoff procedure after choosing a tier under the linked model tier design. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".

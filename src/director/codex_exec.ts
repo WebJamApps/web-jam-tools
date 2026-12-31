@@ -1,6 +1,6 @@
 /**
  * src/director/codex_exec.ts — a Codex worker outside a Codex parent ("Starting Director with Astra
- * or Opus" in `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * or Opus" in `skills/director/design.md`).
  *
  * Claude Code has no native Codex children, so its Codex workers run through the Codex CLI. What the
  * command prints only names the session. The session that Codex saved is the evidence: which turn is

@@ -7,18 +7,20 @@ metadata:
 
 # fix-pr — fix one pull request on the model set in this terminal
 
-Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. If this skill and
+Requirements: `~/WebJamApps/web-jam-tools/skills/fix-pr/design.md`. If this skill and
 that design ever disagree, stop and tell Josh; never pick one.
 
-Read each design section it names on reaching that part. If the design cannot be read, stop and name
-its path.
+Read each section of the [Fix PR design](./design.md) as you reach that step. Use the installed
+checkout above. If the file is missing or unreadable, stop and name its path. The
+[repository copy](https://github.com/WebJamApps/web-jam-tools/blob/dev/skills/fix-pr/design.md)
+is available for reference.
 
 ## Starting a run
 
 Start with "What it is" in the requirements document. For a Director assignment, follow its link
 to Director's "Continuing a delegated repair" and wait for the verified target before work. If the
 Director check fails, stop; never retry as a standalone call. For a standalone call, follow "What
-happens when Josh types it", "Parsing the pull request target anywhere in the call" and "Accepting
+happens when the operator types it", "Parsing the pull request target anywhere in the call" and "Accepting
 CircleCI build and job links".
 
 The standalone call names exactly one pull request: its GitHub link, `<repo>#<number>`, a number or `#<number>`
@@ -29,18 +31,23 @@ the same pull request resumes saved commits by default after the checks in step 
 
 ## Who fixes
 
-Design section: "Which model does the fix".
+Start with [Which model does the fix](./design.md#which-model-does-the-fix).
+Apply [Protecting the reviewer before a repair](./design.md#protecting-the-reviewer-before-a-repair)
+to both entry points during target verification. On refusal, return the design’s message and stop.
 
-- Whatever model runs this session does the work. Never compare it with the pull request's author,
-  never sort the failure by kind, and never consult the tier order.
+Before choosing a publisher, follow [Who publishes a delegated repair](./design.md#who-publishes-a-delegated-repair),
+including the interim reviewer check for Claude Code.
+For a named assignment use [Claude Code repair helpers](./design.md#claude-code-repair-helpers)
+or [Terra publishes its own repair](./design.md#terra-publishes-its-own-repair).
+For Terra, stop before edits if the required launcher or comment recovery is unavailable.
+
 - A helper exists only when the call asks for one by model. For a standalone call, run step 1's target check here before
   starting it, then hand it the verified `{ repo, number, branch }`. It does the rest of steps 1 to
-  5; this session keeps step 6, since only the session Josh typed into may push. The comment then
-  names the helper.
+  5. Use the selected publisher for step 6.
   - On Claude Code, start it with the Agent tool, naming the model.
   - Codex: ask for a helper on the named model.
   - agy: the run stays in this session, on a model "The agy model guard" in
-    `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md` permits. A request
+    `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md` permits. A request
     for a helper on a different model ends the run before any edit, saying fix-pr never opens a
     second agy process or hands its push right to another conversation.
 - Edits: the edit gate in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`, section
@@ -48,7 +55,7 @@ Design section: "Which model does the fix".
 
 ## Steps
 
-Design section: "What happens when Josh types it".
+Design section: "What happens when the operator types it".
 
 1. **Check the target, then read.** For a Director assignment, use the verified target from the
    Director procedure above. For a standalone call, in the session Josh typed into, before any
@@ -131,11 +138,11 @@ Design section: "What happens when Josh types it".
       ```
 
    Inside it, rebase onto `origin/dev`, settle conflicts, bump the version again under “The version
-   check” in `~/WebJamApps/web-jam-tools/publications/pr-review-2.13.0.md`,
+   check” in `~/WebJamApps/web-jam-tools/publications/pr-review-2.14.0.md`,
    repair formatting, lint and tests, answer every Must Fix item, and
    apply every actionable Suggestion. A Suggestion that cannot be applied safely within scope stays
    unchanged, and the comment records it with the reason.
-3. **Check** locally, as step 3 of "What happens when Josh types it" in the design document sets
+3. **Check** locally, as step 3 of "What happens when the operator types it" in the design document sets
    out, using the commands that repository's CI names.
    - Clean rebase and/or version re-bump, with no source or test edit and no failing CI test: only
      the quick static checks (format, lint, types), the version comparison where the repository
@@ -154,14 +161,19 @@ Design section: "What happens when Josh types it".
    Code and Codex skip this step.
 5. **Comment file** at `/tmp/fix-pr-<number>-comment.md`, holding what "The comment" asks for and
    ending with the signature.
-6. **Push once** from the worktree, then clean up:
+6. **Push once** from the worktree, then clean up. For helper publication follow
+   [Publishing a verified handoff](./design.md#publishing-a-verified-handoff) and
+   [Proving who runs the command](./design.md#proving-who-runs-the-command).
+   For ordinary repairs run the shared command directly.
 
    ```sh
    deno task --config ~/WebJamApps/web-jam-tools/deno.json push --repo-dir "$PWD" --fix-comment /tmp/fix-pr-<number>-comment.md
    ```
 
-   Append `--force-with-lease` after the file when step 2 rebased. If the push succeeds but posting
-   fails, the command prints a `deno task post-pr-comment` line; run that line, which only posts.
+   Append `--force-with-lease` after the file when step 2 rebased. For an ordinary fix, if posting
+   fails after the push, the command prints a `deno task post-pr-comment` line; run that line, which only posts.
+   For a helper-published repair follow [Recovering a helper comment](./design.md#recovering-a-helper-comment) and verify the head and signature
+   before cleanup. Never repeat a successful push.
    Once the push has landed, remove the throwaway worktree and branch, and nothing else:
 
    ```sh
@@ -191,16 +203,8 @@ Director delegation path. Never push by another route.
 
 ## The comment
 
-Design section: "The comment". The file says what kept the pull request from merging, or which
-Suggestions prompted the run; each thing fixed, naming every Must Fix item and Suggestion it answers;
-the commits pushed (the `/learn` commit included on agy); the checks run with their results; and
-anything left unfixed, a skipped Suggestion included, with the reason. Its final line is the
-signature, `🤖 Fixed by <tool> — <model>`. The push command fills in the model the tool recorded for
-this session or its helper; a model's description of itself never counts. An empty file, a file
-without the signature, or a signature alone is refused before pushing.
-
-For the checks, name the static checks and targeted tests that passed here, what was left for
-CircleCI, and anything skipped or cut short because Josh said to push.
+Follow [The comment](./design.md#the-comment) for contents, attribution and validation.
+Verify the posted comment against the published head before cleanup.
 
 ## Refusals
 

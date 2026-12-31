@@ -1,164 +1,70 @@
-// test/design_issue_sized_for_sonnet_rule.test.ts — web-jam-tools#793
-//
-// Tests that skills/design-issue/SKILL.md defines the Sized for Sonnet subsection
-// immediately after Sized for Flash, along with its matching refusal table entry.
+// Exercise the linked design and its consumers together (issues 793, 827 and 852).
+import { assert, assertFalse, assertStringIncludes } from "@std/assert";
 
-import { assert, assertStringIncludes } from "@std/assert";
+const skill = await Deno.readTextFile(new URL("../skills/design-issue/SKILL.md", import.meta.url));
+const sizingLink = "../../publications/design-issue-2.56.0.md#sizing";
+const triageLink = "../../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets";
 
-const SKILL_MD_PATH = new URL("../skills/design-issue/SKILL.md", import.meta.url).pathname;
+async function section(link: string, heading: string) {
+  const file = new URL(link, new URL("../skills/design-issue/SKILL.md", import.meta.url));
+  file.hash = "";
+  const markdown = await Deno.readTextFile(file);
+  const body = markdown.split("\n### " + heading + "\n")[1];
+  assert(body, "Missing " + heading);
+  return body.split(/\n#{1,3} /)[0].replace(/\s+/g, " ");
+}
 
-Deno.test("skills/design-issue/SKILL.md defines the Sized by Case List, Not Diff rule immediately after Sized for Flash", async () => {
-  let content: string;
-  try {
-    content = await Deno.readTextFile(SKILL_MD_PATH);
-  } catch (err) {
-    throw new Error(`skills/design-issue/SKILL.md is missing or unreadable: ${err}`);
-  }
-
-  assert(content.length > 0, "skills/design-issue/SKILL.md is empty");
-
-  // Verify section order: Sized for Flash -> Sized for Sonnet -> Closeable, Always
-  const flashHighIndex = content.indexOf("### Sized for Flash");
-  const sonnetIndex = content.indexOf("### Sized by Case List, Not Diff");
-  const closeableIndex = content.indexOf("### Closeable, Always");
-
-  assert(flashHighIndex !== -1, "Missing ### Sized for Flash section");
-  assert(sonnetIndex !== -1, "Missing ### Sized by Case List, Not Diff section");
-  assert(closeableIndex !== -1, "Missing ### Closeable, Always section");
-  assert(
-    flashHighIndex < sonnetIndex && sonnetIndex < closeableIndex,
-    "### Sized by Case List, Not Diff must appear immediately after ### Sized for Flash and before ### Closeable, Always",
-  );
-
-  // Key requirement 1: Lead heading / principle
-  assertStringIncludes(
-    content,
-    "**Trigger-list work is sized by its case list, not its diff.**",
-  );
-
-  // Key requirement 2: Citation and default tier
-  assertStringIncludes(
-    content,
-    'Work matching the guard/hook/regex/matcher/filter/permission-pattern trigger list (`web-jam-tools#427 "Route guard/matcher work to Sonnet, make its review execute rather than read, prove it in CI, enforce citations on GitHub writes, and stop Opus designing other lanes\' fixes — A1 through A6"`) is logic- and safety-heavy coding, routed to `Sol` or `Sonnet`',
-  );
-
-  // Key requirement 3: Enumerated closed case list requirement
-  assertStringIncludes(
-    content,
-    'It only counts as correctly sized once its acceptance criteria enumerate every adversarial input case the fix has to handle — not the phrase "handle edge cases," the actual list.',
-  );
-
-  // Key requirement 4: Splitting along tested behaviors
-  assertStringIncludes(
-    content,
-    "Where that list splits along tested behaviors, file one issue per behavior, each with its own closed case list.",
-  );
-
-  // Key requirement 5: Single non-decomposable change fallback to Opus
-  assertStringIncludes(
-    content,
-    "Where the fix is a single, non-decomposable change whose case list cannot be pinned down at design time, file it `Opus`-labeled instead, and say why it could not be split.",
-  );
+Deno.test("case list instructions between sizing and closure use the two published sources", async () => {
+  const start = skill.indexOf("### Sizing work");
+  const cases = skill.indexOf("### Sized by Case List, Not Diff");
+  const end = skill.indexOf("### Closeable, Always");
+  assert(start >= 0 && start < cases && cases < end);
+  const instructions = skill.slice(cases, end);
+  for (const link of [sizingLink, triageLink]) assertStringIncludes(instructions, link);
+  assertFalse(skill.includes("Trigger-list work is sized by its case list"));
+  const triage = await section(triageLink, "Triage: which label an issue gets");
+  assertStringIncludes(triage, "Security/safety guards and command parsers");
+  assertStringIncludes(triage, "its case list cannot be closed");
 });
 
-Deno.test("skills/design-issue/SKILL.md contains matching refusal table entry for Sonnet trigger-list sizing", async () => {
-  const content = await Deno.readTextFile(SKILL_MD_PATH);
-
-  assertStringIncludes(
-    content,
-    '| file a trigger-list issue without an enumerated closed case list of literal input strings — including a list that enumerates categories (e.g. "piped to an interpreter") instead of the strings a matcher will see |',
+Deno.test("the refusal table redirects incomplete case lists to sizing", () => {
+  const row = skill.split("\n").find((line) =>
+    line.startsWith("| file a matcher or resolver issue")
   );
-  assertStringIncludes(
-    content,
-    "trigger-list work (guards, hooks, regex, matchers, filters, permission patterns) is sized by its case list, not its diff, and routes to `Sol` or `Sonnet`;",
-  );
+  assert(row);
+  assertStringIncludes(row, sizingLink);
+  assertFalse(/\b(?:Sol|Sonnet|Opus)\b/.test(row));
 });
 
-Deno.test("skills/design-issue/SKILL.md contains the case-list-closedness rule (web-jam-tools#827)", async () => {
-  const content = await Deno.readTextFile(SKILL_MD_PATH);
-
-  // The closedness rule sits immediately after the Sized for Sonnet paragraph it extends.
-  const sonnetRuleIndex = content.indexOf(
-    "**Trigger-list work is sized by its case list, not its diff.**",
-  );
-  const closednessIndex = content.indexOf(
-    "**A case list counts as closed only when it enumerates input strings, never categories.**",
-  );
-  const closeableIndex = content.indexOf("### Closeable, Always");
-
-  assert(sonnetRuleIndex !== -1, "Missing Sized by Case List, Not Diff rule paragraph");
-  assert(closednessIndex !== -1, "Missing case-list-closedness rule paragraph");
-  assert(closeableIndex !== -1, "Missing ### Closeable, Always section");
-  assert(
-    sonnetRuleIndex < closednessIndex && closednessIndex < closeableIndex,
-    "case-list-closedness rule must appear immediately after the Sized by Case List, Not Diff rule and before ### Closeable, Always",
-  );
-
-  // The rule ties an unenumerable category to the existing rule's escape hatch, requiring
-  // an Opus label naming the category that resisted enumeration.
-  assertStringIncludes(
-    content,
-    'a category cannot be reduced to a finite set of such strings at design time, that is the "cannot be pinned down" condition in the rule above: the issue is filed `Opus`-labeled, naming the category that could not be enumerated.',
-  );
-
-  // A category may still head a group of enumerated strings, but is never itself a case.
-  assertStringIncludes(
-    content,
-    "A category may still be stated, but only as the heading over its enumerated strings — never as a case in its own right.",
-  );
+Deno.test("matcher sizing requires concrete inputs and a closed list per behavior", async () => {
+  const sizing = await section(sizingLink, "Sizing");
+  const check = sizing.indexOf("Trigger-list work is sized by its case list");
+  const closed = sizing.indexOf("A case list counts as closed");
+  assert(check >= 0 && check < closed);
+  assertStringIncludes(sizing, "guard/hook/regex/matcher/filter/permission-pattern");
+  assertStringIncludes(sizing, "enumerate every adversarial input case");
+  assertStringIncludes(sizing, "one issue per behavior, each with its own closed case list");
+  assertStringIncludes(sizing, "enumerates input strings, never categories");
+  assertStringIncludes(sizing, "literal input the matcher will see");
+  assertStringIncludes(sizing, "naming the category that could not be enumerated");
+  assertStringIncludes(sizing, triageLink.slice("../../publications/".length));
 });
 
-Deno.test("skills/design-issue/SKILL.md contains the resolver key space sizing rule (web-jam-tools#852)", async () => {
-  const content = await Deno.readTextFile(SKILL_MD_PATH);
-
-  // The resolver key space rule sits immediately after the case-list-closedness paragraph.
-  const closednessIndex = content.indexOf(
-    "**A case list counts as closed only when it enumerates input strings, never categories.**",
-  );
-  const resolverKeySpaceIndex = content.indexOf(
-    "**Resolver work is sized by its key space: acceptance criteria must enumerate key sources and every pairwise collision.**",
-  );
-  const closeableIndex = content.indexOf("### Closeable, Always");
-
-  assert(closednessIndex !== -1, "Missing case-list-closedness rule paragraph");
-  assert(resolverKeySpaceIndex !== -1, "Missing resolver key space rule paragraph");
-  assert(closeableIndex !== -1, "Missing ### Closeable, Always section");
-  assert(
-    closednessIndex < resolverKeySpaceIndex && resolverKeySpaceIndex < closeableIndex,
-    "resolver key space rule must appear immediately after the case-list-closedness rule and before ### Closeable, Always",
-  );
-
-  // Key requirement 1: Distinction between matcher inputs and resolver key sources
+Deno.test("resolver sizing covers every key pair, self-collisions and open key spaces", async () => {
+  const sizing = await section(sizingLink, "Sizing");
+  const closed = sizing.indexOf("A case list counts as closed");
+  const resolver = sizing.indexOf("Resolver work is sized by its key space");
+  assert(closed >= 0 && closed < resolver);
+  const rule = sizing.slice(resolver);
+  assertStringIncludes(rule, "complete set of key sources");
   assertStringIncludes(
-    content,
-    "The rules above test whether a list of matcher inputs is finite; this one tests whether a set of resolver key sources is complete.",
+    rule,
+    "every unordered pair of those sources plus each source against itself",
   );
-
-  // Key requirement 2: Complete set of key sources enumeration and concrete example
+  assertStringIncludes(rule, "irreversible external write");
+  assertStringIncludes(rule, "naming the open key space");
   assertStringIncludes(
-    content,
-    "When a deliverable resolves a reference to a target through any lookup keyed by author-supplied values — registry, index, symbol table, alias resolver — the design run must enumerate the complete set of key sources the format admits",
-  );
-  assertStringIncludes(
-    content,
-    "(for example, `web-jam-tools#748` admitted exactly four: 1-based position, explicit `id`, title, external `repo#N` citation)",
-  );
-
-  // Key requirement 3: Every unordered pair plus self-collisions
-  assertStringIncludes(
-    content,
-    "The acceptance criteria must state the collision behaviour for **every unordered pair** of those key sources, plus each source against itself (four sources yield six pairs and four self-collisions).",
-  );
-
-  // Key requirement 4: Sonnet floor for irreversible external writes
-  assertStringIncludes(
-    content,
-    "A tier floor of `Sol` or `Sonnet` applies whenever a wrong resolution causes an irreversible external write",
-  );
-
-  // Key requirement 5: Opus routing via 'cannot be pinned down' condition
-  assertStringIncludes(
-    content,
-    'Where the key-source set cannot be closed at design time, that is the "cannot be pinned down" condition in the trigger-list rule above: the issue is filed **`Opus`**-labeled, naming the open key space that could not be enumerated.',
+    await section(triageLink, "Triage: which label an issue gets"),
+    "irreversible external mutation",
   );
 });
