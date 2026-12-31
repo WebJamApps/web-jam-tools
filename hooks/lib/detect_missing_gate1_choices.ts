@@ -27,21 +27,61 @@ import {
 } from "./select_transcript_entry.ts";
 
 const PRESENT_COMMAND = /\bdesign:gate1(?![\w-])/;
-const PRESENTED = /^\[design:gate1\] Gate 1 record opened: /m;
+const PRESENTED = /^\[design:gate1\] Gate 1 record opened: \//gm;
 const APPROVE_COMMAND = /\bdesign:gate1-approve(?![\w-])/;
-const APPROVED = /\bGate 1 approval recorded\b/;
+const APPROVED = /^\[design:gate1-approve\] Gate 1 approved for \//gm;
 
-const ASIDE = /\bapprove(?:\s+[\w-]+){0,2}\s+(?:options?|approach|decisions?|issue plan|gate 2)\b/i;
+const ASIDE =
+  /\bapprove(?:\s+(?!everything|anything)[\w-]+ing\b|(?:\s+[\w-]+){0,2}\s+(?:options?|approach|decisions?|issue plan|gate 2)\b)/i;
+// Background to the question, such as "now that the design is approved" or "after your approval".
+const BACKGROUND = /\b(?:now that|since|after|once|because|given)\b[^,;:]*/gi;
+const REQUEST = /\b(?:approve|approval|sign off)\b/i;
+// "Is Gate 1 approved?" asks for approval. "Is the approved design ready?" does not.
+const IS_APPROVED =
+  /(?:^|[,;:])\s*(?:so |and |then )?(?:is|are)\b[^,;:]*\bapproved\b(?!\s+design)/i;
 
 /** Whether a question in `text` asks Josh to approve a whole design. */
 export function asksForDesignApproval(text: string): boolean {
   const prose = stripNonProse(text);
   return findQuestionPositions(text).some((end) => {
     // A full stop inside a version number is not the end of a sentence.
-    const sentence = prose.slice(0, end).split(/[.!?]\s|\n/).at(-1) ?? "";
-    return /\b(?:approv\w*|sign off)\b/i.test(sentence) &&
+    const sentence = (prose.slice(0, end).split(/[.!?]\s|\n/).at(-1) ?? "")
+      .replace(BACKGROUND, " ");
+    return (REQUEST.test(sentence) || IS_APPROVED.test(sentence)) &&
       /\b(?:designs?|gate 1)\b/i.test(sentence) && !ASIDE.test(sentence);
   });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The payload of a Codex `response_item`, or nothing for any other row. */
+function codexItem(entry: TranscriptEntry): Record<string, unknown> | undefined {
+  return entry.type === "response_item" && isRecord(entry.payload) ? entry.payload : undefined;
+}
+
+/** Codex also records skill text and notices as user messages. Only typed text is a prompt. */
+function isCodexPrompt(entry: TranscriptEntry): boolean {
+  const item = codexItem(entry);
+  const meta = item?.internal_chat_message_metadata_passthrough;
+  return item?.type === "message" && item.role === "user" && isRecord(meta) &&
+    Array.isArray(meta.content_item_kinds) && meta.content_item_kinds.includes("user.text");
+}
+
+/** A command's printed text, whether it was saved whole or in parts. */
+function outputText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map((part) => isRecord(part) && typeof part.text === "string" ? part.text : "")
+    .join("\n");
+}
+
+/** Whether the last matching line in `output` left a design waiting, or nothing if none matched. */
+function openAfter(output: string, presents: boolean, approves: boolean): boolean | undefined {
+  const last = (pattern: RegExp) => [...output.matchAll(pattern)].at(-1)?.index ?? -1;
+  const presented = presents ? last(PRESENTED) : -1, approved = approves ? last(APPROVED) : -1;
+  return presented === approved ? undefined : presented > approved;
 }
 
 /**
@@ -49,10 +89,17 @@ export function asksForDesignApproval(text: string): boolean {
  * skill body and a task notice also look like user turns, so only his own prompt starts afresh.
  */
 export function presentedSincePrompt(entries: readonly TranscriptEntry[]): boolean {
-  const start = entries.findLastIndex(isHumanPrompt);
+  const start = entries.findLastIndex((entry) => isHumanPrompt(entry) || isCodexPrompt(entry));
   const commands = new Map<string, string>();
   let open = false;
   for (const entry of entries.slice(start + 1)) {
+    const item = codexItem(entry);
+    if (item?.type === "function_call_output" || item?.type === "custom_tool_call_output") {
+      // Codex can run a saved command or read its output in a later call, so the call often does
+      // not name the command. The full line it prints, with its path, is the evidence.
+      open = openAfter(outputText(item.output), true, true) ?? open;
+      continue;
+    }
     if (entry.isSidechain === true || !Array.isArray(entry.message?.content)) continue;
     for (const block of entry.message.content) {
       if (block.type === "tool_use") {
@@ -61,15 +108,23 @@ export function presentedSincePrompt(entries: readonly TranscriptEntry[]): boole
       } else if (block.type === "tool_result") {
         // The command must be the one that printed it: a file being read can hold the same line.
         const command = commands.get(String(block.tool_use_id)) ?? "";
-        const output = typeof block.content === "string"
-          ? block.content
-          : JSON.stringify(block.content ?? "").replaceAll("\\n", "\n");
-        if (PRESENT_COMMAND.test(command) && PRESENTED.test(output)) open = true;
-        else if (APPROVE_COMMAND.test(command) && APPROVED.test(output)) open = false;
+        open = openAfter(
+          outputText(block.content),
+          PRESENT_COMMAND.test(command),
+          APPROVE_COMMAND.test(command),
+        ) ?? open;
       }
     }
   }
   return open;
+}
+
+/** The model named by the transcript. Codex records it with each turn. */
+export function presentingModel(entries: readonly TranscriptEntry[]): string {
+  const turn = entries.findLast((entry) => entry.type === "turn_context")?.payload;
+  return isRecord(turn) && typeof turn.model === "string"
+    ? turn.model
+    : selectSessionModel(entries);
 }
 
 /** The model that must be offered, both when the presenter is unknown, none when no offer is due. */
@@ -79,15 +134,24 @@ export function reviewersFor(model: string): string[] {
   return model ? [] : ["Astra", "Opus"];
 }
 
-/** Whether `text` lists the approval as choice 1 and the other model's review as choice 2. */
+/**
+ * Whether the last numbered list in `text` offers the approval as choice 1 and the other model's
+ * review as choice 2. The review must be on offer: a declined or finished one does not count.
+ */
 export function offersBothChoices(text: string, reviewers: readonly string[]): boolean {
-  const lines = stripCode(text).split("\n");
-  const choice = (number: number) =>
-    lines.filter((line) => new RegExp(`^\\s*(?:\\*\\*)?${number}[.)]\\s`).test(line));
-  return choice(1).some((line) => /\bapprove\b/i.test(line)) &&
-    choice(2).some((line) =>
-      /\breview/i.test(line) && reviewers.some((name) => new RegExp(`\\b${name}\\b`).test(line))
-    );
+  const lines = stripCode(text).split("\n").map((line) => line.replaceAll("**", "").trim());
+  const first = lines.findLastIndex((line) => /^1[.)]\s/.test(line));
+  const second = lines.slice(first + 1).find((line) => /^2[.)]\s/.test(line));
+  if (first < 0 || !second || !/^1[.)]\s+approve\b/i.test(lines[first])) return false;
+  const name = `(?:${reviewers.join("|")})`, names = `${name}(?: or ${name})?`;
+  const subject = "(?:it|this|the|version)\\b";
+  const offered = new RegExp(
+    `^2[.)]\\s+(?:(?:(?:have|let|ask|get|start) )?${names} (?:to )?reviews? ${subject}` +
+      `|(?:send|give) (?:it|this|the design) to ${names} (?:for|to) (?:a )?review\\b)`,
+    "i",
+  );
+  return offered.test(second) &&
+    !/\b(?:not|no|skip\w*|already|unnecessary)\b|n['’]t\b/i.test(second);
 }
 
 export function gate1ChoicesReport(
@@ -113,7 +177,7 @@ if (import.meta.main) {
   const entries = typeof path === "string" && path
     ? parseTranscriptJsonl(await Deno.readTextFile(path).catch(() => ""))
     : [];
-  const model = typeof payload.model === "string" ? payload.model : selectSessionModel(entries);
+  const model = typeof payload.model === "string" ? payload.model : presentingModel(entries);
   const report = gate1ChoicesReport(Deno.env.get("MSG_FOR_PY") ?? "", entries, model);
   if (report) console.log(report);
 }

@@ -16,8 +16,7 @@ const OPUS = "claude-opus-5-6";
 const OPENED =
   "[design:gate1] Rendered HTML: /x.html\n[design:gate1] Gate 1 record opened: /x.json";
 
-// deno-lint-ignore no-explicit-any
-type Entry = Record<string, any>;
+type Entry = Record<string, unknown>;
 const user = (content: unknown): Entry => ({
   type: "user",
   ...(typeof content === "string" ? { origin: { kind: "human" } } : {}),
@@ -39,13 +38,33 @@ const ran = (id: string, command: string, output: string, model = OPUS): Entry[]
   user([{ type: "tool_result", tool_use_id: id, content: output }]),
 ];
 
+const codex = (payload: Entry): Entry => ({ type: "response_item", payload });
+const codexUser = (text: string, kind = "user.text"): Entry =>
+  codex({
+    type: "message",
+    role: "user",
+    internal_chat_message_metadata_passthrough: { content_item_kinds: [kind] },
+    content: [{ type: "input_text", text }],
+  });
+/** Codex keeps the command in a saved helper, so the call itself need not name it. */
+const codexRan = (id: string, input: string, output: string): Entry[] => [
+  codex({ type: "custom_tool_call", call_id: id, name: "exec", input }),
+  codex({
+    type: "custom_tool_call_output",
+    call_id: id,
+    output: [{ type: "input_text", text: "Output:\n" }, { type: "input_text", text: output }],
+  }),
+];
+const turn = (model: string): Entry => ({ type: "turn_context", payload: { model } });
+
 async function run(script: string, payload: Entry, entries?: Entry[]) {
   const dir = await Deno.makeTempDir();
   try {
     if (entries) {
-      payload = { ...payload, transcript_path: `${dir}/transcript.jsonl` };
+      const path = `${dir}/transcript.jsonl`;
+      payload = { ...payload, transcript_path: path };
       await Deno.writeTextFile(
-        payload.transcript_path,
+        path,
         entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n",
       );
     }
@@ -76,6 +95,10 @@ Deno.test("only a request to approve a whole design needs the two choices", () =
       "Do you approve the design?",
       "Ready to sign off on the design?",
       "Is Gate 1 approved?",
+      "The checks pass, so is the design approved?",
+      "Do you approve the following design?",
+      "Does the design have your approval?",
+      "Now that Astra has reviewed it, do you approve the design?",
     ]
   ) {
     // One of these names the issue plan only as the next step, so it is still a presentation.
@@ -90,6 +113,11 @@ Deno.test("only a request to approve a whole design needs the two choices", () =
       "The design is approved.",
       'He asked "do you approve the design?" yesterday.',
       "Should I start the review?",
+      "Should I file issues for the approved design?",
+      "Now that the design is approved, should I file the issues?",
+      "Should I file the issues after your approval of the design?",
+      "Is the approved design the one to file?",
+      "Do you approve filing the issues for this design?",
     ]
   ) assertEquals(asksForDesignApproval(text), false, text);
 });
@@ -101,6 +129,8 @@ Deno.test("both choices must be there, in order, naming the other model", () => 
       "1. Approve the design.\n2. Have Astra review it first. **(Recommended)**",
       "**1. Approve** the design\n**2. Astra reviews** it first",
       "1) Approve it\n2) Have Astra review it again",
+      "1. Approve the design.\n2. Send it to Astra for review first.",
+      "1. Fixed the limit.\n2. Fixed the names.\n\n" + CHOICES,
     ]
   ) assertEquals(offersBothChoices(text, ["Astra"]), true, text);
   for (
@@ -111,6 +141,13 @@ Deno.test("both choices must be there, in order, naming the other model", () => 
       "1. Approve the design.\n2. Have Opus review it first.",
       "1. Have Astra review it first.\n2. Approve the design.",
       "1. Approve the design.\n2. Ask for changes.",
+      "1. Approve the design.\n2. Skip the Astra review.",
+      "1. Approve the design.\n2. Astra reviewed it yesterday.",
+      "1. Approve the design.\n2. The Astra review is finished.",
+      "1. Approve the design.\n2. Don't have Astra review it.",
+      "1. Approve the design.\n2. Have Astra review it? Already done.",
+      "1. Don't approve the design.\n2. Have Astra review it first.",
+      CHOICES + "1. Approve the design.\n2. Skip the Astra review.",
       "```\n1. Approve the design.\n2. Have Astra review it first.\n```",
     ]
   ) assertEquals(offersBothChoices(text, ["Astra"]), false, text);
@@ -146,7 +183,7 @@ Deno.test("a presentation needs the choices even when the reply asks nothing", a
         ...ran(
           "b",
           "deno task design:gate1-approve /d.md --reply yes",
-          "Gate 1 approval recorded x",
+          "[design:gate1-approve] Gate 1 approved for /d.md",
         ),
       ],
       [user("go"), ...present, says("done"), user("thanks")],
@@ -165,8 +202,40 @@ Deno.test("each presenter offers the other model and other models offer nobody",
   const other = CHOICES.replace("Astra", "Opus") + ASK;
   assertEquals((await run(CLEAR, { ...astra, last_assistant_message: other })).code, 0);
   assertEquals((await run(CLEAR, { ...astra, model: "gpt-6.1-terra" })).code, 0);
-  // With no model named the offer is still required.
+  // With no model named the offer is still required, and the suggested line is accepted.
+  const either = CHOICES.replace("Astra", "Astra or Opus") + ASK;
+  assertEquals((await run(CLEAR, { last_assistant_message: either })).code, 0);
   assertEquals((await run(CLEAR, { last_assistant_message: ASK })).code, 2);
+});
+
+Deno.test("a Codex presentation that asks nothing still needs Opus offered", async () => {
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const start = [turn("gpt-6.3-astra"), codexUser("design it")];
+  const present = codexRan("a", "await eval(load('gate'))", OPENED);
+  const refused = await run(CLEAR, reply, [...start, ...present]);
+  assertEquals(refused.code, 2, refused.stdout);
+  assertStringIncludes(refused.stderr, "2. Have Opus review it first.");
+  const offered = CHOICES.replace("Astra", "Opus");
+  assertEquals(
+    (await run(CLEAR, { last_assistant_message: offered }, [...start, ...present])).code,
+    0,
+  );
+  // Skill text that Codex adds as a user message is not a new request from Josh.
+  const skill = codexUser("<skill>design-issue</skill>", "skills.selected_skill_instructions");
+  assertEquals((await run(CLEAR, reply, [...start, ...present, skill])).code, 2);
+  // An older command result is plain text.
+  const plain = codex({ type: "function_call_output", call_id: "b", output: OPENED });
+  assertEquals((await run(CLEAR, reply, [...start, plain])).code, 2);
+  const approved = "[design:gate1-approve] Gate 1 approved for /d.md";
+  const source = "log(`[design:gate1] Gate 1 record opened: ${result.recordPath}`);";
+  for (
+    const entries of [
+      [...start, ...present, ...codexRan("c", "await eval(load('ok'))", approved)],
+      [...start, ...present, codexUser("thanks")],
+      [...start, ...codexRan("d", "sed -n 146p cli.ts", source)],
+      [turn("gpt-6.1-terra"), codexUser("design it"), ...present],
+    ]
+  ) assertEquals((await run(CLEAR, reply, entries)).code, 0, JSON.stringify(entries));
 });
 
 Deno.test("an unreadable transcript never drops the offer or another rule", async () => {
