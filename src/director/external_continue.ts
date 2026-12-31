@@ -31,7 +31,8 @@ export async function observeExternalContinuation(
   if (
     !assignment || assignment.skill !== "fix-pr" || !assignment.prAction || !assignment.worktree ||
     !assignment.worktreeDigest || !["claude-code", "agy"].includes(assignment.worker.tool) ||
-    !continuation || continuation.id !== id || continuation.outcome?.status === "observed" ||
+    !continuation || continuation.withdrawal || continuation.id !== id ||
+    continuation.outcome?.status === "observed" ||
     !receipt ||
     receipt.coordinatorSessionId !== identity.sessionId ||
     continuation.coordinatorGeneration !== record.coordinator.generation ||

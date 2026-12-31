@@ -146,7 +146,7 @@ function verifyReservation(
     !["work-issue", "fix-pr"].includes(assignment.skill) ||
     assignment.worker.tool !== "codex" || !supportedNewLaunch("codex", assignment.worker.model) ||
     !continuation || continuation.id !== continuationId ||
-    continuation.outcome || !native || !native.noticeDigest
+    continuation.withdrawal || continuation.outcome || !native || !native.noticeDigest
   ) {
     throw new DirectorRefusal("conflict", "No active prepared Codex continuation matches");
   }
@@ -356,13 +356,12 @@ function isOpaqueMessage(message: string): boolean {
 }
 
 /** Replay the original preparation and notification for both the worker and its observer. */
-export async function verifyParentHistory(
+async function preparationHistory(
   assignment: Assignment,
   continuationId: string,
   native: NativeEvidence,
   options: DirectorOptions,
-  expectedAuthor?: string,
-): Promise<VerifiedParentProof> {
+) {
   const baseEnv = options.env ?? ((name: string) => Deno.env.get(name));
   const parentOptions = {
     ...options,
@@ -507,6 +506,72 @@ export async function verifyParentHistory(
     );
   }
 
+  return {
+    events,
+    prep: { ...prep, itemId: prep.itemId },
+    otherTargetPreps,
+    preparationDigest,
+    prompt,
+    notice,
+    legacy,
+  };
+}
+
+// Only the guarded notice can be cancelled. The preparing turn must have closed,
+// with no send (even an unfinished call or an alias) to this worker.
+export async function unusedPreparation(
+  assignment: Assignment,
+  options: DirectorOptions,
+  author: string,
+) {
+  const c = assignment.continuation!, native = c.native!;
+  const { events, prep, otherTargetPreps, preparationDigest } = await preparationHistory(
+    assignment,
+    c.id,
+    native,
+    options,
+  );
+  const turn = events[prep.index].payload.turn_id;
+  const started = events.slice(0, prep.index).findLast(({ type, payload }) =>
+    type === "event_msg" &&
+    ["task_started", "task_complete", "turn_aborted"].includes(payload.type ?? "")
+  );
+  if (
+    !turn || started?.payload.type !== "task_started" || started.payload.turn_id !== turn ||
+    otherTargetPreps.some((index) => index > prep.index) ||
+    await codexAuthor(deliveryTurnModel(events, prep.index), options) !== author
+  ) throw new Error("Unverified preparation");
+  const after = events.slice(prep.index + 1);
+  const end = after.find(({ type, payload }) =>
+    type === "event_msg" &&
+    ["task_complete", "turn_aborted", "task_started"].includes(payload.type ?? "")
+  );
+  if (end?.payload.type !== "task_complete" || end.payload.turn_id !== turn) {
+    throw new Error("Preparation still in flight");
+  }
+  for (const { type, payload } of after) {
+    if (
+      type !== "response_item" || payload.type !== "function_call" ||
+      !["followup_task", "send_message"].includes(payload.name ?? "")
+    ) continue;
+    const args = parseEvidence(payload.arguments ?? "");
+    if (
+      !isPlainObject(args) || typeof args.target !== "string" ||
+      [native.path, native.sessionId, native.path.split("/").at(-1)].includes(args.target)
+    ) throw new Error("Possible worker delivery");
+  }
+  return { preparationRef: prep.itemId, preparationDigest };
+}
+
+export async function verifyParentHistory(
+  assignment: Assignment,
+  continuationId: string,
+  native: NativeEvidence,
+  options: DirectorOptions,
+  expectedAuthor?: string,
+): Promise<VerifiedParentProof> {
+  const { events, prep, otherTargetPreps, preparationDigest, prompt, notice, legacy } =
+    await preparationHistory(assignment, continuationId, native, options);
   const followupCalls: Array<{
     index: number;
     event: NativeEvent;
@@ -517,7 +582,7 @@ export async function verifyParentHistory(
   const sends = new Set<string>();
   for (let index = 0; index < events.length; index++) {
     const event = events[index];
-    const update = issue && event.payload.name === "send_message";
+    const update = event.payload.name === "send_message";
     if (
       event.type !== "response_item" || event.payload.type !== "function_call" ||
       event.payload.namespace !== "collaboration" ||
@@ -535,8 +600,15 @@ export async function verifyParentHistory(
     if (!isPlainObject(input)) {
       throw new DirectorRefusal("unreadable", "The parent follow-up call arguments are malformed");
     }
-    if (input.target !== native.path) continue;
     if (index <= prep.index) continue;
+    if (
+      !issue &&
+      (input.target === native.sessionId || input.target === native.path.split("/").at(-1) ||
+        (input.target === native.path && update))
+    ) {
+      throw new DirectorRefusal("ambiguous", "Another message may have reached the repair worker");
+    }
+    if (input.target !== native.path) continue;
     if (typeof input.message !== "string" || !input.message) {
       throw new DirectorRefusal("conflict", "The parent follow-up message is missing");
     }

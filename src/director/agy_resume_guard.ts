@@ -73,6 +73,7 @@ export async function verifyAgyResume(
   const assignment = activeAssignment(saved.record, key);
   const continuation = assignment?.continuation;
   const reviewer = assignment?.issueReviewer ?? assignment?.prAction?.reviewer;
+  if (continuation?.withdrawal) return false;
   const launch = continuation?.launch;
 
   let guardOptions: DirectorOptions = options;

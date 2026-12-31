@@ -746,6 +746,7 @@ export async function preparePrHandoff(
     );
   const expected = reservedInspection(initial.item, link ? runId : undefined, consuming);
   const action = {
+    ...(target.skill === "fix-pr" ? { title: initial.item.pullRequest.title } : {}),
     ...(link
       ? {
         linkedIssues: link.issues.map(issueKey).sort(),

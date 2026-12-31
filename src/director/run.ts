@@ -210,8 +210,10 @@ import {
   urgentScopeProblem,
 } from "./invocation.ts";
 import { asksToResume, epicRequestProblem } from "./work_request.ts";
+import { canWithdraw, withdrawalEvidence } from "./terminal_recovery.ts";
 
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
+  terminalRecovery?: import("./terminal_recovery.ts").TerminalSources;
   /** Require the target to have been recorded as outstanding in this run at claim time. */
   requireCandidate?: boolean;
   /** A resume must reconcile its evidence before starting any new or continued work. */
@@ -602,6 +604,7 @@ async function reserveTerminalAndAllowance(input: {
     }
     const budget = input.usePlanBudget ? savedPlanBudget(input.record) : DIRECTOR_TERMINAL_LIMIT;
     const report = await countTerminalLiveJobs({
+      options: input.options,
       currentTerminal,
       terminalOriginFailure: terminalResolution.failureReason,
       capacityBlocked: terminalResolution.capacityBlocked,
@@ -1207,6 +1210,51 @@ function changeRun(
       return await save(next, options, preserveMonitor);
     }, options);
   });
+}
+
+/** Recheck under both locks. Saving the record is the point of revocation. */
+export async function recoverTerminalPermissions(runId: string, options: DirectorOptions = {}) {
+  const saved = await readRun(runId, options);
+  if (!("record" in saved) || !saved.record.assignments.some(canWithdraw)) return;
+  const owner = options.readUnder ?? saved.record.coordinator;
+  for (const before of saved.record.assignments.filter(canWithdraw)) {
+    const inspect = async (record: RunRecord, a: Assignment) => {
+      try {
+        return await withdrawalEvidence(record, a, options);
+      } catch {
+        return;
+      }
+    };
+    const first = await inspect(saved.record, before);
+    if (!first) continue;
+    await withFileLock(ownershipLockPath(options), () =>
+      changeRun(
+        runId,
+        async (record) => {
+          const a = activeAssignment(record, before.key);
+          if (
+            !a || !canWithdraw(a) || a.continuation!.id !== before.continuation!.id ||
+            record.coordinator.generation !== saved.record.coordinator.generation
+          ) return;
+          const second = await inspect(record, a);
+          if (!second || JSON.stringify(second) !== JSON.stringify(first)) return;
+          const current = await readRun(runId, options);
+          if (!("record" in current) || JSON.stringify(current.record) !== JSON.stringify(record)) {
+            return;
+          }
+          a.continuation!.withdrawal = {
+            ...second,
+            generation: record.coordinator.generation,
+            recordedAt: nowIso(options),
+          };
+          return record;
+        },
+        true,
+        { ...options, readUnder: owner },
+        false,
+        true,
+      ), options);
+  }
 }
 
 /** Only an authenticated owner may publish a legacy conversion. A repeat is read-only. */
@@ -4209,7 +4257,8 @@ export function recordExternalContinuation(
         (assignment?.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
       if (
         !assignment || !["claude-code", "agy"].includes(assignment.worker.tool) ||
-        !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
+        !continuation || continuation.id !== id || continuation.withdrawal ||
+        continuation.outcome || continuation.external ||
         reservationReleased(continuation.allowanceReservation) ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         !/^[a-f0-9]{64}$/i.test(digest) || expectedDigest !== digest ||
@@ -4251,7 +4300,8 @@ export function recordContinuationLaunch(
       if (
         !assignment || assignment.status !== "dispatched" ||
         assignment.worker.tool !== launch.tool || !assignment.worktree ||
-        !continuation || continuation.id !== id || continuation.outcome || continuation.launch ||
+        !continuation || continuation.id !== id || continuation.withdrawal ||
+        continuation.outcome || continuation.launch ||
         (continuation.coordinatorGeneration !== undefined &&
           continuation.coordinatorGeneration !== record.coordinator.generation) ||
         !["reserved", "delivering"].includes(launch.state) ||
@@ -4311,7 +4361,8 @@ export function transitionContinuationLaunch(
         const launch = continuation?.launch;
         if (
           !assignment || assignment.status !== "dispatched" || !continuation ||
-          continuation.id !== id || continuation.outcome !== undefined || !launch ||
+          continuation.id !== id || continuation.withdrawal || continuation.outcome !== undefined ||
+          !launch ||
           launch.state !== "reserved" ||
           (continuation.coordinatorGeneration !== undefined &&
             continuation.coordinatorGeneration !== record.coordinator.generation) ||
@@ -4525,7 +4576,8 @@ export function recordNativeContinuation(
       const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
       if (
         !assignment || assignment.worker.tool !== "codex" || !continuation ||
-        continuation.id !== id || continuation.outcome || continuation.native ||
+        continuation.id !== id || continuation.withdrawal || continuation.outcome ||
+        continuation.native ||
         reservationReleased(continuation.allowanceReservation) ||
         continuation.coordinatorGeneration !== record.coordinator.generation ||
         evidence.read !== undefined || evidence.delivery !== undefined ||

@@ -16,7 +16,11 @@ import {
 import { invocationDigest } from "./invocation.ts";
 import { codexWorkerSpawn } from "./identity.ts";
 import { nativeTaskName } from "./native_handoff.ts";
-import { issueNotificationIndex, verifyParentHistory } from "./native_worker_read.ts";
+import {
+  issueNotificationIndex,
+  unusedPreparation,
+  verifyParentHistory,
+} from "./native_worker_read.ts";
 import { parseNativeListing, readNativeListing } from "./native_capacity.ts";
 import { worktreeFingerprint } from "./progress.ts";
 import { localRecoverySource } from "./recovery_source.ts";
@@ -713,6 +717,45 @@ export async function prepareNativeContinuation(
   }
 }
 
+/** A terminal event proves only the end of the exact delivered turn. No PR or publication decision. */
+export async function nativeRepairEnd(record: RunRecord, a: Assignment, options: DirectorOptions) {
+  const owner = nativeDeliveryOwner(record, a), c = a.continuation!, native = c.native!;
+  if (!owner || c.launch || native.delivery || !a.worktree) {
+    throw new Error("Unverified native attempt");
+  }
+  const unused = !native.read && !!native.noticeDigest;
+  const turn = unused ? undefined : await preparedTurn(a, options, owner.author, true);
+  const observed = turn?.observed ?? await workerEvidence(a, owner.sessionId, options, true, true);
+  const events = sessionEvents(observed.worker);
+  const started = events.findLastIndex((e) =>
+    e.type === "event_msg" && e.payload.type === "task_started"
+  );
+  const ended = events.findLastIndex((e) =>
+    e.type === "event_msg" &&
+    ["task_complete", "turn_aborted"].includes(e.payload.type ?? "")
+  );
+  if (
+    observed.path !== native.path || started < 0 || ended <= started
+  ) throw new Error("Activity after terminal event");
+  verifyIssueActivity(events, started, ended, native.sessionId, observed.turnId);
+  const workerDigest = await invocationDigest(observed.worker);
+  if (turn) {
+    const proof = await verifyDelivery(record, a, turn);
+    return { kind: "ended" as const, digest: proof.resultDigest, workerDigest };
+  }
+  if (
+    c.outcome || observed.turnId !== native.priorTurnId || observed.turnStatus !== "finished" ||
+    native.noticeDigest !==
+      await invocationDigest(nativeContinuationNotice(record.runId, a.key, c.id))
+  ) throw new Error("Notice cannot be withdrawn");
+  const proof = await unusedPreparation(a, options, owner.author);
+  return {
+    kind: "unused" as const,
+    ...proof,
+    workerDigest,
+  };
+}
+
 export async function observeNativeContinuation(
   runId: string,
   key: string,
@@ -726,7 +769,7 @@ export async function observeNativeContinuation(
     native = continuation?.native;
   if (
     !assignment || assignment.status !== "dispatched" || !continuation || continuation.id !== id ||
-    continuation.outcome?.status === "observed" || !native ||
+    continuation.withdrawal || continuation.outcome?.status === "observed" || !native ||
     !["work-issue", "fix-pr"].includes(assignment.skill) ||
     assignment.worker.sessionRef !== native.sessionId || !assignment.worktree
   ) {

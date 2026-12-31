@@ -469,6 +469,7 @@ export async function challengePlan(
     ...await siblingNativeJobs(terminalResolution, runRecords),
   ];
   const terminalCapacity = await countTerminalLiveJobs({
+    options,
     currentTerminal,
     terminalOriginFailure: terminalResolution.failureReason,
     capacityBlocked: terminalResolution.capacityBlocked,
@@ -849,6 +850,7 @@ export async function readAssessedPlan(
     });
   }
   const terminalReport = await countTerminalLiveJobs({
+    options,
     currentTerminal,
     terminalOriginFailure: terminalResolution.failureReason,
     capacityBlocked: terminalResolution.capacityBlocked,

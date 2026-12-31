@@ -392,6 +392,19 @@ export interface ContinuationRecoveryDecision {
 }
 
 export interface ContinuationRecord {
+  /** Revokes only the guarded notice. Never an outcome or an allowance release. */
+  withdrawal?: {
+    generation: number;
+    recordedAt: string;
+    attemptDigest: string;
+    preparationRef: string;
+    preparationDigest: string;
+    workerDigest: string;
+    mergedHead: string;
+    mergeCommit: string;
+    tip: string;
+    updatesDigest: string;
+  };
   id: string;
   intendedAt: string;
   predecessorId?: string;
@@ -470,6 +483,8 @@ export interface Assignment {
     baseTip?: string;
   };
   prAction?: {
+    /** For capacity reports after the PR leaves an issue or urgent queue. */
+    title?: string;
     linkedIssues?: string[];
     /** Bind linked launch to the full inspection and independent selection at reservation. */
     inspectionDigest?: string;
@@ -1632,6 +1647,25 @@ function checkContinuation(
 ): void {
   if (!isObj(continuation)) fail(where, "must be an object");
   text(continuation.id, `${where}.id`);
+  const w = continuation.withdrawal;
+  if (w !== undefined) {
+    if (
+      !isObj(w) || context.skill !== "fix-pr" || context.worker.tool !== "codex" ||
+      !isObj(continuation.native) || !continuation.native.noticeDigest ||
+      continuation.native.read ||
+      continuation.native.delivery || continuation.launch || continuation.external ||
+      continuation.outcome ||
+      ![w.attemptDigest, w.preparationDigest, w.workerDigest, w.updatesDigest].every((v) =>
+        typeof v === "string" && /^[a-f0-9]{64}$/.test(v)
+      ) ||
+      ![w.mergedHead, w.mergeCommit, w.tip].every((v) =>
+        typeof v === "string" && /^[a-f0-9]{40}$/.test(v)
+      )
+    ) fail(where, "invalid notice withdrawal");
+    positiveInt(w.generation, where);
+    text(w.preparationRef, where);
+    text(w.recordedAt, where);
+  }
   text(continuation.intendedAt, `${where}.intendedAt`);
   optionalText(continuation.predecessorId, `${where}.predecessorId`);
   if (continuation.coordinatorGeneration !== undefined) {
@@ -2042,6 +2076,7 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
   }
   if (value.prAction !== undefined) {
     if (!isObj(value.prAction)) fail(`${where}.prAction`, "must be an object");
+    optionalText(value.prAction.title, `${where}.prAction.title`);
     for (const field of ["head", "baseTip"] as const) {
       if (!/^[0-9a-f]{40}$/i.test(text(value.prAction[field], `${where}.prAction.${field}`))) {
         fail(`${where}.prAction.${field}`, "must be a commit SHA");
@@ -3928,7 +3963,8 @@ export function recordNativeRead(
   const native = continuation?.native;
   if (
     !assignment || assignment.status !== "dispatched" || assignment.worker.tool !== "codex" ||
-    !continuation || continuation.id !== id || continuation.outcome || !native
+    !continuation || continuation.id !== id || continuation.withdrawal || continuation.outcome ||
+    !native
   ) {
     throw new RecordRuleError(`${key} has no active prepared Codex continuation ${id}`);
   }
@@ -3974,7 +4010,7 @@ export function observeContinuation(
   const assignment = activeAssignment(next, key);
   const continuation = assignment?.continuation;
   if (
-    !assignment || !continuation || continuation.id !== id ||
+    !assignment || !continuation || continuation.id !== id || continuation.withdrawal ||
     continuation.outcome?.status === "observed"
   ) {
     throw new RecordRuleError(`${key} has no unresolved continuation ${id}`);
