@@ -4,6 +4,7 @@ import { checkIssueEligibility } from "./eligibility.ts";
 import {
   fetchPrHistoryPages,
   hasOpenPullRequestForIssue,
+  historyRepositories,
   parsePrHistoryPages,
   type PrHistoryEntry,
 } from "./pr_history.ts";
@@ -17,7 +18,8 @@ export interface ReadinessSource {
     openBlockedBy: number;
   }>;
   blockers(repo: string, number: number): Promise<Array<{ state: string }>>;
-  existingWork(repo: string, number: number): Promise<boolean>;
+  /** A pull request for the issue can also be open in one of the other `repositories`. */
+  existingWork(repo: string, number: number, repositories?: readonly string[]): Promise<boolean>;
   modelLabels(): ReadonlySet<string>;
 }
 
@@ -190,16 +192,17 @@ export function githubExistingWorkWithHistory(
   readHistory: (repo: string) => Promise<readonly PrHistoryEntry[]>,
   run: ReadCommand = runRead,
 ): ReadinessSource["existingWork"] {
-  return async (repo, number) => {
+  return async (repo, number, repositories = []) => {
     if (!validRepo(repo) || !Number.isSafeInteger(number) || number <= 0) {
       throw new Error("Invalid target");
     }
     await verifyOrigin(repoDir, repo, run);
-    const [entries, hasBranch] = await Promise.all([
-      readHistory(repo),
+    const searched = historyRepositories(repo, repositories.map((name) => ({ repo: name })));
+    const [histories, hasBranch] = await Promise.all([
+      Promise.all(searched.map(readHistory)),
       branchExists(repoDir, number, run),
     ]);
-    return hasBranch || hasOpenPullRequestForIssue(entries, repo, number);
+    return hasBranch || hasOpenPullRequestForIssue(histories.flat(), repo, number);
   };
 }
 

@@ -5,6 +5,7 @@ import { worktreeFingerprint } from "./progress.ts";
 import type { RecoverySources } from "./recovery.ts";
 import type { DirectorOptions } from "./run.ts";
 import { readCodexSession } from "../shared/codex_running_model.ts";
+import { codexExecStopped, startedByCodexExec } from "./codex_exec.ts";
 import { codexTurnStatus } from "./codex_turn.ts";
 import { inspectNativeIssueTurn } from "./native_continue.ts";
 import { agyCheckoutIdle, agyWorkerIdle } from "./terminal_capacity.ts";
@@ -22,6 +23,9 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
       return true;
     }
     const parent = options.env ?? ((name: string) => Deno.env.get(name));
+    if (await startedByCodexExec(session, parent)) {
+      return await codexExecStopped(assignment, parent);
+    }
     const observed = await readCodexSession({
       env: (name) => name === "CODEX_THREAD_ID" ? session : parent(name),
     });

@@ -34,7 +34,7 @@ import {
   reserveRepairCheckout,
   startRun,
 } from "../src/director/run.ts";
-import { newRunId, readRun, runPaths, saveRecord } from "../src/director/store.ts";
+import { newRunId, publishRecord, readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
   ASTRA_AUTHOR,
   ASTRA_MODEL,
@@ -49,6 +49,7 @@ import {
 
 for (
   const mode of [
+    "preparation",
     "finished",
     "failed",
     "resumed",
@@ -93,13 +94,31 @@ for (
         readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
         allowanceMinimums: { codex: 0.1 },
       };
-      const options = fx.options(SESSION_A, fixtures), run = await startRun(EPIC_SCOPE, options);
+      const balances: Record<string, number[]> = { codex: [0.9], "agy-gemini": [0.9, 0.9] };
+      let late = 0, saves = 0;
+      let saving: () => unknown = () => {};
+      const options = fx.options(
+        SESSION_A,
+        mode === "preparation"
+          ? {
+            now: () => new Date(Date.now() + late),
+            readAllowanceBalances: () => Promise.resolve(balances),
+            allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
+            beforeRename: async () => {
+              saves++;
+              await saving();
+            },
+          }
+          : fixtures,
+      );
+      const run = await startRun(EPIC_SCOPE, options);
       const worker = { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" };
       const claim = await claimAssignment(run.runId, {
         repository: EPIC_SCOPE.repository,
         number: 2355,
         skill: "work-issue",
         worker,
+        ...(mode === "preparation" ? { issueReviewer: "gemini-4-neon-high" } : {}),
       }, options);
       const task = await nativeTaskName(
         claim.handoffId,
@@ -171,7 +190,7 @@ for (
           },
           {
             type: "response_item",
-            timestamp: new Date().toISOString(),
+            timestamp: new Date(Date.now() + late).toISOString(),
             payload: {
               type: "function_call_output",
               call_id: call,
@@ -197,6 +216,161 @@ for (
         worktreeDigest: "a".repeat(64),
       }, options);
       let digest = "a".repeat(64);
+      if (mode === "preparation") {
+        const deps = {
+          verifyWorktree: () => Promise.resolve(true),
+          fingerprint: () => Promise.resolve(digest),
+        };
+        // The reviewer's evidence disappears while the continuation is being prepared.
+        const lapsing = {
+          ...deps,
+          fingerprint: () => {
+            delete balances["agy-gemini"];
+            return Promise.resolve(digest);
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, lapsing),
+          Error,
+          "Missing current agy-gemini capacity evidence",
+        );
+        balances["agy-gemini"] = [0.9, 0.9];
+        // So does the evidence for the worker's own allowance.
+        const exhausting = {
+          ...deps,
+          fingerprint: () => {
+            delete balances.codex;
+            return Promise.resolve(digest);
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, exhausting),
+          Error,
+          "Missing current codex capacity evidence",
+        );
+        balances.codex = [0.9];
+        // The evidence can also expire after it was read, while the worker and checkout are read again.
+        let prints = 0;
+        const expiring = {
+          ...deps,
+          fingerprint: async () => {
+            if (++prints === 2) {
+              late = 6 * 60_000;
+              await list();
+            }
+            return digest;
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, expiring),
+          Error,
+          "capacity evidence expired",
+        );
+        assertEquals(prints, 2);
+        late = 0;
+        await list();
+        // Its contents can stay the same while it stops being the saved checkout.
+        let looks = 0;
+        const switched = { ...deps, verifyWorktree: () => Promise.resolve(++looks < 2) };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, switched),
+          Error,
+          "worktree cannot be verified",
+        );
+        assertEquals(looks, 2);
+        // Its contents change while the worker's session is read for the last time.
+        prints = 0;
+        const edited = {
+          ...deps,
+          fingerprint: () => Promise.resolve(++prints < 4 ? digest : "d".repeat(64)),
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, edited),
+          Error,
+          "checkout changed during preparation",
+        );
+        assertEquals(prints, 4);
+        // Its evidence ends, or its contents change, while the notice is saved. Nothing is handed out.
+        let contents = digest;
+        const during: [() => unknown, string][] = [
+          [() => {
+            late = 6 * 60_000;
+            return list();
+          }, "capacity evidence expired"],
+          [() => contents = "d".repeat(64), "checkout changed during preparation"],
+        ];
+        for (const [happen, reason] of during) {
+          saves = 0;
+          // The claim is saved first, and the notice second.
+          saving = () => saves === 2 && happen();
+          const saved = { ...deps, fingerprint: () => Promise.resolve(contents) };
+          await assertRejects(
+            () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, saved),
+            Error,
+            reason,
+          );
+          [late, contents, saving] = [0, digest, () => {}];
+          await list();
+          assertEquals(saves, 3);
+          const left = await readRun(run.runId, options);
+          assert("record" in left);
+          const { native, outcome } = left.record.assignments[0].continuation!;
+          assertEquals([native, outcome?.attempted], [undefined, false]);
+        }
+        // Another run starts to hold most of the reviewer's allowance during the last checks.
+        looks = 0;
+        const { runId } = run, other = `${runId.slice(0, -1)}${runId.endsWith("0") ? "1" : "0"}`;
+        const competing = {
+          ...deps,
+          verifyWorktree: async () => {
+            if (++looks < 2) return true;
+            const saved = await readRun(runId, options);
+            assert("record" in saved);
+            const next = structuredClone(saved.record), [work] = next.assignments;
+            next.runId = other;
+            Object.assign(work, { key: `${EPIC_SCOPE.repository}#2360`, number: 2360 });
+            delete work.continuation;
+            work.handoffs[0].allowanceReservation!.minimums = { codex: 0.1, "agy-gemini": 0.85 };
+            await publishRecord(next, options);
+            return true;
+          },
+        };
+        await assertRejects(
+          () => prepareNativeContinuation(runId, claim.key, "Too late.", options, competing),
+          Error,
+          "Insufficient agy-gemini",
+        );
+        await Deno.remove(runPaths(other, options).dir, { recursive: true });
+        // Whichever read first shows too little stops it, up to the last one before the work is sent.
+        let prepared: Awaited<ReturnType<typeof prepareNativeContinuation>> | undefined;
+        let reads = 0;
+        for (const enough of [0, 1, 2]) {
+          reads = 0;
+          const falling = {
+            ...options,
+            readAllowanceBalances: () =>
+              Promise.resolve({ ...balances, codex: [reads++ < enough ? 0.9 : 0.02] }),
+          };
+          const prepare = () =>
+            prepareNativeContinuation(
+              run.runId,
+              claim.key,
+              "Continue the saved work.",
+              falling,
+              deps,
+            );
+          if (enough < 2) {
+            await assertRejects(prepare, Error, "Insufficient codex");
+            assertEquals(reads, enough + 1);
+          } else prepared = await prepare();
+        }
+        assert(prepared);
+        assertEquals([reads, prepared.target], [2, path]);
+        await assertRejects(() =>
+          prepareNativeContinuation(run.runId, claim.key, "duplicate", options, deps)
+        );
+        return;
+      }
       const deps = {
         verifyAgyWorktree: () => Promise.resolve(true),
         fingerprint: () => Promise.resolve(digest),
@@ -576,7 +750,9 @@ async function setupRepairWorkerRead(
 ): Promise<RepairReadFixture> {
   await fx.session(parentSession);
   await fx.invocation(parentSession, "prs web-jam-tools");
-  const coordinatorOptions = fx.options(parentSession);
+  const coordinatorOptions = fx.options(parentSession, {
+    readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+  });
   const repo = "WebJamApps/web-jam-tools";
   const checkoutPath = `/tmp/fix-pr-${number}`;
   const head = "a".repeat(40);
@@ -811,7 +987,6 @@ async function setupRepairWorkerRead(
     director: coordinatorOptions,
     verifyAgyWorktree: () => Promise.resolve(true),
     fingerprint: () => Promise.resolve(currentCheckout.digest),
-    toolCapacity: () => Promise.resolve("available" as const),
     stoppedRepairDependencies: repairDeps,
     queueSource: repairDeps.source,
     recoveryInspect: () =>
@@ -2223,7 +2398,6 @@ Deno.test("controls: issue continuations across Codex, Claude Code and agy keep 
       {
         verifyWorktree: () => Promise.resolve(true),
         fingerprint: () => Promise.resolve(worktreeDigest),
-        capacity: () => Promise.resolve("available" as const),
       },
     );
     await append(SESSION_A, [

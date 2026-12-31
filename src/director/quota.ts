@@ -287,6 +287,8 @@ export interface AgyBalanceSnapshot {
   status: Capacity;
   weekly?: number;
   fiveHour?: number;
+  /** When the first of the two windows resets, which ends this reading. */
+  resetAt?: string;
 }
 
 /** Expose only validated remaining fractions, never the raw provider response. */
@@ -312,9 +314,20 @@ export function parseAgyBalances(
         : undefined;
     };
     const weekly = read("weekly"), fiveHour = read("5h");
-    return weekly === undefined || fiveHour === undefined
-      ? { status: "unknown" }
-      : { status, weekly, fiveHour };
+    if (weekly === undefined || fiveHour === undefined) return { status: "unknown" };
+    const resets = buckets.flatMap((bucket) => {
+      const at = ["weekly", "5h"].includes(String(bucket?.window)) &&
+          typeof bucket.reset_time === "string"
+        ? Date.parse(bucket.reset_time)
+        : NaN;
+      return Number.isFinite(at) ? [at] : [];
+    });
+    return {
+      status,
+      weekly,
+      fiveHour,
+      ...(resets.length ? { resetAt: new Date(Math.min(...resets)).toISOString() } : {}),
+    };
   };
   return {
     gemini: snapshot("Gemini Models", parseAgyGeminiCapacity(value, now).status),

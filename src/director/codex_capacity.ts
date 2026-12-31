@@ -26,6 +26,15 @@ export interface CodexCapacitySnapshot {
   resetAt?: string;
   denied?: boolean;
   source: "session" | "account" | "none";
+  /** When the session reported this, which can be minutes before it was read. */
+  observedAt?: string;
+}
+
+/** When a snapshot stops being evidence: at its first window reset, or once its source is too old. */
+export function codexSnapshotEnd(snapshot: CodexCapacitySnapshot): number | undefined {
+  const ends = snapshot.windows.map((window) => Date.parse(window.resetAt));
+  if (snapshot.observedAt) ends.push(Date.parse(snapshot.observedAt) + FIVE_MINUTES_MS);
+  return ends.length ? Math.min(...ends) : undefined;
 }
 
 export interface CodexAccountQueryContext {
@@ -77,7 +86,7 @@ export class CodexCapacityCache {
     }
     this.#entries.set(key, {
       key,
-      observedAtMs: nowMs,
+      observedAtMs: snapshot.observedAt ? Date.parse(snapshot.observedAt) : nowMs,
       earliestResetMs: resets.length ? Math.min(...resets) : undefined,
       observedAccountId,
       snapshot: cloneSnapshot(snapshot),
@@ -368,9 +377,12 @@ export function parseCodexSessionSnapshot(
   const accountScoped = sessionMeta?.account_scoped === true;
   const hasCreatorAccount = typeof sessionMeta?.creator_account_id === "string" &&
     sessionMeta.creator_account_id.trim().length > 0;
-  return evaluateRateLimitEntry(raw, "session", nowMs, {
+  const snapshot = evaluateRateLimitEntry(raw, "session", nowMs, {
     accountVerified: !accountScoped || hasCreatorAccount,
   });
+  return snapshot.source === "none"
+    ? snapshot
+    : { ...snapshot, observedAt: new Date(time).toISOString() };
 }
 
 /**
@@ -588,8 +600,9 @@ function terminalIdentity(env: (name: string) => string | undefined): string {
 
 /**
  * Single authoritative Codex capacity check for the verified coordinator.
- * Checks the fresh coordinator session first; when that cannot establish capacity,
- * queries the local read-only Codex app server before returning unknown.
+ * Checks a Codex coordinator's own fresh session first; when that cannot establish capacity,
+ * queries the local read-only Codex app server before returning unknown. A Claude Code coordinator
+ * has no Codex session, so it always asks for the local account that its Codex workers use.
  */
 export async function readCodexSnapshot(
   options: DirectorOptions = {},
@@ -599,10 +612,10 @@ export async function readCodexSnapshot(
   if (!Number.isFinite(nowMs)) return unknownSnapshot();
 
   const identity = await verifyCoordinator(options);
-  const session = await readCodexSession(options);
-  if (session.threadId !== identity.sessionId) return unknownSnapshot();
+  const session = identity.tool === "codex" ? await readCodexSession(options) : undefined;
+  if (session && session.threadId !== identity.sessionId) return unknownSnapshot();
 
-  const meta = readSessionMetaInfo(session.text);
+  const meta: Partial<SessionMetadataInfo> = session ? readSessionMetaInfo(session.text) : {};
   if (meta.malformedProvider) return unknownSnapshot();
 
   const env = options.env ?? ((name: string) => Deno.env.get(name));
@@ -620,8 +633,8 @@ export async function readCodexSnapshot(
   const cached = options.codexCapacityCache?.get(cacheKey, nowMs);
   if (cached) return cached;
 
-  const sessionSnapshot = parseCodexSessionSnapshot(session.text, now);
-  if (sessionSnapshot.status === "available" || sessionSnapshot.status === "exhausted") {
+  const sessionSnapshot = session && parseCodexSessionSnapshot(session.text, now);
+  if (sessionSnapshot?.status === "available" || sessionSnapshot?.status === "exhausted") {
     options.codexCapacityCache?.set(cacheKey, sessionSnapshot, nowMs, meta.creatorAccountId);
     return sessionSnapshot;
   }

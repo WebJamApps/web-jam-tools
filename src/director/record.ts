@@ -18,6 +18,7 @@ import { isBranchName } from "./branch_target.ts";
 import { type TrackedPullRequest, validateTrackedPullRequests } from "./pull_request_refresh.ts";
 import { AGY_MODEL_FAMILIES, agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { modelIdentity } from "./model_identity.ts";
+import type { PullRequestReading, SavedQueue } from "./review_queue.ts";
 import { parseIssueListLink, type UrgentSelection, WORKER_LABELS } from "./urgent_selection.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { ACTIVE_REPOS, REPO_OWNER } from "../shared/repos.ts";
@@ -198,7 +199,20 @@ export interface Handoff {
   coordinatorGeneration?: number;
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
+  /** What this attempt claimed, spelled by `spellClaim` apart from the reservation itself. */
+  allowanceClaim?: string;
   started?: { sessionRef: string; reportedModel: string; worktree?: string };
+  /** The one CLI launch of this handoff, saved before it runs: its exact instruction and folder. */
+  cliLaunch?: { promptDigest: string; cwd: string };
+  /** The current launch of a transfer. Launching it again replaces this, which ends the old one. */
+  launchId?: string;
+  /**
+   * The digest of the whole last turn that Director verified in the session of a Codex worker that
+   * the CLI started: its ID, end, instruction, settings and folder.
+   */
+  verifiedTurn?: string;
+  /** When a transfer's prepared launch was given up unused. Only a new launch may start its work. */
+  launchRetiredAt?: string;
   /** The verified launch-pr process. The one-use challenge itself travels only over stdin. */
   agyPrRoute?: { pid: number; parent: number; challengeDigest: string };
   launchRefusal?: LaunchRefusal;
@@ -411,6 +425,9 @@ export interface ContinuationRecord {
   coordinatorGeneration?: number;
   terminalOrigin?: TerminalOrigin;
   allowanceReservation?: AllowanceReservation;
+  allowanceClaim?: string;
+  /** What the worker held before this continuation, which counts again if it is never sent. */
+  heldReservation?: AllowanceReservation;
   priorTurnStatus: "finished" | "blocked";
   priorPrompted: boolean;
   priorObservableChange?: boolean;
@@ -481,6 +498,9 @@ export interface Assignment {
     baseBranch?: string;
     reportedBase?: string;
     baseTip?: string;
+    /** When the read that verified these refs began, and when it ended. Older records have neither. */
+    readAt?: string;
+    refreshedAt?: string;
   };
   prAction?: {
     /** For capacity reports after the PR leaves an issue or urgent queue. */
@@ -661,6 +681,8 @@ export interface TransferIntent {
   capacitySourceRef: string;
   capacityObservedAt: string;
   capacityValidUntil: string;
+  /** The whole saved assessment that sized this transfer. Older transfers do not have it. */
+  assessment?: string;
   status: "intended" | "verified" | "launching" | "completed";
   recordedAt: string;
 }
@@ -674,6 +696,8 @@ export interface StaleIntent {
   reason: string;
   evidenceRef: string;
   metadataDigest: string;
+  /** Until when the triage that its launch relies on is current. */
+  validUntil?: string;
   status: "intended" | "verified" | "launching";
 }
 
@@ -828,6 +852,9 @@ export interface RunRecord {
     release?: RepairCheckoutRelease;
   }>;
   pullRequests?: TrackedPullRequest[];
+  /** When the read that these pull requests come from began, and when it ended. */
+  pullRequestsReadAt?: string;
+  pullRequestsRefreshedAt?: string;
   reviewReceipts?: Array<
     {
       repository: string;
@@ -1075,13 +1102,14 @@ export function activeAssignment(record: RunRecord, key: string): Assignment | u
 
 /**
  * The observed worker session for an active `fix-pr` handoff.
- * A Codex worker must be dispatched through `observe-codex`; a live Claude Code or agy PR worker
- * may also be verified once its consumed launch has recorded `handoff.started` when `allowStarted`
- * is explicitly enabled for pre-edit target verification.
+ * A native Codex worker must be dispatched through `observe-codex`. A live PR worker that Director
+ * launched itself may also be verified, before any edit, once its consumed launch has recorded
+ * `handoff.started`. A caller allows that by naming the run's coordinator, because Director
+ * launches a Codex worker itself only for Claude Code.
  */
 export function observedRepairWorkerSession(
   assignment: Assignment | undefined,
-  allowStarted = false,
+  startedUnder?: Pick<CoordinatorRecord, "tool">,
 ): string | undefined {
   if (!assignment || assignment.skill !== "fix-pr") return undefined;
   if (assignment.status === "dispatched" && assignment.worker.sessionRef?.trim()) {
@@ -1089,8 +1117,8 @@ export function observedRepairWorkerSession(
   }
   const latest = assignment.handoffs.at(-1);
   if (
-    allowStarted && assignment.status === "intended" && assignment.targetKind === "pr" &&
-    (assignment.worker.tool === "claude-code" || assignment.worker.tool === "agy") &&
+    startedUnder && assignment.status === "intended" && assignment.targetKind === "pr" &&
+    (assignment.worker.tool !== "codex" || startedUnder.tool === "claude-code") &&
     assignment.prAction?.launchConsumed === true && !latest?.outcome &&
     latest?.started?.sessionRef?.trim() &&
     latest.started.reportedModel === assignment.worker.model
@@ -1535,6 +1563,20 @@ function checkHandoff(
       }
     }
   }
+  optionalText(value.launchId, `${where}.launchId`);
+  optionalText(value.verifiedTurn, `${where}.verifiedTurn`);
+  optionalText(value.allowanceClaim, `${where}.allowanceClaim`);
+  optionalText(value.launchRetiredAt, `${where}.launchRetiredAt`);
+  if (value.cliLaunch !== undefined) {
+    if (
+      !isObj(value.cliLaunch) ||
+      (context && !["codex", "agy"].includes(context.worker.tool)) ||
+      !/^[0-9a-f]{64}$/.test(
+        text(value.cliLaunch.promptDigest, `${where}.cliLaunch.promptDigest`),
+      ) ||
+      !text(value.cliLaunch.cwd, `${where}.cliLaunch.cwd`).startsWith("/")
+    ) fail(`${where}.cliLaunch`, "must be a CLI worker's instruction digest and absolute folder");
+  }
   if (value.launchRefusal !== undefined) {
     if (!isObj(value.launchRefusal)) fail(`${where}.launchRefusal`, "must be an object");
     const stamp = text(value.launchRefusal.recordedAt, `${where}.launchRefusal.recordedAt`);
@@ -1668,6 +1710,10 @@ function checkContinuation(
   }
   text(continuation.intendedAt, `${where}.intendedAt`);
   optionalText(continuation.predecessorId, `${where}.predecessorId`);
+  optionalText(continuation.allowanceClaim, `${where}.allowanceClaim`);
+  if (continuation.heldReservation !== undefined) {
+    checkAllowanceReservation(continuation.heldReservation, `${where}.heldReservation`);
+  }
   if (continuation.coordinatorGeneration !== undefined) {
     positiveInt(continuation.coordinatorGeneration, `${where}.coordinatorGeneration`);
   }
@@ -1808,6 +1854,9 @@ function checkContinuation(
       typeof external.coordinatorSessionId !== "string" || !external.coordinatorSessionId ||
       typeof external.prefixDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.prefixDigest) ||
       typeof external.promptDigest !== "string" || !/^[a-f0-9]{64}$/.test(external.promptDigest) ||
+      (external.checkoutIdentityDigest !== undefined &&
+        (typeof external.checkoutIdentityDigest !== "string" ||
+          !/^[a-f0-9]{64}$/.test(external.checkoutIdentityDigest))) ||
       (context.skill === "fix-pr"
         ? typeof external.repairRefsDigest !== "string" ||
           !/^[a-f0-9]{64}$/.test(external.repairRefsDigest)
@@ -2055,6 +2104,9 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       fail(where, "verified PR head must be a commit SHA");
     }
     optionalText(value.pullRequest.baseBranch, `${where}.pullRequest.baseBranch`);
+    if (value.pullRequest.readAt !== undefined || value.pullRequest.refreshedAt !== undefined) {
+      validateReadInterval(value.pullRequest, `${where}.pullRequest`);
+    }
     if (
       value.pullRequest.reportedBase !== undefined &&
       !/^[0-9a-f]{40}$/i.test(
@@ -2097,8 +2149,8 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
     const linked = value.prAction.linkedIssues;
     if (
       value.prAction.inspectionDigest !== undefined &&
-      (!linked || !/^[0-9a-f]{64}$/.test(text(value.prAction.inspectionDigest, "inspectionDigest")))
-    ) fail(`${where}.prAction.inspectionDigest`, "requires a linked inspection fingerprint");
+      !/^[0-9a-f]{64}$/.test(text(value.prAction.inspectionDigest, "inspectionDigest"))
+    ) fail(`${where}.prAction.inspectionDigest`, "must be a SHA-256 digest");
     if (
       linked !== undefined && (!Array.isArray(linked) || !linked.length ||
         new Set(linked).size !== linked.length ||
@@ -2152,6 +2204,71 @@ function checkAssignment(value: Obj, where: string, runId: string): void {
       value.status === "identity-mismatch")
   ) {
     fail(where, "a launch refusal cannot coexist with a consumed or dispatched attempt");
+  }
+}
+
+/** A read has a beginning and an end. */
+function validateReadInterval(
+  { readAt, refreshedAt }: Record<string, unknown>,
+  where: string,
+): void {
+  const [began, ended] = [readAt, refreshedAt].map((time) =>
+    typeof time === "string" ? Date.parse(time) : NaN
+  );
+  if (!(began <= ended)) fail(where, "must have a valid read interval");
+}
+
+/** The queue's readings can release a reviewer's allowance, so they are never partly trusted. */
+function validateReadings(value: unknown): void {
+  const where = "reviewQueue.readings", seen = new Set<string>();
+  for (const reading of objects(value, where)) {
+    const repository = text(reading.repository, `${where}.repository`);
+    const key = `${repository.toLowerCase()}#${positiveInt(reading.number, `${where}.number`)}`;
+    if (!KEY_RE.test(key) || seen.has(key)) fail(where, "invalid or duplicate pull request");
+    seen.add(key);
+    oneOf(reading.state, ["open", "closed", "merged"], `${where}.state`);
+    optionalText(reading.baseBranch, `${where}.baseBranch`);
+    for (const ref of ["head", "baseTip"]) {
+      if (reading[ref] !== undefined && !/^[0-9a-f]{40}$/i.test(text(reading[ref], where))) {
+        fail(`${where}.${ref}`, "must be a commit");
+      }
+    }
+    for (const time of ["readAt", "refreshedAt"]) optionalText(reading[time], `${where}.${time}`);
+    // A closed answer and one with refs can replace other reads, which takes both times. A bare
+    // open one without them may still be true.
+    if (
+      reading.state === "closed" ||
+      ["head", "baseBranch", "baseTip"].some((ref) => reading[ref] !== undefined) ||
+      (reading.readAt !== undefined && reading.refreshedAt !== undefined)
+    ) validateReadInterval(reading, where);
+  }
+}
+
+/**
+ * No read can end after its run was saved. The real time of one that says so is unknown, so it may have
+ * been made at any moment before that save. A later save would make its own times look possible.
+ */
+function boundReads(record: RunRecord): void {
+  const refreshedAt = record.updatedAt, readAt = new Date(0).toISOString();
+  const possible = (read: Pick<PullRequestReading, "readAt" | "refreshedAt"> | null | undefined) =>
+    ![read?.readAt, read?.refreshedAt].some((time) =>
+      Date.parse(time ?? "") > Date.parse(refreshedAt)
+    );
+  const queue = record.reviewQueue as SavedQueue | null | undefined;
+  const reads = [
+    queue,
+    ...queue?.readings ?? [],
+    ...record.assignments.map((item) => item.pullRequest),
+  ];
+  for (const read of reads) {
+    if (read && !possible(read)) Object.assign(read, { readAt, refreshedAt });
+  }
+  const tracked = {
+    readAt: record.pullRequestsReadAt,
+    refreshedAt: record.pullRequestsRefreshedAt,
+  };
+  if (!possible(tracked)) {
+    Object.assign(record, { pullRequestsReadAt: readAt, pullRequestsRefreshedAt: refreshedAt });
   }
 }
 
@@ -2479,6 +2596,11 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (!["consumed", "cancelled"].includes(status)) active.add(key);
     }
   }
+  if (isObj(value.reviewQueue) && value.reviewQueue.readings !== undefined) {
+    validateReadings(value.reviewQueue.readings);
+  }
+  optionalText(value.pullRequestsReadAt, "pullRequestsReadAt");
+  optionalText(value.pullRequestsRefreshedAt, "pullRequestsRefreshedAt");
   if (value.reviewReceipts !== undefined) {
     const seen = new Set<string>();
     for (const receipt of objects(value.reviewReceipts, "reviewReceipts")) {
@@ -2763,6 +2885,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       oneOf(item.workerLabel, ["Neon", "Terra"], `${where}.workerLabel`);
       text(item.capacityObservedAt, `${where}.capacityObservedAt`);
       text(item.capacityValidUntil, `${where}.capacityValidUntil`);
+      optionalText(item.assessment, `${where}.assessment`);
       if (item.pullRequest !== undefined) positiveInt(item.pullRequest, `${where}.pullRequest`);
       if (item.evidenceForm !== undefined) {
         oneOf(item.evidenceForm, ["any-order"], `${where}.evidenceForm`);
@@ -2785,6 +2908,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
           "metadataDigest",
         ]
       ) text(item[field], `${where}.${field}`);
+      optionalText(item.validUntil, `${where}.validUntil`);
       oneOf(item.status, ["intended", "verified", "launching"], `${where}.status`);
     });
   }
@@ -3198,6 +3322,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       }
     });
   }
+  boundReads(value as RunRecord);
   return value as RunRecord;
 }
 
@@ -3403,6 +3528,7 @@ export function addHandoffIntent(
         : {}),
     }],
   });
+  bindClaim(next, assignmentKey(request.repository, request.number, request.targetKind));
   return next;
 }
 
@@ -3418,6 +3544,8 @@ export interface HandoffEvidence {
   /** Verified that the worker never started (for example the CLI could not be launched). */
   notStarted?: boolean;
   turnStatus?: "finished" | "blocked" | "failed";
+  /** The digest of the verified turn in the session of a Codex worker that the CLI started. */
+  verifiedTurn?: string;
 }
 
 /** Keep a quota-only stop with its allowance. A simultaneous tool refusal has its own notice. */
@@ -3574,6 +3702,7 @@ export function recordHandoffOutcome(
   handoff.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
   if (observedSession) handoff.outcome.sessionRef = observedSession;
   if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
+  if (evidence.turnStatus && evidence.verifiedTurn) handoff.verifiedTurn = evidence.verifiedTurn;
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   saveWorkerNotice(next, assignment, handoff, `handoff:${handoffId}`, evidence, now);
@@ -3796,7 +3925,7 @@ export function setVerifiedRepairTarget(
   }
   const assignment = activeAssignment(next, key);
   const handoff = assignment?.handoffs.at(-1);
-  const observedSession = observedRepairWorkerSession(assignment, true);
+  const observedSession = observedRepairWorkerSession(assignment, next.coordinator);
   if (
     !assignment || assignment.skill !== "fix-pr" || !handoff || handoff.id !== handoffId ||
     !observedSession || observedSession !== target.workerSession ||
@@ -3818,6 +3947,22 @@ export function setVerifiedRepairTarget(
   }
   handoff.verifiedTarget = { ...target };
   return parseRunRecord(next, next.runId);
+}
+
+/** Why a worker may not be continued now, whether its continuation is being claimed or delivered. */
+export function continuationHold(record: RunRecord, assignment: Assignment): string | undefined {
+  const { key, worker } = assignment;
+  const allowances = assignmentAllowances(assignment, routedReviewer(record, assignment));
+  if (hasBlockingQuestion(record, key, allowances)) return `${key} has a pending question`;
+  if (workerRestriction(assignment)) {
+    return `${key} requires inspection of the blocked tool and its permissions`;
+  }
+  const limited = record.usageLimits?.some((limit) =>
+    limit.assignment.toLowerCase() === key.toLowerCase() && !limit.resolvedAt &&
+    limit.tool === worker.tool && limit.model === worker.model &&
+    limit.sessionRef === worker.sessionRef
+  );
+  return limited ? `${key} has an unresolved usage limit` : undefined;
 }
 
 /**
@@ -3886,22 +4031,12 @@ export function beginContinuation(
   if (prior !== "finished" && prior !== "blocked") {
     throw new RecordRuleError(`${key} has no verified finished or blocked prior turn`);
   }
-  if (hasBlockingQuestion(next, key, assignmentAllowances(assignment))) {
-    throw new RecordRuleError(`${key} has a pending question`);
-  }
-  if (workerRestriction(assignment)) {
-    throw new RecordRuleError(`${key} requires inspection of the blocked tool and its permissions`);
-  }
-  if (
-    next.usageLimits?.some((limit) =>
-      limit.assignment.toLowerCase() === key.toLowerCase() && !limit.resolvedAt &&
-      limit.tool === assignment.worker.tool && limit.model === assignment.worker.model &&
-      limit.sessionRef === assignment.worker.sessionRef
-    )
-  ) {
-    throw new RecordRuleError(`${key} has an unresolved usage limit`);
-  }
+  const hold = continuationHold(next, assignment);
+  if (hold) throw new RecordRuleError(hold);
   if (!id.trim()) throw new RecordRuleError("A continuation needs an id");
+  const heldReservation = previous?.allowanceReservation ??
+    assignment.handoffs.at(-1)?.allowanceReservation;
+
   const settled = settledContinuations(assignment);
   if (settled.some((item) => item.id === id)) {
     throw new RecordRuleError("A continuation needs a new id");
@@ -3938,6 +4073,7 @@ export function beginContinuation(
     ...(meta?.predecessorId ? { predecessorId: meta.predecessorId } : {}),
     coordinatorGeneration: record.coordinator.generation,
     ...(meta?.terminalOrigin ? { terminalOrigin: { ...meta.terminalOrigin } } : {}),
+    ...(heldReservation ? { heldReservation: structuredClone(heldReservation) } : {}),
     ...(meta?.allowanceReservation
       ? { allowanceReservation: freshReservation(meta.allowanceReservation) }
       : {}),
@@ -3946,6 +4082,7 @@ export function beginContinuation(
     priorObservableChange,
     askObstacle: decision.action === "ask-obstacle",
   };
+  bindClaim(next, key);
   return next;
 }
 
@@ -4047,6 +4184,7 @@ export function observeContinuation(
     continuation.outcome.observableChange = observableChange;
   }
   if (verified) {
+    if (evidence.verifiedTurn) handoff.verifiedTurn = evidence.verifiedTurn;
     continuation.outcome.turnStatus = evidence.notStarted
       ? continuation.priorTurnStatus
       : evidence.turnStatus;
@@ -4372,13 +4510,13 @@ export function assignmentAllowances(
       result.add(allowance);
     }
   }
-  if (assignment.skill === "fix-pr") {
+  if (assignment.skill === "fix-pr" && !reviewerOverride) {
     const reviewer = assignment.prAction?.reviewer;
     if (reviewer) {
       for (const allowance of reviewerAllowances(reviewer, assignment.prAction?.reviewerTool)) {
         result.add(allowance);
       }
-    } else if (!reviewerOverride) {
+    } else {
       result.add("codex");
     }
   } else if (assignment.skill === "work-issue" && !reviewerOverride) {
@@ -4387,6 +4525,52 @@ export function assignmentAllowances(
     for (const allowance of reviewer) result.add(allowance);
   }
   return [...result];
+}
+
+/** The reviewer chosen when a fallback or a transfer gave an assignment its latest handoff. */
+export function routedReviewer(record: RunRecord, assignment: Assignment): string | undefined {
+  const id = assignment.handoffs.at(-1)?.id;
+  return (record.transferIntents?.find((intent) => intent.nextHandoffId === id) ??
+    record.routingIntents?.find((intent) => intent.handoffId === id))?.reviewer;
+}
+
+/**
+ * Spell what an attempt claimed: for which run, work, attempt, launch, worker and reviewer, and how
+ * much of each allowance. It is saved apart from the reservation, so a reservation that was changed, or
+ * that belongs to other work, does not match it.
+ */
+export function spellClaim(
+  record: RunRecord,
+  assignment: Assignment,
+  { id, launchId, coordinatorGeneration, allowanceReservation }: {
+    id: string;
+    launchId?: string;
+    coordinatorGeneration?: number;
+    allowanceReservation?: AllowanceReservation;
+  },
+): string {
+  const { key, worker: { tool, model, effort }, prAction, issueReviewer } = assignment;
+  const { allowances = [], minimums = {} } = allowanceReservation ?? {};
+  return JSON.stringify({
+    run: record.runId,
+    work: key.toLowerCase(),
+    // A refused launch keeps its attempt, so the next one is told apart by these two.
+    attempt: [id, coordinatorGeneration ?? 0, launchId ?? ""],
+    worker: [tool, model, effort ?? ""],
+    reviewer: routedReviewer(record, assignment) ?? prAction?.reviewer ?? issueReviewer ?? "",
+    amounts: allowances.map((name) => `${name}=${minimums[name] ?? "unsized"}`).toSorted(),
+  });
+}
+
+/** Save what the latest attempt of an assignment claims, whenever its reservation is written. */
+export function bindClaim(record: RunRecord, key: string): void {
+  const assignment = activeAssignment(record, key);
+  const attempt = assignment?.continuation && !assignment.continuation.outcome
+    ? assignment.continuation
+    : assignment?.handoffs.at(-1);
+  if (assignment && attempt?.allowanceReservation) {
+    attempt.allowanceClaim = spellClaim(record, assignment, attempt);
+  }
 }
 
 /** The independent reviewer this handoff still has to pay for, or `undefined` for the default. */
@@ -4869,6 +5053,8 @@ export function addRoutingIntent(record: RunRecord, intent: RoutingIntent): RunR
     throw new RecordRuleError("Routing intent already exists");
   }
   next.routingIntents.push({ ...intent });
+  // From here on the route names the reviewer, so the claim does too.
+  bindClaim(next, intent.assignment);
   return next;
 }
 
@@ -4934,7 +5120,8 @@ export function addTransferIntent(
       after.baseTip !== (intent.repairReassignment ? intent.baseCommit : before.baseTip) ||
       after.headBranch !== before.headBranch || after.baseBranch !== before.baseBranch ||
       after.worktree !== before.worktree || after.worktreeDigest !== intent.worktreeDigest ||
-      after.action !== before.action || after.reviewer !== before.reviewer ||
+      after.action !== before.action ||
+      after.reviewer !== (intent.repairReassignment ? before.reviewer : intent.reviewer) ||
       after.launchConsumed !== undefined
     ) {
       throw new RecordRuleError("Transfer PR action does not match the verified repair");
@@ -5047,6 +5234,7 @@ export function addTransferIntent(
     throw new RecordRuleError("Transfer id already exists");
   }
   next.transferIntents.push({ ...intent });
+  bindClaim(next, intent.assignment);
   return next;
 }
 

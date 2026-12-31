@@ -1,6 +1,7 @@
 /** Read a recent, unfiltered native agent listing from the verified coordinator session. */
 import { readCodexSession } from "../shared/codex_running_model.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
+import { claudeHelpers, readClaudeRecord } from "./claude_session.ts";
 import type { DirectorOptions } from "./run.ts";
 
 function parseListingEvidence(text: string): unknown {
@@ -18,6 +19,10 @@ export async function readNativeListing(
   sessionId: string,
   options: DirectorOptions = {},
 ): Promise<NativeListing> {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  if (!env("CODEX_THREAD_ID") && env("CLAUDE_CODE_SESSION_ID") === sessionId) {
+    return claudeHelpers(await readClaudeRecord(sessionId, env));
+  }
   const session = await readCodexSession(options);
   if (session.threadId !== sessionId) throw new Error("Coordinator session changed");
   return parseNativeListing(sessionId, session.text, options.now?.() ?? new Date());

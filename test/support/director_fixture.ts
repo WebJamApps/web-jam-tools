@@ -3,6 +3,7 @@ import { join } from "@std/path";
 import type { DirectorOptions } from "../../src/director/run.ts";
 import type { PullRequest } from "../../src/director/pull_requests.ts";
 import type { RunScope } from "../../src/director/record.ts";
+import { ownershipLockPath, runPaths } from "../../src/director/store.ts";
 
 export const SESSION_A = "0a0a0a0a-1111-4aaa-8aaa-0a0a0a0a0a0a";
 export const SESSION_B = "0b0b0b0b-2222-4bbb-8bbb-0b0b0b0b0b0b";
@@ -210,6 +211,12 @@ export async function withDirectorFixture(
   }
 }
 
+/** Whether somebody holds the ownership lock and the lock of this run right now. */
+export const locksHeld = (runId: string, options: DirectorOptions): boolean[] =>
+  [ownershipLockPath(options), runPaths(runId, options).lock].map((path) => {
+    using lock = Deno.openSync(path, { write: true });
+    return !lock.tryLockSync(true);
+  });
 /** What GitHub answers for an open pull request. */
 export const openPullRequest = (repository: string, number: number): PullRequest => ({
   repository,

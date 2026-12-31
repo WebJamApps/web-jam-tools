@@ -374,7 +374,10 @@ for (const queueMode of ["prs", "urgent"] as const) {
           SESSION_A,
           queueMode === "prs" ? "prs web-jam-tools" : "urgent issues web-jam-tools",
         );
-        const director = fx.options(SESSION_A);
+        const director = fx.options(SESSION_A, {
+          readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+          allowanceMinimums: { codex: 0.05 },
+        });
         const home = fx.env(SESSION_A).HOME;
         await Deno.mkdir(join(home, "WebJamApps/web-jam-tools"), { recursive: true });
 

@@ -16,6 +16,8 @@ import { parseRunRecord, type WorkerRef } from "../src/director/record.ts";
 import { prepareRepairCheckout } from "../src/director/repair_checkout.ts";
 import {
   type DirectorOptions,
+  finishAssignment,
+  recordOutcome,
   recordQuestion,
   refreshPullRequestRun,
 } from "../src/director/run.ts";
@@ -1159,4 +1161,45 @@ Deno.test("a run that carries estimates from an earlier revision stays readable"
       pullRequestEstimates: old,
     });
     assertEquals(parseRunRecord(saved, run.id).pullRequests, read.record.pullRequests);
+  }));
+
+Deno.test("a finished repair's review never competes with the share kept for it", () =>
+  withOrderedRun(async (run) => {
+    const { state, options, handoff, confirm } = await terraRepair(
+      run,
+      () => Promise.resolve({ codex: [0.9], "agy-gemini": [0.15, 0.9] }),
+    );
+    const neon = "gemini-4-neon-high", key = `pr:${ORDERED_REPO}#1`;
+    const given = { ...options, allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 } };
+    state.agyModels = [neon];
+    state.capacity = new Set([TERRA.model, neon]);
+    await preparePrHandoff(
+      run.id,
+      { ...reviewTarget(1), skill: "fix-pr", worker: TERRA },
+      handoff(given),
+      given,
+    );
+    const saved = await readRun(run.id, options);
+    assert("record" in saved);
+    const { id } = saved.record.assignments[0].handoffs[0];
+    await recordOutcome(run.id, key, id, {
+      reportedModel: TERRA.model,
+      observedEffort: "high",
+      sessionRef: "terra-session",
+      turnStatus: "finished",
+    }, given);
+    await finishAssignment(run.id, key, id, "completed", "Ready", given);
+    // The repaired pull request now waits for the review that 10% of Gemini was kept for.
+    run.failing.delete(1);
+    state.capacity = new Set([neon]);
+    const status = async (number: number) => {
+      const item = await run.source.inspect(ORDERED_REPO, number);
+      return await handoff(given).startCheck!(item, true)();
+    };
+    assertEquals(await status(1), { status: "startable" });
+    // Another pull request's review does compete with it.
+    await confirm(2);
+    const other = await status(2);
+    assert(other.status === "cannot-start", JSON.stringify(other));
+    assertStringIncludes(other.reason, "10% reserved for other work");
   }));

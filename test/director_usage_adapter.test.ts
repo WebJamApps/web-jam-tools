@@ -19,6 +19,7 @@ cat '${root}/usage'
     );
     await Deno.chmod(`${bin}/agy`, 0o700);
     const now = new Date("2026-12-18T12:00:00Z"), reset = "2026-12-19T12:00:00Z";
+    const resetAt = reset.replace("Z", ".000Z");
     const buckets = [
       { window: "weekly", remaining_fraction: 0.6, reset_time: reset },
       { window: "5h", remaining_fraction: 0.8, reset_time: reset },
@@ -41,8 +42,8 @@ cat '${root}/usage'
     const env = (name: string) => name === "HOME" ? root : Deno.env.get(name);
     try {
       assertEquals(await readAgyBalances(now, env), {
-        gemini: { status: "available", weekly: 0.6, fiveHour: 0.8 },
-        claude: { status: "available", weekly: 0.6, fiveHour: 0.8 },
+        gemini: { status: "available", weekly: 0.6, fiveHour: 0.8, resetAt },
+        claude: { status: "available", weekly: 0.6, fiveHour: 0.8, resetAt },
       });
       assertEquals(await Deno.readTextFile(`${root}/environment`), "unset");
       assertEquals(await readAgyClaudeUsage(now, env), { status: "available" });

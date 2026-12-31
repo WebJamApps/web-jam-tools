@@ -141,6 +141,7 @@ Deno.test("PR, transfer, and resume wrappers do not block on an unrelated runnin
           "run",
           "WebJamApps/tools#7",
           "transfer",
+          "launch",
           "gemini-4-neon-high",
           "continue transfer",
         ],

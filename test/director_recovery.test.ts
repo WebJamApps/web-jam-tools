@@ -34,6 +34,7 @@ import {
   claimPullRequestAction,
   completePrRun,
   consumePrLaunch,
+  recheckContinuation,
   recordAnswer,
   recordAssignmentProgress,
   recordContinuation,
@@ -1180,7 +1181,11 @@ Deno.test("issue-linked PR recovers a busy Claude Code launch without an issue p
   withDirectorFixture(async (fixture) => {
     const t0 = new Date("2026-12-20T13:00:00.000Z");
     await fixture.session(SESSION_A);
-    const director = fixture.options(SESSION_A, { now: () => t0 });
+    const director = fixture.options(SESSION_A, {
+      now: () => t0,
+      readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+      allowanceMinimums: { codex: 0.1 },
+    });
     const run = await startRun(EPIC_SCOPE, director);
     // Completed issue assignment linked to PR #77.
     const issueClaim = await claimAssignment(run.runId, {
@@ -1202,7 +1207,7 @@ Deno.test("issue-linked PR recovers a busy Claude Code launch without an issue p
       beforeLink.record.assignments[0],
       issueClaim.handoffId,
       77,
-      head,
+      { head, readAt: t0.toISOString() },
       director,
       { baseBranch: "dev", reportedBase: base, baseTip: base },
     );
@@ -2405,6 +2410,12 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
 
     // Once a native attempt exists, a worker identity and summary cannot bypass observation.
     const next = await claimContinuation(run.runId, codexClaim.key, director);
+    const approval = await recheckContinuation(
+      run.runId,
+      codexClaim.key,
+      next.continuationId,
+      director,
+    );
     const pending = await recordNativeContinuation(run.runId, codexClaim.key, next.continuationId, {
       coordinatorSessionId: SESSION_A,
       sessionId: SESSION_B,
@@ -2413,6 +2424,10 @@ Deno.test("issue continuation controls verify independent Codex, Claude Code and
       promptDigest: "c".repeat(64),
       noticeDigest: "e".repeat(64),
       worktreeDigest: digestAfter,
+    }, {
+      approval,
+      checkout: async () => assert((await Deno.stat(codexWorktree)).isDirectory),
+      worker: async () => assert((await Deno.stat(fixture.sessionPath(SESSION_B))).isFile),
     }, director);
     await assertRejects(
       () =>

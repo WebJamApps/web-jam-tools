@@ -48,6 +48,7 @@ import {
   finishRecovery,
   type ReadUnder,
   recoverFailedPrLaunch,
+  refuseAgyTransfer,
   releaseRecoveryHold,
   resolveIssueContinuation,
   resumeRun,
@@ -112,12 +113,25 @@ export async function reconcileHeldAssignment(
   },
   options: DirectorOptions = {},
 ) {
-  const saved = await readRun(runId, options);
+  let saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.recoveryPending !== undefined ||
     !saved.record.recoveryHolds?.some((item) => item.toLowerCase() === key.toLowerCase())
   ) {
     throw new Error("The assignment has no recovery hold");
+  }
+  // An unused launch of an interrupted transfer to Antigravity ends here, so it can be made again.
+  const launching = saved.record.transferIntents?.find((item) =>
+    item.assignment.toLowerCase() === key.toLowerCase() && item.status === "launching"
+  );
+  if (launching) {
+    // Only the launch and the hold that were read here may end. Another recovery can come between.
+    const launchId = activeAssignment(saved.record, key)?.handoffs.at(-1)?.launchId;
+    const { generation } = saved.record.coordinator;
+    saved = {
+      ...saved,
+      record: await refuseAgyTransfer(runId, launching.id, launchId, options, { key, generation }),
+    };
   }
   const current = saved.record.assignments.find((item) =>
     item.key.toLowerCase() === key.toLowerCase() && ACTIVE_STATUSES.includes(item.status)
@@ -413,7 +427,9 @@ export async function resumeAndReconcile(
     );
     if (
       ((assignment.skill === "fix-pr" && assignment.prAction) ||
-        (assignment.skill === "work-issue" && continuation?.native)) &&
+        (assignment.skill === "work-issue" &&
+          (continuation?.native ||
+            assignment.worker.tool === "codex" && continuation?.external))) &&
       continuation &&
       continuation.outcome?.status !== "observed" &&
       (continuation.native || continuation.external) && assignment.status === "dispatched" &&

@@ -1,10 +1,9 @@
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
-import { preparePrHandoff } from "../src/director/pr_handoff.ts";
 import { attestPrAttribution, challengePrAttribution } from "../src/director/pr_attribution.ts";
+import { assignmentKey } from "../src/director/record.ts";
 import { refreshPullRequestRun, startRun } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
-import { worktreeFingerprint } from "../src/director/progress.ts";
 import { SESSION_A, withDirectorFixture } from "./support/director_fixture.ts";
 
 for (
@@ -160,57 +159,8 @@ for (
           options,
           attribution,
         );
-        const model = "gemini-4-neon-high", digest = await worktreeFingerprint(checkout);
-        const source = {
-          pullRequests: prs,
-          inspect: () =>
-            Promise.resolve({
-              pullRequest: pr,
-              currentBaseTip: base,
-              activeAuthor: false,
-              repairInProgress: false,
-              repairAccess: "allowed" as const,
-              branch: { head, baseTip: base, state: "current" as const },
-              version: { head, baseTip: base, state: "not-applicable" as const },
-              review: {
-                findings: { reviews: [], comments: [] },
-                head,
-                reviewedHead: "",
-                baseTip: base,
-                reviewedBaseTip: "",
-                reviewer: "",
-                independent: null,
-                checks: "passed" as const,
-                mergeable: "clean" as const,
-              },
-            }),
-          select: () =>
-            Promise.resolve({
-              eligible: true,
-              workerSettingsVerified: true,
-              contributors: ["Terra"],
-              model,
-              skill: "pr-review" as const,
-              action: "review" as const,
-              reviewer: "neon",
-              reason: "Independent reviewer",
-            }),
-          checkout: () => Promise.resolve(digest),
-          stopped: () => Promise.resolve(true),
-        };
-        const handoff = await preparePrHandoff(
-          run.runId,
-          {
-            repository,
-            number: 12,
-            skill: "pr-review",
-            worker: { tool: "agy", model, effort: "high" },
-            worktree: checkout,
-            instructions: "Review independently.",
-          },
-          source,
-          options,
-        );
+        const model = "gemini-4-neon-high";
+        const key = assignmentKey(repository, pr.number, "pr");
 
         const raw = {
           number: 12,
@@ -278,7 +228,7 @@ esac
           `#!/usr/bin/env bash
 if [ "$1" = usage ]; then printf '%s\\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":1,"reset_time":null},{"window":"5h","remaining_fraction":1,"reset_time":null}]}]}}}'; exit 0; fi
 if IFS= read -r -n1 extra; then exit 89; fi
-jq -e --arg key '${handoff.key}' '.assignments[] | select(.key == $key) | .prAction.launchConsumed == true' '${stateDir}/runs/${run.runId}/state.json' >/dev/null || exit 88
+jq -e --arg key '${key}' '.assignments[] | select(.key == $key) | .prAction.launchConsumed == true' '${stateDir}/runs/${run.runId}/state.json' >/dev/null || exit 88
 printf '%s\\n' start >> '${calls}'
 # Simulate a provider returning the same status as a refused caller after the durable start.
 ${verified ? "" : "exit 77"}
@@ -287,25 +237,11 @@ printf '%s\\n' '{"event":"result","result":{"conversation_id":"fixture-session",
 `,
           { mode: 0o755 },
         );
-        const busyWorker = busy
-          ? new Deno.Command(Deno.execPath(), {
-            args: [
-              "eval",
-              "await new Promise(() => setInterval(() => {}, 1000));",
-              "--",
-              "--conversation",
-              "fixture-busy",
-            ],
-            cwd: checkout,
-            stdin: "null",
-            stdout: "null",
-            stderr: "null",
-          }).spawn()
-          : undefined;
+        let busyWorker: Deno.ChildProcess | undefined;
         try {
           await Deno.writeTextFile(
             join(bin, "pgrep"),
-            busyWorker ? `#!/bin/sh\nprintf '%s\\n' '${busyWorker.pid}'\n` : "#!/bin/sh\nexit 1\n",
+            "#!/bin/sh\nexit 1\n",
             { mode: 0o755 },
           );
           const guardCalls = join(fx.root, "guard-calls");
@@ -334,21 +270,9 @@ exec '${deno}' "$@"
           const parent = fromFileUrl(
             new URL("./support/director_entry_parent.ts", import.meta.url),
           );
-          const execute = async (result: string, recover = false) => {
+          const execute = async (result: string, ...args: string[]) => {
             const launched = await new Deno.Command("setsid", {
-              args: [
-                "-f",
-                fakeCodex,
-                "run",
-                "-A",
-                parent,
-                installed,
-                result,
-                recover ? "reconcile-held" : "launch-pr",
-                run.runId,
-                handoff.key,
-                ...recover ? [] : [handoff.handoffId, handoff.prompt],
-              ],
+              args: ["-f", fakeCodex, "run", "-A", parent, installed, result, ...args],
               cwd: installed,
               clearEnv: true,
               env: {
@@ -374,7 +298,52 @@ exec '${deno}' "$@"
             assert(output, "installed command did not finish");
             return output;
           };
-          const output = await execute(join(fx.root, "result.json"));
+          // Preparation and launch must inspect the same GitHub and worker evidence.
+          const prepared = await execute(
+            join(fx.root, "prepared.json"),
+            "prepare-pr",
+            run.runId,
+            repository,
+            String(pr.number),
+            "pr-review",
+            "agy",
+            model,
+            "high",
+            checkout,
+            "Review independently.",
+          );
+          assertEquals(prepared.code, 0, prepared.stderr);
+          const handoff = JSON.parse(prepared.stdout);
+          assertEquals(handoff.key, key);
+          if (busy) {
+            busyWorker = new Deno.Command(Deno.execPath(), {
+              args: [
+                "eval",
+                "await new Promise(() => setInterval(() => {}, 1000));",
+                "--",
+                "--conversation",
+                "fixture-busy",
+              ],
+              cwd: checkout,
+              stdin: "null",
+              stdout: "null",
+              stderr: "null",
+            }).spawn();
+            await Deno.writeTextFile(
+              join(bin, "pgrep"),
+              `#!/bin/sh\nprintf '%s\\n' '${busyWorker.pid}'\n`,
+            );
+          }
+          const launch = (name: string) =>
+            execute(
+              join(fx.root, name),
+              "launch-pr",
+              run.runId,
+              key,
+              handoff.handoffId,
+              handoff.prompt,
+            );
+          const output = await launch("result.json");
           assertEquals(
             output.code,
             0,
@@ -401,8 +370,8 @@ exec '${deno}' "$@"
             assertEquals(saved.record.recoveryHolds, [handoff.key.toLowerCase()]);
             assertEquals(await Deno.stat(calls).then(() => true).catch(() => false), false);
           } else {
-            assertEquals(saved.record.assignments[0].prAction?.launchConsumed, true);
             assertEquals(attempt.launchRefusal, undefined);
+            assertEquals(saved.record.assignments[0].prAction?.launchConsumed, true);
             assertEquals(saved.record.assignments[0].status, verified ? "dispatched" : "uncertain");
             if (verified) {
               assertEquals(attempt.started?.sessionRef, "fixture-session");
@@ -412,10 +381,12 @@ exec '${deno}' "$@"
             }
             assertEquals(await Deno.readTextFile(calls), "start\n");
           }
-          const replay = await execute(join(fx.root, "replay.json"));
+          const replay = await launch("replay.json");
           assertEquals(replay.code === 0, false);
           const recoveries = await Promise.all(
-            [1, 2].map((i) => execute(join(fx.root, `recovery-${i}.json`), true)),
+            [1, 2].map((i) =>
+              execute(join(fx.root, `recovery-${i}.json`), "reconcile-held", run.runId, key)
+            ),
           );
           const recoverable = !busy && !permitted;
           assertEquals(

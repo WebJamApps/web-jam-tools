@@ -233,6 +233,12 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   stderr assertions (`assertEquals(stderr, "")`). Subprocess tests using scoped `--allow-run=<bin>`
   must prepend a temporary directory with an executable fail-closed stub `<bin>` to `PATH` when
   mocking via environment variables.
+- **Avoid Uninstalled Host Interpreters (`python3`, `which`) in Test CLI Stubs:** CircleCI's
+  `cimg/node` container does not guarantee `python3` or `which`, and host global git hooks can
+  break `git init` under a minimal `PATH`. Pre-write JSON fixtures in TypeScript and serve them
+  via POSIX `#!/bin/sh` + `cat` (or invoke `Deno.execPath()`), resolve host binaries via
+  `/bin/sh -c 'command -v <bin>'`, and pass `-c core.hooksPath=/dev/null` when initializing
+  temporary fixture git repositories.
 
 ## Hook Guards & Verifier Discipline
 
@@ -260,4 +266,15 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   `imports` and `compilerOptions`) rather than byte-comparing the whole file—intercepting
   `deno.json` inside the file-add helper so TypeScript `new URL("../../deno.json", ...)` references
   cannot re-inject it into raw byte comparisons.
+
+## Director Guard & Rollback Discipline
+
+- **Preserve Verified Live Observations on Rollback & Fail Closed Across Sibling Launch Paths**:
+  When rolling back a refused launch or mutation to a pre-operation snapshot (`unused`), copy any
+  newly verified live observations (such as reopened PR readings and their observation timestamp)
+  onto the rollback record so a subsequent claim cannot act on stale closed state without another
+  refresh. Likewise, allowance-claim guards (`requireSameClaim`) must never treat an absent
+  reservation/claim pair as valid when an allowance is required, and post-save rechecks for
+  skipped allowances with unknown reset times (`endUnknown`) must be enforced fail-closed across
+  every sibling launch path (CLI, wrapper, and native handoff).
 

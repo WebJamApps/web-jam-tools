@@ -456,7 +456,10 @@ Deno.test("running workers can register checkout-relative and .patches/ paths be
     await Deno.writeTextFile(outsidePatch, "running patch\n");
     await write("review.patch", "relative patch\n");
     await fx.session(SESSION_A);
-    const director = fx.options(SESSION_A);
+    const director = fx.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "claude-code": [0.9], codex: [0.9] }),
+      allowanceMinimums: { "claude-code": 0.1, codex: 0.1 },
+    });
     const run = await startRun(EPIC_SCOPE, director);
     const claim = await claimAssignment(run.runId, {
       repository,
