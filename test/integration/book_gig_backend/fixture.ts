@@ -7,6 +7,19 @@
 
 export const BATCH = "2027-04-02-to-2027-04-04";
 
+// Black and white 1x1 PNGs. Only the bytes change when the photo is replaced.
+export async function pngPhotoCids() {
+  const photos = [
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+  ];
+  return await Promise.all(photos.map(async (data) => {
+    const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return `footerphoto-${digest.toHex()}.png`;
+  }));
+}
+
 export const oid = (n: number) => `66000000000000000000${String(n).padStart(4, "0")}`;
 
 export type Relation = "cold" | "returning" | "upcoming";

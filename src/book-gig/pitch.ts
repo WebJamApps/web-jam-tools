@@ -558,7 +558,9 @@ export function renderPitch(
   // Build HTML body
   const intro = introHtml ? substituteTokens(introHtml, tokens) : "";
   const body = template.bodyHtml ? substituteTokens(template.bodyHtml, tokens) : "";
-  const htmlBody = `${intro}\n${body}`.trim();
+  const footer = templateFooter(template);
+  if (footer === null) throw new Error("Invalid template footer photo metadata");
+  const htmlBody = `${intro}\n${body}`.trim() + footer;
 
   // Convert to clean plain text
   const plainTextBody = htmlToPlainText(htmlBody);
@@ -612,6 +614,19 @@ export const BACKEND_FOOTER_HTML =
   '<tr><td style="text-align:center;">' +
   '<img src="cid:footerphoto" width="320" alt="Josh and Maria performing" ' +
   'style="width:320px;max-width:100%;height:auto;border-radius:8px;display:block;margin:0 auto;"></td></tr></table>';
+
+// An explicitly null or invalid CID must never fall back to the legacy photo.
+// A template with neither field is useful for local, copy-only renders.
+function templateFooter(template: EmailTemplate): string | null {
+  const ref = template.footerPhotoRef;
+  const hasCid = Object.hasOwn(template, "footerPhotoCid");
+  if (!hasCid && !Object.hasOwn(template, "footerPhotoRef")) return "";
+  if (typeof ref !== "string" || !ref.trim()) return null;
+  if (!hasCid) return BACKEND_FOOTER_HTML;
+  const cid = template.footerPhotoCid;
+  if (typeof cid !== "string" || !/^footerphoto-[a-f0-9]{64}\.(?:jpg|png)$/.test(cid)) return null;
+  return BACKEND_FOOTER_HTML.replace("cid:footerphoto", `cid:${cid}`);
+}
 
 export const DARK_WRAPPER_BG = "#121212";
 export const DARK_WRAPPER_TEXT = "#f0f0f0";
@@ -742,13 +757,10 @@ function findDeclaredTemplates(
   const stages = allowed.includes(declared)
     ? [declared, ...allowed.filter((st) => st !== declared)]
     : allowed;
-  const pool = templates && templates.length > 0 ? templates : DEFAULT_TEMPLATES;
-  const found: EmailTemplate[] = [];
-  for (const stage of stages) {
-    const t = findTemplateIn(pool, type, stage) || findTemplateIn(DEFAULT_TEMPLATES, type, stage);
-    if (t && !found.includes(t)) found.push(t);
-  }
-  return found;
+  // Never fill gaps in a server response with the bundled templates.
+  return stages.flatMap((stage) =>
+    templates.filter((t) => t.active !== false && t.type === type && (t.stage || "cold") === stage)
+  );
 }
 
 // Mirrors web-jam-back's renderCustomHtml(): free-text customIntro/customBody is HTML-escaped,
@@ -831,7 +843,8 @@ export function verifyPitchAgainstTemplate(
   venue: CandidateVenue,
   weekend: TargetWeekend,
   options: RenderPitchOptions = {},
-  templates: EmailTemplate[] = [],
+  templates: EmailTemplate[] = DEFAULT_TEMPLATES,
+  source: "local" | "backend" = "local",
 ): TemplateViolation | null {
   const violation = (reason: string): TemplateViolation => ({
     venueId: pitch.venueId,
@@ -852,14 +865,30 @@ export function verifyPitchAgainstTemplate(
     );
   }
 
-  // Faithful to any candidate passes; otherwise report the declared stage's divergence.
-  const reasons: string[] = [];
-  for (const template of candidates) {
-    const reason = divergenceFromTemplate(pitch, venue, weekend, options, template);
-    if (!reason) return null;
-    reasons.push(reason);
+  // The backend can resolve a different relationship than the local prediction.
+  // Match the complete suffix first, then bind it to the template whose copy matched.
+  const html = stripDarkWrapper(pitch.htmlBody || "");
+  const footers = candidates.map(templateFooter);
+  const footer = footers.find((value) => value && html.endsWith(value)) ?? "";
+  const actualHtml = html.slice(0, html.length - footer.length);
+  const photoError =
+    "Rendered footer diverges from stored template or its photo cannot be verified.";
+  if ((source === "backend" && !footer) || /<img\b[^>]*\bcid:footerphoto/i.test(actualHtml)) {
+    return violation(photoError);
   }
-  return violation(reasons[0]);
+  // If identical copy could come from two stages, both must agree on the photo.
+  let matched = false;
+  let firstReason: string | undefined;
+  for (const [index, template] of candidates.entries()) {
+    const reason = divergenceFromTemplate(pitch, venue, weekend, options, template, actualHtml);
+    if (reason) {
+      firstReason ??= reason;
+      continue;
+    }
+    if (footers[index] !== footer) return violation(photoError);
+    matched = true;
+  }
+  return matched ? null : violation(firstReason ?? photoError);
 }
 
 function divergenceFromTemplate(
@@ -868,6 +897,7 @@ function divergenceFromTemplate(
   weekend: TargetWeekend,
   options: RenderPitchOptions,
   template: EmailTemplate,
+  actualHtml: string,
 ): string | null {
   const stage: TemplateStage = template.stage || "cold";
   const conversationContext = openerContext(venue);
@@ -923,14 +953,12 @@ function divergenceFromTemplate(
       template.introHtml || "",
     ];
     for (const html of intros) {
-      if (html && !introVariants.some((v) => v.html === html)) {
+      if (!introVariants.some((v) => v.html === html)) {
         introVariants.push({ html, fillTokens: true });
       }
     }
   }
 
-  const unwrappedHtml = stripDarkWrapper(pitch.htmlBody || "");
-  const actualHtml = stripBackendFooter(unwrappedHtml, template);
   // The copy each renderer puts in the [Custom Body] slot. web-jam-back inserts the customBody
   // its tweak sent (carried on the draft), escaped by renderCustomHtml, or nothing. The local
   // renderer inserts the hook synthesizeCustomBodyHook makes from the options, the venue's notes
@@ -971,16 +999,6 @@ function divergenceFromTemplate(
   return `Rendered body diverges from stored template "${template.type}/${stage}" outside its declared placeholders (Custom Body slot excepted).`;
 }
 
-// The backend appends its inline-CID footer photo block (web-jam-back footerHtml(), mirrored
-// verbatim in BACKEND_FOOTER_HTML) when the template carries a footerPhotoRef.
-function stripBackendFooter(html: string, template: EmailTemplate): string {
-  if (!template.footerPhotoRef) return html;
-  const footer = BACKEND_FOOTER_HTML.trimStart();
-  const trimmed = html.trimEnd();
-  if (!trimmed.endsWith(footer)) return html;
-  return trimmed.slice(0, trimmed.length - footer.length).replace(/\r?\n$/, "");
-}
-
 /**
  * Verify every rendered pitch in a batch against its stored template. Any single divergence
  * refuses the whole batch on the same terms as a broken fingerprint (D-50) — never a partial
@@ -990,8 +1008,9 @@ export function verifyBatchAgainstTemplates(
   pitches: PitchEmail[],
   venues: CandidateVenue[],
   weekend: TargetWeekend,
-  templates: EmailTemplate[] = [],
+  templates: EmailTemplate[] = DEFAULT_TEMPLATES,
   optionsByVenueId: Record<string, RenderPitchOptions> = {},
+  source: "local" | "backend" = "local",
 ): TemplateVerificationResult {
   const venueById = new Map(venues.map((v) => [v._id, v]));
   const violations: TemplateViolation[] = [];
@@ -1012,6 +1031,7 @@ export function verifyBatchAgainstTemplates(
       weekend,
       optionsByVenueId[pitch.venueId] || {},
       templates,
+      source,
     );
     if (violation) violations.push(violation);
   }

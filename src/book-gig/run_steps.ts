@@ -17,6 +17,7 @@ import type {
 import { fetchCandidates, filterAndRankCandidates } from "./candidates.ts";
 import {
   renderPitchesFromBackend,
+  resolveVenueTemplateType,
   verificationOptionsFromTweaks,
   verifyBatchAgainstTemplates,
 } from "./pitch.ts";
@@ -179,23 +180,7 @@ export async function runGate2Review(
   const tweakList = [...edits.values()];
   const bookingPeriod = resolveBookingPeriod(weekend);
   const pitches = await renderPitchesFromBackend(present, weekend, { tweaks: tweakList }, fetchFn);
-  const templates = await fetchTemplates({}, fetchFn);
-  const verification = verifyBatchAgainstTemplates(
-    pitches,
-    present,
-    weekend,
-    templates,
-    verificationOptionsFromTweaks(present, tweakList, weekend, templates),
-  );
-  if (!verification.valid) {
-    const details = verification.violations
-      .map((v) => `  - ${v.venueName} (${v.venueId}): ${v.reason}`)
-      .join("\n");
-    throw new Error(
-      `Batch refused: ${verification.violations.length} rendered email(s) diverge from ` +
-        `their stored Template record outside declared placeholders:\n${details}`,
-    );
-  }
+  await verifyBackendDrafts(pitches, present, weekend, fetchFn, tweakList);
   console.log(`Rendered and verified ${pitches.length} draft(s) for this run.`);
   const review = buildDraftReview(
     batchId,
@@ -313,6 +298,44 @@ export async function runGate2Review(
     openBrowser,
     fetchFn,
   );
+}
+
+/** Re-read the server metadata even for an approved send. The stored HTML stays unchanged. */
+export async function verifyBackendDrafts(
+  pitches: PitchEmail[],
+  venues: CandidateVenue[],
+  weekend: TargetWeekend,
+  fetchFn: typeof fetch,
+  tweaks?: VenueTweak[] | Map<string, VenueTweak>,
+  source: "preview" | "approved" = "preview",
+) {
+  if (!pitches.length) return;
+  const templates = await fetchTemplates({}, fetchFn);
+  if (!templates.length) {
+    throw new Error("Batch refused: cannot verify footer photos without stored template metadata.");
+  }
+  const verification = verifyBatchAgainstTemplates(
+    pitches,
+    venues,
+    weekend,
+    templates,
+    source === "approved"
+      ? Object.fromEntries(pitches.map((pitch) => [pitch.venueId, {
+        customIntro: pitch.customIntro,
+        customBody: pitch.customBody,
+      }]))
+      : verificationOptionsFromTweaks(venues, tweaks, weekend, templates),
+    "backend",
+  );
+  if (!verification.valid) {
+    const details = verification.violations
+      .map((v) => `  - ${v.venueName} (${v.venueId}): ${v.reason}`)
+      .join("\n");
+    throw new Error(
+      `Batch refused: ${verification.violations.length} rendered email(s) diverge from ` +
+        `their stored Template record outside declared placeholders:\n${details}`,
+    );
+  }
 }
 
 export interface ApprovedSend {
@@ -435,15 +458,20 @@ export async function prepareApprovedSend(
       subject: d.subject,
       body: d.htmlBody,
       htmlBody: d.htmlBody,
+      templateType: resolveVenueTemplateType(c),
       ...(d.templateStage ? { templateStage: d.templateStage } : {}),
       ...(d.customIntro ? { customIntro: d.customIntro } : {}),
       ...(d.customBody ? { customBody: d.customBody } : {}),
     };
   });
+  const reviewedWeekend = { ...weekend, label: review.targetDates };
+  // Approved copy must be verified with the inputs saved on that copy, not a new opener
+  // synthesized from touches recorded after approval.
+  await verifyBackendDrafts(pitches, due, reviewedWeekend, fetchFn, undefined, "approved");
   return {
     batchId,
     run,
-    weekend: { ...weekend, label: review.targetDates },
+    weekend: reviewedWeekend,
     bookingPeriod: review.bookingPeriod,
     venueIds: due.map((c) => c._id),
     venueNames,

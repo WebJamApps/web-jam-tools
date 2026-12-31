@@ -58,6 +58,8 @@ export interface EmailTemplate {
   introHtml?: string;
   bodyHtml?: string;
   footerPhotoRef?: string;
+  /** Server-selected inline image. Only legacy responses omit this field. */
+  readonly footerPhotoCid?: string | null;
   active?: boolean;
 }
 

@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import {
+  BACKEND_FOOTER_HTML,
   DEFAULT_TEMPLATES,
   detectConversationContext,
   formatNextGigDate,
@@ -1141,7 +1142,7 @@ Deno.test("renderPitchesFromBackend: returning call venue with apostrophes and a
       .replaceAll("[Booking Period]", "October 2026")
       .replaceAll("[Target Dates]", "October 16–18, 2026")
       .replace("[Custom Body]\n", "");
-    const body = `${renderedIntro}\n${bodyResolved}`;
+    const body = `${renderedIntro}\n${bodyResolved}${BACKEND_FOOTER_HTML}`;
 
     const results = [
       {
