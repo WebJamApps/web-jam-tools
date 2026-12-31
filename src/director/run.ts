@@ -2228,7 +2228,7 @@ export async function requestRepairForcePush(
   }
   const id = crypto.randomUUID();
   let result: RepairForcePushResult | undefined;
-  const saved = await changeRun(
+  const saved = await changeCommitments(
     runId,
     async (record) => {
       const assignment = activeAssignment(record, key);
