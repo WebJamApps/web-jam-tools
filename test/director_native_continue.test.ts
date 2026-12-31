@@ -2587,6 +2587,7 @@ Deno.test("owner recovery on restart retires a pending permission once even acro
       assertEquals(c.allowanceReservation, state.assignments[0].continuation?.allowanceReservation);
       assertEquals(record.repairCheckouts, state.repairCheckouts);
       const report = await countTerminalLiveJobs({
+        currentTerminal: await director.readTerminalOrigin!(),
         runs: [record],
         nativeListing: {},
         coordinatorSessionId: SESSION_C,
@@ -2657,8 +2658,10 @@ Deno.test("a matching Codex final turn frees a place independently of the PR unt
     const env = await setupRepairWorkerRead(fx);
     await completeRead(env, "finished");
     const run = await repairRecord(env);
+    const currentTerminal = await env.coordinatorOptions.readTerminalOrigin!();
     const report = () =>
       countTerminalLiveJobs({
+        currentTerminal,
         options: env.coordinatorOptions,
         coordinatorSessionId: SESSION_C,
         runs: [run],
@@ -2885,6 +2888,7 @@ for (
         const report = async (coordinatorSessionId = SESSION_C) => {
           const runs = [await repairRecord(env), codex.run, agy.run];
           return await countTerminalLiveJobs({
+            currentTerminal: await options.readTerminalOrigin!(),
             runs,
             options,
             nativeListing: {},
@@ -2893,6 +2897,8 @@ for (
         };
         const before = await report();
         assertEquals(before.remaining, 0);
+        assertEquals(before.jobs.length, 2);
+        assertEquals(before.uncertainJobs.map((job) => job.runId), [env.runId]);
         assertStringIncludes(before.waitReason!, "Repair PR");
         assertStringIncludes(before.waitReason!, env.runId);
         assertEquals(reads(), 0);
@@ -2902,8 +2908,7 @@ for (
           terminalRecovery: options.terminalRecovery,
           readNativeListing: () => Promise.resolve({}),
           readAgyProcesses: options.readAgyProcesses,
-          readTerminalOrigin: () =>
-            Promise.resolve({ kind: "tty", id: "tty:/dev/pts/14", tty: "/dev/pts/14" }),
+          readTerminalOrigin: options.readTerminalOrigin,
           readAllowanceBalances: () => Promise.resolve({ codex: [1], "agy-gemini": [1] }),
           allowanceMinimums: { codex: 0.05, "agy-gemini": 0.05 },
         });
