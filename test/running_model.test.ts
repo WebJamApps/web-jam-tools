@@ -514,7 +514,11 @@ for (const surface of ["codex", "claude", "agy", "agy-default-dir", "none"] as c
         stdout: "piped",
         stderr: "piped",
       }).output();
-      assertEquals(result.code, surface === "none" ? 1 : 0, new TextDecoder().decode(result.stderr));
+      assertEquals(
+        result.code,
+        surface === "none" ? 1 : 0,
+        new TextDecoder().decode(result.stderr),
+      );
       assertEquals(
         new TextDecoder().decode(result.stdout),
         models[surface] ? `${models[surface]}\n` : "",
@@ -814,7 +818,10 @@ for (const transcriptPath of [undefined, "", "   ", 42, "relative/path.jsonl"]) 
         }) + "\n",
       );
       fixture.options.invocationContext = CARBON_RECORD;
-      await refuses(fixture, "transcriptPath");
+      await refuses(
+        fixture,
+        transcriptPath === undefined ? "missing or unexpected fields" : "transcriptPath",
+      );
     }));
 }
 
@@ -1115,7 +1122,9 @@ for (const unsafeId of [".", "..", "../alpha", "a/b", "a\\b", " alpha", "alpha "
       };
       await refuses(
         fixture,
-        unsafeId === "" ? "Missing calling conversation identity" : "Unsafe Antigravity conversationId",
+        unsafeId === ""
+          ? "Missing calling conversation identity"
+          : "Unsafe Antigravity conversationId",
       );
     }));
 }

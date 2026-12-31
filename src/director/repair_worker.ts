@@ -127,6 +127,8 @@ export async function verifiedWorkerAuthor(
   if (paths.size !== 1 || rows.some((row) => !matchesModel(row.modelName))) {
     throw new Error("The Antigravity worker identity changed or is ambiguous");
   }
+  // This is the stopped worker's verified history. The coordinator's live
+  // signing context cannot supply a model for that earlier session.
   const roster = await (options.readRoster ?? readAuthorRoster)();
   return agyLaunchAuthor(latest.modelName as string, roster);
 }

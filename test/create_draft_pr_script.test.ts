@@ -46,9 +46,12 @@ Deno.test("agy missing record refuses draft creation before push or GitHub write
     const result = await runScriptWithoutDryRun(repo, baseArgs({ author: "agy — Gemini Flash" }), {
       ...env,
       WJT_SURFACE: "agy",
+      AGY_CONVERSATION_ID: NEON_XHIGH.conversationId,
+      AGY_MODEL_NAME: NEON_XHIGH.modelName,
+      AGY_TRANSCRIPT_PATH: NEON_XHIGH.transcriptPath,
     });
     assertEquals(result.code, 1);
-    assertStringIncludes(result.stderr, "Cannot read");
+    assertStringIncludes(result.stderr, "Antigravity identity directory is unavailable");
     assertEquals(await invocations(), []);
   }));
 
@@ -74,9 +77,9 @@ for (
       assertEquals(result.code, expected ? 0 : 1, result.stderr);
       if (expected) assertEquals(result.stdout.includes(`🤖 Work by ${expected}`), true);
       else {
-        assertEquals(
-          result.stderr.includes(forced ? "Cannot read" : "--author is required"),
-          true,
+        assertStringIncludes(
+          result.stderr,
+          forced ? "Missing calling conversation identity" : "--author is required",
         );
       }
     } finally {
@@ -486,7 +489,7 @@ Deno.test("FORCED_PR_AUTHOR without a trusted record cannot sign", async () => {
     { FORCED_PR_AUTHOR: OFF_ROSTER_AUTHOR },
   );
   assertEquals(res.code, 1);
-  assertStringIncludes(res.stderr, "Cannot read");
+  assertStringIncludes(res.stderr, "Missing calling conversation identity");
 });
 
 // --- evidence check also applies to --test-evidence-file (web-jam-tools#145 path) ---

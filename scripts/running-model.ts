@@ -152,36 +152,21 @@ export async function resolveRunningModel(options: RunningModelOptions = {}): Pr
     throw new Error("Missing trusted invocation context");
   }
 
-  const hasExplicitContext = options.invocationContext !== undefined;
-  const contextConversationId = hasExplicitContext
-    ? options.invocationContext!.conversationId
-    : safeEnv(env, "AGY_CONVERSATION_ID");
-  const contextModelName = hasExplicitContext
-    ? options.invocationContext!.modelName
-    : safeEnv(env, "AGY_MODEL_NAME");
-  const contextTranscriptPath = hasExplicitContext
-    ? options.invocationContext!.transcriptPath
-    : safeEnv(env, "AGY_TRANSCRIPT_PATH");
-
-  if (contextConversationId === undefined) {
+  const context = options.invocationContext ?? {
+    conversationId: safeEnv(env, "AGY_CONVERSATION_ID"),
+    modelName: safeEnv(env, "AGY_MODEL_NAME"),
+    transcriptPath: safeEnv(env, "AGY_TRANSCRIPT_PATH"),
+  };
+  if (context.conversationId === undefined) {
     throw new Error("Missing trusted invocation context");
   }
-
-  // Never let an explicit invocationContext silently fall back to ambient AGY_* env vars.
-  const verifyEnv = hasExplicitContext
-    ? (name: string) =>
-      name === "AGY_CONVERSATION_ID" || name === "AGY_MODEL_NAME" ||
-        name === "AGY_TRANSCRIPT_PATH"
-        ? undefined
-        : env(name)
-    : env;
-
+  // A partial explicit call must fail, even if the shell has a complete identity.
   const verified = await verifyAgyIdentity({
-    env: verifyEnv,
-    conversationId: contextConversationId,
-    modelName: hasExplicitContext ? (contextModelName ?? "") : contextModelName,
-    transcriptPath: hasExplicitContext ? (contextTranscriptPath ?? "") : contextTranscriptPath,
-    ...(options.now ? { now: options.now } : {}),
+    env,
+    conversationId: context.conversationId,
+    modelName: context.modelName ?? "",
+    transcriptPath: context.transcriptPath ?? "",
+    now: options.now,
   });
   if (!verified.ok) {
     throw new Error(verified.reason);

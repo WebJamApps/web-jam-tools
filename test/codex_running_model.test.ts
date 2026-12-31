@@ -51,7 +51,10 @@ Deno.test("agy signing refuses unknown, mismatched, missing and unreadable evide
       env.AGY_HOOK_RECORD_PATH,
       `{bad\n{"event":"PreToolUse","toolCall":{"name":"read_file","args":{}}}\n`,
     );
-    assertEquals(await resolveSigningAuthor("agy — Gemini Flash", options), AGY_IDENTITIES[0].author);
+    assertEquals(
+      await resolveSigningAuthor("agy — Gemini Flash", options),
+      AGY_IDENTITIES[0].author,
+    );
 
     for (const model of ["gemini-4-argon-medium", "gemini-3.8-flash-high"]) {
       env.AGY_MODEL_NAME = model;

@@ -571,10 +571,9 @@ Deno.test("the real comment command signs only as the Sonnet version its helper 
     const DENO_DIR = JSON.parse(new TextDecoder().decode(cache.stdout)).denoDir;
     for (const [helper, code] of [[S55, 0], [S56, 1]] as const) {
       await withClaudeSigningFixture([OPUS], async (_options, env) => {
-        const { CODEX_THREAD_ID: _codex, ...inherited } = Deno.env.toObject();
         const result = await new Deno.Command("deno", {
           args: ["task", "--config", `${ROOT}/deno.json`, "post-pr-comment", ...args],
-          env: { ...inherited, ...env, DENO_DIR },
+          env: { ...env, DENO_DIR, PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin" },
           clearEnv: true,
         }).output();
         assertEquals(result.code, code, new TextDecoder().decode(result.stderr));

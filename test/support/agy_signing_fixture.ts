@@ -1,8 +1,5 @@
 import { join } from "@std/path";
-import {
-  identityDirForRecordPath,
-  publishAgyIdentity,
-} from "../../hooks/lib/agy_identity.ts";
+import { identityDirForRecordPath, publishAgyIdentity } from "../../hooks/lib/agy_identity.ts";
 import {
   readAuthorRoster,
   type RunningModelOptions,
@@ -254,7 +251,9 @@ export async function withAgySigningFixture(
       },
     );
     if (!published.ok) {
-      throw new Error(`Failed to seed agy signing identity ${entry.conversationId}: ${published.reason}`);
+      throw new Error(
+        `Failed to seed agy signing identity ${entry.conversationId}: ${published.reason}`,
+      );
     }
   }
   const identityPath = join(identityDir, `${identity.conversationId}.json`);
