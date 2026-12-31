@@ -297,6 +297,46 @@ Deno.test("agents preserves inherited tmux startup overrides", async () => {
   }
 });
 
+Deno.test("attach adopts a later inherited shell override", async () => {
+  for (
+    const [option, value] of [["default-command", "exec /bin/sh"], ["default-shell", "/bin/sh"]]
+  ) {
+    await withThrowawayTmux(async (socketName, dir) => {
+      const env = {
+        HOME: dir,
+        SHELL: "/bin/bash",
+        TMUX_TMPDIR: dir,
+        AGENTS_CLAUDE_CMD: "sleep 60",
+        AGENTS_CODEX_CMD: "sleep 60",
+        AGENTS_AGY_CMD: "sleep 60",
+      };
+      const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+      const first = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(first.code, 0, first.stderr);
+      assert(
+        (await tmux("show-options", "-qv", "-t", "agents", "default-command")).stdout.includes(
+          "agents-codex.bash",
+        ),
+      );
+      assertEquals((await tmux("set-option", "-g", option, value)).code, 0);
+      const attach = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(attach.code, 0, attach.stderr);
+      assert(
+        attach.stderr.includes("independent Codex startup could not be confirmed"),
+        attach.stderr,
+      );
+      assertEquals(
+        (await tmux("show-options", "-Av", "-t", "agents", option)).stdout.trim(),
+        value,
+      );
+      assertEquals(
+        (await tmux("show-options", "-qv", "-t", "agents", "default-command")).stdout.trim(),
+        "",
+      );
+    });
+  }
+});
+
 Deno.test("a login alias is preserved without a shell syntax error", async () => {
   await withThrowawayTmux(async (socketName, dir) => {
     await Deno.writeTextFile(`${dir}/.bash_profile`, "alias codex='printf existing'\n");
