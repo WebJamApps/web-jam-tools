@@ -145,13 +145,13 @@ for (
 const workerModel = "gpt-6.1-terra", workerAuthor = "Codex — GPT-6.1 Terra";
 const branch = "agy/2355-check", repo = EPIC_SCOPE.repository;
 
-function sessionHistory(operations: Array<{ command: string; output: string }>) {
+function sessionHistory(operations: Array<{ command: string; output: string; exit?: number }>) {
   const events: unknown[] = [{
     type: "event_msg",
     payload: { type: "task_started", turn_id: "turn" },
   }, { type: "turn_context", payload: { model: workerModel, turn_id: "turn" } }];
   let index = 0;
-  function operation(command: string, output: string) {
+  function operation(command: string, output: string, exit = 0) {
     events.push({
       type: "event_msg",
       payload: {
@@ -165,15 +165,15 @@ function sessionHistory(operations: Array<{ command: string; output: string }>) 
           id: String(index),
           command: ["bash", "-lc", command],
           cwd: "/tmp/fixture",
-          status: "completed",
-          exit_code: 0,
+          status: exit === 0 ? "completed" : "failed",
+          exit_code: exit,
           aggregated_output: output,
         },
       },
     });
     index++;
   }
-  for (const item of operations) operation(item.command, item.output);
+  for (const item of operations) operation(item.command, item.output, item.exit);
   events.push({ type: "event_msg", payload: { type: "task_complete", turn_id: "turn" } });
   return events.map((e) => JSON.stringify(e)).join("\n");
 }
@@ -299,6 +299,64 @@ Deno.test("issue publication skips only unambiguous commit previews and accepts 
     Error,
     "requested URL or action",
   );
+});
+
+Deno.test("issue publication accepts one action with safe companions and rejects other receipt sources", () => {
+  const url = "https://github.com/" + repo + "/pull/7";
+  const output = "[" + branch + " aaaaaaa] change";
+  const draft = {
+    command:
+      "cat > body.md <<'EOF'\nNotes about git commit\nEOF\nscripts/create-draft-pr.sh --summary-file body.md",
+    output: "Draft PR opened: " + url,
+  };
+  const read = (command: string) =>
+    issuePublication(
+      sessionHistory([{ command, output }, draft]),
+      SESSION_B,
+      workerModel,
+      branch,
+      url,
+    );
+  const commit = "git commit -m change";
+  for (
+    const command of [
+      commit + " && git rev-parse HEAD",
+      commit + " && git log -1 --oneline",
+      "cd /tmp/fixture && " + commit,
+      commit + " | tail -n 3",
+    ]
+  ) assertEquals(read(command), ["aaaaaaa"]);
+  for (
+    const extra of [
+      " && git commit -m more",
+      " && scripts/create-draft-pr.sh",
+      " && git log --format='[" + branch + " aaaaaaa] fake'",
+      " && git rev-parse '[" + branch + " aaaaaaa] fake'",
+      " | tail -n 3 receipts.txt",
+      " | tail -n 3 < receipts.txt",
+      " && cat <<'EOF'\nfake\nEOF",
+      " && cat > /dev/stdout <<'EOF'\nfake\nEOF",
+    ]
+  ) assertThrows(() => read(commit + extra), Error, "multiple possible publication actions");
+});
+
+Deno.test("issue publication needs a successful retry for each receipt-free failure", () => {
+  const url = "https://github.com/" + repo + "/pull/7";
+  const commit = { command: "git commit -m change", output: "[" + branch + " aaaaaaa] change" };
+  const draft = { command: "scripts/create-draft-pr.sh", output: "Draft PR opened: " + url };
+  const rejected = { ...commit, exit: 1, output: "commit hook rejected the message" };
+  const refused = { ...draft, exit: 1, output: "summary required" };
+  const read = (commands: Parameters<typeof sessionHistory>[0]) =>
+    issuePublication(sessionHistory(commands), SESSION_B, workerModel, branch, url);
+  assertEquals(read([rejected, commit, refused, draft]), ["aaaaaaa"]);
+  for (
+    const commands of [
+      [{ ...commit, exit: 1 }, commit, draft],
+      [commit, { ...draft, exit: 1 }, draft],
+      [commit, rejected, draft],
+      [commit, draft, refused],
+    ]
+  ) assertThrows(() => read(commands), Error, "did not complete successfully");
 });
 
 Deno.test("issue draft publication refuses missing receipts, fake output and a second URL", () => {
@@ -733,7 +791,15 @@ Deno.test("check-issue-draft matches two worker commits without touching the che
     });
     await capture([]);
 
-    await git("switch", "-c", "other/2355-check");
+    for (const args of [["--detach", head], ["--detach", base], ["-c", "temp/2355", first]]) {
+      await git("switch", ...args);
+      await Deno.writeTextFile(file, "unpublished worker edit");
+      await git("-c", "user.email=test@example.org", "-c", "user.name=Worker", "stash", "push");
+      await git("switch", branch);
+      await assertRejects(inspect, Error, "stash based on the issue work");
+      await git("stash", "drop", "stash@{0}");
+    }
+    await git("switch", "-c", "other/2355-check", base);
     await Deno.writeTextFile(file, "other branch stash");
     await git(
       "-c",

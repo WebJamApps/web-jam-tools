@@ -70,8 +70,25 @@ function nulRecords(value: string): string[] {
   return records;
 }
 
-function stashBranch(subject: string): string | undefined {
-  return /^(?:On|WIP on) ([^:]+): /.exec(subject)?.[1];
+// Linked worktrees share the stash reflog. A branch name alone misses work
+// stashed after detaching HEAD or switching to a temporary branch.
+async function checkStashes(path: string, branch: string, commits: string[], base: string) {
+  const output = await git(path, "stash", "list", "--format=%gd%x00%H%x00%P%x00%gs%x00");
+  const stash = nulRecords(output.replaceAll("\0\n", "\0"));
+  if (stash.length % 4 !== 0) throw new Error("Stash evidence is malformed");
+  for (let i = 0; i < stash.length; i += 4) {
+    if (
+      !/^stash@\{\d+\}$/.test(stash[i]) || !/^[0-9a-f]{40}$/.test(stash[i + 1]) ||
+      !/^[0-9a-f]{40}(?: [0-9a-f]{40}){1,2}$/.test(stash[i + 2])
+    ) throw new Error("Stash evidence is malformed");
+    const parent = stash[i + 2].split(" ")[0];
+    const sourceBranch = /^(?:On|WIP on) ([^:]+): /.exec(stash[i + 3])?.[1];
+    if (!sourceBranch) throw new Error("Stash branch could not be verified");
+    if (sourceBranch === branch) throw new Error("Unpublished stash on the issue branch remains");
+    if (commits.includes(parent) || (sourceBranch === "(no branch)" && parent === base)) {
+      throw new Error("Unpublished stash based on the issue work remains");
+    }
+  }
 }
 
 async function requireIdle(path: string, source: DraftSources) {
@@ -117,18 +134,6 @@ async function checkLocal(a: Assignment, source: DraftSources) {
   if (digest !== a.worktreeDigest) throw new Error("The saved checkout does not match");
   const branch = await git(path, "symbolic-ref", "--quiet", "--short", "HEAD");
   if (!branch.startsWith("agy/" + a.number + "-")) throw new Error("Wrong issue branch");
-
-  const stashOutput = await git(path, "stash", "list", "--format=%gd%x00%H%x00%gs%x00");
-  const stash = nulRecords(stashOutput.replaceAll("\0\n", "\0"));
-  if (stash.length % 3 !== 0) throw new Error("Stash evidence is malformed");
-  for (let i = 0; i < stash.length; i += 3) {
-    if (!/^stash@\{\d+\}$/.test(stash[i]) || !/^[0-9a-f]{40}$/i.test(stash[i + 1])) {
-      throw new Error("Stash evidence is malformed");
-    }
-    const sourceBranch = stashBranch(stash[i + 2]);
-    if (!sourceBranch) throw new Error("Stash branch could not be verified");
-    if (sourceBranch === branch) throw new Error("Unpublished stash on the issue branch remains");
-  }
 
   const ignored = nulRecords(
     await git(path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"),
@@ -213,6 +218,7 @@ async function inspectDraft(a: Assignment, source: DraftSources) {
   if (range !== facts.commits.join("\n") || facts.commits.at(-1) !== head) {
     throw new Error("Local commit range differs from the draft");
   }
+  await checkStashes(path, branch, facts.commits, base);
   const changed = base !== pr.baseTip || pr.base !== pr.baseTip ||
     (saved?.baseTip ?? pr.baseTip) !== pr.baseTip;
   const status = pr.mergeable === "CONFLICTING"
@@ -233,6 +239,7 @@ async function inspectDraft(a: Assignment, source: DraftSources) {
     targetChanged: changed,
     checks: pr.checks,
     commits: facts.commits,
+    base,
     turn: turn.turnId,
   };
 }
@@ -257,7 +264,8 @@ export async function checkIssueDraft(
   const second = await inspectDraft(a, source);
   await requireUniqueIssueOwner(runId, key, options);
   // Patch files can appear while the second GitHub request is in flight.
-  await checkLocal(a, source);
+  const { path, branch } = await checkLocal(a, source);
+  await checkStashes(path, branch, second.commits, second.base);
   const final = (await requireOwnedRun(runId, options)).record;
   if (
     JSON.stringify(first) !== JSON.stringify(second) ||
@@ -266,6 +274,6 @@ export async function checkIssueDraft(
     !await source.pr.stopped(a)
   ) throw new Error("Issue draft evidence changed during inspection");
   await requireIdle(a.worktree!, source);
-  const { turn: _turn, ...result } = second;
+  const { turn: _turn, base: _base, ...result } = second;
   return result;
 }

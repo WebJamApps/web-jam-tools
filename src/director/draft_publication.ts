@@ -26,6 +26,8 @@ export interface SessionCommand {
   start: number;
   end?: number;
   succeeded: boolean;
+  /** A recorded nonzero exit with output available for receipt inspection. */
+  failed?: boolean;
   model?: string;
   output: string;
 }
@@ -65,6 +67,10 @@ export function codexCommands(text: string, session: string): SessionCommand[] {
         start: payload.started_at_ms,
         end: payload.completed_at_ms,
         succeeded: item.status === "completed" && item.exit_code === 0,
+        ...(Number.isInteger(item.exit_code) && item.exit_code > 0 &&
+            typeof item.aggregated_output === "string"
+          ? { failed: true }
+          : {}),
         output: typeof item.aggregated_output === "string" ? item.aggregated_output : "",
       },
     });
@@ -78,6 +84,8 @@ export function codexCommands(text: string, session: string): SessionCommand[] {
 interface Program {
   argv: string[];
   folder: string | null;
+  text: string;
+  pipedIn?: boolean;
 }
 
 /** Every program that a shell command names, with the folder it runs in. */
@@ -95,7 +103,7 @@ function programs(text: string, folder: string | null, home: string, depth = 0):
     if (resolved.kind !== "argv") return [];
     argv = resolved.argv;
     while (/^\w+=/.test(argv[0] ?? "")) argv = argv.slice(1);
-    return argv.length ? [{ argv, folder: part.cwd }] : [];
+    return argv.length ? [{ argv, folder: part.cwd, text: part.text, pipedIn: part.pipedIn }] : [];
   });
 }
 
@@ -500,6 +508,41 @@ function draftAction(argv: readonly string[]): { kind: "draft"; update: boolean 
 
 type PublicationAction = { kind: "commit" } | { kind: "draft"; update: boolean };
 
+// A companion must not supply a receipt of its own. In particular, do not
+// accept arbitrary log formats, rev-parse literals, or a filter reading a file.
+function publicationCompanion({ argv, text, pipedIn }: Program): boolean {
+  const [program, ...args] = argv;
+  if (program === "cd") {
+    return args.length === 1 && !args[0].startsWith("-") && !/[<>]/.test(args[0]);
+  }
+  if (named(argv, "tail") || named(argv, "head")) {
+    return !!pipedIn && /^(?:(?:-n ?|-|--lines=)\d+)?$/.test(args.join(" "));
+  }
+  if (program === "cat") {
+    // Check the actual shell redirects. Tokenization alone strips quotes
+    // and cannot distinguish a literal ">" filename from output redirection.
+    const header = text.trim().replace(/<<-?\s*(?:'\w+'|"\w+"|\w+)(?=\s|>|$)/, "");
+    return header !== text.trim() && !/(?:^|\/)(?:dev|proc|\.\.)(?:\/|$)/.test(header) &&
+      /^cat\s*>\s*(?:[\w./-]+|'[\w./ -]+'|"[\w./ -]+")$/.test(header.trimEnd());
+  }
+  const index = gitSubcommandIndex(argv);
+  if (index === undefined) return false;
+  const subcommand = argv[index];
+  if (["add", "status", "diff"].includes(subcommand)) return true;
+  const options = argv.slice(index + 1);
+  if (subcommand === "rev-parse") {
+    return options.length > 0 &&
+      options.every((word) =>
+        /^(?:--verify|--short(?:=\d+)?|--show-toplevel|--abbrev-ref|HEAD(?:[~^]\d*)*|[0-9a-f]{7,40})$/
+          .test(word)
+      );
+  }
+  return subcommand === "log" && options.includes("--oneline") &&
+    options.every((word) =>
+      /^(?:--oneline|--no-decorate|--no-color|-\d+|-n\d*|\d+|--max-count=\d+|HEAD)$/.test(word)
+    );
+}
+
 function publicationAction(
   text: string,
   folder: string | null,
@@ -511,23 +554,18 @@ function publicationAction(
     return undefined;
   }
   const actions: PublicationAction[] = [];
+  let unknownCompanion = false;
   for (const command of parsed) {
     if (gitSubcommand(command.argv) === "commit") {
       if (!commitPreview(command.argv)) actions.push({ kind: "commit" });
     } else {
       const draft = draftAction(command.argv);
       if (draft) actions.push(draft);
+      else if (!publicationCompanion(command)) unknownCompanion = true;
     }
   }
   if (!actions.length) return undefined;
-  if (actions.length !== 1) return { kind: "ambiguous" };
-  if (
-    parsed.some((command) => {
-      const subcommand = gitSubcommand(command.argv);
-      return subcommand !== "commit" && subcommand !== "add" && subcommand !== "status" &&
-        subcommand !== "diff" && !draftAction(command.argv);
-    })
-  ) return { kind: "ambiguous" };
+  if (actions.length !== 1 || unknownCompanion) return { kind: "ambiguous" };
   return actions[0];
 }
 
@@ -541,6 +579,7 @@ export function issuePublication(
   url: string,
 ): string[] {
   const commits: string[] = [];
+  const awaitingRetry = new Set<PublicationAction["kind"]>();
   let published = false;
   let publishedCommitCount = 0;
   const refuse = (reason: string): never => {
@@ -550,15 +589,21 @@ export function issuePublication(
     const action = publicationAction(command.text, command.folder);
     if (action === undefined) continue;
     if (action.kind === "ambiguous") {
-      refuse("The worker command contains multiple possible publication actions");
+      return refuse("The worker command contains multiple possible publication actions");
     }
     if (command.model !== model) {
       refuse("The publication command was recorded under a different model");
     }
-    if (!command.succeeded) refuse("The publication command did not complete successfully");
     const lines = command.output.split(/\r?\n/);
     const commitReceipts = lines.filter((line) => /^\[[^ ]+ [a-f0-9]{7,40}\] /.test(line));
     const draftReceipts = lines.filter((line) => /^Draft PR (opened|updated): /.test(line));
+    if (!command.succeeded) {
+      if (!command.failed || commitReceipts.length || draftReceipts.length) {
+        return refuse("The publication command did not complete successfully");
+      }
+      awaitingRetry.add(action.kind);
+      continue;
+    }
     if (action.kind === "commit") {
       if (commitReceipts.length !== 1 || draftReceipts.length) {
         refuse("The commit command did not return exactly one commit receipt");
@@ -568,6 +613,7 @@ export function issuePublication(
       if (match[1] !== branch) return refuse("The commit receipt names a different branch");
       if (commits.includes(match[2])) refuse("The commit receipt duplicates an earlier commit");
       commits.push(match[2]);
+      awaitingRetry.delete("commit");
     } else if (action.kind === "draft") {
       const receipt = draftReceipts[0];
       const expected = action.update ? "Draft PR updated: " + url : "Draft PR opened: " + url;
@@ -585,9 +631,11 @@ export function issuePublication(
         refuse("The draft was opened more than once instead of updated");
       }
       published = true;
+      awaitingRetry.delete("draft");
       publishedCommitCount = commits.length;
     } else refuse("The worker publication action could not be identified");
   }
+  if (awaitingRetry.size) refuse("The publication command did not complete successfully");
   if (!published) refuse("The worker session did not publish the draft");
   if (publishedCommitCount !== commits.length) {
     refuse("The latest draft update predates one or more worker commits");
