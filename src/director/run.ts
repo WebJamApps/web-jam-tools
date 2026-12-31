@@ -4942,6 +4942,9 @@ async function judgeContinuation(
         options,
       });
       approval = reserved.approval;
+      if (sameTerminalOrigin(pending.terminalOrigin, reserved.terminalOrigin) !== true) {
+        throw new DirectorRefusal("conflict", "The reserved terminal changed or is missing");
+      }
       await delivery?.checkout();
       return async () => {
         if (delivery) {

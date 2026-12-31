@@ -2100,3 +2100,28 @@ Deno.test("a turn that an error completed is a failed turn", () => {
     "failed",
   );
 });
+
+Deno.test(
+  "a continuation is not delivered once the terminal that reserved it has changed",
+  world(async (at) => {
+    let terminal = "session:fixture";
+    const director: DirectorOptions = {
+      ...at.options,
+      readTerminalOrigin: () => Promise.resolve({ kind: "session", id: terminal }),
+    };
+    const { resume } = await finished(at, { options: director });
+    const calls = (await at.cli.calls()).length;
+    await assertRejects(
+      () =>
+        resume({
+          fingerprint: () => {
+            terminal = "session:other";
+            return Promise.resolve("a".repeat(64));
+          },
+        }),
+      Error,
+      "The reserved terminal changed or is missing",
+    );
+    assertEquals((await at.cli.calls()).length, calls);
+  }),
+);
