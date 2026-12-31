@@ -102,6 +102,9 @@ export function githubDiscovery(runner: CommandRunner = runGh): DiscoverySource 
     const evidence = await rawIssue(refValue);
     const summary = suffix === "sub_issues" ? "sub_issues_summary" : "issue_dependencies_summary";
     const rows = await pages(`${path(refValue)}/${suffix}?per_page=100`, runner);
+    if (rows.some((row) => row.pull_request)) {
+      throw new Error("Expected an issue, got a pull request");
+    }
     const links = rows.map(ref);
     const unique = new Set(links.map(issueKey));
     const total = summaryCount(

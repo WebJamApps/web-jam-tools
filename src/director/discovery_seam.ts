@@ -1,4 +1,10 @@
 /** Typed boundary for the independently owned Director discovery producer. */
+import {
+  validateOperationalSnapshot,
+  type VerifiedOperationalLink,
+  verifiedOperationalLinks,
+  withOperationalBlockers,
+} from "./discovery.ts";
 import { sameCoordinator } from "./record.ts";
 import { DirectorRefusal, verifyCoordinator } from "./identity.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
@@ -24,6 +30,7 @@ export interface DiscoverySnapshot {
   issues: DiscoveryIssue[];
   children: Array<{ parent: DiscoveryRef; child: DiscoveryRef }>;
   dependencies: Array<{ issue: DiscoveryRef; blockedBy: DiscoveryRef }>;
+  operationalDependencies?: VerifiedOperationalLink[];
   dependencyClear: DiscoveryIssue[];
   cycles: DiscoveryRef[][];
   unverified: DiscoveryIssue[];
@@ -32,8 +39,14 @@ export interface DiscoverySnapshot {
   heldEpics?: DiscoveryIssue[];
 }
 export type DiscoveryScope =
-  | { kind: "epic"; ref: DiscoveryRef }
-  | { kind: "urgent"; repo: string; label?: string; expandedEpics?: string[] };
+  | { kind: "epic"; ref: DiscoveryRef; operationalBlockers?: VerifiedOperationalLink[] }
+  | {
+    kind: "urgent";
+    repo: string;
+    label?: string;
+    expandedEpics?: string[];
+    operationalBlockers?: VerifiedOperationalLink[];
+  };
 /** The integrator supplies discovery(source, scope, verifyEpic, verifyClosed), freshly invoked. */
 export type DiscoveryProducer = (scope: DiscoveryScope) => Promise<DiscoverySnapshot>;
 
@@ -74,12 +87,24 @@ export async function refreshDirectorDiscovery(
   if (current.record.scope.kind === "prs") {
     throw new DirectorRefusal("unreadable", "Pull request runs require pull request discovery");
   }
-  const scope = discoveryScopeFor(current.record.scope, current.record.approvals);
+  const scope = withOperationalBlockers(
+    discoveryScopeFor(current.record.scope, current.record.approvals),
+    current.record.operationalBlockers,
+  );
   const { snapshot, open, ready, selectedIssueRefs, issues } = await readDirectorSelection(
     scope,
     producer,
   );
   await updateRun(runId, (record) => {
+    if (
+      JSON.stringify(verifiedOperationalLinks(record.operationalBlockers)) !==
+        JSON.stringify(scope.operationalBlockers ?? [])
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Verified operational blockers changed during discovery",
+      );
+    }
     const old = new Map(record.issues.map((issue) => [issue.key.toLowerCase(), issue]));
     if (scope.kind === "urgent" && scope.label !== undefined) {
       // Unstarted work that no longer matches leaves the run unless a prerequisite still
@@ -145,6 +170,12 @@ export async function readDirectorSelection(scope: DiscoveryScope, producer: Dis
       scope.kind === "epic" && (!selected.has(key(scope.ref)) || !issues.get(key(scope.ref))?.epic)
     ) throw new Error("epic not selected");
     const reachable = new Set(selected);
+    const dependencyKeys = new Set<string>();
+    for (const edge of snapshot.dependencies) {
+      const pair = `${key(edge.issue)}\0${key(edge.blockedBy)}`;
+      if (dependencyKeys.has(pair)) throw new Error("duplicate dependency edge");
+      dependencyKeys.add(pair);
+    }
     const edges = [
       ...snapshot.children.map((edge) => ({ from: key(edge.parent), to: key(edge.child) })),
       ...snapshot.dependencies.map((edge) => ({ from: key(edge.issue), to: key(edge.blockedBy) })),
@@ -255,6 +286,7 @@ export async function readDirectorSelection(scope: DiscoveryScope, producer: Dis
         throw new Error("invalid cycle evidence");
       }
     }
+    validateOperationalSnapshot(scope, snapshot, issues, reachable);
     for (const issue of snapshot.unverified) {
       if (!issues.has(key(issue.ref))) throw new Error("invalid completion evidence");
     }

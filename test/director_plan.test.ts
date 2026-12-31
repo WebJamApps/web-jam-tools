@@ -344,3 +344,238 @@ Deno.test("Counting live work in a terminal: admits 3 of 4, rejects >limit, and 
   );
   assertEquals(withOpenPrereq.find((item) => item.key === key(5))?.blockedBy, [key(2)]);
 });
+
+Deno.test("operational blockers share one upstream task with all reasons, hold cycles while running independent work, and honor manual tasks", async () => {
+  const orgA = (number: number): IssueRef => ({ repo: "org/a", number });
+  const orgB = (number: number): IssueRef => ({ repo: "org/b", number });
+  const mkIssue = (refVal: IssueRef, labels: string[] = ["Terra"]): DirectorIssue => ({
+    ref: refVal,
+    title: `Issue ${refVal.number}`,
+    body: "",
+    state: "open",
+    epic: refVal.number === 1,
+    priority: null,
+    labels,
+  });
+
+  // 1. {"waits":[[11,17],[12,17],[17,18]]} + equal issue numbers across repos + independent task.
+  const items = [
+    mkIssue(orgA(1), []),
+    mkIssue(orgA(11)),
+    mkIssue(orgA(12)),
+    mkIssue(orgA(13)),
+    mkIssue(orgA(17)),
+    mkIssue(orgB(17)),
+    mkIssue(orgB(18)),
+  ];
+  const source = {
+    issue: (r: IssueRef) => {
+      const found = items.find((item) =>
+        `${item.ref.repo}#${item.ref.number}` === `${r.repo}#${r.number}`
+      );
+      if (!found) return Promise.reject(new Error("missing"));
+      return Promise.resolve(found);
+    },
+    children: (r: IssueRef) =>
+      Promise.resolve(r.number === 1 ? [orgA(11), orgA(12), orgA(13), orgA(17)] : []),
+    blockers: (r: IssueRef) =>
+      Promise.resolve(r.repo === "org/b" && r.number === 17 ? [orgB(18)] : []),
+    openIssues: () => Promise.resolve([]),
+    openEpics: () => Promise.resolve([]),
+  };
+  const snapshot = await discover(
+    source,
+    {
+      kind: "epic",
+      ref: orgA(1),
+      operationalBlockers: [
+        {
+          id: "op-11",
+          issue: orgA(11),
+          blockedBy: orgB(17),
+          operation: "repair",
+          reason: "task 11 blocked on tool",
+        },
+        {
+          id: "op-12",
+          issue: orgA(12),
+          blockedBy: orgB(17),
+          operation: "review",
+          reason: "task 12 blocked on same tool",
+        },
+      ],
+    },
+    () => Promise.resolve(true),
+    () => Promise.resolve(true),
+  );
+  const allKeys = items.filter((i) => !i.epic).map((i) => `${i.ref.repo}#${i.ref.number}`);
+  const planned = planDiscovery(snapshot, {
+    places: 3,
+    active: [],
+    manual: [],
+    contributors: Object.fromEntries(allKeys.map((k) => [k, []])),
+    choices: Object.fromEntries(allKeys.map((k) => [k, [choice]])),
+    reviewerSlots: { Astra: 3 },
+  });
+  // Upstream org/b#18 has the deepest critical path (18 -> 17 -> 11/12 = 30m) and is scheduled first.
+  assertEquals(planned[0].key, "org/b#18");
+  assertEquals(planned[0].status, "candidate");
+  assertEquals(planned[0].criticalMinutes, 30);
+  const shared = planned.find((item) => item.key === "org/b#17");
+  assertEquals(shared?.status, "waiting");
+  assertEquals(shared?.sharedBy, 2);
+  assertEquals(shared?.blockedBy, ["org/b#18"]);
+  assertEquals(shared?.operationalReasons?.length, 2);
+  // Same issue number in org/a#17 is unaffected and runs alongside org/a#13 and org/b#18.
+  assertEquals(
+    planned.filter((item) => item.status === "candidate").map((item) => item.key).sort(),
+    ["org/a#13", "org/a#17", "org/b#18"],
+  );
+
+  // 2. {"waits":[[11,17],[17,11]]} — cycle holds its chain (including downstream 10 -> 11) while independent 13 runs.
+  const cycleItems = [
+    mkIssue(orgA(1), []),
+    mkIssue(orgA(10)),
+    mkIssue(orgA(11)),
+    mkIssue(orgA(13)),
+    mkIssue(orgB(17)),
+  ];
+  const cycleSnap = await discover(
+    {
+      issue: (r: IssueRef) => {
+        const found = cycleItems.find((item) =>
+          `${item.ref.repo}#${item.ref.number}` === `${r.repo}#${r.number}`
+        );
+        return found ? Promise.resolve(found) : Promise.reject(new Error("missing"));
+      },
+      children: (r: IssueRef) => Promise.resolve(r.number === 1 ? [orgA(10), orgA(13)] : []),
+      blockers: (r: IssueRef) =>
+        Promise.resolve(
+          r.repo === "org/a" && r.number === 10
+            ? [orgA(11)]
+            : r.repo === "org/b" && r.number === 17
+            ? [orgA(11)]
+            : [],
+        ),
+      openIssues: () => Promise.resolve([]),
+      openEpics: () => Promise.resolve([]),
+    },
+    {
+      kind: "epic",
+      ref: orgA(1),
+      operationalBlockers: [
+        {
+          id: "op-loop",
+          issue: orgA(11),
+          blockedBy: orgB(17),
+          operation: "repair",
+          reason: "cyclic tool failure",
+        },
+      ],
+    },
+    () => Promise.resolve(true),
+    () => Promise.resolve(true),
+  );
+  const cycleKeys = cycleItems.filter((i) => !i.epic).map((i) => `${i.ref.repo}#${i.ref.number}`);
+  const cyclePlan = planDiscovery(cycleSnap, {
+    places: 2,
+    active: [],
+    manual: [],
+    contributors: Object.fromEntries(cycleKeys.map((k) => [k, []])),
+    choices: Object.fromEntries(cycleKeys.map((k) => [k, [choice]])),
+    reviewerSlots: { Astra: 2 },
+  });
+  assertEquals(
+    cyclePlan.filter((item) => item.status === "candidate").map((item) => item.key),
+    ["org/a#13"],
+  );
+  for (const heldKey of ["org/a#10", "org/a#11", "org/b#17"]) {
+    const entry = cyclePlan.find((item) => item.key === heldKey);
+    assertEquals(entry?.status, "waiting");
+    assertEquals(entry?.reason, "Waiting on a dependency cycle");
+  }
+  // An unreported cycle (snapshot.cycles cleared) must still fail closed.
+  assertThrows(
+    () =>
+      planDiscovery({ ...cycleSnap, cycles: [] }, {
+        places: 2,
+        active: [],
+        manual: [],
+        contributors: Object.fromEntries(cycleKeys.map((k) => [k, []])),
+        choices: Object.fromEntries(cycleKeys.map((k) => [k, [choice]])),
+        reviewerSlots: { Astra: 2 },
+      }),
+    Error,
+    "Cyclic planning dependencies",
+  );
+
+  // 3. {"labels":["Josh"]} manual upstream task + closed upstream awaiting tool recheck.
+  const manualTask = mkIssue(orgB(17), ["Josh"]);
+  const blockedTask = mkIssue(orgA(11));
+  const manualPlan = planDiscovery(
+    {
+      selected: [blockedTask],
+      issues: [blockedTask, manualTask],
+      children: [],
+      dependencies: [{ issue: orgA(11), blockedBy: orgB(17) }],
+      operationalDependencies: [
+        {
+          id: "op-josh",
+          issue: orgA(11),
+          blockedBy: orgB(17),
+          operation: "repair",
+          reason: "requires manual tool step",
+        },
+      ],
+      dependencyClear: [manualTask],
+      cycles: [],
+      unverified: [],
+      selectedComplete: false,
+    },
+    {
+      places: 2,
+      active: [],
+      manual: [],
+      contributors: { "org/a#11": [], "org/b#17": [] },
+      choices: { "org/a#11": [choice], "org/b#17": [choice] },
+      reviewerSlots: { Astra: 2 },
+    },
+  );
+  assertEquals(manualPlan.find((i) => i.key === "org/b#17")?.status, "manual");
+  assertEquals(manualPlan.find((i) => i.key === "org/a#11")?.status, "waiting");
+  assertEquals(manualPlan.find((i) => i.key === "org/a#11")?.blockedBy, ["org/b#17"]);
+
+  const closedUpstream: DirectorIssue = { ...mkIssue(orgB(17)), state: "closed" };
+  const recheckPlan = planDiscovery(
+    {
+      selected: [blockedTask],
+      issues: [blockedTask, closedUpstream],
+      children: [],
+      dependencies: [{ issue: orgA(11), blockedBy: orgB(17) }],
+      operationalDependencies: [
+        {
+          id: "op-recheck",
+          issue: orgA(11),
+          blockedBy: orgB(17),
+          operation: "repair",
+          reason: "recheck installed tool after fix merged",
+        },
+      ],
+      dependencyClear: [],
+      cycles: [],
+      unverified: [],
+      selectedComplete: false,
+    },
+    {
+      places: 2,
+      active: [],
+      manual: [],
+      contributors: { "org/a#11": [] },
+      choices: { "org/a#11": [choice] },
+      reviewerSlots: { Astra: 2 },
+    },
+  );
+  assertEquals(recheckPlan.find((i) => i.key === "org/a#11")?.status, "waiting");
+  assertEquals(recheckPlan.find((i) => i.key === "org/a#11")?.reason, "Waiting for tool recheck");
+  assertEquals(recheckPlan.find((i) => i.key === "org/a#11")?.blockedBy, ["org/b#17"]);
+});

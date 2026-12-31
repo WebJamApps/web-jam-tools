@@ -5,7 +5,12 @@ import { join } from "@std/path";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import { savedLinks } from "./issue_pr_links.ts";
-import { type DirectorIssue, issueKey } from "./discovery.ts";
+import {
+  type DirectorIssue,
+  issueKey,
+  validateOperationalSnapshot,
+  withOperationalBlockers,
+} from "./discovery.ts";
 import type { DiscoveryProducer } from "./discovery_seam.ts";
 import { availableReviewer, launchLabel } from "./launch_models.ts";
 import { checkIssueEligibility } from "./eligibility.ts";
@@ -371,8 +376,36 @@ export async function challengePlan(
 ) {
   const { identity, record } = await requireOwnedRun(runId, options);
   if (record.scope.kind === "prs") throw new Error("PR runs do not have an issue plan");
-  const scope = discoveryScopeFor(record.scope, record.approvals);
+  const scope = withOperationalBlockers(
+    discoveryScopeFor(record.scope, record.approvals),
+    record.operationalBlockers,
+  );
   const snapshot = await discover(scope);
+  if (scope.operationalBlockers?.length || snapshot.operationalDependencies?.length) {
+    const issueMap = new Map(snapshot.issues.map((issue) => [issueKey(issue.ref), issue]));
+    const reachable = new Set(snapshot.selected.map((issue) => issueKey(issue.ref)));
+    const edges = [
+      ...snapshot.children.map((edge) => ({
+        from: issueKey(edge.parent),
+        to: issueKey(edge.child),
+      })),
+      ...snapshot.dependencies.map((edge) => ({
+        from: issueKey(edge.issue),
+        to: issueKey(edge.blockedBy),
+      })),
+    ];
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const edge of edges) {
+        if (reachable.has(edge.from) && !reachable.has(edge.to)) {
+          reachable.add(edge.to);
+          grew = true;
+        }
+      }
+    }
+    validateOperationalSnapshot(scope, snapshot, issueMap, reachable);
+  }
   const relevant = snapshot.issues.filter((issue) =>
     issue.state === "open" && !issue.epic &&
     !(issue.labels.some((label) => label.toLowerCase() === "josh") &&

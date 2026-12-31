@@ -1,4 +1,5 @@
 /** Persist advisory planning against a freshly refreshed issue discovery snapshot. */
+import { verifiedOperationalLinks } from "./discovery.ts";
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
 import { planDiscovery, type PlanEvidence, type PlannedIssue, questionHeld } from "./plan.ts";
 import {
@@ -59,6 +60,7 @@ export async function replanRun(
     issue: `${edge.issue.repo}#${edge.issue.number}`,
     blockedBy: `${edge.blockedBy.repo}#${edge.blockedBy.number}`,
   }));
+  const operationalBlockers = verifiedOperationalLinks(current.record.operationalBlockers);
   await updateRun(
     runId,
     (record) => {
@@ -70,6 +72,8 @@ export async function replanRun(
         record.readyCandidates.some((item) => typeof item !== "string") ||
         JSON.stringify([...record.readyCandidates].sort()) !== JSON.stringify(ready) ||
         JSON.stringify(record.dependencies) !== JSON.stringify(dependencies) ||
+        JSON.stringify(verifiedOperationalLinks(record.operationalBlockers)) !==
+          JSON.stringify(operationalBlockers) ||
         JSON.stringify(
             record.assignments.filter((item) => isActive(item) && item.targetKind !== "pr")
               .map((item) => item.key.toLowerCase()).sort(),
