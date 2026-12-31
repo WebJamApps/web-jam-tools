@@ -15,7 +15,7 @@ Read which parts the report says are over:
 
 - **When any part is over:** run the **Session-load cleanup** (`Session-load cleanup` below) for every over part, whatever words started the run (plain `/memory-cleanup`, the line the report prints, or `"clean up memory"`). Run the staleness audit (`Phase 1`–`Phase 3`) in the same run only when Josh explicitly names it.
 - **When the report says nothing is over:** run the staleness audit (`Phase 1`–`Phase 3`) on its own, doing all three audit phases in order and never skipping Phase 2 (approval) or auto-executing without Josh's explicit yes.
-- **What it refuses to do:** never begin either workflow before executing `scripts/session-load-report.ts`, and refuse to run only the staleness audit whenever any reported part is over.
+- **What it refuses to do:** never begin either workflow before running the report above, and refuse to run only the staleness audit whenever any reported part is over.
 
 **Never skip Phase 2 (approval) during the staleness audit. Never auto-execute without Josh's explicit yes.** The skill is invoked manually; it never auto-runs.
 
@@ -201,14 +201,17 @@ work and the checks. The plan file is JSON: `merges` (`keep`, `absorb`), `moves`
    each memory you mark as one of the four kinds above; the after-run list names each new mark.
 6. Removal is a move to `memory/archive/`, never a delete. After a real run the script regenerates the
    memory index with `deno task memory-index`.
-7. Aim to end with the index at or below its 6,500-byte low mark. If moves requiring no approval leave it above that mark, ask Josh about enough removal rows to reach it before ending the run.
-8. Print the script's after-run list for Josh: merges, moves, archives, pending approvals, skill suggestions, each part's size and limit, reasons for any remaining overage, connectors and Claude Code's connector cost. The limits are read from
-   `src/session-load/limits.json`; never restate a limit number.
+7. Bring the index down to or below `memoryIndex.lowMark` from
+   `~/WebJamApps/web-jam-tools/src/session-load/limits.json`. If moves requiring no approval leave
+   it above that mark, ask Josh to approve enough removal rows to reach it before ending the run.
+8. Print the script's after-run list for Josh with merges, moves, archives, pending approvals, skill
+   suggestions, each part's size and limit, reasons for any remaining overage, connectors and Claude
+   Code's connector cost. Read limits from the same file. Never restate a limit number.
 
 ### Rules-file cuts
 
 For every rules file the report flags, follow the five steps in "The rules files"
-in the master design. Read low marks from `src/session-load/limits.json` and
+in the master design. Read low marks from `~/WebJamApps/web-jam-tools/src/session-load/limits.json` and
 prepare one draft PR per changed repository. If a cut remains above its low
 mark, make it and report the remaining bytes; name each part still over its
 mark and why in the after-run list.
@@ -268,9 +271,9 @@ mark and why in the after-run list.
 
 ## See also
 
-- `skills/memory-cleanup/README.md` — Obsidian vault setup + agent-safety rules for hand-editing memory files.
+- `~/WebJamApps/web-jam-tools/skills/memory-cleanup/README.md` — Obsidian vault setup + agent-safety rules for hand-editing memory files.
 - `~/.claude/CLAUDE.md` + `/home/joshua/WebJamApps/web-jam-tools/docs/cross-ai-rules.md` — the two standing rules (completion-reflection; save-redirection during dispatch) this sweep backstops.
-- `scripts/backup-claude-memory.sh` — what protects these memory surfaces.
+- `~/WebJamApps/web-jam-tools/scripts/backup-claude-memory.sh` — what protects these memory surfaces.
 
 ## Description Detail & Triggers
 
