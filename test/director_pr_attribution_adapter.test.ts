@@ -80,6 +80,18 @@ esac
       assertEquals(await source.label("Codex — GPT-6.1 Terra"), "Terra");
       await assertRejects(() => source.label("untrusted author"), Error, "Invalid signed author");
       await assertRejects(() => source.label("Codex — Unknown Model"), Error, "not on the roster");
+      // Recovery requires the publication and comparison ranges to agree; ordinary attribution
+      // can follow the refreshed comparison even when GitHub's publication list differs.
+      await Deno.writeTextFile(
+        `${root}/details`,
+        JSON.stringify({ ...details, commits: [{ oid: head }] }),
+      );
+      await assertRejects(
+        () => source.read(ref),
+        Error,
+        "The draft and target comparison disagree on the commit range",
+      );
+      assertEquals((await githubPrAttributionSource().read(ref)).commits, [first, head]);
       for (
         const bad of [
           { ...details, baseRefOid: first },
@@ -297,7 +309,9 @@ Deno.test("the GitHub adapter finds the changes that still await review after a 
         save("target-changes", {
           data: { repository: { pullRequest: { timelineItems: { nodes } } } },
         });
-      const source = githubPrAttributionSource({ env: (name) => name === "HOME" ? root : undefined });
+      const source = githubPrAttributionSource({
+        env: (name) => name === "HOME" ? root : undefined,
+      });
       const check = async () => {
         const result = await awaitingReview(await source.read(ref), {
           commitAuthors: new Map([[A2, "Neon"], [B2, "Neon"], [C, "Astra"]]),
