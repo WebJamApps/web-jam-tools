@@ -116,7 +116,8 @@ rules and do not reconstruct them from memory or from this file.
     private identity record (`hooks/lib/agy_identity.ts`, `~/.claude/state/agy-identities/<conversationId>.json`)
     rather than `/tmp/agy-hook-invocations.jsonl` — see "Signing from agy’s model record" in
     `publications/model-tier-order-1.31.0.md` and "The agy conversation record" in
-    `hooks-design-2026-09-15.md` (no manual log deletion is needed). Always
+    `~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md` (no manual log
+    deletion is needed). Always
     run `deno task test` / `deno task coverage:check` with `AGY_HOOK_RECORD_PATH=off` in agy
     sessions to avoid appending synthetic hook-test entries to `/tmp/agy-hook-invocations.jsonl`.
 

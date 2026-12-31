@@ -1,4 +1,4 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assertArrayIncludes, assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import {
   agyLaunchAuthor,
@@ -531,6 +531,26 @@ for (const surface of ["codex", "claude", "agy", "agy-default-dir", "none"] as c
       }
     }));
 }
+
+Deno.test("running-model task explains a refused comma in the agy identity path", () =>
+  withFixture(async (fixture) => {
+    fixture.env.AGY_HOOK_RECORD_PATH = join(fixture.home, "comma,dir", "agy.jsonl");
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: ["task", "running-model"],
+      cwd: new URL("..", import.meta.url).pathname,
+      clearEnv: true,
+      env: { ...fixture.env, PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin" },
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const stderr = new TextDecoder().decode(result.stderr);
+    assertEquals(result.code, 1, stderr);
+    assertEquals(new TextDecoder().decode(result.stdout), "");
+    // Match a whole line: `deno task` also echoes the script, message included, to stderr.
+    assertArrayIncludes(stderr.split("\n"), [
+      "Cannot tell the running model: the agy identity directory path contains a comma",
+    ]);
+  }));
 
 Deno.test("running-model resolves alpha Gemini Carbon when newer beta Sonnet identity is present", () =>
   withFixture(async (fixture) => {

@@ -31,8 +31,9 @@ Only when neither ID is set does it verify the calling agy conversation's privat
 `<AGY_HOOK_RECORD_PATH>.identities/<conversationId>.json` in isolated runs) via
 `hooks/lib/agy_identity.ts` — see "Signing from agy’s model record" in
 `publications/model-tier-order-1.31.0.md` and "The agy conversation record" in
-`hooks-design-2026-09-15.md`. The shared diagnostic log `/tmp/agy-hook-invocations.jsonl` is never
-consulted for signing, and it never uses model-written prose or the configured default model.
+`~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md`. The shared diagnostic log
+`/tmp/agy-hook-invocations.jsonl` is never consulted for signing, and it never uses model-written
+prose or the configured default model.
 
 A missing, unreadable, ambiguous, or unrostered result prints `Cannot tell the running model` with
 the reason on stderr and exits 1 without stdout. The command reads local files and the roster's
