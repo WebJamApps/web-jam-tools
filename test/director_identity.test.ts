@@ -920,6 +920,34 @@ Deno.test("Starting Director with Neon: all 5 identity checks, efforts, helpers,
     await publish("gemini-4-neon-high");
     await writeTranscript([userRow(), plannerRow("gemini-4-neon-high")]);
 
+    // Check 1 delayed launch tolerance: a command starting 30 seconds after its planner row
+    // (e.g. after PreToolUse approval hooks) passes, while two equal shells at 30s stay ambiguous
+    // and a start past AGY_LAUNCH_LATE_MS (60s after plannerAt) is refused.
+    const delayed = await verifyCoordinator(
+      makeOptions({}, {
+        readAgyCallShells: () =>
+          Promise.resolve([{
+            launchedAt: Date.parse(plannerAt) + 30_000,
+            args: `/bin/bash -c ${command} `,
+          }]),
+      }),
+    );
+    assertEquals(delayed.author, "agy — Gemini Neon");
+    await refusedAs(
+      () =>
+        verifyCoordinator(
+          makeOptions({}, {
+            readAgyCallShells: () =>
+              Promise.resolve([
+                { launchedAt: Date.parse(plannerAt) + 30_000, args: `/bin/bash -c ${command} ` },
+                { launchedAt: Date.parse(plannerAt) + 30_010, args: `/bin/bash -c ${command} ` },
+              ]),
+          }),
+        ),
+      "ambiguous",
+      "Check 1",
+    );
+
     // Check 1 failures: indirect ancestry, wrong command, two simultaneous shells, stale time, newer USER_INPUT.
     await refusedAs(
       () =>

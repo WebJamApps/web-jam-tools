@@ -62,7 +62,6 @@ Deno.test("Antigravity typed history reader matches real display/ms format, firs
     const transcriptA = join(logsA, "transcript_full.jsonl");
     const transcriptB = join(logsB, "transcript_full.jsonl");
     const t0 = Date.parse("2026-12-31T10:00:00.000Z");
-    const t1 = Date.parse("2026-12-31T10:01:00.000Z");
     const t2 = Date.parse("2026-12-31T10:02:00.000Z");
     const firstCmd = "/director work on the Director epic";
     const scriptPrompt = "/director script supplied prompt";
@@ -102,21 +101,13 @@ Deno.test("Antigravity typed history reader matches real display/ms format, firs
           source: "USER_EXPLICIT",
           type: "USER_INPUT",
           status: "DONE",
-          created_at: new Date(t1).toISOString(),
-          content: `<USER_REQUEST>\n${scriptPrompt}\n</USER_REQUEST>`,
-        },
-        {
-          step_index: 2,
-          source: "USER_EXPLICIT",
-          type: "USER_INPUT",
-          status: "DONE",
           created_at: new Date(t2).toISOString(),
           content: `<USER_REQUEST>\n${agentPrompt}\n</USER_REQUEST>`,
         },
       ].map((row) => JSON.stringify(row)).join("\n") + "\n",
     );
 
-    // Record a verified agent delivery for `agentPrompt` so Check 4 sets it aside.
+    // Record a verified agent delivery for `agentPrompt` so Check 4 sets it aside cleanly.
     const sentLedger = emptyHistory(home);
     const delivery = linkDelivery("agy", convA, transcriptA, agentPrompt);
     await Deno.writeTextFile(sentLedger, json(delivery), { append: true });
@@ -125,9 +116,73 @@ Deno.test("Antigravity typed history reader matches real display/ms format, firs
       { tool: "agy", sessionId: convA, transcriptPath: transcriptA },
       { env: (name) => name === "HOME" ? home : undefined },
     );
-    // Only the typed human first message survives: scriptPrompt (not in history.jsonl) and agentPrompt (agent delivery) are excluded.
+    // Only the typed human first message survives: agentPrompt (recorded agent delivery) is excluded.
     const joshTexts = conv.flatMap((m) => "josh" in m ? [m.josh.text] : []);
     assertEquals(joshTexts, [firstCmd]);
+
+    // An unmatched non-agent message after the Director request refuses with Check 3 instead of
+    // dropping silently. Keep `agentPrompt` at step 1 so its recorded delivery link stays valid.
+    await Deno.writeTextFile(
+      transcriptA,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t0).toISOString(),
+          content: `<USER_REQUEST>\n${firstCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t2).toISOString(),
+          content: `<USER_REQUEST>\n${agentPrompt}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 2,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t2 + 10_000).toISOString(),
+          content: `<USER_REQUEST>\n${scriptPrompt}\n</USER_REQUEST>`,
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convA, transcriptPath: transcriptA },
+          { env: (name) => name === "HOME" ? home : undefined },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+
+    // Restore clean transcriptA before sibling collision check.
+    await Deno.writeTextFile(
+      transcriptA,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t0).toISOString(),
+          content: `<USER_REQUEST>\n${firstCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t2).toISOString(),
+          content: `<USER_REQUEST>\n${agentPrompt}\n</USER_REQUEST>`,
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
 
     // Two equally good conversations with the same first message within 5 seconds fail closed as ambiguous.
     await Deno.writeTextFile(
@@ -447,6 +502,318 @@ Deno.test("Antigravity Check 3 lets a later verified /director invocation supers
         readConversation(
           { tool: "agy", sessionId: convOnlyOneAfter, transcriptPath: oneAfterTranscript },
           { env },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("Antigravity Check 3 matches /director and /webjam-tasks:director across spacing, delayed replies, stops, and sibling mtime/reread", async () => {
+  const root = await Deno.makeTempDir({ prefix: "agy-check3-real-" });
+  try {
+    const home = join(root, "home");
+    const agyDir = join(home, ".gemini", "antigravity-cli");
+    const brainRoot = join(agyDir, "brain");
+    const historyFile = join(agyDir, "history.jsonl");
+    const env = (name: string) => name === "HOME" ? home : undefined;
+    const baseMs = Date.parse("2026-12-31T11:00:00.000Z");
+    emptyHistory(home);
+
+    const writeConv = async (
+      convId: string,
+      turns: Array<{ step: number; text: string; ms: number }>,
+      historyRows: Array<{ display: string; timestamp: number; conversationId?: string }>,
+    ) => {
+      const logs = join(brainRoot, convId, ".system_generated", "logs");
+      await Deno.mkdir(logs, { recursive: true });
+      const transcriptPath = join(logs, "transcript_full.jsonl");
+      await Deno.writeTextFile(
+        transcriptPath,
+        turns.map((t) =>
+          JSON.stringify({
+            step_index: t.step,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: new Date(t.ms).toISOString(),
+            content: `<USER_REQUEST>\n${t.text}\n</USER_REQUEST>`,
+          })
+        ).join("\n") + "\n",
+      );
+      await Deno.writeTextFile(
+        historyFile,
+        historyRows.map((h) => JSON.stringify({ ...h, workspace: home })).join("\n") + "\n",
+      );
+      return transcriptPath;
+    };
+
+    // 1. Name and spacing normalization: `/director` in history matches `/webjam-tasks:director`
+    // in transcript (and vice versa), ignoring leading/trailing spacing and spacing right after the
+    // command name while keeping every other word and internal argument spacing exact.
+    for (
+      const [convId, historyText, transcriptText, offsetMs] of [
+        [
+          "conv-name-short-to-plugin",
+          "/director prs web-jam-tools",
+          "/webjam-tasks:director prs web-jam-tools",
+          0,
+        ],
+        [
+          "conv-name-plugin-to-short",
+          "/webjam-tasks:director prs web-jam-tools",
+          "/director prs web-jam-tools",
+          30_000,
+        ],
+        [
+          "conv-name-spacing",
+          "  /director   prs web-jam-tools  ",
+          "/webjam-tasks:director prs web-jam-tools",
+          60_000,
+        ],
+      ] as const
+    ) {
+      const t = baseMs + offsetMs;
+      const transcriptPath = await writeConv(
+        convId,
+        [{ step: 0, text: transcriptText, ms: t }],
+        [{ display: historyText, timestamp: t + 300 }],
+      );
+      const conv = await readConversation(
+        { tool: "agy", sessionId: convId, transcriptPath },
+        { env },
+      );
+      assertEquals(conv.flatMap((m) => "josh" in m ? [m.josh.text] : []), [transcriptText]);
+    }
+
+    // Internal argument spacing differences stay unmatched (exact arguments).
+    const convArgSpace = "conv-arg-spacing-mismatch";
+    const argSpacePath = await writeConv(
+      convArgSpace,
+      [{ step: 0, text: "/webjam-tasks:director prs  web-jam-tools", ms: baseMs + 90_000 }],
+      [{
+        display: "/director prs web-jam-tools",
+        timestamp: baseMs + 90_300,
+        conversationId: convArgSpace,
+      }],
+    );
+    const argSpaceConv = await readConversation(
+      { tool: "agy", sessionId: convArgSpace, transcriptPath: argSpacePath },
+      { env },
+    );
+    assertEquals(argSpaceConv.flatMap((m) => "josh" in m ? [m.josh.text] : []), []);
+
+    // Reverse uniqueness treats `/director` and `/webjam-tasks:director` as the same command.
+    const convRevNorm = "conv-rev-norm";
+    const revNormPath = await writeConv(
+      convRevNorm,
+      [
+        { step: 0, text: "/director prs web-jam-tools", ms: baseMs + 120_000 },
+        { step: 1, text: "/webjam-tasks:director prs web-jam-tools", ms: baseMs + 122_000 },
+      ],
+      [{
+        display: "/director prs web-jam-tools",
+        timestamp: baseMs + 120_200,
+        conversationId: convRevNorm,
+      }],
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convRevNorm, transcriptPath: revNormPath },
+          { env },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+
+    // Sibling first-message check treats `/director` and `/webjam-tasks:director` as equal.
+    const peerTime = baseMs + 150_000;
+    const convPeerA = "conv-peer-short";
+    const convPeerB = "conv-peer-plugin";
+    const peerLogsA = join(brainRoot, convPeerA, ".system_generated", "logs");
+    await Deno.mkdir(peerLogsA, { recursive: true });
+    await Deno.writeTextFile(
+      join(peerLogsA, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(peerTime).toISOString(),
+        content: "<USER_REQUEST>\n/director prs web-jam-tools\n</USER_REQUEST>",
+      }) + "\n",
+    );
+    const peerPathB = await writeConv(
+      convPeerB,
+      [{ step: 0, text: "/webjam-tasks:director prs web-jam-tools", ms: peerTime + 1_000 }],
+      [{ display: "/director prs web-jam-tools", timestamp: peerTime + 500 }],
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convPeerB, transcriptPath: peerPathB },
+          { env },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+
+    // 2. Delayed typed messages with matching conversationId: a `stop` typed 20s before delivery
+    // cancels the request, and delayed `1` replies typed 30s before delivery match in order.
+    const delayedTime = baseMs + 200_000;
+    const convDelayed = "conv-delayed-stop";
+    const delayedPath = await writeConv(
+      convDelayed,
+      [
+        { step: 0, text: "/webjam-tasks:director prs web-jam-tools", ms: delayedTime },
+        { step: 1, text: "1", ms: delayedTime + 40_000 },
+        { step: 2, text: "1", ms: delayedTime + 90_000 },
+        { step: 3, text: "stop", ms: delayedTime + 130_000 },
+      ],
+      [
+        {
+          display: "/director prs web-jam-tools",
+          timestamp: delayedTime + 200,
+          conversationId: convDelayed,
+        },
+        { display: "1", timestamp: delayedTime + 10_000, conversationId: convDelayed },
+        { display: "1", timestamp: delayedTime + 60_000, conversationId: convDelayed },
+        { display: "stop", timestamp: delayedTime + 110_000, conversationId: convDelayed },
+      ],
+    );
+    const delayedConv = await readConversation(
+      { tool: "agy", sessionId: convDelayed, transcriptPath: delayedPath },
+      { env },
+    );
+    const delayedJosh = delayedConv.flatMap((m) => "josh" in m ? [m.josh] : []);
+    assertEquals(delayedJosh.map((m) => [m.messageId, m.text]), [
+      ["0", "/webjam-tasks:director prs web-jam-tools"],
+      ["1", "1"],
+      ["2", "1"],
+      ["3", "stop"],
+    ]);
+    assertEquals(latestHumanSkillCall(delayedJosh)?.cancelled, true);
+
+    // An unmatched non-agent message arriving after a verified Director request refuses with Check 3.
+    const convUnmatchedPost = "conv-unmatched-post-request";
+    const unmatchedPostPath = await writeConv(
+      convUnmatchedPost,
+      [
+        { step: 0, text: "/director prs web-jam-tools", ms: baseMs + 350_000 },
+        { step: 1, text: "stop", ms: baseMs + 360_000 },
+      ],
+      [{
+        display: "/director prs web-jam-tools",
+        timestamp: baseMs + 350_200,
+        conversationId: convUnmatchedPost,
+      }],
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convUnmatchedPost, transcriptPath: unmatchedPostPath },
+          { env },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+
+    // A recorded agent message with the same text as an earlier human message never causes false
+    // ambiguity for the human message.
+    const convAgentSame = "conv-agent-same-text";
+    const repeatedText = "yes proceed with the pull request queue";
+    const agentSamePath = await writeConv(
+      convAgentSame,
+      [
+        { step: 0, text: "/director prs web-jam-tools", ms: baseMs + 400_000 },
+        { step: 1, text: repeatedText, ms: baseMs + 405_000 },
+        { step: 2, text: repeatedText, ms: baseMs + 435_000 },
+      ],
+      [
+        {
+          display: "/director prs web-jam-tools",
+          timestamp: baseMs + 400_200,
+          conversationId: convAgentSame,
+        },
+        { display: repeatedText, timestamp: baseMs + 405_200, conversationId: convAgentSame },
+      ],
+    );
+    const sentLedger = emptyHistory(home);
+    await Deno.writeTextFile(
+      sentLedger,
+      json(linkDelivery("agy", convAgentSame, agentSamePath, repeatedText)),
+      { append: true },
+    );
+    const agentSameConv = await readConversation(
+      { tool: "agy", sessionId: convAgentSame, transcriptPath: agentSamePath },
+      { env },
+    );
+    assertEquals(
+      agentSameConv.flatMap((m) => "josh" in m ? [[m.josh.messageId, m.josh.text]] : []),
+      [["0", "/director prs web-jam-tools"], ["1", repeatedText]],
+    );
+
+    // 3. Sibling mtime skip and mid-write reread resilience in hasPeerFirstMessageMatch.
+    const siblingRoot = join(root, "sibling-home", ".gemini", "antigravity-cli");
+    const siblingBrain = join(siblingRoot, "brain");
+    const siblingHist = join(siblingRoot, "history.jsonl");
+    const siblingEnv = (name: string) => name === "HOME" ? join(root, "sibling-home") : undefined;
+    emptyHistory(join(root, "sibling-home"));
+
+    const oldLogs = join(siblingBrain, "conv-old-truncated", ".system_generated", "logs");
+    await Deno.mkdir(oldLogs, { recursive: true });
+    const oldTranscript = join(oldLogs, "transcript_full.jsonl");
+    // Incomplete JSONL with mtime well before the request window: must be skipped, not fail.
+    await Deno.writeTextFile(oldTranscript, '{"type":"USER_INPUT"');
+    const oldDate = new Date(baseMs - 60_000);
+    await Deno.utime(oldTranscript, oldDate, oldDate);
+
+    const freshLogs = join(siblingBrain, "conv-fresh-main", ".system_generated", "logs");
+    await Deno.mkdir(freshLogs, { recursive: true });
+    const freshTranscript = join(freshLogs, "transcript_full.jsonl");
+    await Deno.writeTextFile(
+      freshTranscript,
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(baseMs).toISOString(),
+        content: "<USER_REQUEST>\n/director prs web-jam-tools\n</USER_REQUEST>",
+      }) + "\n",
+    );
+    await Deno.writeTextFile(
+      siblingHist,
+      JSON.stringify({
+        display: "/director prs web-jam-tools",
+        timestamp: baseMs + 300,
+        workspace: join(root, "sibling-home"),
+      }) + "\n",
+    );
+    const skippedOld = await readConversation(
+      { tool: "agy", sessionId: "conv-fresh-main", transcriptPath: freshTranscript },
+      { env: siblingEnv },
+    );
+    assertEquals(
+      skippedOld.flatMap((m) => "josh" in m ? [m.josh.text] : []),
+      ["/director prs web-jam-tools"],
+    );
+
+    // Recent sibling transcript that stays truncated after retries fails with Check 3 wording.
+    const brokenLogs = join(siblingBrain, "conv-recent-broken", ".system_generated", "logs");
+    await Deno.mkdir(brokenLogs, { recursive: true });
+    const brokenTranscript = join(brokenLogs, "transcript_full.jsonl");
+    await Deno.writeTextFile(brokenTranscript, '{"type":"USER_INPUT"');
+    const recentDate = new Date(baseMs + 1_000);
+    await Deno.utime(brokenTranscript, recentDate, recentDate);
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: "conv-fresh-main", transcriptPath: freshTranscript },
+          { env: siblingEnv },
         ),
       Error,
       "Check 3 (typed history) failed",

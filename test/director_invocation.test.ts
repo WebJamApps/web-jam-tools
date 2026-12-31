@@ -215,6 +215,8 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
       opts: {
         omitHistoryId?: boolean;
         omitFromHistory?: boolean;
+        historyText?: string;
+        atMs?: number;
         model?: string;
         includeDelivery?: boolean;
       } = {},
@@ -223,6 +225,7 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
       await Deno.mkdir(logs, { recursive: true });
       const transcriptPath = join(logs, "transcript_full.jsonl");
       const model = opts.model ?? "gemini-4-neon-high";
+      const startMs = opts.atMs ?? baseMs;
       await Deno.writeTextFile(
         transcriptPath,
         [
@@ -231,7 +234,7 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
             source: "USER_EXPLICIT",
             type: "USER_INPUT",
             status: "DONE",
-            created_at: new Date(baseMs).toISOString(),
+            created_at: new Date(startMs).toISOString(),
             content: `<USER_REQUEST>\n${promptText}\n</USER_REQUEST>`,
           },
           {
@@ -240,17 +243,18 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
             type: "PLANNER_RESPONSE",
             status: "DONE",
             model,
-            created_at: new Date(baseMs + 5_000).toISOString(),
+            created_at: new Date(startMs + 5_000).toISOString(),
             tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
           },
         ].map((r) => JSON.stringify(r)).join("\n") + "\n",
       );
       if (!opts.omitFromHistory) {
+        const display = opts.historyText ?? promptText;
         const entry = opts.omitHistoryId
-          ? { display: promptText, timestamp: baseMs + 500, workspace: home }
+          ? { display, timestamp: startMs + 500, workspace: home }
           : {
-            display: promptText,
-            timestamp: baseMs + 500,
+            display,
+            timestamp: startMs + 500,
             workspace: home,
             conversationId: convId,
           };
@@ -267,7 +271,7 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
       const expectedUid = (await Deno.stat(fx.root)).uid!;
       const published = await publishAgyIdentity(
         { conversationId: convId, modelName: model, transcriptPath },
-        { identityDir, expectedUid, now: () => new Date(baseMs + 6_000) },
+        { identityDir, expectedUid, now: () => new Date(startMs + 6_000) },
       );
       assertEquals(published.ok, true);
       const vars: Record<string, string | undefined> = {
@@ -282,11 +286,11 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
           env: (name: string) => vars[name],
           stateDir: fx.stateDir,
           identityDir,
-          now: () => new Date(baseMs + 6_000),
+          now: () => new Date(startMs + 6_000),
           readRoster: () => Promise.resolve(FIXTURE_ROSTER),
           readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
           readAgyCallShells: () =>
-            Promise.resolve([{ launchedAt: baseMs + 6_000, args: `/bin/bash -c ${command} ` }]),
+            Promise.resolve([{ launchedAt: startMs + 6_000, args: `/bin/bash -c ${command} ` }]),
         },
       };
     };
@@ -392,21 +396,30 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
     await assertRejects(() => startRun(EPIC_SCOPE, dollarConv.options), Error, "missing");
     assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
 
-    // Permitted: first message without conversationId using `/webjam-tasks:director`.
+    // Permitted: first message without conversationId using `/webjam-tasks:director` in transcript
+    // while typed history recorded `/director` with extra spacing around the command name.
     const pluginConv = await setupConv(
       "conv-plugin-first",
       "/webjam-tasks:director work on epic 2352",
-      { omitHistoryId: true },
+      {
+        omitHistoryId: true,
+        historyText: "  /director   work on epic 2352  ",
+        atMs: baseMs + 30_000,
+      },
     );
     const run = await startRun(EPIC_SCOPE, pluginConv.options);
     assertEquals(run.coordinator.tool, "agy");
     assertEquals(run.coordinator.sessionId, "conv-plugin-first");
     assertEquals(run.coordinator.author, "agy — Gemini Neon");
 
-    // Permitted: `/director` starts a second scope (Urgent) cleanly.
+    // Permitted: `/director` in transcript while typed history recorded `/webjam-tasks:director`.
     const directConv = await setupConv(
       "conv-direct",
       "/director urgent issues web-jam-back",
+      {
+        historyText: "/webjam-tasks:director urgent issues web-jam-back",
+        atMs: baseMs + 40_000,
+      },
     );
     const urgent = await startRun(URGENT_SCOPE, directConv.options);
     assertEquals(urgent.coordinator.tool, "agy");
@@ -673,4 +686,533 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
         "missing from its session",
       );
     }
+
+    // End-to-end Must Fix 3 & 4: start PR run -> delayed `1` answer typed 30s before delivery ->
+    // two ambiguous `1` replies 1s apart -> resume with `/director resume <run-id>` ->
+    // `verifyListRequest` still finds and verifies the original start request, while both ambiguous
+    // `1` replies stay rejected.
+    const flowBase = baseMs + 240_000;
+    const convFlow = "conv-start-ambig-resume-verify";
+    const flowLogs = join(brainRoot, convFlow, ".system_generated", "logs");
+    await Deno.mkdir(flowLogs, { recursive: true });
+    const flowTranscript = join(flowLogs, "transcript_full.jsonl");
+    const flowStartCmd = "/webjam-tasks:director prs JaMmusic";
+    const flowQuestion = "Choose how to handle JaMmusic PRs:\n1. Proceed";
+    const flowScope = {
+      kind: "prs" as const,
+      repository: "WebJamApps/JaMmusic",
+      goal: "Review JaMmusic PRs",
+    };
+    const writeFlowTranscript = async (rows: unknown[]) => {
+      await Deno.writeTextFile(
+        flowTranscript,
+        rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+      );
+    };
+    const flowOptionsAt = (atMs: number) => ({
+      env: (name: string) =>
+        ({
+          HOME: home,
+          AGY_CONVERSATION_ID: convFlow,
+          AGY_MODEL_NAME: "gemini-4-neon-high",
+          AGY_TRANSCRIPT_PATH: flowTranscript,
+        })[name],
+      stateDir: fx.stateDir,
+      identityDir,
+      now: () => new Date(atMs),
+      readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+      readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
+      readAgyCallShells: () =>
+        Promise.resolve([{ launchedAt: atMs, args: `/bin/bash -c ${command} ` }]),
+    });
+
+    await writeFlowTranscript([
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase).toISOString(),
+        content: `<USER_REQUEST>\n${flowStartCmd}\n</USER_REQUEST>`,
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        created_at: new Date(flowBase + 5_000).toISOString(),
+        content: flowQuestion,
+        tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+      },
+    ]);
+    await Deno.writeTextFile(
+      historyPath,
+      JSON.stringify({
+        display: "/director prs JaMmusic",
+        timestamp: flowBase + 300,
+        workspace: home,
+        conversationId: convFlow,
+      }) + "\n",
+      { append: true },
+    );
+    assertEquals(
+      (await publishAgyIdentity(
+        {
+          conversationId: convFlow,
+          modelName: "gemini-4-neon-high",
+          transcriptPath: flowTranscript,
+        },
+        { identityDir, expectedUid, now: () => new Date(flowBase + 6_000) },
+      )).ok,
+      true,
+    );
+    const startedFlow = await startRun(flowScope, flowOptionsAt(flowBase + 6_000));
+    assertEquals(startedFlow.coordinator.invocation?.messageId, "0");
+
+    // Delayed `1` reply typed 30s before delivery answers the question cleanly.
+    await recordQuestion(
+      startedFlow.runId,
+      {
+        id: "q-delayed",
+        text: flowQuestion,
+        holds: "run",
+        pullRequest: null,
+        from: "coordinator",
+        askedAt: new Date(flowBase + 5_000).toISOString(),
+      },
+      flowOptionsAt(flowBase + 6_000),
+    );
+    await writeFlowTranscript([
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase).toISOString(),
+        content: `<USER_REQUEST>\n${flowStartCmd}\n</USER_REQUEST>`,
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        created_at: new Date(flowBase + 7_000).toISOString(),
+        content: flowQuestion,
+      },
+      {
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase + 40_000).toISOString(),
+        content: "<USER_REQUEST>\n1\n</USER_REQUEST>",
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        created_at: new Date(flowBase + 42_000).toISOString(),
+        tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+      },
+    ]);
+    await Deno.writeTextFile(
+      historyPath,
+      JSON.stringify({
+        display: "1",
+        timestamp: flowBase + 10_000,
+        workspace: home,
+        conversationId: convFlow,
+      }) + "\n",
+      { append: true },
+    );
+    const answeredDelayed = await recordAnswer(
+      startedFlow.runId,
+      "q-delayed",
+      "2",
+      flowOptionsAt(flowBase + 43_000),
+    );
+    assertEquals(answeredDelayed.pendingQuestions[0].answer?.reply?.messageId, "2");
+
+    // Now two ambiguous `1` replies arrive a second apart, followed by `/director resume <run-id>`.
+    await recordQuestion(
+      startedFlow.runId,
+      {
+        id: "q-after-ambig",
+        text: flowQuestion,
+        holds: "run",
+        pullRequest: null,
+        from: "coordinator",
+        askedAt: new Date(flowBase + 42_000).toISOString(),
+      },
+      flowOptionsAt(flowBase + 43_000),
+    );
+    const resumeCmd = `/director resume ${startedFlow.runId}`;
+    await writeFlowTranscript([
+      {
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase).toISOString(),
+        content: `<USER_REQUEST>\n${flowStartCmd}\n</USER_REQUEST>`,
+      },
+      {
+        step_index: 1,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        created_at: new Date(flowBase + 7_000).toISOString(),
+        content: flowQuestion,
+      },
+      {
+        step_index: 2,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase + 40_000).toISOString(),
+        content: "<USER_REQUEST>\n1\n</USER_REQUEST>",
+      },
+      {
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        created_at: new Date(flowBase + 42_000).toISOString(),
+        content: flowQuestion,
+      },
+      {
+        step_index: 4,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase + 60_000).toISOString(),
+        content: "<USER_REQUEST>\n1\n</USER_REQUEST>",
+      },
+      {
+        step_index: 5,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase + 61_000).toISOString(),
+        content: "<USER_REQUEST>\n1\n</USER_REQUEST>",
+      },
+      {
+        step_index: 6,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(flowBase + 80_000).toISOString(),
+        content: `<USER_REQUEST>\n${resumeCmd}\n</USER_REQUEST>`,
+      },
+      {
+        step_index: 7,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        created_at: new Date(flowBase + 82_000).toISOString(),
+        tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+      },
+    ]);
+    await Deno.writeTextFile(
+      historyPath,
+      [
+        { display: "1", timestamp: flowBase + 60_200, workspace: home, conversationId: convFlow },
+        { display: "1", timestamp: flowBase + 61_200, workspace: home, conversationId: convFlow },
+        {
+          display: resumeCmd,
+          timestamp: flowBase + 80_200,
+          workspace: home,
+          conversationId: convFlow,
+        },
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+      { append: true },
+    );
+    const resumedFlow = await resumeRun(
+      startedFlow.runId,
+      flowOptionsAt(flowBase + 83_000),
+    );
+    assertEquals(resumedFlow.kind, "resumed");
+    if (resumedFlow.kind !== "resumed") throw new Error("expected resumed run");
+    // Original start request (step 0) survived ambiguity recovery so verifyListRequest succeeds!
+    const verifiedList = await verifyListRequest(
+      resumedFlow.record,
+      (owner) =>
+        readHumanMessages(
+          { tool: owner.tool ?? "agy", sessionId: owner.sessionId },
+          { env: flowOptionsAt(flowBase + 83_000).env },
+        ),
+    );
+    assertEquals(verifiedList.messageId, "0");
+    assertEquals(verifiedList.generation, 1);
+    // Both ambiguous `1` replies stay rejected as answers.
+    for (const ambigStep of ["4", "5"]) {
+      await assertRejects(
+        () =>
+          recordAnswer(
+            startedFlow.runId,
+            "q-after-ambig",
+            ambigStep,
+            flowOptionsAt(flowBase + 83_000),
+          ),
+        DirectorRefusal,
+        "cannot be verified",
+      );
+    }
+
+    // Ambiguous `stop` after a PR list start must STILL count as a stop even after a later
+    // unrelated `/director` request recovers the session.
+    const stopBase = baseMs + 400_000;
+    const convAmbigStop = "conv-ambig-stop";
+    const stopLogs = join(brainRoot, convAmbigStop, ".system_generated", "logs");
+    await Deno.mkdir(stopLogs, { recursive: true });
+    const stopTranscript = join(stopLogs, "transcript_full.jsonl");
+    const stopPrCmd = "/director prs CollegeLutheran";
+    const stopScope = {
+      kind: "prs" as const,
+      repository: "WebJamApps/CollegeLutheran",
+      goal: "Review CollegeLutheran PRs",
+    };
+    const stopOptionsAt = (atMs: number) => ({
+      env: (name: string) =>
+        ({
+          HOME: home,
+          AGY_CONVERSATION_ID: convAmbigStop,
+          AGY_MODEL_NAME: "gemini-4-neon-high",
+          AGY_TRANSCRIPT_PATH: stopTranscript,
+        })[name],
+      stateDir: fx.stateDir,
+      identityDir,
+      now: () => new Date(atMs),
+      readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+      readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
+      readAgyCallShells: () =>
+        Promise.resolve([{ launchedAt: atMs, args: `/bin/bash -c ${command} ` }]),
+    });
+    await Deno.writeTextFile(
+      stopTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(stopBase).toISOString(),
+          content: `<USER_REQUEST>\n${stopPrCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(stopBase + 5_000).toISOString(),
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      historyPath,
+      JSON.stringify({
+        display: stopPrCmd,
+        timestamp: stopBase + 200,
+        workspace: home,
+        conversationId: convAmbigStop,
+      }) + "\n",
+      { append: true },
+    );
+    assertEquals(
+      (await publishAgyIdentity(
+        {
+          conversationId: convAmbigStop,
+          modelName: "gemini-4-neon-high",
+          transcriptPath: stopTranscript,
+        },
+        { identityDir, expectedUid, now: () => new Date(stopBase + 6_000) },
+      )).ok,
+      true,
+    );
+    const stoppedPrRun = await startRun(stopScope, stopOptionsAt(stopBase + 6_000));
+    await Deno.writeTextFile(
+      stopTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(stopBase).toISOString(),
+          content: `<USER_REQUEST>\n${stopPrCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(stopBase + 10_000).toISOString(),
+          content: "<USER_REQUEST>\nstop\n</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(stopBase + 11_000).toISOString(),
+          content: "<USER_REQUEST>\nstop\n</USER_REQUEST>",
+        },
+        {
+          step_index: 3,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(stopBase + 30_000).toISOString(),
+          content: "<USER_REQUEST>\n/director urgent issues web-jam-tools\n</USER_REQUEST>",
+        },
+        {
+          step_index: 4,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(stopBase + 32_000).toISOString(),
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      historyPath,
+      [
+        {
+          display: "stop",
+          timestamp: stopBase + 10_200,
+          workspace: home,
+          conversationId: convAmbigStop,
+        },
+        {
+          display: "stop",
+          timestamp: stopBase + 11_200,
+          workspace: home,
+          conversationId: convAmbigStop,
+        },
+        {
+          display: "/director urgent issues web-jam-tools",
+          timestamp: stopBase + 30_200,
+          workspace: home,
+          conversationId: convAmbigStop,
+        },
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+      { append: true },
+    );
+    await assertRejects(
+      () =>
+        verifyListRequest(
+          stoppedPrRun,
+          (owner) =>
+            readHumanMessages(
+              { tool: owner.tool ?? "agy", sessionId: owner.sessionId },
+              { env: stopOptionsAt(stopBase + 33_000).env },
+            ),
+        ),
+      Error,
+      "called off",
+    );
+
+    // A delayed `stop` typed 20s before delivery cancels the Director request before any write.
+    const delayStopBase = baseMs + 500_000;
+    const convDelayStop = "conv-delay-stop-run";
+    const delayStopLogs = join(brainRoot, convDelayStop, ".system_generated", "logs");
+    await Deno.mkdir(delayStopLogs, { recursive: true });
+    const delayStopTranscript = join(delayStopLogs, "transcript_full.jsonl");
+    await Deno.writeTextFile(
+      delayStopTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(delayStopBase).toISOString(),
+          content: "<USER_REQUEST>\n/director prs WebJamPg\n</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(delayStopBase + 30_000).toISOString(),
+          content: "<USER_REQUEST>\nstop\n</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(delayStopBase + 32_000).toISOString(),
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      historyPath,
+      [
+        {
+          display: "/director prs WebJamPg",
+          timestamp: delayStopBase + 200,
+          workspace: home,
+          conversationId: convDelayStop,
+        },
+        {
+          display: "stop",
+          timestamp: delayStopBase + 10_000,
+          workspace: home,
+          conversationId: convDelayStop,
+        },
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+      { append: true },
+    );
+    assertEquals(
+      (await publishAgyIdentity(
+        {
+          conversationId: convDelayStop,
+          modelName: "gemini-4-neon-high",
+          transcriptPath: delayStopTranscript,
+        },
+        { identityDir, expectedUid, now: () => new Date(delayStopBase + 33_000) },
+      )).ok,
+      true,
+    );
+    await assertRejects(
+      () =>
+        startRun(
+          { kind: "prs", repository: "WebJamApps/WebJamPg", goal: "Stopped PRs" },
+          {
+            env: (name: string) =>
+              ({
+                HOME: home,
+                AGY_CONVERSATION_ID: convDelayStop,
+                AGY_MODEL_NAME: "gemini-4-neon-high",
+                AGY_TRANSCRIPT_PATH: delayStopTranscript,
+              })[name],
+            stateDir: fx.stateDir,
+            identityDir,
+            now: () => new Date(delayStopBase + 33_000),
+            readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+            readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
+            readAgyCallShells: () =>
+              Promise.resolve([{
+                launchedAt: delayStopBase + 33_000,
+                args: `/bin/bash -c ${command} `,
+              }]),
+          },
+        ),
+      DirectorRefusal,
+      "missing, changed or cancelled",
+    );
   }));
