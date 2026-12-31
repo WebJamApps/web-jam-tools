@@ -25,6 +25,7 @@ const env: Record<string, string> = {
   HOME: input.home,
   CODEX_HOME: input.codexHome,
   CODEX_THREAD_ID: input.threadId,
+  TERM_SESSION_ID: "fixture",
 };
 const options = {
   stateDir: input.stateDir,

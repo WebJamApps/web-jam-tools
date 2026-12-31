@@ -51,7 +51,8 @@ export async function observeExternalContinuation(
     !(assignment.skill === "fix-pr" && assignment.prAction ||
       assignment.skill === "work-issue" && assignment.worker.tool === "codex") ||
     !["claude-code", "agy", "codex"].includes(assignment.worker.tool) ||
-    !continuation || continuation.id !== id || continuation.outcome?.status === "observed" ||
+    !continuation || continuation.withdrawal || continuation.id !== id ||
+    continuation.outcome?.status === "observed" ||
     !receipt ||
     reservationReleased(continuation.allowanceReservation) ||
     hasBlockingQuestion(record, key, assignmentAllowances(assignment)) ||

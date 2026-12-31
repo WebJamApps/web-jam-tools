@@ -11,15 +11,11 @@ import {
   renderCandidateTable,
 } from "./candidates.ts";
 export { formatExcludedAuditSummary, isPitchableCandidate, renderCandidateTable };
-import {
-  renderPitchesFromBackend,
-  verificationOptionsFromTweaks,
-  verifyBatchAgainstTemplates,
-} from "./pitch.ts";
+import { renderPitchesFromBackend } from "./pitch.ts";
 import { publishAndOpenReport } from "./publish.ts";
 import { executeLinkGig } from "./venue_link.ts";
 import { executeClearVenueHold, executeVenueHold, parseHoldField } from "./cooldown.ts";
-import { prepareApprovedSend, runGate2Review } from "./run_steps.ts";
+import { prepareApprovedSend, runGate2Review, verifyBackendDrafts } from "./run_steps.ts";
 import { readShownEligibleIds } from "./run_review.ts";
 import { eligibleListId, formatShownReport } from "./html.ts";
 import {
@@ -27,7 +23,6 @@ import {
   dispatchBatchOutreach,
   fetchOutreachCampaigns,
   fetchPendingReplies,
-  fetchTemplates,
   fetchVenueMap,
   recordGate1Approval,
 } from "./outreach_api.ts";
@@ -217,6 +212,11 @@ export function distinctById<T extends CandidateVenue>(candidates: T[]): T[] {
     seen.add(id);
     return true;
   });
+}
+
+function printSkipped(skipped: BatchDispatchResult["skipped"]): void {
+  console.log(`  • Skipped: ${skipped.length}`);
+  for (const venue of skipped) console.log(`    - ${venue.venueName}: ${venue.reason}`);
 }
 
 export async function runBookGigCli(
@@ -707,23 +707,7 @@ export async function runBookGigCli(
 
     // 5b. Verify every rendered email against its stored template before Gate 2 artifact
     // emission — a divergence outside declared placeholders refuses the batch (D-50).
-    const templates = await fetchTemplates({}, fetchFn);
-    const templateVerification = verifyBatchAgainstTemplates(
-      pitches,
-      candidates,
-      weekend,
-      templates,
-      verificationOptionsFromTweaks(candidates, parsed.tweaks, weekend, templates),
-    );
-    if (!templateVerification.valid) {
-      const details = templateVerification.violations
-        .map((v) => `  - ${v.venueName} (${v.venueId}): ${v.reason}`)
-        .join("\n");
-      throw new Error(
-        `Batch refused: ${templateVerification.violations.length} rendered email(s) diverge from ` +
-          `their stored Template record outside declared placeholders:\n${details}`,
-      );
-    }
+    await verifyBackendDrafts(pitches, candidates, weekend, fetchFn, parsed.tweaks);
     console.log(`✅ Every rendered email verified against its stored template — no divergence.`);
   }
   let batchDispatch: BatchDispatchResult | undefined;
@@ -767,20 +751,17 @@ export async function runBookGigCli(
         console.log(`\n📤 Batch Outreach Dispatch Summary:`);
         console.log(`  • Requested: ${batchDispatch.requested}`);
         console.log(`  • Successfully Dispatched: ${batchDispatch.sent}`);
-        console.log(`  • Skipped: ${batchDispatch.skipped.length}`);
+        printSkipped(batchDispatch.skipped);
 
-        if (batchDispatch.skipped.length > 0) {
-          for (const s of batchDispatch.skipped) {
-            console.log(`    - ${s.venueName}: ${s.reason}`);
-          }
+        // A skipped pitch may have been accepted by the mailer but never recorded.
+        if (batchDispatch.skipped.length === 0) {
+          console.log(
+            `\n✅ Email touches recorded on venue timelines and active campaigns created in MongoDB.`,
+          );
+          console.log(
+            `📧 Each pitch CC'd Josh & Maria (joshua.v.sherman@gmail.com, chemmariasherman@gmail.com).`,
+          );
         }
-
-        console.log(
-          `\n✅ Email touches recorded on venue timelines and active campaigns created in MongoDB.`,
-        );
-        console.log(
-          `📧 Each pitch CC'd Josh & Maria (joshua.v.sherman@gmail.com, chemmariasherman@gmail.com).`,
-        );
       } catch (err) {
         if (!(err instanceof BatchDispatchError)) {
           console.error(`❌ Batch dispatch failed: ${(err as Error).message}`);
@@ -803,7 +784,7 @@ export async function runBookGigCli(
         console.log(
           `\n📤 Dispatch stopped. Emails sent before the stop: ${err.partialResult.sent}`,
         );
-        console.log(`  • Skipped: ${err.partialResult.skipped.length}`);
+        printSkipped(batchDispatch.skipped);
         console.log(`  • Unsent venues (${err.unsentVenues.length}):`);
         for (const v of err.unsentVenues) console.log(`    - ${v.venueName}`);
       }
@@ -836,9 +817,7 @@ export async function runBookGigCli(
   } catch (publishErr) {
     // The dispatch refusal is the primary failure; do not let a failed publish mask it.
     if (dispatchError) {
-      console.error(
-        `❌ Could not publish the partial-dispatch report: ${(publishErr as Error).message}`,
-      );
+      console.error("❌ Could not publish the partial-dispatch report.");
       throw dispatchError;
     }
     throw publishErr;

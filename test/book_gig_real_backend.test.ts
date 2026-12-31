@@ -28,6 +28,7 @@ import {
   MINED,
   OLD_APPROVAL,
   OTHER_FIRST,
+  pngPhotoCids,
   RUN,
   seedScript,
   V,
@@ -102,6 +103,91 @@ async function storedReview(backend: Backend): Promise<DraftReview> {
 }
 
 const sameSet = (a: string[], b: string[]) => assertEquals([...a].sort(), [...b].sort());
+
+Deno.test({
+  name: "real backend: verify current photo metadata before approval and again before delivery",
+  ignore: !BACKEND_DIR,
+  sanitizeOps: false,
+  sanitizeResources: false,
+  async fn(t) {
+    const [original, replacement] = await pngPhotoCids();
+    assertNotEquals(original, replacement);
+    const backend = await startBackend(BACKEND_DIR!, seedScript());
+    const home = await Deno.makeTempDir({ prefix: "book-gig-photo-home-" });
+    try {
+      // The deployed reader must precede the backend change. Adapt only the two
+      // read responses. The approvals, stored review and transport are real fixture routes.
+      let current: string | null = original;
+      let unavailable = false;
+      let corruptOne = false;
+      backend.overrideRead = (path, reply) => {
+        if (path === "/template" && Array.isArray(reply)) {
+          if (unavailable) return new Response(null, { status: 503 });
+          return Response.json(reply.map((record) => ({
+            ...record,
+            footerPhotoCid: record.stage === "cold" ? current : original,
+          })));
+        }
+        if (path === "/outreach/preview" && Array.isArray(reply)) {
+          return Response.json(reply.map((draft) => ({
+            ...draft,
+            body: draft.body.replace(
+              'cid:footerphoto"',
+              `cid:${corruptOne && draft.venueId === V.mined._id ? replacement : original}"`,
+            ),
+          })));
+        }
+      };
+      await ok(backend, home, APRIL, "all");
+      await ok(backend, home, "--record-gate1", APRIL, "all");
+      await ok(backend, home, "--gate2", APRIL);
+      const review = await storedReview(backend);
+      assertEquals(review.drafts.length, RUN.length);
+      for (const draft of review.drafts) assertStringIncludes(draft.htmlBody, `cid:${original}"`);
+
+      await t.step("one mismatched footer refuses the entire copy approval", async () => {
+        corruptOne = true;
+        const result = await cli(
+          backend,
+          home,
+          "--record-gate2",
+          APRIL,
+          "--confirm-all",
+          "--shown-drafts",
+          lastShown.drafts!,
+        );
+        assertNotEquals(result.code, 0);
+        assertStringIncludes(result.output, "1 rendered email(s) diverge");
+        assertStringIncludes(result.output, V.mined.name);
+        assert(
+          !backend.records.some((r) =>
+            r.method === "POST" && r.path === "/outreach/approval/draft-fingerprints"
+          ),
+        );
+        assertEquals((await backend.deliveries()).length, 0);
+        corruptOne = false;
+      });
+      await ok(backend, home, "--record-gate2", APRIL, "--confirm-all");
+      for (const problem of ["PNG replaced", "unknown identifier", "lookup unavailable"]) {
+        await t.step(`${problem} after approval stops the batch before preflight`, async () => {
+          current = problem === "PNG replaced" ? replacement : null;
+          unavailable = problem === "lookup unavailable";
+          const result = await cli(backend, home, "--send", APRIL, "--confirm-drafts");
+          assertNotEquals(result.code, 0);
+          assertStringIncludes(
+            result.output,
+            unavailable ? "without stored template metadata" : "footer diverges",
+          );
+          assert(!backend.records.some((r) => r.path.startsWith("/outreach/batch")));
+          assertEquals((await backend.deliveries()).length, 0);
+        });
+      }
+    } finally {
+      await backend.stop();
+      await Deno.remove(home, { recursive: true });
+    }
+  },
+});
 
 Deno.test({
   name:

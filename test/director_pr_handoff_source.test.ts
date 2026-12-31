@@ -161,7 +161,7 @@ Deno.test("production handoff accepts only a review of its captured head and bas
         }),
     };
     const checkedModels: string[] = [];
-    const source = githubPrHandoffSource(run.runId, director, {
+    const dependencies: NonNullable<Parameters<typeof githubPrHandoffSource>[2]> = {
       attribution,
       pullRequests: prs,
       queue,
@@ -192,7 +192,8 @@ Deno.test("production handoff accepts only a review of its captured head and bas
             comments: [],
           }),
         ),
-    });
+    };
+    const source = githubPrHandoffSource(run.runId, director, dependencies);
     for (
       const worker of [
         { tool: "codex", model: "gpt-6.2-sol" },
@@ -205,6 +206,21 @@ Deno.test("production handoff accepts only a review of its captured head and bas
     }
     assertEquals(checkedModels, []);
     const sonnet = { tool: "agy" as const, model: "claude-sonnet-5-5-high", effort: "high" };
+    const before = await readRun(run.runId, director);
+    for (const count of [0, 1, 12]) {
+      const failed = githubPrHandoffSource(run.runId, {
+        ...director,
+        readTerminalOrigin: () => Promise.resolve(undefined),
+        readExternalJobs: () =>
+          Promise.resolve(Array.from({ length: count }, (_, i) => ({ id: `possible-${i}` }))),
+      }, dependencies);
+      await assertRejects(
+        () => failed.select(repo, 7, sonnet, "pr-review"),
+        Error,
+        "Terminal origin",
+      );
+      assertEquals(await readRun(run.runId, director), before);
+    }
     const selection = await source.select(repo, 7, sonnet, "pr-review");
     assertEquals(selection.eligible, true);
     assertEquals(selection.workerSettingsVerified, true);
@@ -589,13 +605,12 @@ Deno.test("PR review handoff verifies live Codex weekly-only capacity, blocks fa
 
 Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review atomically, releases finished repair and keeps direct review place-free", () =>
   withDirectorFixture(async (fixture) => {
-    const terminalA = {
-      kind: "tmux" as const,
-      id: "tmux:/tmp/tmux-1000/default:101:%1",
-      tmuxSocket: "/tmp/tmux-1000/default",
-      tmuxServerPid: 101,
-      tmuxPane: "%1",
-      tty: "/dev/pts/1",
+    const pane = {
+      socketPath: "/tmp/tmux-1000/default",
+      serverPid: 101,
+      paneId: "%1",
+      panePid: 102,
+      paneTty: "/dev/pts/1",
     };
     const terminalB = {
       kind: "tmux" as const,
@@ -624,14 +639,26 @@ Deno.test("Last-place trial: Director claims 3rd place, races issue vs PR review
         Promise.resolve({ codex: [0.9], "agy-gemini": [0.9], "claude-code": [0.9] }),
       allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1, "claude-code": 0.1 },
     };
-    const optsA = fixture.options(SESSION_A, {
-      ...allowanceEvidence,
-      readTerminalOrigin: () => Promise.resolve(terminalA),
-    });
-    const optsB = fixture.options(SESSION_B, {
-      ...allowanceEvidence,
-      readTerminalOrigin: () => Promise.resolve(terminalA), // Same terminal for race!
-    });
+    const sharedPane = (session: string) => {
+      const env: Record<string, string | undefined> = {
+        ...fixture.env(session),
+        TMUX: `${pane.socketPath},${pane.serverPid},0`,
+        TMUX_PANE: pane.paneId,
+      };
+      return fixture.options(session, {
+        ...allowanceEvidence,
+        env: (name) => env[name],
+        readTmuxPane: () => Promise.resolve(pane),
+        readCallerPids: () => Promise.resolve([9001, 667199, 4517, 1]),
+        verifySharedCodexTerminal: (_pane, _key, thread, purpose) =>
+          Promise.resolve({
+            ok: thread === session && purpose === "capacity",
+            pairingKey: "667199:4517:103:102:2992040-2994729",
+          }),
+      });
+    };
+    const optsA = sharedPane(SESSION_A);
+    const optsB = sharedPane(SESSION_B);
     const optsOtherTerminal = fixture.options(SESSION_B, {
       ...allowanceEvidence,
       readTerminalOrigin: () => Promise.resolve(terminalB),
@@ -1068,7 +1095,7 @@ Deno.test("Must Fix and failed checks return to Astra, with Opus 5.6 review when
     probes.length = 0;
     const repair = await select();
     assertEquals(repair.action, "fix-implementer");
-    assertEquals(repair.eligible, true);
+    assertEquals(repair.eligible, true, JSON.stringify(repair));
     assertEquals(repair.reviewer, "opus");
     assertEquals([...new Set(probes)], [
       astraWorker.model,
@@ -1267,7 +1294,11 @@ Deno.test("installed review selection reads live balances against another Direct
       ...fixture.env(SESSION_A),
       PATH: `${bin}:${Deno.env.get("PATH") ?? "/usr/bin:/bin"}`,
     } as Record<string, string>;
-    const director = fixture.options(SESSION_A, { env: (name) => env[name], now: () => now });
+    const director = fixture.options(SESSION_A, {
+      env: (name) => env[name],
+      now: () => now,
+      readTerminalOrigin: () => Promise.resolve({ kind: "session", id: "session:fixture" }),
+    });
     const repo = EPIC_SCOPE.repository, head = "a".repeat(40), base = "b".repeat(40);
     const run = await startRun({ kind: "prs", repository: repo, goal: "PRs" }, director);
     const pr = {

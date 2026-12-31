@@ -7,9 +7,15 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
+import { countTerminalLiveJobs } from "../src/director/terminal_capacity.ts";
+import { terminalHold, withdrawalEvidence } from "../src/director/terminal_recovery.ts";
+import { recoverTerminalPermissions } from "../src/director/run.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
+import { reservation } from "./support/director_reservation_fixture.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   nativeContinuationNotice,
+  nativeRepairEnd,
   prepareNativeContinuation,
   readCommand,
   readNativeContinuationInstruction,
@@ -37,6 +43,7 @@ import {
   SESSION_B,
   SESSION_C,
   snapshot,
+  URGENT_SCOPE,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 
@@ -737,14 +744,16 @@ interface RepairReadFixture {
 async function setupRepairWorkerRead(
   fx: Parameters<Parameters<typeof withDirectorFixture>[0]>[0],
   mode: "opaque" | "plaintext" = "opaque",
+  number = 77,
+  parentSession = SESSION_A,
+  workerSession = SESSION_B,
 ): Promise<RepairReadFixture> {
-  await fx.session(SESSION_A);
-  await fx.invocation(SESSION_A, "prs web-jam-tools");
-  const coordinatorOptions = fx.options(SESSION_A, {
+  await fx.session(parentSession);
+  await fx.invocation(parentSession, "prs web-jam-tools");
+  const coordinatorOptions = fx.options(parentSession, {
     readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
   });
   const repo = "WebJamApps/web-jam-tools";
-  const number = 77;
   const checkoutPath = `/tmp/fix-pr-${number}`;
   const head = "a".repeat(40);
   const oldTip = "b".repeat(40);
@@ -834,14 +843,14 @@ async function setupRepairWorkerRead(
     "9".repeat(64),
   );
   const path = `/root/${task}`;
-  await fx.session(SESSION_B, {
+  await fx.session(workerSession, {
     model: worker.model,
     meta: {
       originator: "codex-tui",
       thread_source: "subagent",
       source: {
         subagent: {
-          thread_spawn: { parent_thread_id: SESSION_A, depth: 1, agent_path: path },
+          thread_spawn: { parent_thread_id: parentSession, depth: 1, agent_path: path },
         },
       },
     },
@@ -856,7 +865,7 @@ async function setupRepairWorkerRead(
     type: "event_msg",
     payload: { type, turn_id: id },
   });
-  await append(SESSION_B, [
+  await append(workerSession, [
     event("first", "task_started"),
     {
       type: "turn_context",
@@ -864,7 +873,7 @@ async function setupRepairWorkerRead(
     },
     event("first", "task_complete"),
   ]);
-  await append(SESSION_A, [
+  await append(parentSession, [
     {
       type: "response_item",
       payload: {
@@ -911,7 +920,7 @@ async function setupRepairWorkerRead(
   ]);
   await recordOutcome(run.runId, claim.key, handoffId, {
     reportedModel: worker.model,
-    sessionRef: SESSION_B,
+    sessionRef: workerSession,
     observedEffort: worker.effort,
     turnStatus: "finished",
   }, coordinatorOptions);
@@ -996,12 +1005,12 @@ async function setupRepairWorkerRead(
   const quotedInstructions = instructions.replaceAll("'", `'"'"'`);
   const banner = "Task director bash -c 'exec deno run scripts/director.ts' director " +
     `'prepare-codex-continuation' '${run.runId}' '${claim.key}' '${quotedInstructions}'\n`;
-  await append(SESSION_A, [
+  await append(parentSession, [
     {
       type: "event_msg",
       payload: {
         type: "item_completed",
-        thread_id: SESSION_A,
+        thread_id: parentSession,
         turn_id: "coord-turn-1",
         item: {
           type: "CommandExecution",
@@ -1029,7 +1038,7 @@ async function setupRepairWorkerRead(
       payload: { type: "function_call_output", call_id: "call_follow_1", output: "" },
     },
   ]);
-  await append(SESSION_B, [
+  await append(workerSession, [
     event("second", "task_started"),
     {
       type: "turn_context",
@@ -1051,7 +1060,7 @@ async function setupRepairWorkerRead(
     },
   ]);
 
-  const workerOptions = fx.options(SESSION_B);
+  const workerOptions = fx.options(workerSession);
   const checkoutFn = () => {
     counts.checkoutChecks += 1;
     return Promise.resolve({ ...currentCheckout });
@@ -1094,10 +1103,10 @@ async function setupRepairWorkerRead(
 }
 
 /** The command is recorded separately from the durable pre-return read reservation. */
-async function completeRead(env: RepairReadFixture, mode: string) {
+async function completeRead(env: RepairReadFixture, mode: string, workerSession = SESSION_B) {
   const { runId, key, prepared, append, event } = env;
   const id = prepared.continuationId;
-  await append(SESSION_B, [{
+  await append(workerSession, [{
     type: "response_item",
     payload: { type: "custom_tool_call", name: "exec", call_id: "worker-exec" },
   }]);
@@ -1111,7 +1120,7 @@ async function completeRead(env: RepairReadFixture, mode: string) {
     type: "event_msg",
     payload: {
       type: "item_completed",
-      thread_id: SESSION_B,
+      thread_id: workerSession,
       turn_id: "second",
       item: {
         type: "CommandExecution",
@@ -1127,13 +1136,13 @@ async function completeRead(env: RepairReadFixture, mode: string) {
     type: "event_msg",
     payload: {
       type: "item_completed",
-      thread_id: SESSION_B,
+      thread_id: workerSession,
       turn_id: "second",
       item: { type: "FileChange", id: "edit-1", status: "completed" },
     },
   };
   const { item } = execution.payload;
-  if (mode === "early-edit") await append(SESSION_B, [edit]);
+  if (mode === "early-edit") await append(workerSession, [edit]);
   if (mode === "altered") {
     item.aggregated_output = JSON.stringify({ ...Object(result), instructions: "different" });
   }
@@ -1141,20 +1150,20 @@ async function completeRead(env: RepairReadFixture, mode: string) {
   if (mode === "failed-read") item.exit_code = 1;
   if (mode === "wrong-turn") execution.payload.turn_id = "first";
   if (mode === "wrong-worker") execution.payload.thread_id = SESSION_A;
-  if (mode === "duplicate") await append(SESSION_B, [execution]);
+  if (mode === "duplicate") await append(workerSession, [execution]);
   if (mode !== "lost-read") {
-    await append(SESSION_B, [execution, {
+    await append(workerSession, [execution, {
       type: "response_item",
       payload: { type: "custom_tool_call_output", call_id: "worker-exec" },
     }]);
   }
   if (mode === "interrupted") return;
-  await append(SESSION_B, [
+  await append(workerSession, [
     edit,
     event("second", mode === "aborted" ? "turn_aborted" : "task_complete"),
   ]);
   if (mode === "later-turn") {
-    await append(SESSION_B, [event("third", "task_started"), {
+    await append(workerSession, [event("third", "task_started"), {
       type: "turn_context",
       payload: { model: env.worker.model, effort: "high", turn_id: "third" },
     }, event("third", "task_complete")]);
@@ -2607,3 +2616,563 @@ Deno.test("controls: issue continuations across Codex, Claude Code and agy keep 
     assertEquals(byKey.get(agyClaim.key)?.continuation?.outcome?.status, "observed");
     assertEquals(byKey.get(agyClaim.key)?.worktreeDigest, "c".repeat(64));
   }));
+
+async function repairRecord(env: RepairReadFixture) {
+  const saved = await readRun(env.runId, env.coordinatorOptions);
+  assert("record" in saved);
+  return saved.record;
+}
+
+async function pendingNotice(fx: Parameters<typeof setupRepairWorkerRead>[0]) {
+  const env = await setupRepairWorkerRead(fx);
+  const parent = fx.sessionPath(SESSION_A), worker = fx.sessionPath(SESSION_B);
+  const before = await Deno.readTextFile(parent);
+  const rows = before.trim().split("\n");
+  const first = (await Deno.readTextFile(worker)).trim().split("\n");
+  const context = (turn_id: string) => ({
+    type: "turn_context",
+    payload: { turn_id, model: ASTRA_MODEL, effort: "high" },
+  });
+  await Deno.writeTextFile(parent, rows.slice(0, -3).join("\n") + "\n");
+  await env.append(SESSION_A, [
+    env.event("coord-turn-1", "task_started"),
+    context("coord-turn-1"),
+    JSON.parse(rows.at(-3)!),
+    env.event("coord-turn-1", "task_complete"),
+    env.event("pickup", "task_started"),
+    context("pickup"),
+  ]);
+  await Deno.writeTextFile(worker, first.slice(0, -4).join("\n") + "\n");
+  const state = await repairRecord(env);
+  delete state.assignments[0].continuation!.terminalOrigin;
+  await saveRecord(state, env.coordinatorOptions);
+  const target = state.assignments[0].handoffs[0].verifiedTarget!;
+  const mergedHead = "8".repeat(40), merge = "7".repeat(40);
+  const mergedAt = new Date(Date.parse(target.verifiedAt) + 3000).toISOString();
+  const pr = {
+    number: env.number,
+    headRefName: "feature",
+    headRepository: { nameWithOwner: env.repo },
+    baseRefName: "dev",
+    merged: true,
+    mergedAt,
+    headRefOid: mergedHead,
+    mergeCommit: { oid: merge },
+    timelineItems: {
+      pageInfo: { hasNextPage: false },
+      nodes: [{
+        createdAt: mergedAt,
+        beforeCommit: { oid: env.head },
+        afterCommit: { oid: mergedHead },
+      }],
+    },
+  };
+  let reads = 0;
+  const github = (args: string[]) => {
+    reads++;
+    const output = args[1] === "graphql"
+      ? [{ data: { repository: { nameWithOwner: env.repo, pullRequest: pr } } }]
+      : args[1].includes("/commits/")
+      ? { sha: merge }
+      : {};
+    return Promise.resolve({ code: 0, stderr: "", stdout: JSON.stringify(output) });
+  };
+  const options = env.coordinatorOptions;
+  options.terminalRecovery = { github };
+  options.readNativeListing = () => Promise.resolve({ [env.path]: "completed" });
+  const recover = () => recoverTerminalPermissions(env.runId, options);
+  return {
+    env,
+    state,
+    pr,
+    recover,
+    options,
+    reads: () => reads,
+    deliver: async () => {
+      await Deno.writeTextFile(parent, before);
+      await Deno.writeTextFile(worker, first.join("\n") + "\n");
+    },
+  };
+}
+
+Deno.test("only a complete merge chain and unused guarded preparation permit a single withdrawal", () =>
+  withDirectorFixture(async (fx) => {
+    const { env, state, pr, recover, options, reads, deliver } = await pendingNotice(fx);
+    const checked = () => withdrawalEvidence(state, state.assignments[0], options);
+    const noWrite = async () => {
+      await recover();
+      assertEquals(await repairRecord(env), state);
+    };
+    pr.number++;
+    await noWrite();
+    pr.number--;
+    pr.merged = false;
+    await noWrite();
+    pr.merged = true;
+    const update = pr.timelineItems.nodes.pop()!;
+    await noWrite();
+    pr.timelineItems.nodes.push(update);
+    await checked();
+    options.beforeRename = () => Promise.reject(new Error("simulated interruption"));
+    await assertRejects(recover, Error, "simulated interruption");
+    assertEquals(await repairRecord(env), state);
+    delete options.beforeRename;
+    await Promise.all([recover(), recover()]);
+    const after = await repairRecord(env);
+    const w = after.assignments[0].continuation!.withdrawal;
+    assertEquals(w?.mergedHead, pr.headRefOid);
+    const count = reads();
+    await recover();
+    assertEquals(reads(), count);
+    assertEquals(await repairRecord(env), after);
+    await deliver();
+    await assertRejects(
+      () =>
+        readNativeContinuationInstruction(
+          env.runId,
+          env.key,
+          env.prepared.continuationId,
+          env.workerOptions,
+          env.readDeps,
+        ),
+      Error,
+      "No active prepared",
+    );
+    delete after.assignments[0].continuation!.withdrawal;
+    assertEquals(after.assignments, state.assignments);
+    assertEquals(after.repairCheckouts, state.repairCheckouts);
+  }));
+
+Deno.test("owner recovery on restart retires a pending permission once even across takeover", () =>
+  withDirectorFixture(async (fx) => {
+    const { env, options, reads, state } = await pendingNotice(fx);
+    await fx.session(SESSION_C);
+    const director = fx.options(SESSION_C, {
+      terminalRecovery: options.terminalRecovery,
+      readNativeListing: () => Promise.resolve({}),
+    });
+    const pickup = async () => {
+      await fx.invocation(SESSION_C, "resume " + env.runId);
+      await directorCommand(["resume", env.runId], { ...env.observeDeps, director });
+      const record = await repairRecord(env);
+      const c = record.assignments[0].continuation!;
+      assertEquals(c.withdrawal?.generation, 2);
+      assertEquals(c.outcome, undefined);
+      assertEquals(c.allowanceReservation, state.assignments[0].continuation?.allowanceReservation);
+      assertEquals(record.repairCheckouts, state.repairCheckouts);
+      const report = await countTerminalLiveJobs({
+        currentTerminal: await director.readTerminalOrigin!(),
+        runs: [record],
+        nativeListing: {},
+        coordinatorSessionId: SESSION_C,
+        options: director,
+      });
+      assertEquals(report.remaining, 3);
+    };
+    await pickup();
+    const calls = reads();
+    await pickup();
+    assertEquals(reads(), calls);
+  }));
+
+Deno.test("a send just before the locked recheck keeps the notice charged", () =>
+  withDirectorFixture(async (fx) => {
+    const { env, state, recover, options, deliver } = await pendingNotice(fx);
+    const github = options.terminalRecovery!.github!;
+    let passes = 0;
+    options.terminalRecovery!.github = async (args) => {
+      if (args[1] === "graphql" && ++passes === 2) await deliver();
+      return await github(args);
+    };
+    await recover();
+    assertEquals(passes, 2);
+    assertEquals(await repairRecord(env), state);
+  }));
+
+Deno.test("a later Codex preparation ignores earlier work but holds later sends and preparations", () =>
+  withDirectorFixture(async (fx) => {
+    const { env, state, options } = await pendingNotice(fx);
+    const path = fx.sessionPath(SESSION_A);
+    const rows = (await Deno.readTextFile(path)).trim().split("\n").map((line) => JSON.parse(line));
+    const index = rows.findIndex((row) => row.payload?.item?.id === "exec-prep-1");
+    const previous = structuredClone(rows[index]);
+    previous.payload.item.id = "earlier-prep";
+    previous.payload.item.aggregated_output = JSON.stringify({
+      ...env.prepared,
+      continuationId: "earlier",
+    });
+    const send = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        namespace: "collaboration",
+        name: "followup_task",
+        status: "completed",
+        call_id: "earlier-send",
+        arguments: JSON.stringify({ target: env.path, message: "Earlier notice" }),
+      },
+    };
+    rows.splice(index, 0, previous, send, {
+      type: "response_item",
+      payload: { type: "function_call_output", call_id: "earlier-send", output: "" },
+    });
+    const write = (data: unknown[]) =>
+      Deno.writeTextFile(path, data.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    await write(rows);
+    const check = () => withdrawalEvidence(state, state.assignments[0], options);
+    await check();
+    await write([...rows, send]);
+    await assertRejects(check, Error, "Possible worker delivery");
+    await write([...rows, previous]);
+    await assertRejects(check, Error, "Unverified preparation");
+  }));
+
+Deno.test("a matching Codex final turn frees a place independently of the PR until later activity", () =>
+  withDirectorFixture(async (fx) => {
+    const env = await setupRepairWorkerRead(fx);
+    await completeRead(env, "finished");
+    const run = await repairRecord(env);
+    const currentTerminal = await env.coordinatorOptions.readTerminalOrigin!();
+    const report = () =>
+      countTerminalLiveJobs({
+        currentTerminal,
+        options: env.coordinatorOptions,
+        coordinatorSessionId: SESSION_C,
+        runs: [run],
+        nativeListing: {},
+      });
+    assertEquals((await report()).occupied, 0);
+    await env.append(SESSION_B, [env.event("third", "task_started")]);
+    const held = await report();
+    assertEquals(held.occupied, 1);
+    assertStringIncludes(held.jobs[0].summary, "Repair PR");
+  }));
+
+type TrialHome = Parameters<typeof setupRepairWorkerRead>[0];
+
+async function trialRun<T>(simulate: (home: TrialHome) => Promise<T>) {
+  let result!: T;
+  await withDirectorFixture(async (home) => {
+    result = await simulate(home);
+  });
+  return result;
+}
+
+// Import another coordinator's simulated read with distinct session identities.
+async function otherCodex(fx: TrialHome) {
+  return await trialRun(async (other) => {
+    const parent = crypto.randomUUID(), worker = crypto.randomUUID();
+    const env = await setupRepairWorkerRead(other, "opaque", 78, parent, worker);
+    await completeRead(env, "interrupted", worker);
+    for (const id of [parent, worker]) {
+      await Deno.copyFile(other.sessionPath(id), fx.sessionPath(id));
+    }
+    const run = await repairRecord(env);
+    return { run, finish: () => env.event("second", "task_complete"), worker };
+  });
+}
+
+async function uncertainAgy(fx: TrialHome, options: RepairReadFixture["coordinatorOptions"]) {
+  const run = await trialRun(async (other) =>
+    await repairRecord(await setupRepairWorkerRead(other, "opaque", 79))
+  );
+  const a = run.assignments[0], h = a.handoffs[0], c = a.continuation!, t = h.verifiedTarget!;
+  const session = "repair-79", model = "gemini-4-neon-high";
+  const dir = fx.env(SESSION_A).HOME + "/.gemini/antigravity-cli/brain/" + session +
+    "/.system_generated/logs";
+  await Deno.mkdir(dir, { recursive: true });
+  const path = dir + "/transcript.jsonl";
+  const step = (index: number, content: string) =>
+    JSON.stringify({
+      step_index: index,
+      content,
+      conversationId: session,
+      type: index % 2 ? "PLANNER_RESPONSE" : "USER_INPUT",
+      source: index % 2 ? "MODEL" : "USER_EXPLICIT",
+      status: "DONE",
+      model,
+      created_at: index < 2 ? h.outcome!.recordedAt : c.intendedAt,
+    }) + "\n";
+  const request = "/fix-pr " + a.repository + "#79\n\nDirector run " + run.runId + ", assignment " +
+    a.key + ", handoff " + h.id + ",";
+  const prefix = step(0, request) + step(1, "Stopped");
+  const prompt = "Continue the saved repair", promptDigest = await invocationDigest(prompt);
+  const complete = prefix + step(2, prompt) + step(3, "Stopped again");
+  await Deno.writeTextFile(path, prefix);
+  a.worker = { tool: "agy", model, sessionRef: session, effort: "high" };
+  a.allowance = "agy-gemini";
+  h.started = { reportedModel: model, sessionRef: session, worktree: a.worktree };
+  Object.assign(h.outcome!, { reportedModel: model, sessionRef: session });
+  Object.assign(t, {
+    workerSession: session,
+    workerTool: "agy",
+    workerModel: model,
+    workerAuthor: "Antigravity — Gemini Neon",
+  });
+  a.prAction!.launchConsumed = true;
+  a.prAction!.promptDigest = await invocationDigest(request);
+  c.external = {
+    sessionId: session,
+    coordinatorSessionId: SESSION_A,
+    repairRefsDigest: c.native!.repairRefsDigest,
+    transcriptPath: path,
+    prefixDigest: await invocationDigest(prefix),
+    prefixLength: prefix.length,
+    priorTurn: "1",
+    promptDigest,
+  };
+  delete c.native;
+  c.launch = {
+    state: "delivering",
+    tool: "agy",
+    launcherPid: 123,
+    launcherStartTime: "42",
+    worktree: a.worktree!,
+    worktreeDigest: a.worktreeDigest!,
+    promptDigest,
+    tokenDigest: "2".repeat(64),
+    updatedAt: c.intendedAt,
+  };
+  c.outcome = {
+    status: "uncertain",
+    attempted: true,
+    reason: "Delivery uncertain",
+    recordedAt: c.intendedAt,
+  };
+  await saveRecord(run, options);
+  options.readAgyProcesses = () => Promise.resolve([]);
+  options.terminalRecovery!.checkoutIdle = () => Promise.resolve(true);
+  options.terminalRecovery!.launcherGone = () => Promise.resolve(true);
+  return {
+    run,
+    finish: () => Deno.writeTextFile(path, complete),
+    later: () => Deno.writeTextFile(path, complete + step(4, "Later activity")),
+    repeated: async (refused: boolean) => {
+      const earlier = structuredClone(c);
+      earlier.id = "earlier-delivered";
+      earlier.outcome = {
+        status: "observed",
+        attempted: true,
+        turnStatus: "finished",
+        reason: "Done",
+        recordedAt: c.intendedAt,
+      };
+      const nonAttempt = structuredClone(earlier);
+      nonAttempt.id = "refused-earlier";
+      nonAttempt.launch!.state = "refused";
+      nonAttempt.launch!.refusalCode = "wrapper-refused";
+      nonAttempt.outcome!.attempted = false;
+      a.previousContinuations = [earlier, nonAttempt];
+      c.external!.prefixLength = complete.length;
+      c.external!.prefixDigest = await invocationDigest(complete);
+      c.external!.priorTurn = "3";
+      c.external!.promptDigest = await invocationDigest("Third turn");
+      c.launch!.promptDigest = c.external!.promptDigest;
+      if (refused) {
+        c.launch!.state = "refused";
+        c.launch!.refusalCode = "wrapper-refused";
+        c.outcome!.attempted = false;
+      }
+      const text = complete + (refused ? "" : step(4, "Third turn") + step(5, "Finished"));
+      await Deno.writeTextFile(path, text);
+      return {
+        extra: () => Deno.writeTextFile(path, text + step(refused ? 4 : 6, "Unmatched")),
+        changeEarlier: () => Deno.writeTextFile(path, text.replace(prompt, "Changed input")),
+        wrongEarlierReceipt: () => {
+          earlier.external!.promptDigest = "0".repeat(64);
+        },
+      };
+    },
+  };
+}
+
+for (const refused of [false, true]) {
+  Deno.test(`Antigravity repeated attempts verify each turn and reject unmatched input (refused ${refused})`, () =>
+    withDirectorFixture(async (fx) => {
+      const { options } = await pendingNotice(fx);
+      const agy = await uncertainAgy(fx, options);
+      const changes = await agy.repeated(refused);
+      const check = () => terminalHold(agy.run, agy.run.assignments[0], options);
+      assertEquals(await check(), undefined);
+      const nonAttempt = agy.run.assignments[0].previousContinuations![1];
+      delete nonAttempt.launch;
+      assertEquals(await check(), undefined);
+      nonAttempt.outcome!.status = "uncertain";
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+      nonAttempt.recovery = {
+        decision: "refused-before-delivery",
+        evidenceSource: "launcher-receipt",
+        reason: "Refused before start",
+        recordedAt: nonAttempt.intendedAt,
+        coordinatorSessionId: SESSION_A,
+        coordinatorGeneration: 1,
+      };
+      assertEquals(await check(), undefined);
+      changes.wrongEarlierReceipt();
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+      agy.run.assignments[0].previousContinuations![0].external!.promptDigest =
+        await invocationDigest("Continue the saved repair");
+      await changes.extra();
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+      await changes.changeEarlier();
+      assertStringIncludes((await check())!, "missing ordered Antigravity");
+    }));
+}
+
+Deno.test("a Claude Code follow-up names its own unresolved end", () =>
+  withDirectorFixture(async (fx) => {
+    const { state, options } = await pendingNotice(fx);
+    const assignment = state.assignments[0];
+    assignment.worker.tool = "claude-code";
+    delete assignment.continuation!.native;
+    assertEquals(
+      await terminalHold(state, assignment, options),
+      "Claude Code follow-up end is unverified",
+    );
+  }));
+
+for (
+  const scope of [EPIC_SCOPE, URGENT_SCOPE, {
+    kind: "prs" as const,
+    repository: URGENT_SCOPE.repository,
+    goal: "PRs",
+  }]
+) {
+  Deno.test(
+    "three repair places recover independently across runs and one pickup wins (" + scope.kind +
+      ")",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const { env, recover, options, reads } = await pendingNotice(fx);
+        const codex = await otherCodex(fx), agy = await uncertainAgy(fx, options);
+        for (const run of [await repairRecord(env), codex.run, agy.run]) {
+          const assignment = run.assignments[0];
+          const amounts = assignment.worker.tool === "agy"
+            ? { "agy-gemini": 0.05, codex: 0.05 }
+            : { codex: 0.05 };
+          assignment.handoffs[0].allowanceReservation = reservation(amounts);
+          assignment.continuation!.allowanceReservation = reservation(amounts);
+          const pr = run.pullRequests![0].pullRequest;
+          delete run.pullRequests![0].baseTip;
+          delete run.pullRequests![0].approval;
+          pr.state = "merged";
+          pr.head = "8".repeat(40);
+          await saveRecord(run, options);
+        }
+        const report = async (coordinatorSessionId = SESSION_C) => {
+          const runs = [await repairRecord(env), codex.run, agy.run];
+          return await countTerminalLiveJobs({
+            currentTerminal: await options.readTerminalOrigin!(),
+            runs,
+            options,
+            nativeListing: {},
+            coordinatorSessionId,
+          });
+        };
+        const before = await report();
+        assertEquals(before.remaining, 0);
+        assertEquals(before.jobs.length, 2);
+        assertEquals(before.uncertainJobs.map((job) => job.runId), [env.runId]);
+        assertStringIncludes(before.waitReason!, "Repair PR");
+        assertStringIncludes(before.waitReason!, env.runId);
+        assertEquals(reads(), 0);
+        // A fresh pickup uses the same records inside the ownership lock.
+        await fx.session(SESSION_C);
+        const next = fx.options(SESSION_C, {
+          terminalRecovery: options.terminalRecovery,
+          readNativeListing: () => Promise.resolve({}),
+          readAgyProcesses: options.readAgyProcesses,
+          readTerminalOrigin: options.readTerminalOrigin,
+          readAllowanceBalances: () => Promise.resolve({ codex: [1], "agy-gemini": [1] }),
+          allowanceMinimums: { codex: 0.05, "agy-gemini": 0.05 },
+        });
+        if (scope.kind === "urgent") await fx.invocation(SESSION_C, "urgent issues web-jam-back");
+        if (scope.kind === "prs") await fx.invocation(SESSION_C, "prs web-jam-back");
+        const pickup = await startRun(scope, next);
+        const repository = scope.repository;
+        if (scope.kind === "prs") {
+          const sample = (await repairRecord(env)).pullRequests![0].pullRequest;
+          const open = [8021, 8022].map((number) => ({
+            ...sample,
+            repository,
+            headRepository: repository,
+            head: env.head,
+            number,
+            state: "open" as const,
+            headBranch: "review-" + number,
+          }));
+          await refreshPullRequestRun(pickup.runId, {
+            open: () => Promise.resolve(open),
+            read: (_repo, number) => Promise.resolve(open.find((p) => p.number === number)!),
+            baseTip: () => Promise.resolve(env.tip),
+          }, next);
+        }
+        const claim = (number: number) =>
+          scope.kind === "prs"
+            ? claimPullRequestAction(
+              pickup.runId,
+              {
+                repository,
+                number,
+                targetKind: "pr",
+                skill: "pr-review",
+                worker: env.worker,
+                pullRequest: { number },
+                prAction: {
+                  head: env.head,
+                  headBranch: "review-" + number,
+                  baseBranch: "dev",
+                  baseTip: env.tip,
+                  promptDigest: "5".repeat(64),
+                  worktree: "/tmp/review-pr-" + number,
+                  worktreeDigest: "6".repeat(64),
+                  action: "review",
+                  reviewer: "Terra",
+                },
+              },
+              crypto.randomUUID(),
+              next,
+            )
+            : claimAssignment(pickup.runId, {
+              repository,
+              number,
+              skill: "work-issue",
+              worker: env.worker,
+            }, next);
+        await assertRejects(() => claim(8021), Error, "No workstream place");
+        const c = agy.run.assignments[0].continuation!;
+        c.launch!.state = "refused";
+        c.outcome!.attempted = false;
+        assertEquals((await report()).remaining, 0);
+        c.launch!.refusalCode = "wrapper-refused";
+        assertEquals((await report()).remaining, 1);
+        delete c.launch!.refusalCode;
+        c.launch!.state = "delivering";
+        c.outcome!.attempted = true;
+        await recover();
+        assertEquals((await report()).remaining, 1);
+        const race = await Promise.allSettled([claim(8021), claim(8022)]);
+        const lost = race.find((item) => item.status === "rejected");
+        assertStringIncludes(String(lost?.reason), "No workstream place");
+        assertEquals(race.map((item) => item.status).sort(), ["fulfilled", "rejected"]);
+        await agy.finish();
+        assertEquals((await report()).remaining, 2);
+        await env.append(codex.worker, [codex.finish()]);
+        await nativeRepairEnd(codex.run, codex.run.assignments[0], options);
+        const saved = await repairRecord(env), calls = reads();
+        for (const session of [SESSION_C, SESSION_A, SESSION_C]) {
+          await recover();
+          assertEquals((await report(session)).remaining, 3);
+        }
+        assertEquals(reads(), calls);
+        assertEquals(await repairRecord(env), saved);
+        options.terminalRecovery!.launcherGone = () => Promise.resolve(false);
+        assertEquals((await report()).remaining, 2);
+        options.terminalRecovery!.launcherGone = () => Promise.resolve(true);
+        await agy.later();
+        assertEquals((await report()).remaining, 2);
+        await env.append(codex.worker, [env.event("third", "task_started")]);
+        assertEquals((await report()).remaining, 1);
+      }),
+  );
+}

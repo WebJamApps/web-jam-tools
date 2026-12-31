@@ -489,7 +489,12 @@ Show only the outstanding decisions from this run on the laptop and phone. Prese
 decision on the same turn. Save it with `ask <run-id> <assignment> <question>` and alert Josh
 once for the specific action and target when the command returns `created: true`. Use
 `answer <run-id> <assignment> <question-id> <reply-id>` for his verified reply to that question.
-An answer grants no authority to bypass the performing tool's checks.
+For a pull request without a worker, use `ask <run-id> --pr <owner/repo>#<number> <question>` and
+`answer <run-id> --pr <owner/repo>#<number> <question-id> <reply-id>`. Only for a decision that must
+hold all new work, use `ask <run-id> --whole-run --about <owner/repo>#<number> <question>`, or
+`--about none`, and `answer <run-id> --whole-run <question-id> <reply-id>`. Follow “Questions about
+one pull request or the whole run” in the design. An answer grants no authority to bypass
+the performing tool's checks.
 
 Show pending questions as they arise, one at a time. Save each as one yes or no question, or one
 numbered list, with the explanation Josh needs in its wording. Send the saved wording unchanged,

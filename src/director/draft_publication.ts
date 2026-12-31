@@ -26,6 +26,8 @@ export interface SessionCommand {
   start: number;
   end?: number;
   succeeded: boolean;
+  /** A recorded nonzero exit with output available for receipt inspection. */
+  failed?: boolean;
   model?: string;
   output: string;
 }
@@ -65,6 +67,10 @@ export function codexCommands(text: string, session: string): SessionCommand[] {
         start: payload.started_at_ms,
         end: payload.completed_at_ms,
         succeeded: item.status === "completed" && item.exit_code === 0,
+        ...(Number.isInteger(item.exit_code) && item.exit_code > 0 &&
+            typeof item.aggregated_output === "string"
+          ? { failed: true }
+          : {}),
         output: typeof item.aggregated_output === "string" ? item.aggregated_output : "",
       },
     });
@@ -78,6 +84,8 @@ export function codexCommands(text: string, session: string): SessionCommand[] {
 interface Program {
   argv: string[];
   folder: string | null;
+  text: string;
+  pipedIn?: boolean;
 }
 
 /** Every program that a shell command names, with the folder it runs in. */
@@ -95,7 +103,7 @@ function programs(text: string, folder: string | null, home: string, depth = 0):
     if (resolved.kind !== "argv") return [];
     argv = resolved.argv;
     while (/^\w+=/.test(argv[0] ?? "")) argv = argv.slice(1);
-    return argv.length ? [{ argv, folder: part.cwd }] : [];
+    return argv.length ? [{ argv, folder: part.cwd, text: part.text, pipedIn: part.pipedIn }] : [];
   });
 }
 
@@ -108,6 +116,13 @@ const DRAFT_HELPER = "create-draft-pr.sh";
 const HELPER_VALUES =
   /^--(?:author|base|issue|title|summary|test-plan|test-evidence|screenshots|no-close-reason|(?:summary|test-plan|test-evidence|no-close-reason)-file)$/;
 const HELPER_FLAGS = /^--(?:local-step|part-of|no-close|update)$/;
+
+function helperCloses(argv: readonly string[], i: number): number {
+  return argv[i] === "--closes" && argv[i + 1] !== undefined &&
+      !argv[i + 1].startsWith("--")
+    ? i + 1
+    : i;
+}
 
 /**
  * The task that `deno task` runs, with the arguments that follow it. `runs` is false when an option
@@ -210,6 +225,7 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
   if (named(argv, DRAFT_HELPER)) {
     for (let i = named([argv[0]], DRAFT_HELPER) ? 1 : 2; i < argv.length; i++) {
       if (HELPER_VALUES.test(argv[i])) i++;
+      else if (argv[i] === "--closes") i = helperCloses(argv, i);
       else if (!HELPER_FLAGS.test(argv[i])) return undefined;
     }
     return { folder, aims: true };
@@ -366,4 +382,264 @@ export function releasedBy(
     throw new DraftHold("the author's session does not show this release; release the draft again");
   }
   return found;
+}
+
+function gitSubcommandIndex(argv: readonly string[]): number | undefined {
+  if (!named(argv, "git")) return undefined;
+  let i = 1;
+  while (i < argv.length) {
+    const word = argv[i];
+    if (
+      ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path"]
+        .includes(word)
+    ) {
+      if (i + 1 >= argv.length) return undefined;
+      i += 2;
+    } else if (word.startsWith("-C") && word.length > 2) i++;
+    else if (word.startsWith("-c") && word.length > 2) i++;
+    else if (/^--(?:git-dir|work-tree|namespace|config-env|exec-path)=/.test(word)) i++;
+    else if (
+      [
+        "-p",
+        "-P",
+        "--paginate",
+        "--no-pager",
+        "--no-replace-objects",
+        "--no-lazy-fetch",
+        "--no-optional-locks",
+        "--no-advice",
+        "--bare",
+        "--literal-pathspecs",
+        "--no-literal-pathspecs",
+        "--glob-pathspecs",
+        "--noglob-pathspecs",
+      ].includes(word)
+    ) i++;
+    else if (word.startsWith("-")) return undefined;
+    else return i;
+  }
+  return undefined;
+}
+
+function gitSubcommand(argv: readonly string[]): string | undefined {
+  const i = gitSubcommandIndex(argv);
+  return i === undefined ? undefined : argv[i];
+}
+
+/** Ignore only previews whose options can be parsed without guessing values. */
+function commitPreview(argv: readonly string[]): boolean {
+  const index = gitSubcommandIndex(argv);
+  if (index === undefined || argv[index] !== "commit") return false;
+  let preview = false;
+  for (let i = index + 1; i < argv.length; i++) {
+    const word = argv[i];
+    if (word === "--") break;
+    if (["--dry-run", "--short", "--porcelain"].includes(word)) preview = true;
+    else if (
+      [
+        "-m",
+        "-F",
+        "-C",
+        "-c",
+        "--message",
+        "--file",
+        "--reuse-message",
+        "--reedit-message",
+        "--author",
+        "--date",
+        "--template",
+        "-t",
+        "--cleanup",
+        "--trailer",
+        "--pathspec-from-file",
+      ].includes(word)
+    ) {
+      if (++i >= argv.length) return false;
+    } else if (
+      /^(?:-m|-F|-C|-c|-t).+/.test(word) ||
+      /^--(?:message|file|reuse-message|reedit-message|author|date|template|cleanup|trailer|pathspec-from-file)=/
+        .test(word)
+    ) {
+      continue;
+    } else if (
+      [
+        "-a",
+        "--all",
+        "--amend",
+        "--allow-empty",
+        "--allow-empty-message",
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-s",
+        "--signoff",
+        "--no-verify",
+        "--no-edit",
+        "--only",
+        "-o",
+        "--include",
+        "-i",
+      ].includes(word)
+    ) continue;
+    else return false;
+  }
+  return preview;
+}
+
+function draftAction(argv: readonly string[]): { kind: "draft"; update: boolean } | undefined {
+  if (!named(argv, DRAFT_HELPER)) return undefined;
+  let i = named([argv[0]], DRAFT_HELPER) ? 1 : 2, update = false;
+  for (; i < argv.length; i++) {
+    const word = argv[i];
+    if (["--check-author", "--dry-run", "--author-label", "--help", "-h"].includes(word)) {
+      return undefined;
+    }
+    if (HELPER_VALUES.test(word)) {
+      if (i + 1 >= argv.length) return undefined;
+      i++;
+    } else if (word === "--closes") i = helperCloses(argv, i);
+    else if (word === "--update") update = true;
+    else if (HELPER_FLAGS.test(word)) continue;
+    else return undefined;
+  }
+  return { kind: "draft", update };
+}
+
+type PublicationAction = { kind: "commit" } | { kind: "draft"; update: boolean };
+
+// A companion must not supply a receipt of its own. In particular, do not
+// accept arbitrary log formats, rev-parse literals, or a filter reading a file.
+function publicationCompanion({ argv, text, pipedIn }: Program): boolean {
+  const [program, ...args] = argv;
+  if (program === "cd") {
+    return args.length === 1 && !args[0].startsWith("-") && !/[<>]/.test(args[0]);
+  }
+  if (named(argv, "tail") || named(argv, "head")) {
+    return !!pipedIn && /^(?:(?:-n ?|-|--lines=)\d+)?$/.test(args.join(" "));
+  }
+  if (program === "cat") {
+    // Check the actual shell redirects. Tokenization alone strips quotes
+    // and cannot distinguish a literal ">" filename from output redirection.
+    const header = text.trim().replace(/<<-?\s*(?:'\w+'|"\w+"|\w+)(?=\s|>|$)/, "");
+    return header !== text.trim() && !/(?:^|\/)(?:dev|proc|\.\.)(?:\/|$)/.test(header) &&
+      /^cat\s*>\s*(?:[\w./-]+|'[\w./ -]+'|"[\w./ -]+")$/.test(header.trimEnd());
+  }
+  const index = gitSubcommandIndex(argv);
+  if (index === undefined) return false;
+  const subcommand = argv[index];
+  if (["add", "status", "diff"].includes(subcommand)) return true;
+  const options = argv.slice(index + 1);
+  if (subcommand === "rev-parse") {
+    return options.length > 0 &&
+      options.every((word) =>
+        /^(?:--verify|--short(?:=\d+)?|--show-toplevel|--abbrev-ref|HEAD(?:[~^]\d*)*|[0-9a-f]{7,40})$/
+          .test(word)
+      );
+  }
+  return subcommand === "log" && options.includes("--oneline") &&
+    options.every((word) =>
+      /^(?:--oneline|--no-decorate|--no-color|-\d+|-n\d*|\d+|--max-count=\d+|HEAD)$/.test(word)
+    );
+}
+
+function publicationAction(
+  text: string,
+  folder: string | null,
+): PublicationAction | { kind: "ambiguous" } | undefined {
+  let parsed: Program[];
+  try {
+    parsed = programs(text, folder, "");
+  } catch {
+    return undefined;
+  }
+  const actions: PublicationAction[] = [];
+  let unknownCompanion = false;
+  for (const command of parsed) {
+    if (gitSubcommand(command.argv) === "commit") {
+      if (!commitPreview(command.argv)) actions.push({ kind: "commit" });
+    } else {
+      const draft = draftAction(command.argv);
+      if (draft) actions.push(draft);
+      else if (!publicationCompanion(command)) unknownCompanion = true;
+    }
+  }
+  if (!actions.length) return undefined;
+  if (actions.length !== 1 || unknownCompanion) return { kind: "ambiguous" };
+  return actions[0];
+}
+
+/** Match Git's commit receipts and the draft helper's result in the assigned
+ * session. A signed description alone cannot account for a commit. */
+export function issuePublication(
+  text: string,
+  sessionId: string,
+  model: string,
+  branch: string,
+  url: string,
+): string[] {
+  const commits: string[] = [];
+  const awaitingRetry = new Set<PublicationAction["kind"]>();
+  let published = false;
+  let publishedCommitCount = 0;
+  const refuse = (reason: string): never => {
+    throw new Error(reason);
+  };
+  for (const command of codexCommands(text, sessionId)) {
+    const action = publicationAction(command.text, command.folder);
+    if (action === undefined) continue;
+    if (action.kind === "ambiguous") {
+      return refuse("The worker command contains multiple possible publication actions");
+    }
+    if (command.model !== model) {
+      refuse("The publication command was recorded under a different model");
+    }
+    const lines = command.output.split(/\r?\n/);
+    const commitReceipts = lines.filter((line) => /^\[[^ ]+ [a-f0-9]{7,40}\] /.test(line));
+    const draftReceipts = lines.filter((line) => /^Draft PR (opened|updated): /.test(line));
+    if (!command.succeeded) {
+      if (!command.failed || commitReceipts.length || draftReceipts.length) {
+        return refuse("The publication command did not complete successfully");
+      }
+      awaitingRetry.add(action.kind);
+      continue;
+    }
+    if (action.kind === "commit") {
+      if (commitReceipts.length !== 1 || draftReceipts.length) {
+        refuse("The commit command did not return exactly one commit receipt");
+      }
+      const match = /^\[([^ ]+) ([a-f0-9]{7,40})\] /.exec(commitReceipts[0]);
+      if (!match) return refuse("The commit receipt is malformed");
+      if (match[1] !== branch) return refuse("The commit receipt names a different branch");
+      if (commits.includes(match[2])) refuse("The commit receipt duplicates an earlier commit");
+      commits.push(match[2]);
+      awaitingRetry.delete("commit");
+    } else if (action.kind === "draft") {
+      const receipt = draftReceipts[0];
+      const expected = action.update ? "Draft PR updated: " + url : "Draft PR opened: " + url;
+      if (commitReceipts.length) {
+        refuse("The draft command also returned a commit receipt");
+      }
+      if (draftReceipts.length !== 1) {
+        refuse("The draft command did not return exactly one publication receipt");
+      }
+      if (!commits.length) refuse("The draft was published before a worker commit was recorded");
+      if (receipt !== expected) {
+        refuse("The draft publication receipt does not match the requested URL or action");
+      }
+      if (published && !action.update) {
+        refuse("The draft was opened more than once instead of updated");
+      }
+      published = true;
+      awaitingRetry.delete("draft");
+      publishedCommitCount = commits.length;
+    } else refuse("The worker publication action could not be identified");
+  }
+  if (awaitingRetry.size) refuse("The publication command did not complete successfully");
+  if (!published) refuse("The worker session did not publish the draft");
+  if (publishedCommitCount !== commits.length) {
+    refuse("The latest draft update predates one or more worker commits");
+  }
+  if (!commits.length) refuse("The worker session recorded no commits for the draft");
+  return commits;
 }

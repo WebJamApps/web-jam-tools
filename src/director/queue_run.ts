@@ -13,12 +13,13 @@ import {
 import {
   availableQueueItems,
   type DirectorOptions,
-  holdingQuestions,
   needsWork,
   orderedQueueDigest,
   queueLimitAuthorized,
+  queueQuestions,
   reconcileWorkerNotices,
   recordQueueSnapshot,
+  recoverTerminalPermissions,
   refreshPullRequestRun,
   unheldQueueItems,
 } from "./run.ts";
@@ -416,19 +417,21 @@ async function inspectReviewQueue(
     }
   });
   const evaluated = reviewQueue(evidence, effectiveLimit);
-  if (record.scope.kind === "prs" && record.scope.order === "oldest-first") {
-    for (const item of evaluated.items) {
-      const key = `pr:${item.repository}#${item.number}`;
-      const hold = record.recoveryHolds?.some((entry) => entry.toLowerCase() === key.toLowerCase());
-      const question = hasBlockingQuestion(record, key, []);
-      if (item.action !== "closed" && item.action !== "active" && (hold || question)) {
-        if (item.action === "ready") evaluated.ready--;
-        if (item.action !== "blocked") evaluated.uncertain++;
-        item.action = "blocked";
-        item.reason = hold
-          ? "Restart reconciliation holds this pull request"
-          : "A pending decision blocks this pull request";
-      }
+  const ordered = record.scope.kind === "prs" && record.scope.order === "oldest-first";
+  for (const item of evaluated.items) {
+    const key = `pr:${item.repository}#${item.number}`;
+    const hold = ordered &&
+      record.recoveryHolds?.some((entry) => entry.toLowerCase() === key.toLowerCase());
+    // Outside an ordered queue a finished pull request still waits only for Josh's merge.
+    const question = (ordered || needsWork(item) || item.action === "resume-author") &&
+      hasBlockingQuestion(record, key, []);
+    if (item.action !== "closed" && item.action !== "active" && (hold || question)) {
+      if (item.action === "ready") evaluated.ready--;
+      if (hold && item.action !== "blocked") evaluated.uncertain++;
+      item.action = "blocked";
+      item.reason = hold
+        ? "Restart reconciliation holds this pull request"
+        : "A pending decision blocks this pull request";
     }
   }
   const refreshedAt = (options.now?.() ?? new Date()).toISOString();
@@ -551,6 +554,7 @@ export async function refreshReviewQueue(
   const readAt = (options.now?.() ?? new Date()).toISOString();
   const identity = await verifyCoordinator(options);
   await reconcileWorkerNotices(runId, options);
+  await recoverTerminalPermissions(runId, options);
   let saved = await readRun(runId, options);
   if (
     !("record" in saved) || saved.record.status !== "active" ||
@@ -656,17 +660,14 @@ export async function refreshReviewQueue(
           /^[0-9a-f]{40}$/i.test(read.value.currentBaseTip) &&
           read.value.currentBaseTip !== receipt.baseTip);
   }).map((receipt) => `${receipt.repository.toLowerCase()}#${receipt.number}`);
+  const ordered = saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first";
   const fingerprint = JSON.stringify({
     selectedIssueRefs: saved.record.selectedIssueRefs,
     pullRequests: saved.record.pullRequests,
     reviewReceipts: saved.record.reviewReceipts,
     repairCheckouts: saved.record.repairCheckouts,
-    ...(saved.record.scope.kind === "prs" && saved.record.scope.order === "oldest-first"
-      ? {
-        pendingQuestions: holdingQuestions(saved.record),
-        recoveryHolds: saved.record.recoveryHolds,
-      }
-      : {}),
+    ...queueQuestions(saved.record),
+    ...(ordered ? { recoveryHolds: saved.record.recoveryHolds } : {}),
     ...(checks.length ? { checks } : {}),
     assignments: saved.record.assignments.map((item) => ({
       key: item.key,

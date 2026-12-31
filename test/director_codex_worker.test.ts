@@ -1080,6 +1080,23 @@ Deno.test(
   }),
 );
 
+/**
+ * Save a question about work that this run does not hold. `ask` refuses to add one, but a saved run
+ * can still carry it, and it must hold nothing else.
+ */
+async function saveOtherWorkQuestion(runId: string, options: DirectorOptions): Promise<void> {
+  const saved = await readRun(runId, options);
+  assert("record" in saved);
+  saved.record.pendingQuestions.push({
+    id: "other",
+    text: "Which way for the other work?",
+    from: "coordinator",
+    assignment: `${REPO}#2356`,
+    askedAt: new Date().toISOString(),
+  });
+  await saveRecord(saved.record, options);
+}
+
 Deno.test(
   "a prepared worker is not launched while a question about its work is pending",
   world(async ({ fx, cli, runId, options, prepare, assignment }) => {
@@ -1092,7 +1109,7 @@ Deno.test(
         assignment: about,
         askedAt: new Date().toISOString(),
       }, options);
-    await ask("other", `${REPO}#2356`);
+    await saveOtherWorkQuestion(runId, options);
     await ask("own", KEY);
     const start = () => startCodexHandoff(runId, prepared, fx.root, { director: options });
     await assertRejects(start, Error, "has a pending question");
@@ -1266,7 +1283,7 @@ Deno.test(
       }, director);
     let locked = false;
     await prepared(async () => {
-      await ask("other", `${REPO}#2356`);
+      await saveOtherWorkQuestion(runId, director);
       // Neither does an outage of an allowance that this work does not use.
       await outage("claude-code", "Claude is out of usage.");
     }, async () => {

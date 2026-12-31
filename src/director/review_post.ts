@@ -3,7 +3,7 @@ import type { Assignment, RunRecord } from "./record.ts";
 import {
   activeAssignment,
   assignmentAllowances,
-  hasBlockingQuestion,
+  blocksRunningWork,
   workerRestriction,
 } from "./record.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
@@ -142,7 +142,7 @@ export async function captureReviewPost(
   if (workerRestriction(assignment)) throw new Error("The stopped reviewer cannot retry the post");
   if (
     !action || head !== action.head ||
-    hasBlockingQuestion(saved.record, assignment.key, assignmentAllowances(assignment))
+    blocksRunningWork(saved.record, assignment.key, assignmentAllowances(assignment))
   ) throw new Error("The review head or pending questions are not clear");
   const author = await identity(assignment, options);
   if (body.trimEnd().split(/\r?\n/).at(-1) !== `🤖 Reviewed by ${author}`) {
@@ -179,7 +179,7 @@ export async function captureReviewPost(
       current.record.recoveryPending !== undefined ||
       JSON.stringify(activeAssignment(current.record, assignment.key)) !==
         JSON.stringify(assignment) ||
-      hasBlockingQuestion(current.record, assignment.key, assignmentAllowances(assignment)) ||
+      blocksRunningWork(current.record, assignment.key, assignmentAllowances(assignment)) ||
       current.record.reviewPosts?.some((post) => post.handoffId === handoffId) ||
       await identity(assignment, options) !== author
     ) throw new Error("The review handoff changed or was already used");
@@ -230,7 +230,7 @@ export async function saveReviewPost(
     if (
       !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
       current.handoffs.at(-1)?.id !== capture.handoffId ||
-      hasBlockingQuestion(saved.record, current.key, assignmentAllowances(current))
+      blocksRunningWork(saved.record, current.key, assignmentAllowances(current))
     ) throw new Error("The assigned reviewer changed after the post");
     if (await identity(current, options) !== capture.author) {
       throw new Error("The reviewer changed");

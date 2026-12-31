@@ -20,6 +20,421 @@ const AGENTS_SCRIPT = `${REPO_ROOT}scripts/agents.sh`;
 // writes the live ~/.config/agent-alerts.
 const DEFAULT_WEB_DIR = Deno.makeTempDirSync({ prefix: "agents-web-dir-" });
 
+Deno.test("agents installs a session-local shell command for future Codex clients", async () => {
+  await withThrowawayTmux(async (socketName, tmpDir) => {
+    const env = {
+      TMUX_TMPDIR: tmpDir,
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const started = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(started.code, 0, started.stderr);
+    const option = await run("tmux", [
+      "-L",
+      socketName,
+      "show-options",
+      "-v",
+      "-t",
+      "agents",
+      "default-command",
+    ], env);
+    assert(option.stdout.includes("agents-codex.bash"), option.stdout);
+  });
+});
+
+Deno.test("managed Codex preserves argument boundaries and refuses to guess changed syntax", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "agents-codex-" });
+  try {
+    const bin = `${dir}/bin`;
+    await Deno.mkdir(bin);
+    await Deno.writeTextFile(
+      `${bin}/codex`,
+      `#!/bin/bash
+case "$*" in
+  --version) echo 'codex-cli 0.180.0'; exit ;;
+  --help) if [[ \${CHANGED-} ]]; then echo changed; else echo root; fi; exit ;;
+  'resume --help') echo resume; exit ;;
+  'fork --help') echo fork; exit ;;
+  'agents --help') echo agents; exit ;;
+esac
+printf '%s\\0' "$@" > "$RECORD"
+exit 7
+`,
+      { mode: 0o755 },
+    );
+    // The hash substitute makes the syntax fixture independent of a laptop installation.
+    await Deno.writeTextFile(
+      `${bin}/sha256sum`,
+      `#!/bin/bash
+read -r input
+case "$input" in
+ root) hash=4c1b51325a409918b58f887a88b3063c580eb43b3e3a646a8fcbf4b447d87b05 ;;
+ resume) hash=f0b2899cfb5be2b2ffc0cb548efc10910a4d3f3ecf5346cfd1a4c9c3bb056985 ;;
+ fork) hash=d926190e1b6aaacd36ec0df544eb46040db6b4dddf994363055833be42214571 ;;
+ agents) hash=75fb5cd0608148d965249ada91e3130e77dea9c86264faf32f260d0aecbf99d2 ;;
+ *) hash=changed ;;
+esac
+printf '%s  -\\n' "$hash"
+`,
+      { mode: 0o755 },
+    );
+    const examples: Array<[string[], "local" | "pass" | "warn"]> = [
+      [[], "local"],
+      [["review this"], "local"],
+      [["-m", "example"], "local"],
+      [["--profile", "example", "resume", "--last"], "local"],
+      [["resume"], "local"],
+      [["resume", "--last"], "local"],
+      [["resume", "saved session"], "local"],
+      [["fork", "--last"], "local"],
+      [["agents"], "local"],
+      [["--no-daemon"], "pass"],
+      [["--no-daemon", "resume"], "pass"],
+      [["resume", "--no-daemon"], "pass"],
+      [["--", "--no-daemon"], "local"],
+      [["--", "exec"], "local"],
+      [["-m", "example", "resume this"], "local"],
+      [["--remote", "unix://"], "pass"],
+      [["resume", "--remote", "unix://"], "pass"],
+      [["--cloud"], "pass"],
+      [["--help"], "pass"],
+      [["--version"], "pass"],
+      [["exec", "example"], "pass"],
+      [["e", "example"], "pass"],
+      [["exec", "resume", "--last"], "pass"],
+      [["review"], "pass"],
+      [["app-server"], "pass"],
+      [["remote-control", "--help"], "pass"],
+      [["login", "--help"], "pass"],
+      [["hello"], "local"],
+      [["--future-option", "exec", "resume"], "warn"],
+    ];
+    for (const [args, outcome] of examples) {
+      const result = await run("bash", [
+        "-c",
+        'source "$1" install; shift; codex "$@"',
+        "test",
+        `${REPO_ROOT}scripts/agents-codex.bash`,
+        ...args,
+      ], {
+        HOME: dir,
+        RECORD: `${dir}/args`,
+        PATH: `${bin}:/usr/bin:/bin`,
+      });
+      if (args.join(" ") === "--help" || args.join(" ") === "--version") {
+        assertEquals(result.code, 0);
+        continue;
+      }
+      assertEquals(result.code, 7, JSON.stringify(args));
+      const recorded = (await Deno.readTextFile(`${dir}/args`)).split("\0").slice(0, -1);
+      assertEquals(recorded, outcome === "local" ? ["--no-daemon", ...args] : args);
+      assertEquals(result.stderr.includes("uncertain Codex syntax"), outcome === "warn");
+    }
+    const changed = await run("bash", [
+      "-c",
+      'source "$1" install; codex hello',
+      "test",
+      `${REPO_ROOT}scripts/agents-codex.bash`,
+    ], {
+      HOME: dir,
+      RECORD: `${dir}/args`,
+      PATH: `${bin}:/usr/bin:/bin`,
+      CHANGED: "1",
+    });
+    assertEquals(changed.code, 7);
+    assert(changed.stderr.includes("unsupported"));
+    assertEquals((await Deno.readTextFile(`${dir}/args`)).split("\0").slice(0, -1), ["hello"]);
+    const child = await run("bash", [
+      "-c",
+      'source "$1" install; bash -c "type -t codex"',
+      "test",
+      `${REPO_ROOT}scripts/agents-codex.bash`,
+    ], {
+      HOME: dir,
+      PATH: `${bin}:/usr/bin:/bin`,
+    });
+    assertEquals(child.stdout.trim(), "file");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("managed login and post-agent shells preserve startup files and appended prompt hooks", async () => {
+  await withThrowawayTmux(async (socketName, dir) => {
+    await Deno.writeTextFile(
+      `${dir}/.bash_profile`,
+      `printf L >> "$HOME/startup"
+source "$HOME/.bashrc"
+PROMPT_COMMAND+=('printf H >> "$HOME/hooks"')
+`,
+    );
+    await Deno.writeTextFile(`${dir}/.bashrc`, 'printf I >> "$HOME/startup"\n');
+    const env = {
+      HOME: dir,
+      SHELL: "/bin/bash",
+      TMUX_TMPDIR: dir,
+      PROMPT_COMMAND: "",
+      AGENTS_CLAUDE_CMD: "true",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+    const waitForFile = async (name: string, pattern: RegExp) => {
+      for (let i = 0; i < 100; i++) {
+        const content = await Deno.readTextFile(`${dir}/${name}`).catch(() => "");
+        if (pattern.test(content)) return content;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      throw new Error(`Timed out waiting for ${name}`);
+    };
+    const start = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(start.code, 0, start.stderr);
+    await waitForFile("startup", /^I$/);
+    assertEquals((await tmux("new-window", "-d", "-t", "agents", "-n", "ordinary")).code, 0);
+    await waitForFile("startup", /^ILI$/);
+    await waitForFile("hooks", /H/);
+    assertEquals(
+      (await tmux(
+        "send-keys",
+        "-t",
+        "agents:ordinary",
+        'type -t codex > "$HOME/window-type"',
+        "Enter",
+      )).code,
+      0,
+    );
+    assertEquals((await waitForFile("window-type", /function/)).trim(), "function");
+    const split = await tmux(
+      "split-window",
+      "-d",
+      "-P",
+      "-F",
+      "#{pane_id}",
+      "-t",
+      "agents:ordinary",
+    );
+    assertEquals(split.code, 0, split.stderr);
+    await waitForFile("startup", /^ILILI$/);
+    assertEquals(
+      (await tmux(
+        "send-keys",
+        "-t",
+        split.stdout.trim(),
+        'type -t codex > "$HOME/split-type"',
+        "Enter",
+      )).code,
+      0,
+    );
+    assertEquals((await waitForFile("split-type", /function/)).trim(), "function");
+    assert((await Deno.readTextFile(`${dir}/hooks`)).length >= 2);
+    const secondAttach = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(secondAttach.code, 0, secondAttach.stderr);
+    assertEquals(await Deno.readTextFile(`${dir}/startup`), "ILILI");
+  });
+});
+
+Deno.test("attach preserves a custom session shell command", async () => {
+  await withThrowawayTmux(async (socketName, dir) => {
+    const env = {
+      HOME: dir,
+      SHELL: "/bin/bash",
+      TMUX_TMPDIR: dir,
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+    const start = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(start.code, 0, start.stderr);
+    assertEquals(
+      (await tmux("set-option", "-t", "agents", "default-command", "exec /bin/sh")).code,
+      0,
+    );
+    const attach = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(attach.code, 0, attach.stderr);
+    assert(attach.stderr.includes("custom tmux default-command preserved"));
+    assertEquals(
+      (await tmux("show-options", "-v", "-t", "agents", "default-command")).stdout.trim(),
+      "exec /bin/sh",
+    );
+  });
+});
+
+Deno.test("an explicitly selected non-Bash shell is preserved with a warning", async () => {
+  await withThrowawayTmux(async (socketName, dir) => {
+    const env = {
+      HOME: dir,
+      SHELL: "/bin/sh",
+      TMUX_TMPDIR: dir,
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const started = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(started.code, 0, started.stderr);
+    assert(started.stderr.includes("warning: non-Bash shell preserved"), started.stderr);
+    const option = await run("tmux", [
+      "-L",
+      socketName,
+      "show-options",
+      "-Av",
+      "-t",
+      "agents",
+      "default-command",
+    ], env);
+    assertEquals(option.code, 0, option.stderr);
+    assertEquals(option.stdout.trim(), "");
+    const attached = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(attached.code, 0, attached.stderr);
+    assert(attached.stderr.includes("warning: non-Bash shell preserved"), attached.stderr);
+  });
+});
+
+Deno.test("agents preserves inherited tmux startup overrides", async () => {
+  for (
+    const [option, value] of [["default-command", "exec /bin/sh"], ["default-shell", "/bin/sh"]]
+  ) {
+    await withThrowawayTmux(async (socketName, dir) => {
+      const env = {
+        HOME: dir,
+        SHELL: "/bin/bash",
+        TMUX_TMPDIR: dir,
+        AGENTS_CLAUDE_CMD: "sleep 60",
+        AGENTS_CODEX_CMD: "sleep 60",
+        AGENTS_AGY_CMD: "sleep 60",
+      };
+      const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+      assertEquals((await tmux("new-session", "-d", "-s", "other", "sleep 60")).code, 0);
+      assertEquals((await tmux("set-option", "-g", option, value)).code, 0);
+      const start = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(start.code, 0, start.stderr);
+      assert(
+        start.stderr.includes("independent Codex startup could not be confirmed"),
+        start.stderr,
+      );
+      assertEquals(
+        (await tmux("show-options", "-Av", "-t", "agents", option)).stdout.trim(),
+        value,
+      );
+      if (option === "default-shell") {
+        assertEquals(
+          (await tmux("show-options", "-Av", "-t", "agents", "default-command")).stdout.trim(),
+          "",
+        );
+      }
+    });
+  }
+});
+
+Deno.test("attach adopts a later inherited shell override", async () => {
+  for (
+    const [option, value] of [["default-command", "exec /bin/sh"], ["default-shell", "/bin/sh"]]
+  ) {
+    await withThrowawayTmux(async (socketName, dir) => {
+      const env = {
+        HOME: dir,
+        SHELL: "/bin/bash",
+        TMUX_TMPDIR: dir,
+        AGENTS_CLAUDE_CMD: "sleep 60",
+        AGENTS_CODEX_CMD: "sleep 60",
+        AGENTS_AGY_CMD: "sleep 60",
+      };
+      const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+      const first = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(first.code, 0, first.stderr);
+      assert(
+        (await tmux("show-options", "-qv", "-t", "agents", "default-command")).stdout.includes(
+          "agents-codex.bash",
+        ),
+      );
+      assertEquals((await tmux("set-option", "-g", option, value)).code, 0);
+      const attach = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(attach.code, 0, attach.stderr);
+      assert(
+        attach.stderr.includes("independent Codex startup could not be confirmed"),
+        attach.stderr,
+      );
+      assertEquals(
+        (await tmux("show-options", "-Av", "-t", "agents", option)).stdout.trim(),
+        value,
+      );
+      assertEquals(
+        (await tmux("show-options", "-qv", "-t", "agents", "default-command")).stdout.trim(),
+        "",
+      );
+    });
+  }
+});
+
+Deno.test("a login alias is preserved without a shell syntax error", async () => {
+  await withThrowawayTmux(async (socketName, dir) => {
+    await Deno.writeTextFile(`${dir}/.bash_profile`, "alias codex='printf existing'\n");
+    const env = {
+      HOME: dir,
+      SHELL: "/bin/bash",
+      TMUX_TMPDIR: dir,
+      PROMPT_COMMAND: "",
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+    const start = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(start.code, 0, start.stderr);
+    assertEquals((await tmux("new-window", "-d", "-t", "agents", "-n", "alias")).code, 0);
+    assertEquals(
+      (await tmux("send-keys", "-t", "agents:alias", 'type -t codex > "$HOME/alias-type"', "Enter"))
+        .code,
+      0,
+    );
+    let kind = "";
+    for (let i = 0; i < 100 && !kind; i++) {
+      kind = await Deno.readTextFile(`${dir}/alias-type`).catch(() => "");
+      if (!kind) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assertEquals(kind.trim(), "alias");
+    const screen = (await tmux("capture-pane", "-p", "-t", "agents:alias")).stdout.replaceAll(
+      "\n",
+      "",
+    );
+    assert(screen.includes("existing codex definition preserved"), screen);
+    assert(!screen.includes("syntax error"), screen);
+  });
+});
+
+Deno.test("a profile replacing the setup keeps its prompt hook and receives a warning", async () => {
+  await withThrowawayTmux(async (socketName, dir) => {
+    await Deno.writeTextFile(
+      `${dir}/.bash_profile`,
+      `PROMPT_COMMAND='printf H >> "$HOME/hooks"'\n`,
+    );
+    const env = {
+      HOME: dir,
+      SHELL: "/bin/bash",
+      TMUX_TMPDIR: dir,
+      PROMPT_COMMAND: "",
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+    const start = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(start.code, 0, start.stderr);
+    assertEquals((await tmux("new-window", "-d", "-t", "agents", "-n", "conflict")).code, 0);
+    for (let i = 0; i < 100; i++) {
+      if ((await Deno.readTextFile(`${dir}/hooks`).catch(() => "")).includes("H")) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert((await Deno.readTextFile(`${dir}/hooks`)).includes("H"));
+    const screen = await tmux("capture-pane", "-p", "-t", "agents:conflict");
+    assert(
+      screen.stdout.replaceAll("\n", "").includes("independent Codex startup cannot be confirmed"),
+      screen.stdout,
+    );
+  });
+});
+
 interface RunResult {
   code: number;
   stdout: string;
@@ -38,6 +453,9 @@ async function run(
     // Default the laptop-window step, agy-config check, token-expiry, snap-update, health-report and fetch-repos checks to stubs so tests stay isolated.
     env: {
       ...Deno.env.toObject(),
+      // The standard fixture models a Bash session, regardless of the test runner's shell.
+      // Individual tests can still select another shell through their explicit env override.
+      SHELL: "/bin/bash",
       // Never inherit the tmux session the test runner happens to run in: its pane id (e.g. %0)
       // also names a pane on the throwaway server, so agents.sh would think it runs inside the
       // target session and send its output to the restart hold pane. agents.sh treats empty as unset.

@@ -1518,7 +1518,8 @@ Deno.test("PR recovery allows a previously failed launch with leftover hold and 
       id: "q-block-1",
       text: "Hold PR 1?",
       from: `codex ${SESSION_A}`,
-      assignment: h1.key,
+      holds: "pull-request",
+      pullRequest: { repository: "WebJamApps/web-jam-tools", number: 1 },
       askedAt: t0.toISOString(),
     }, director);
     await assertRejects(() => tryRecover1(), Error, "does not authorize");

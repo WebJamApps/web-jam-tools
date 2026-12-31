@@ -1749,8 +1749,8 @@ Deno.test("formatPay: handles positive, negative, zero, non-finite, and nullish 
 // The mocks below follow the contract read from web-jam-back origin/dev
 // (src/model/outreach/outreach-controller.ts, preflightBatch / sendDispatchBatch):
 //   POST /outreach/batch/preflight -> 200 { dispatchId, venueCount } | 403/500 { message }
-//   POST /outreach/batch { dispatchId } -> 200 { sent, skipped[{venueId,venueName,reason}], records[], remaining }
-//                                          | 403 { message, unsentVenues } | 404 / 500 { message }
+//   POST /outreach/batch { dispatchId } -> 200 { sent, skipped, records, remaining, stopped?, superseded? }
+//                                          | 403 / 502 { message, unsentVenues } | 404 / 500 { message, sent?, skipped?, records? }
 
 const DISPATCH_WEEKEND: TargetWeekend = {
   start: "2026-10-16",
@@ -1952,6 +1952,77 @@ Deno.test("dispatchBatchOutreach: a refusal on the second send call stops the lo
   assertStringIncludes(err.message, "Unsent venues: Name of v3, Name of v4, Name of v5.");
 });
 
+Deno.test("dispatchBatchOutreach: superseded retains both replies and ends even at zero remaining", async () => {
+  for (const remaining of [1, 0]) {
+    const venueIds = remaining ? ["a", "b", "c", "d"] : ["a", "b", "c"];
+    const reason = "Gate 2 approval changed. Review the revised drafts.";
+    const skipped = [{ venueId: "c", venueName: "Name of c", reason: "opt-out" }];
+    const mock = makeDispatchMock(jsonResponse({ dispatchId: "changed" }), [
+      sendReply(["a"], venueIds.length - 1),
+      jsonResponse({
+        sent: 1,
+        skipped,
+        records: [{ venueId: "b" }],
+        remaining,
+        superseded: {
+          reason,
+          unsentVenues: remaining ? ["Delta Hall"] : [],
+          detail: "internal-marker",
+        },
+      }),
+    ]);
+    const progress: unknown[] = [];
+    const err = await assertRejects(
+      () =>
+        dispatchBatchOutreach({
+          weekend: DISPATCH_WEEKEND,
+          venueIds,
+          onProgress: (p) => progress.push(p),
+        }, mock.fetchFn),
+      BatchDispatchError,
+    );
+    assertEquals(mock.sendCalls().length, 2);
+    assertEquals(err.status, 200);
+    assertEquals(err.callNumber, 2);
+    assertStringIncludes(err.message, reason);
+    assert(!err.message.includes("internal-marker"));
+    if (remaining) assertStringIncludes(err.message, "Delta Hall");
+    assertEquals(err.unsentVenues, remaining ? [{ venueId: "d", venueName: "Delta Hall" }] : []);
+    assertEquals(err.partialResult, {
+      requested: venueIds.length,
+      sent: 2,
+      skipped,
+      records: [{ _id: "rec-a", venueId: "a" }, { venueId: "b" }],
+    });
+    assertEquals(progress.at(-1), { callNumber: 2, sent: 2, skipped: 1, remaining });
+  }
+});
+
+Deno.test("dispatchBatchOutreach: a failed dispatch update retains the returned progress", async () => {
+  const message = "Dispatch progress could not be saved. Check Sent mail before any resend.";
+  const mock = makeDispatchMock(jsonResponse({ dispatchId: "write" }), [
+    jsonResponse({
+      message,
+      sent: 1,
+      records: [{ venueId: "a" }],
+      skipped: [],
+      trace: "internal-marker",
+    }, 500),
+  ]);
+  const err = await assertRejects(
+    () => dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds: ["a", "b"] }, mock.fetchFn),
+    BatchDispatchError,
+  );
+  assertEquals(mock.sendCalls().length, 1);
+  assertEquals(err.status, 500);
+  assertStringIncludes(err.message, message);
+  assert(!err.message.includes("The reply to this call may have been lost"));
+  assert(!err.message.includes("internal-marker"));
+  assertEquals(err.partialResult.sent, 1);
+  assertEquals(err.partialResult.records, [{ venueId: "a" }]);
+  assertEquals(err.unsentVenues.map((v) => v.venueId), ["b"]);
+});
+
 Deno.test("dispatchBatchOutreach: a skipped venue is not reported as unsent, and a dropped connection mid-loop stops it", async () => {
   const venueIds = ["v1", "v2", "v3"];
   const mock = makeDispatchMock(
@@ -1975,7 +2046,8 @@ Deno.test("dispatchBatchOutreach: a skipped venue is not reported as unsent, and
   assertEquals(err.partialResult.sent, 1);
   assertEquals(err.unsentVenues.map((v) => v.venueName), ["Name of v3"]);
   assertStringIncludes(err.message, "send call 2 network error");
-  assertStringIncludes(err.message, "Connection reset by peer");
+  assert(!err.message.includes("Connection reset by peer"));
+  assertStringIncludes(err.message, "Check Sent mail");
 });
 
 Deno.test("dispatchBatchOutreach: a pre-flight refusal (403 or 500) makes zero POST /outreach/batch calls and sends nothing", async () => {
@@ -2083,7 +2155,7 @@ Deno.test("dispatchBatchOutreach: fails closed on a reply without a numeric rema
   assertStringIncludes(err2.message, "made no progress");
 });
 
-Deno.test("dispatchBatchOutreach: unparseable send reply and a text/plain refusal body are reported", async () => {
+Deno.test("dispatchBatchOutreach: malformed replies and plain text refusals do not expose raw bodies", async () => {
   const venueIds = ["v1", "v2"];
   const bad = makeDispatchMock(
     jsonResponse({ dispatchId: "d" }),
@@ -2094,10 +2166,11 @@ Deno.test("dispatchBatchOutreach: unparseable send reply and a text/plain refusa
     BatchDispatchError,
   );
   assertStringIncludes(err1.message, "response unparseable");
+  assert(!err1.message.includes("gateway"));
 
   const plain = makeDispatchMock(
     jsonResponse({ dispatchId: "d" }),
-    [new Response("Service Unavailable", { status: 503 })],
+    [new Response("internal-marker", { status: 503 })],
   );
   const err2 = await assertRejects(
     () => dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds }, plain.fetchFn),
@@ -2105,8 +2178,64 @@ Deno.test("dispatchBatchOutreach: unparseable send reply and a text/plain refusa
   );
   assertEquals(err2.status, 503);
   assertStringIncludes(err2.message, "Service Unavailable");
+  assertStringIncludes(err2.message, "venues it may have emailed are listed as unsent");
+  assertStringIncludes(err2.message, "Check Sent mail before any resend");
+  assert(!err2.message.includes("internal-marker"));
   // Unnamed venues fall back to their ids.
   assertEquals(err2.unsentVenues.map((v) => v.venueName), ["v1", "v2"]);
+});
+
+Deno.test("dispatchBatchOutreach: server errors without a usable send message warn of uncertain delivery", async () => {
+  const cases = [
+    { status: 500, body: "{}", reason: "Internal Server Error" },
+    { status: 502, body: JSON.stringify({ message: "" }), reason: "Bad Gateway" },
+    { status: 503, body: "<html>router timeout</html>", reason: "Service Unavailable" },
+    { status: 504, body: JSON.stringify({ message: "  \t" }), reason: "Gateway Timeout" },
+    {
+      status: 500,
+      body: JSON.stringify({ message: { secret: "internal-marker" } }),
+      reason: "Internal Server Error",
+    },
+  ];
+  for (const { status, body, reason } of cases) {
+    const mock = makeDispatchMock(jsonResponse({ dispatchId: "d" }), [
+      new Response(body, { status }),
+      sendReply(["a", "b"], 0),
+    ]);
+    const err = await assertRejects(
+      () =>
+        dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds: ["a", "b"] }, mock.fetchFn),
+      BatchDispatchError,
+    );
+    assertEquals(mock.sendCalls().length, 1);
+    assertEquals(err.stage, "send");
+    assertEquals(err.status, status);
+    assertEquals(err.unsentVenues.map((v) => v.venueId), ["a", "b"]);
+    assertStringIncludes(err.message, `HTTP ${status}): ${reason}`);
+    assertStringIncludes(err.message, "venues it may have emailed are listed as unsent");
+    assertStringIncludes(err.message, "Check Sent mail before any resend");
+    assert(!err.message.includes("router timeout"));
+    assert(!err.message.includes("internal-marker"));
+  }
+
+  const preflight = makeDispatchMock(jsonResponse({ message: " " }, 503), []);
+  const err = await assertRejects(
+    () => dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds: ["a"] }, preflight.fetchFn),
+    BatchDispatchError,
+  );
+  assertEquals(preflight.sendCalls().length, 0);
+  assertStringIncludes(err.message, "Service Unavailable");
+  assertStringIncludes(err.message, "Nothing was sent");
+  assert(!err.message.includes("Check Sent mail"));
+
+  const clientError = makeDispatchMock(jsonResponse({ dispatchId: "d" }), [jsonResponse({}, 403)]);
+  const clientErr = await assertRejects(
+    () =>
+      dispatchBatchOutreach({ weekend: DISPATCH_WEEKEND, venueIds: ["a"] }, clientError.fetchFn),
+    BatchDispatchError,
+  );
+  assertStringIncludes(clientErr.message, "Forbidden");
+  assert(!clientErr.message.includes("Check Sent mail"));
 });
 
 function makeCliDispatchFetch(
@@ -2136,7 +2265,7 @@ function makeCliDispatchFetch(
         };
       })));
     }
-    if (u.includes("/template")) return Promise.resolve(jsonResponse([]));
+
     if (u.includes("/outreach/batch")) {
       batchUrls.push(u);
       return Promise.resolve(batchHandler(u, JSON.parse(String(init?.body || "{}"))));
@@ -2155,6 +2284,73 @@ function cliVenues(n: number) {
     usState: "VA",
     outreachEligible: true,
   }));
+}
+
+for (const paused of [true, false]) {
+  Deno.test(`runBookGigCli --send: accepted but unrecorded pitch when ${paused ? "paused and publication fails" : "the batch finishes"}`, async () => {
+    const warning =
+      "The mail service accepted this pitch, but its outreach record could not be saved. Check Sent mail before any resend.";
+    const reason = "Approvals could not be checked.";
+    const venues = cliVenues(paused ? 4 : 2);
+    const { fetchFn, batchUrls, reportPosts } = makeCliDispatchFetch(venues, (url) => {
+      if (url.endsWith("/preflight")) return jsonResponse({ dispatchId: "partial" });
+      return jsonResponse({
+        sent: 1,
+        records: [{ venueId: "v-1" }],
+        skipped: [{
+          venueId: "v-2",
+          venueName: "Venue 2",
+          reason: warning,
+          detail: "internal-marker",
+        }],
+        remaining: paused ? 2 : 0,
+        ...(paused &&
+          { stopped: { venueId: "v-3", venueName: "Venue 3", reason, trace: "internal-marker" } }),
+      });
+    });
+    await approveRun(fetchFn);
+    reportPosts.length = 0;
+    const sendFetch: typeof fetch = (url, init) => {
+      if (paused && String(url).endsWith("/outreach/report") && init?.method === "POST") {
+        reportPosts.push(JSON.parse(String(init.body)));
+        return Promise.resolve(jsonResponse({ message: "Report could not be saved." }, 500));
+      }
+      return fetchFn(url, init);
+    };
+    const send = () =>
+      runBookGigCli(
+        ["--send", "Oct 16-18 2026", "Salem, VA", "--confirm-drafts", "--no-open"],
+        sendFetch,
+      );
+    const lines: string[] = [];
+    const capture = (...args: unknown[]) => lines.push(args.join(" "));
+    const original = { log: console.log, error: console.error, warn: console.warn };
+    try {
+      Object.assign(console, { log: capture, error: capture, warn: capture });
+      if (paused) {
+        const err = await assertRejects(send, BatchDispatchError);
+        assertEquals(err.status, 200);
+        assertEquals(err.unsentVenues.map((v) => v.venueName), ["Venue 3", "Venue 4"]);
+        assertStringIncludes(err.message, reason);
+        assertStringIncludes(err.message, "Venue 3");
+        assertStringIncludes(lines.join("\n"), "Failed to publish HTML report");
+      } else {
+        assertEquals((await send()).batchDispatch?.sent, 1);
+      }
+    } finally {
+      Object.assign(console, original);
+    }
+    assertEquals(batchUrls.length, 2); // Only preflight and one send.
+    const output = lines.join("\n");
+    assertStringIncludes(output, "1 sent so far, 1 skipped so far");
+    assertStringIncludes(output, "Venue 2: " + warning);
+    assert(!output.includes("Email touches recorded"));
+    assert(!output.includes("internal-marker"));
+    assertEquals(reportPosts.length, 1);
+    assertEquals(reportPosts[0].dispatchedCount, 1);
+    assertStringIncludes(String(reportPosts[0].htmlContent), warning);
+    assert(!JSON.stringify(reportPosts).includes("internal-marker"));
+  });
 }
 
 Deno.test("runBookGigCli --send: a refusal on a later send call publishes the partial result to the report, then rethrows with unsent venues named", async () => {
@@ -2826,7 +3022,7 @@ Deno.test("runBookGigCli: auto-opens HTML review artifact in Chrome unless --no-
     }
     if (u.includes("/template")) {
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify(DEFAULT_TEMPLATES), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
@@ -4506,7 +4702,7 @@ Deno.test("runBookGigCli: logs evaluated vs pitchable discovery counts and print
         ),
       );
     }
-    if (u.includes("/outreach/templates")) {
+    if (u.endsWith("/template")) {
       return Promise.resolve(
         new Response(
           JSON.stringify(DEFAULT_TEMPLATES),
@@ -4717,7 +4913,7 @@ Deno.test("reconciliation & 7 exclusion reasons: accounts for every backend venu
         ),
       );
     }
-    if (u.includes("/outreach/templates")) {
+    if (u.endsWith("/template")) {
       return Promise.resolve(
         new Response(
           JSON.stringify(DEFAULT_TEMPLATES),

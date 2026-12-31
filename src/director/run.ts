@@ -61,6 +61,7 @@ import {
   type AssignmentProgress,
   beginContinuation,
   bindClaim,
+  blocksRunningWork,
   consumeApproval,
   type ContinuationEvidenceSource,
   continuationHold,
@@ -89,6 +90,8 @@ import {
   type OperationalBlockerPullRequest,
   type OperationalBlockerStep,
   type PendingQuestion,
+  questionHold,
+  questionPullRequest,
   recordContinuationRecovery,
   recordHandoffOutcome,
   recordLaunchRefusal,
@@ -133,7 +136,11 @@ import {
   readCoordinatorNativeListing,
   readExternalLocalJobs,
   resolveTerminalOriginDetail,
+  sameTerminalOrigin,
+  savedTerminalFailure,
   type SharedCodexTerminalCheck,
+  siblingNativeJobs,
+  type TerminalProofPurpose,
   type TmuxPaneInfo,
   verifyPendingClaimNotRunning,
   verifyPendingReservation,
@@ -180,7 +187,7 @@ import { spelled } from "./pr_reading.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
-import { replyToQuestion } from "./question_reply.ts";
+import { plainQuestion, replyToQuestion } from "./question_reply.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "./repair_args.ts";
 import {
   authorizesForcePush,
@@ -210,8 +217,10 @@ import {
   urgentScopeProblem,
 } from "./invocation.ts";
 import { asksToResume, epicRequestProblem } from "./work_request.ts";
+import { canWithdraw, withdrawalEvidence } from "./terminal_recovery.ts";
 
 export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
+  terminalRecovery?: import("./terminal_recovery.ts").TerminalSources;
   /** Require the target to have been recorded as outstanding in this run at claim time. */
   requireCandidate?: boolean;
   /** A resume must reconcile its evidence before starting any new or continued work. */
@@ -251,9 +260,12 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
     pane: TmuxPaneInfo,
     expectedPairingKey?: string,
     threadId?: string,
+    purpose?: TerminalProofPurpose,
   ) => Promise<SharedCodexTerminalCheck>;
   /** Bounded timeout (ms) for local terminal / shared-server verification probes. */
   terminalProbeTimeoutMs?: number;
+  /** Report a safe terminal-verification failure at a delivery boundary. */
+  reportTerminalFailure?: (reason: string) => void;
   /** Test or adapter seam for live local external jobs/helpers outside Director records. */
   readExternalJobs?: (origin?: TerminalOrigin) => Promise<ExternalLocalJob[]>;
   /** Test or adapter seam for the coordinator's unfiltered native worker listing. */
@@ -268,6 +280,8 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   allowanceMinimums?: Partial<Record<DirectorAllowance, number>>;
   /** Injection for disposable host fixtures whose coordinator entry is not yet installed. */
   readConversation?: typeof readConversation;
+  /** Read one pull request from GitHub before a question about it is saved. */
+  readPullRequest?: import("./pull_request_refresh.ts").PullRequestSource["read"];
   /** Optional repair snapshot override for isolated tests; production uses repairSnapshot. */
   repairSnapshot?: typeof repairSnapshot;
   /** Optional snapshot deps forwarded in isolated tests (runGit, readPr, readChecks, etc.). */
@@ -677,12 +691,43 @@ async function reserveTerminalAndAllowance(input: {
     (worker.tool === "agy" && worker.effort !== "high") ||
     (reviewer !== undefined && !availableReviewer(reviewer))
   ) throw new DirectorRefusal("conflict", "The worker or reviewer is unavailable for launch");
-  const terminalResolution = await resolveTerminalOriginDetail(input.options);
-  const currentTerminal = terminalResolution.origin;
+  /** The terminal that the first look proved, which every later look has to find again. */
+  let currentTerminal: TerminalOrigin | undefined;
   const readPlace = async () => {
+    // Terminal ownership and sibling activity are proven afresh at every look, the last one included.
+    const terminalResolution = await resolveTerminalOriginDetail(input.options, "capacity");
+    const origin = terminalResolution.origin;
+    if (currentTerminal && sameTerminalOrigin(currentTerminal, origin) !== true) {
+      const reason = terminalResolution.failureReason ?? "the terminal changed";
+      throw new DirectorRefusal(
+        "conflict",
+        `The terminal could not be verified again (${reason}); reconcile it before delivery`,
+        "launch-stale",
+      );
+    }
+    currentTerminal = origin;
+    if (input.exclude?.onlyIntended) {
+      const pending = activeAssignment(input.record, input.exclude.key);
+      if (
+        pending &&
+        sameTerminalOrigin(pending.handoffs.at(-1)?.terminalOrigin, origin) !== true
+      ) {
+        const reason = !pending.handoffs.at(-1)?.terminalOrigin
+          ? "the saved terminal is missing"
+          : terminalResolution.failureReason ?? "the terminal changed";
+        throw new DirectorRefusal(
+          "conflict",
+          `The pending reservation has no matching verified terminal (${reason}); reconcile it before delivery`,
+          "launch-stale",
+        );
+      }
+    }
     let externalJobs: ExternalLocalJob[];
     try {
-      externalJobs = await readExternalLocalJobs(currentTerminal, input.options);
+      externalJobs = [
+        ...await readExternalLocalJobs(origin, input.options),
+        ...await siblingNativeJobs(terminalResolution, input.runs),
+      ];
     } catch {
       throw new DirectorRefusal("unreadable", "External local worker activity cannot be verified");
     }
@@ -711,8 +756,10 @@ async function reserveTerminalAndAllowance(input: {
     }
     const budget = input.usePlanBudget ? savedPlanBudget(input.record) : DIRECTOR_TERMINAL_LIMIT;
     const report = await countTerminalLiveJobs({
-      currentTerminal,
+      options: input.options,
+      currentTerminal: origin,
       terminalOriginFailure: terminalResolution.failureReason,
+      capacityBlocked: terminalResolution.capacityBlocked,
       coordinatorSessionId: input.identity.sessionId,
       runs: input.runs,
       nativeListing,
@@ -724,7 +771,7 @@ async function reserveTerminalAndAllowance(input: {
       throw new DirectorRefusal(
         "conflict",
         report.waitReason
-          ? `No workstream place is available in this terminal: ${report.waitReason}`
+          ? `No workstream place is available: ${report.waitReason}`
           : "No workstream place is available in this terminal",
         "terminal-busy",
       );
@@ -1335,6 +1382,51 @@ function changeRun(
   });
 }
 
+/** Recheck under both locks. Saving the record is the point of revocation. */
+export async function recoverTerminalPermissions(runId: string, options: DirectorOptions = {}) {
+  const saved = await readRun(runId, options);
+  if (!("record" in saved) || !saved.record.assignments.some(canWithdraw)) return;
+  const owner = options.readUnder ?? saved.record.coordinator;
+  for (const before of saved.record.assignments.filter(canWithdraw)) {
+    const inspect = async (record: RunRecord, a: Assignment) => {
+      try {
+        return await withdrawalEvidence(record, a, options);
+      } catch {
+        return;
+      }
+    };
+    const first = await inspect(saved.record, before);
+    if (!first) continue;
+    await withFileLock(ownershipLockPath(options), () =>
+      changeRun(
+        runId,
+        async (record) => {
+          const a = activeAssignment(record, before.key);
+          if (
+            !a || !canWithdraw(a) || a.continuation!.id !== before.continuation!.id ||
+            record.coordinator.generation !== saved.record.coordinator.generation
+          ) return;
+          const second = await inspect(record, a);
+          if (!second || JSON.stringify(second) !== JSON.stringify(first)) return;
+          const current = await readRun(runId, options);
+          if (!("record" in current) || JSON.stringify(current.record) !== JSON.stringify(record)) {
+            return;
+          }
+          a.continuation!.withdrawal = {
+            ...second,
+            generation: record.coordinator.generation,
+            recordedAt: nowIso(options),
+          };
+          return record;
+        },
+        true,
+        { ...options, readUnder: owner },
+        false,
+        true,
+      ), options);
+  }
+}
+
 /** Only an authenticated owner may publish a legacy conversion. A repeat is read-only. */
 export async function reconcileWorkerNotices(runId: string, options: DirectorOptions = {}) {
   const saved = await readRun(runId, options);
@@ -1765,11 +1857,9 @@ export function recordQueueSnapshot(
         pullRequests: record.pullRequests,
         reviewReceipts: record.reviewReceipts,
         repairCheckouts: record.repairCheckouts,
+        ...queueQuestions(record),
         ...(record.scope.kind === "prs" && record.scope.order === "oldest-first"
-          ? {
-            pendingQuestions: holdingQuestions(record),
-            recoveryHolds: record.recoveryHolds,
-          }
+          ? { recoveryHolds: record.recoveryHolds }
           : {}),
         ...(checks.length ? { checks } : {}),
         assignments: record.assignments.map((item) => ({
@@ -1868,12 +1958,56 @@ export async function refreshPullRequestRun(
   );
 }
 
-export function recordQuestion(
+type NewQuestion = Omit<PendingQuestion, "answer">;
+
+/**
+ * The save check of every question. Read from GitHub that its pull request is open before the run
+ * lock, then return the locked step, which checks what the question holds and saves it.
+ */
+async function checkedQuestion(
   runId: string,
-  question: Omit<PendingQuestion, "answer">,
+  question: NewQuestion,
+  options: DirectorOptions,
+): Promise<(record: RunRecord) => RunRecord> {
+  const saved = await readRun(runId, options);
+  if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
+  const about = questionPullRequest(addPendingQuestion(saved.record, question), question);
+  if (about) {
+    const name = `${about.repository}#${about.number}`;
+    const read = options.readPullRequest ??
+      (await import("./pull_requests.ts")).githubPullRequests().read;
+    const live = await read(about.repository, about.number).catch(() => undefined);
+    if (
+      live?.number !== about.number ||
+      live.repository.toLowerCase() !== about.repository.toLowerCase()
+    ) {
+      throw new DirectorRefusal(
+        "unreadable",
+        `GitHub did not show whether ${name} is still open, so the question was not saved`,
+      );
+    }
+    if (live.state !== "open") {
+      throw new DirectorRefusal(
+        "conflict",
+        `${name} is already ${live.state}, so there is nothing to ask about it`,
+      );
+    }
+  }
+  return (record) => {
+    if (JSON.stringify(questionPullRequest(record, question)) !== JSON.stringify(about)) {
+      throw new DirectorRefusal("conflict", "The question's pull request changed; ask again");
+    }
+    return addPendingQuestion(record, question);
+  };
+}
+
+export async function recordQuestion(
+  runId: string,
+  question: NewQuestion,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(runId, (record) => addPendingQuestion(record, question), true, options);
+  const add = await refusing(() => checkedQuestion(runId, question, options));
+  return await changeRun(runId, add, true, options);
 }
 
 export interface RepairForcePushRequest {
@@ -1892,47 +2026,82 @@ export type RepairForcePushResult =
   | { alreadyAuthorized: true; created: false; imperative: HumanImperative }
   | { alreadyAuthorized: false; created: boolean; question: PendingQuestion };
 
+/** What a question holds, as the `ask` and `answer` commands name it. */
+export type QuestionTarget =
+  | { assignment: string }
+  | { holds: "pull-request"; pullRequest: { repository: string; number: number } }
+  | { holds: "run"; pullRequest: { repository: string; number: number } | null };
+
+const samePullRequest = (one: PendingQuestion["pullRequest"], other: typeof one) =>
+  one?.number === other?.number &&
+  one?.repository.toLowerCase() === other?.repository.toLowerCase();
+
 /** A coordinator must name the actual decision separately, even on a blocked turn. */
-export async function requestWorkerDecision(
+export function requestWorkerDecision(
   runId: string,
   key: string,
   text: string,
   options: DirectorOptions = {},
 ) {
+  return requestDecision(runId, { assignment: key }, text, options);
+}
+
+/** Save the coordinator's question once; asking the same thing again returns the saved one. */
+export async function requestDecision(
+  runId: string,
+  target: QuestionTarget,
+  text: string,
+  options: DirectorOptions = {},
+): Promise<{ question: PendingQuestion; created: boolean }> {
   if (/^\s*\d+[.)]\s/m.test(text) && /\bforce(?:\s+|-)push\b/i.test(text)) {
     throw new DirectorRefusal(
       "conflict",
       "Never ask Josh to choose a number to authorize a force push; use ask --force-push",
     );
   }
+  if (!text.trim() || (!text.includes("?") && !/^\s*1[.)]\s/m.test(text))) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Ask a specific decision, as a question or a numbered list",
+    );
+  }
   const id = crypto.randomUUID();
   const matches = (question: PendingQuestion) =>
-    question.assignment === key &&
-    question.from === "coordinator" && question.text === text && !question.answer;
+    question.from === "coordinator" && question.text === text && !question.answer &&
+    ("assignment" in target
+      ? question.assignment === target.assignment
+      : question.holds === target.holds &&
+        samePullRequest(question.pullRequest, target.pullRequest));
+  const owned = await readOwned(runId, await verifyCoordinator(options), options);
+  const question = { id, ...target, from: "coordinator", text, askedAt: nowIso(options) };
+  // A question that is already saved needs no new check of its pull request.
+  const add = owned.pendingQuestions.some(matches)
+    ? undefined
+    : await refusing(() => checkedQuestion(runId, question, options));
   const record = await changeRun(
     runId,
     (record) => {
-      const assignment = activeAssignment(record, key);
-      if (
-        !assignment || assignment.key !== key || !text.trim() ||
-        (!text.includes("?") && !/^\s*1[.)]\s/m.test(text))
-      ) {
-        throw new DirectorRefusal("conflict", "Name an active assignment and a specific decision");
-      }
       if (record.pendingQuestions.some(matches)) return;
-      return addPendingQuestion(record, {
-        id,
-        assignment: key,
-        from: "coordinator",
-        text,
-        askedAt: nowIso(options),
-      });
+      if (!add) throw new DirectorRefusal("conflict", "The saved question changed; ask again");
+      // Josh's reply could not be matched to either of two questions with the same wording.
+      const twin = record.pendingQuestions.find((item) =>
+        plainQuestion(item.text) === plainQuestion(text) && !item.answer
+      );
+      if (twin) {
+        throw new DirectorRefusal(
+          "conflict",
+          `An unanswered question with this wording is saved for ${
+            questionHold(twin)
+          }; say in the wording what this one is about`,
+        );
+      }
+      return add(record);
     },
     true,
-    options,
+    { ...options, readUnder: options.readUnder ?? owned.coordinator },
   );
-  const question = record.pendingQuestions.find(matches)!;
-  return { question, created: question.id === id };
+  const result = record.pendingQuestions.find(matches)!;
+  return { question: result, created: result.id === id };
 }
 
 /**
@@ -2190,6 +2359,22 @@ export async function retireAllowanceQuestions(
   return retired;
 }
 
+export type AnswerTarget =
+  | { assignment: string }
+  | { pullRequest: { repository: string; number: number } }
+  | { wholeRun: true };
+
+/** Whether an `answer` command names what this question holds. */
+function answersQuestion(target: AnswerTarget, question: PendingQuestion): boolean {
+  if ("assignment" in target) return question.assignment === target.assignment;
+  if ("pullRequest" in target) {
+    return question.holds === "pull-request" &&
+      samePullRequest(question.pullRequest, target.pullRequest);
+  }
+  // An older question with no assignment and no allowance is about the whole run.
+  return !question.assignment && !question.allowance && question.holds !== "pull-request";
+}
+
 /**
  * Answer one question with a message from Josh in the current coordinator's conversation. The
  * message is matched under the run lock by the rules in question_reply.ts. Repeating it returns the
@@ -2200,7 +2385,8 @@ export function recordAnswer(
   id: string,
   messageId: string,
   options: DirectorOptions = {},
-  assignment?: string,
+  /** What the caller says the question holds. It has to be what was saved with the question. */
+  target?: AnswerTarget,
 ): Promise<RunRecord> {
   const unverified = () =>
     new DirectorRefusal(
@@ -2212,10 +2398,18 @@ export function recordAnswer(
     async (record) => {
       await classifyWorkerNotices(record, options.env);
       const matches = record.pendingQuestions.filter((question) => question.id === id);
-      if (
-        matches.length !== 1 || (assignment !== undefined && matches[0].assignment !== assignment)
-      ) throw unverified();
+      if (matches.length !== 1) throw unverified();
       const question = matches[0];
+      if (target && !answersQuestion(target, question)) {
+        throw new DirectorRefusal(
+          "conflict",
+          question.allowance
+            ? `This question is about ${question.allowance} capacity; only a verified reading settles it`
+            : `This question has another target; use answer ${runId} ${
+              questionHold(question)
+            } ${id} <reply-id>`,
+        );
+      }
       const saved = question.answer;
       if (saved?.reply?.messageId === messageId) {
         const { reply } = saved;
@@ -2458,6 +2652,7 @@ export function claimAssignment(
             "Pull request assignments require PR identity and discovery",
           );
         }
+        requireNoQuestion(record, key);
         // Independent review stays outside this check; it only limits implementation workers.
         if (request.skill === "work-issue" && workerRestriction(record.scope)) {
           const { modelIdentity } = await import("./model_identity.ts");
@@ -2763,9 +2958,23 @@ export function refreshCreatedRepairCheckout(
   });
 }
 
+/** Refuse to start work that a question holds. Allowance questions have their own checks. */
+export function requireNoQuestion(record: RunRecord, key: string): void {
+  if (hasBlockingQuestion(record, key, [])) {
+    throw new DirectorRefusal("conflict", `A question waiting for Josh holds ${key}`);
+  }
+}
+
 /** The decisions that can hold a pull request; allowance questions never do. */
 export function holdingQuestions(record: RunRecord): RunRecord["pendingQuestions"] {
   return record.pendingQuestions.filter((question) => !question.allowance);
+}
+
+/** The questions that a queue refresh applied, for its comparison with the run it is saved to. */
+export function queueQuestions(record: RunRecord) {
+  const pendingQuestions = holdingQuestions(record);
+  const ordered = record.scope.kind === "prs" && record.scope.order === "oldest-first";
+  return ordered || pendingQuestions.length ? { pendingQuestions } : {};
 }
 
 export function orderedQueueDigest(record: RunRecord): Promise<string> {
@@ -3401,6 +3610,7 @@ export function claimPullRequestAction(
         }
         const record = await readOwned(runId, identity, options, call);
         requireRecovered(record, key);
+        requireNoQuestion(record, key);
         if (before) {
           const { repository, number } = request;
           requireSamePr(record, before, repository, number);
@@ -4453,7 +4663,7 @@ export function recordCodexTerminal(
 }
 
 /** Record a blocked result and its question in one locked write. */
-export function recordOutcomeAndQuestion(
+export async function recordOutcomeAndQuestion(
   runId: string,
   key: string,
   handoffId: string,
@@ -4463,11 +4673,12 @@ export function recordOutcomeAndQuestion(
   options: DirectorOptions = {},
   holdUncertain = false,
 ): Promise<RunRecord> {
-  return changeRun(
+  const add = question && await refusing(() => checkedQuestion(runId, question, options));
+  return await changeRun(
     runId,
     (record) => {
       const next = recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options));
-      const withQuestion = question ? addPendingQuestion(next, question) : next;
+      const withQuestion = add ? add(next) : next;
       const updated = limit && activeAssignment(withQuestion, key)?.status === "dispatched"
         ? addUsageLimit(withQuestion, limit)
         : withQuestion;
@@ -4702,7 +4913,8 @@ async function judgeContinuation(
       const assignment = activeAssignment(record, key), pending = assignment?.continuation;
       if (
         !assignment || assignment.status !== "dispatched" || pending?.id !== continuationId ||
-        pending.outcome || pending.coordinatorGeneration !== record.coordinator.generation
+        pending.withdrawal || pending.outcome ||
+        pending.coordinatorGeneration !== record.coordinator.generation
       ) throw new DirectorRefusal("conflict", "The continuation is no longer current");
       const hold = continuationHold(record, assignment);
       if (hold) throw new DirectorRefusal("conflict", hold);
@@ -4818,7 +5030,8 @@ export function recordExternalContinuation(
         (assignment?.skill === "fix-pr" ? assignment.prAction?.worktreeDigest : undefined);
       if (
         !assignment || !["claude-code", "agy", "codex"].includes(assignment.worker.tool) ||
-        !continuation || continuation.id !== id || continuation.outcome || continuation.external ||
+        !continuation || continuation.id !== id || continuation.withdrawal ||
+        continuation.outcome || continuation.external ||
         reservationReleased(continuation.allowanceReservation) ||
         assignment.worker.sessionRef !== evidence.sessionId ||
         !/^[a-f0-9]{64}$/i.test(digest) || expectedDigest !== digest ||
@@ -4860,7 +5073,8 @@ export function recordContinuationLaunch(
       if (
         !assignment || assignment.status !== "dispatched" ||
         assignment.worker.tool !== launch.tool || !assignment.worktree ||
-        !continuation || continuation.id !== id || continuation.outcome || continuation.launch ||
+        !continuation || continuation.id !== id || continuation.withdrawal ||
+        continuation.outcome || continuation.launch ||
         (continuation.coordinatorGeneration !== undefined &&
           continuation.coordinatorGeneration !== record.coordinator.generation) ||
         !["reserved", "delivering"].includes(launch.state) ||
@@ -4892,7 +5106,7 @@ export function transitionContinuationLaunch(
   key: string,
   id: string,
   transition:
-    | { state: "delivering"; expectedTokenDigest?: string }
+    | { state: "delivering"; expectedTokenDigest?: string; expectedTerminalOrigin?: TerminalOrigin }
     | {
       state: "refused";
       refusalCode: string;
@@ -4920,7 +5134,8 @@ export function transitionContinuationLaunch(
         const launch = continuation?.launch;
         if (
           !assignment || assignment.status !== "dispatched" || !continuation ||
-          continuation.id !== id || continuation.outcome !== undefined || !launch ||
+          continuation.id !== id || continuation.withdrawal || continuation.outcome !== undefined ||
+          !launch ||
           launch.state !== "reserved" ||
           (continuation.coordinatorGeneration !== undefined &&
             continuation.coordinatorGeneration !== record.coordinator.generation) ||
@@ -4949,6 +5164,16 @@ export function transitionContinuationLaunch(
         } else {
           if (hasBlockingQuestion(record, key, assignmentAllowances(assignment))) {
             throw new DirectorRefusal("conflict", "A pending question blocks continuation");
+          }
+          if (
+            transition.expectedTerminalOrigin &&
+            sameTerminalOrigin(continuation.terminalOrigin, transition.expectedTerminalOrigin) !==
+              true
+          ) throw new DirectorRefusal("conflict", "The saved continuation terminal changed");
+          const terminalFailure = await savedTerminalFailure(continuation.terminalOrigin, options);
+          if (terminalFailure) {
+            options.reportTerminalFailure?.(terminalFailure);
+            throw new DirectorRefusal("conflict", terminalFailure);
           }
           continuation.launch = {
             ...launch,
@@ -5122,7 +5347,8 @@ export async function recordNativeContinuation(
     const assignment = activeAssignment(record, key), continuation = assignment?.continuation;
     if (
       !assignment || assignment.worker.tool !== "codex" || !continuation ||
-      continuation.id !== id || continuation.outcome || continuation.native ||
+      continuation.id !== id || continuation.withdrawal || continuation.outcome ||
+      continuation.native ||
       reservationReleased(continuation.allowanceReservation) ||
       continuation.coordinatorGeneration !== record.coordinator.generation ||
       evidence.read !== undefined || evidence.delivery !== undefined ||
@@ -5201,7 +5427,7 @@ export function recordNativeContinuationRead(
   );
 }
 
-export function recordContinuation(
+export async function recordContinuation(
   runId: string,
   key: string,
   continuationId: string,
@@ -5215,6 +5441,7 @@ export function recordContinuation(
   receiptExpected?: string,
   recheckNativeReceipt?: () => Promise<NativeDelivery | undefined>,
 ): Promise<RunRecord> {
+  const add = question && await refusing(() => checkedQuestion(runId, question, options));
   const commit = () =>
     changeRun(
       runId,
@@ -5266,7 +5493,7 @@ export function recordContinuation(
             ...(digest ? { worktreeDigest: digest } : {}),
           });
         }
-        const withQuestion = question ? addPendingQuestion(verified, question) : verified;
+        const withQuestion = add ? add(verified) : verified;
         const receiptHold = receiptExpected !== undefined &&
           withQuestion.recoveryReceiptHolds?.find((item) =>
             item.key.toLowerCase() === key.toLowerCase() &&
@@ -5291,9 +5518,9 @@ export function recordContinuation(
       true,
       options,
     );
-  return recheckNativeReceipt
+  return await (recheckNativeReceipt
     ? refusing(() => withFileLock(ownershipLockPath(options), commit, options))
-    : commit();
+    : commit());
 }
 
 export function recordObstacleReview(
@@ -5892,7 +6119,7 @@ export function verifyReassignmentIntent(
 }
 
 /** Verify the replacement identity and complete its transfer in the same locked write. */
-export function recordTransferOutcome(
+export async function recordTransferOutcome(
   runId: string,
   id: string,
   key: string,
@@ -5903,7 +6130,8 @@ export function recordTransferOutcome(
   /** Which launch ended this way. An earlier one says nothing about the current one. */
   launchId?: string,
 ): Promise<RunRecord> {
-  return changeRun(
+  const add = question && await refusing(() => checkedQuestion(runId, question, options));
+  return await changeRun(
     runId,
     (record) => {
       const intent = record.transferIntents?.find((item) => item.id === id);
@@ -5926,7 +6154,7 @@ export function recordTransferOutcome(
       const completed = activeAssignment(next, key)?.status === "dispatched"
         ? advanceTransfer(next, id, "launching", "completed")
         : next;
-      return question ? addPendingQuestion(completed, question) : completed;
+      return add ? add(completed) : completed;
     },
     true,
     options,
@@ -6189,7 +6417,7 @@ export function associateVerifiedIssuePr(
           !current || JSON.stringify(current) !== JSON.stringify(expected) ||
           current.status !== "dispatched" ||
           current.handoffs.at(-1)?.id !== handoffId ||
-          hasBlockingQuestion(record, expected.key, assignmentAllowances(current))
+          blocksRunningWork(record, expected.key, assignmentAllowances(current))
         ) {
           throw new DirectorRefusal("conflict", "The worker or pending questions changed");
         }
@@ -6287,7 +6515,7 @@ export function releaseStoppedReviewer(
             JSON.stringify(current) !== JSON.stringify(assignment) ||
             current.skill !== "pr-review" || current.status !== "dispatched" ||
             !current.prAction || current.continuation ||
-            hasBlockingQuestion(record, key, assignmentAllowances(current)) ||
+            blocksRunningWork(record, key, assignmentAllowances(current)) ||
             record.pendingQuestions.some((q) =>
               q.assignment?.toLowerCase() === key.toLowerCase() &&
               q.answer && Date.parse(q.askedAt) >= Date.parse(current.handoffs.at(-1)!.intendedAt)
@@ -6342,7 +6570,7 @@ export function finishVerifiedPrAssignment(
       const current = activeAssignment(record, assignment.key);
       if (
         !current || JSON.stringify(current) !== JSON.stringify(assignment) ||
-        hasBlockingQuestion(record, assignment.key, assignmentAllowances(current))
+        blocksRunningWork(record, assignment.key, assignmentAllowances(current))
       ) {
         throw new DirectorRefusal(
           "conflict",

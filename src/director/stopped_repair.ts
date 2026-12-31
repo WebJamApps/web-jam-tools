@@ -17,6 +17,7 @@ import {
   ACTIVE_STATUSES,
   activeAssignment,
   assignmentAllowances,
+  blocksRunningWork,
   hasBlockingQuestion,
   nativeDeliveryOwner,
   type VerifiedRepairTarget,
@@ -112,7 +113,11 @@ export async function verifyStoppedRepair(
     assignment.handoffs.at(-1)?.outcome?.status !== "dispatched" ||
     (assignment.continuation && assignment.continuation.outcome?.status !== "observed" &&
       assignment.continuation.id !== dependencies.pendingContinuationId) ||
-    hasBlockingQuestion(record, key, assignmentAllowances(assignment)) ||
+    (dependencies.pendingContinuationId ? blocksRunningWork : hasBlockingQuestion)(
+      record,
+      key,
+      assignmentAllowances(assignment),
+    ) ||
     (assignment.worktreeDigest !== action.worktreeDigest &&
       !(dependencies.pendingContinuationId &&
         assignment.continuation?.id === dependencies.pendingContinuationId) &&

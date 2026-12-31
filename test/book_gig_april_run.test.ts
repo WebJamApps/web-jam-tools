@@ -11,7 +11,8 @@ import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/
 import { runBookGigCli } from "../src/book-gig/cli.ts";
 import { BatchDispatchError, dispatchBatchOutreach } from "../src/book-gig/outreach_api.ts";
 import { extractRunDataFromHtml } from "../src/book-gig/html.ts";
-import { parseTargetWeekend } from "../src/book-gig/parser.ts";
+import { parseBookGigArgs, parseTargetWeekend } from "../src/book-gig/parser.ts";
+import { prepareApprovedSend } from "../src/book-gig/run_steps.ts";
 import type { CandidateVenue, Gate1ApprovalRecord } from "../src/book-gig/types.ts";
 import { CC, FakeOutreachBackend } from "./fixtures/fake_outreach_backend.ts";
 import { namingShown } from "./fixtures/shown_list.ts";
@@ -240,6 +241,33 @@ Deno.test("April run: preflight returns a dispatch ID for the exact 208 and deli
   });
 });
 
+Deno.test("April run: touches recorded after copy approval do not change send verification", async () => {
+  await withIsolatedHome(async () => {
+    const f = aprilFixture();
+    await approveApril(f);
+    const review = storedReview(f);
+    const [called, visited] = f.mined;
+    assertEquals(review.drafts.find((d) => d.venueId === called._id)!.customIntro, undefined);
+    assertEquals(review.drafts.find((d) => d.venueId === visited._id)!.customIntro, undefined);
+    called.touches = [{ type: "call" }];
+    visited.touches = [{ type: "visit" }];
+
+    const prepared = await prepareApprovedSend(
+      parseBookGigArgs(["--send", APRIL, "--confirm-drafts"]),
+      WEEKEND,
+      f.backend.fetch,
+    );
+    assertEquals(prepared.pitches.length, review.drafts.length);
+    for (const pitch of prepared.pitches) {
+      const draft = review.drafts.find((d) => d.venueId === pitch.venueId)!;
+      assertEquals(pitch.htmlBody, draft.htmlBody);
+      assertEquals(pitch.customIntro, draft.customIntro);
+      assertEquals(pitch.customBody, draft.customBody);
+    }
+    assertEquals(f.backend.calls("POST", "/outreach/batch").length, 0);
+  });
+});
+
 Deno.test("April run: the send loop with a fake transport delivers the reviewed copy to the approved envelopes", async () => {
   await withIsolatedHome(async () => {
     const f = aprilFixture(50);
@@ -312,16 +340,17 @@ Deno.test("April run: a changed email refuses approval and dispatch until it is 
     assertStringIncludes((err as Error).message, target.name);
     assertEquals(f.backend.gate2, null);
 
-    // Approving the redisplayed drafts works; changing the copy again stops the send at preflight.
+    // Approving the redisplayed drafts works; a changed contact now stops the send before preflight.
     await run(f, "--record-gate2", APRIL, "--confirm-all");
     f.backend.candidates = f.backend.candidates.map((c) =>
       c._id === target._id ? { ...c, contactName: "Riley" } : c
     );
-    const refused = await assertRejects(
+    await assertRejects(
       () => run(f, "--send", APRIL, "--confirm-drafts"),
-      BatchDispatchError,
+      Error,
+      target.name,
     );
-    assertEquals(refused.stage, "preflight");
+    assertEquals(f.backend.calls("POST", "/outreach/batch/preflight").length, 0);
     assertEquals(f.backend.delivered.length, 0);
   });
 });

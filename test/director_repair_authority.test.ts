@@ -653,16 +653,35 @@ Deno.test("allowOpenQuestionId permits only read-only matching of that single op
     "original permission check",
   );
 
-  // Another applicable unanswered question (same assignment or run-wide) still blocks even with allowOpenQuestionId.
-  const withRunWide = addPendingQuestion(withBound, {
+  // A question for the whole run or this pull request holds later work. This repair carries on.
+  for (
+    const later of [
+      { holds: "run" as const, pullRequest: null },
+      {
+        holds: "pull-request" as const,
+        pullRequest: { repository: "WebJamApps/JaMmusic", number: 1576 },
+      },
+    ]
+  ) {
+    const question = { id: "q-later", from: "coordinator", text: "Later work?", askedAt: now };
+    verifyRepairAssignment(
+      addPendingQuestion(withBound, { ...question, ...later }),
+      repairTarget,
+      { ...identity, allowOpenQuestionId: "q-fp" },
+    );
+  }
+
+  // Another unanswered question on this assignment still blocks even with allowOpenQuestionId.
+  const withSecond = addPendingQuestion(withBound, {
     id: "q-other",
+    assignment: "WebJamApps/JaMmusic#1576",
     from: "coordinator",
-    text: "Unrelated run-wide decision?",
+    text: "Another decision about this repair?",
     askedAt: now,
   });
   assertThrows(
     () =>
-      verifyRepairAssignment(withRunWide, repairTarget, {
+      verifyRepairAssignment(withSecond, repairTarget, {
         ...identity,
         allowOpenQuestionId: "q-fp",
       }),
@@ -670,7 +689,8 @@ Deno.test("allowOpenQuestionId permits only read-only matching of that single op
     "original permission check",
   );
   // An unrelated pending question on a DIFFERENT assignment does not block this repair.
-  const withOtherAssignment = addPendingQuestion(withBound, {
+  const withOtherAssignment = structuredClone(withBound);
+  withOtherAssignment.pendingQuestions.push({
     id: "q-other-assignment",
     assignment: "WebJamApps/JaMmusic#9999",
     from: "coordinator",
@@ -683,7 +703,7 @@ Deno.test("allowOpenQuestionId permits only read-only matching of that single op
   });
 
   // Once q-fp is answered, ordinary check passes unless another applicable question remains open.
-  const answered = answerQuestion(withRunWide, "q-fp", "force push WebJamApps/JaMmusic#1576", now);
+  const answered = answerQuestion(withSecond, "q-fp", "force push WebJamApps/JaMmusic#1576", now);
   assertThrows(
     () => verifyRepairAssignment(answered, repairTarget, identity),
     Error,

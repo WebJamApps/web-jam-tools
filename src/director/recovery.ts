@@ -31,6 +31,7 @@ import {
   allowanceForWorker,
   type Assignment,
   assignmentAllowances,
+  blocksRunningWork,
   type ContinuationRecord,
   type ContinuationRecoveryDecision,
   hasBlockingQuestion,
@@ -438,7 +439,7 @@ export async function resumeAndReconcile(
         : continuation.coordinatorGeneration === current.record.coordinator.generation &&
           continuation.external?.coordinatorSessionId === current.record.coordinator.sessionId) &&
       (!priorHold || priorReceipt) && !pendingHandoff && !unverifiedLimit &&
-      !hasBlockingQuestion(current.record, assignment.key, assignmentAllowances(assignment))
+      !blocksRunningWork(current.record, assignment.key, assignmentAllowances(assignment))
     ) {
       receiptHolds.push({
         key: assignment.key.toLowerCase(),

@@ -4,6 +4,7 @@ import type { RunRecord, RunScope, WorkerRef } from "../src/director/record.ts";
 import {
   claimAssignment,
   recordQuestion,
+  refreshPullRequestRun,
   resumeRun,
   startOrResumeRun,
   startRun,
@@ -399,14 +400,16 @@ Deno.test("the installed command adds a verified order to a legacy PR run and re
     const legacy = await saved(fx, prs.runId);
     legacy.scope.goal = "oldest first";
     await saveRecord(legacy, before);
+    const { source } = orderedQueueSource();
+    await refreshPullRequestRun(prs.runId, source.pullRequests, before);
     await recordQuestion(prs.runId, {
       id: "hold-first",
       text: "Hold this PR?",
       from: `codex ${SESSION_A}`,
-      assignment: `pr:${REPO}#1`,
+      holds: "pull-request",
+      pullRequest: { repository: REPO, number: 1 },
       askedAt: new Date().toISOString(),
     }, before);
-    const { source } = orderedQueueSource();
     await fx.session(SESSION_B);
     const options = fx.options(SESSION_B);
     const command = () =>

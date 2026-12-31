@@ -1,10 +1,12 @@
-import { assertRejects } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { verifyNewWorkPolicy } from "../src/director/work_policy.ts";
+import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import {
   claimAssignment,
   finishAssignment,
   recordAssignmentProgress,
   recordOutcome,
+  requestDecision,
   startRun,
 } from "../src/director/run.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
@@ -39,6 +41,7 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
       );
     }
     const head = "a".repeat(40), base = "b".repeat(40), key = "webjamapps/web-jam-tools#2355";
+    let approved = true, unreadable = false;
     const source = {
       discover: discoverFixture,
       reviewRanks: () => Promise.resolve({ terra: 2, astra: 5 }),
@@ -67,7 +70,7 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
         }),
       queue: {
         inspect: (repository: string, number: number) =>
-          Promise.resolve({
+          unreadable ? Promise.reject(new Error("offline")) : Promise.resolve({
             pullRequest: {
               repository,
               number,
@@ -96,11 +99,13 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
               checks: "passed" as const,
               mergeable: "clean" as const,
               findings: {
-                reviews: [{
-                  submittedAt: "2026-12-18T09:00:00Z",
-                  body:
-                    "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra",
-                }],
+                reviews: approved
+                  ? [{
+                    submittedAt: "2026-12-18T09:00:00Z",
+                    body:
+                      "## PR Review Summary\n**✅ Approved**\n\n### Must Fix Items\n✅ None\n\n### Suggestions\n✅ None\n\n### Checklist Verification\n- **Mergeability**: ✅ Clean.\n\n### Nits\n✅ None\n\n🤖 Reviewed by Codex — GPT-6.3 Astra",
+                  }]
+                  : [],
                 comments: [],
               },
             },
@@ -119,6 +124,34 @@ Deno.test("new work stops when four tracked PRs are approved", () =>
           source,
           options,
         ),
+      Error,
+      "queue",
+    );
+    approved = false;
+    const target = {
+      repository: EPIC_SCOPE.repository,
+      number: 2355,
+      worker: { tool: "codex" as const, model: "gpt-6.1-terra", effort: "high" },
+    };
+    await verifyNewWorkPolicy(run.runId, target, source, options);
+    for (let n = 1; n <= 4; n++) {
+      await requestDecision(
+        run.runId,
+        {
+          holds: "pull-request",
+          pullRequest: { repository: EPIC_SCOPE.repository, number: n },
+        },
+        `Review pull request ${n}?`,
+        options,
+      );
+    }
+    const queue = await refreshReviewQueue(run.runId, source.queue, undefined, options);
+    assertEquals([queue.ready, queue.uncertain, queue.mayAssignNewIssues], [0, 0, true]);
+    assertEquals(queue.items.map((item) => item.action), Array(4).fill("blocked"));
+    await verifyNewWorkPolicy(run.runId, target, source, options);
+    unreadable = true;
+    await assertRejects(
+      () => verifyNewWorkPolicy(run.runId, target, source, options),
       Error,
       "queue",
     );

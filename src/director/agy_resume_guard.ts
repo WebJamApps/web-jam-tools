@@ -19,7 +19,7 @@ import {
 import { type DirectorOptions, transitionContinuationLaunch } from "./run.ts";
 import { readRun } from "./store.ts";
 import { verifyAgySession } from "./agy.ts";
-import { agyWorkerIdle, resolveTerminalOrigin, sameTerminalOrigin } from "./terminal_capacity.ts";
+import { agyWorkerIdle, sameTerminalOrigin, savedTerminalFailure } from "./terminal_capacity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 
 export interface AgyResumeGuardOptions extends DirectorOptions {
@@ -73,6 +73,7 @@ export async function verifyAgyResume(
   const assignment = activeAssignment(saved.record, key);
   const continuation = assignment?.continuation;
   const reviewer = assignment?.issueReviewer ?? assignment?.prAction?.reviewer;
+  if (continuation?.withdrawal) return false;
   const launch = continuation?.launch;
 
   let guardOptions: DirectorOptions = options;
@@ -171,14 +172,10 @@ export async function verifyAgyResume(
   if (hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))) {
     return await refuse("blocking-question", "A pending question blocks continuation");
   }
-  if (continuation.terminalOrigin) {
-    const originMatch = sameTerminalOrigin(
-      continuation.terminalOrigin,
-      await resolveTerminalOrigin(options),
-    );
-    if (originMatch !== true) {
-      return await refuse("terminal-mismatch", "Terminal origin does not match the reservation");
-    }
+  const terminalFailure = await savedTerminalFailure(continuation.terminalOrigin, options);
+  if (terminalFailure) {
+    options.reportTerminalFailure?.(terminalFailure);
+    return false;
   }
   const realPath = options.realPath ?? Deno.realPath;
   try {
@@ -247,6 +244,7 @@ export async function verifyAgyResume(
         continuationId,
         {
           state: "delivering",
+          expectedTerminalOrigin: continuation.terminalOrigin,
           ...(tokenDigest ? { expectedTokenDigest: tokenDigest } : {}),
         },
         guardOptions,
@@ -265,9 +263,23 @@ export async function verifyAgyResume(
     if (!("record" in latest)) return false;
     const latestAssignment = activeAssignment(latest.record, key);
     if (
-      !latestAssignment ||
+      !latestAssignment || latestAssignment.continuation?.id !== continuationId ||
+      latestAssignment.continuation.outcome !== undefined ||
+      sameTerminalOrigin(
+          latestAssignment.continuation.terminalOrigin,
+          continuation.terminalOrigin,
+        ) !== true ||
+      sameCoordinator(latest.record.coordinator, coordinator) === false ||
       hasBlockingQuestion(latest.record, key, assignmentAllowances(latestAssignment))
     ) {
+      return false;
+    }
+    const failure = await savedTerminalFailure(
+      latestAssignment.continuation.terminalOrigin,
+      options,
+    );
+    if (failure) {
+      options.reportTerminalFailure?.(failure);
       return false;
     }
   }
@@ -289,6 +301,7 @@ if (import.meta.main) {
           prompt: Deno.args[5],
           enforceNestedRoute: true,
           recordLaunchState: true,
+          reportTerminalFailure: (reason) => console.error(reason),
         },
       )
     ) Deno.exit(1);

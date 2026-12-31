@@ -162,17 +162,19 @@ export async function verifyExternalReceipt(
   }
   const users = rows.filter((row) => row.type === "USER_INPUT" && row.source === "USER_EXPLICIT");
   const last = rows.findLast(relevantAgy);
-  const content = users[0]?.content;
-  const wrapped = typeof content === "string"
-    ? content.match(
-      /^<USER_REQUEST>\n([\s\S]*)\n<\/USER_REQUEST>(?:\n<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?(?:\n<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>)?$/,
-    )
-    : null;
-  const actual = wrapped ? wrapped[1] : content;
+  const actual = agyPrompt(users[0]?.content);
   return users.length === 1 && typeof actual === "string" &&
     await invocationDigest(actual) === receipt.promptDigest &&
     typeof users[0].step_index === "number" && users[0].step_index > Number(receipt.priorTurn) &&
     terminalAgy(last) && typeof last?.step_index === "number" &&
     last.step_index > users[0].step_index &&
     rows.indexOf(last) > rows.indexOf(users[0]);
+}
+
+export function agyPrompt(content: unknown) {
+  if (typeof content !== "string") return;
+  const wrapped = content.match(
+    /^<USER_REQUEST>\n([\s\S]*)\n<\/USER_REQUEST>(?:\n<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>)?(?:\n<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>)?$/,
+  );
+  return wrapped ? wrapped[1] : content;
 }

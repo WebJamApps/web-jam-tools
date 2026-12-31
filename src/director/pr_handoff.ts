@@ -46,7 +46,7 @@ import {
   activeAssignment,
   type Assignment,
   assignmentAllowances,
-  hasBlockingQuestion,
+  blocksRunningWork,
   observedRepairWorkerSession,
   reportedTurn,
   type RunRecord,
@@ -260,7 +260,7 @@ export async function finishPrHandoff(
   const prNumber = assignment.pullRequest.number;
   if (
     "record" in saved &&
-    hasBlockingQuestion(saved.record, key, assignmentAllowances(assignment))
+    blocksRunningWork(saved.record, key, assignmentAllowances(assignment))
   ) {
     throw new DirectorRefusal(
       "conflict",
@@ -773,6 +773,7 @@ export async function preparePrHandoff(
     );
   const expected = reservedInspection(initial.item, link ? runId : undefined, consuming);
   const action = {
+    ...(target.skill === "fix-pr" ? { title: initial.item.pullRequest.title } : {}),
     ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
     inspectionDigest: await inspectionDigest(
       expected,

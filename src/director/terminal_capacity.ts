@@ -51,16 +51,26 @@ export interface TmuxPaneInfo {
 
 export interface SharedCodexTerminalCheck {
   ok: boolean;
+  /** Internal verifier outcome code, never displayed. */
+  failureCode?: string;
   /** Safe, static failure reason when verification fails; never contains process args, env, or session IDs. */
   failureReason?: string;
   /** In-memory process pairing key for two-pass verification; never logged or persisted. */
   pairingKey?: string;
+  /** Verified live sibling thread IDs, kept only in memory. */
+  siblingThreads?: string[];
 }
+
+export type TerminalProofPurpose = "unique" | "capacity";
 
 export interface TerminalOriginResolution {
   origin?: TerminalOrigin;
   /** Safe, static explanation of which verification failed (never contains process args, env, or session IDs). */
   failureReason?: string;
+  /** The shared-pane membership could not be established for capacity accounting. */
+  capacityBlocked?: boolean;
+  /** Ephemeral native evidence, never persisted or shown to the operator. */
+  siblingListings?: Map<string, NativeListing>;
 }
 
 export interface AgyProcessInfo {
@@ -71,6 +81,8 @@ export interface AgyProcessInfo {
 
 export interface ExternalLocalJob {
   id: string;
+  /** An independently verified sibling listing entry, not the caller's native worker. */
+  siblingNative?: boolean;
   tool?: WorkerTool | "helper";
   sessionRef?: string;
   handoffId?: string;
@@ -163,6 +175,7 @@ done`;
 }
 
 export interface CountedLiveJob {
+  holdReason?: string;
   id: string;
   source: "handoff" | "native" | "external";
   kind: "running" | "pending-launch" | "uncertain" | "unattributed-origin";
@@ -177,7 +190,10 @@ export interface TerminalCapacityReport {
   originFailure?: string;
   occupied: number;
   remaining: number;
+  /** Jobs proven to belong to the current terminal. */
   jobs: CountedLiveJob[];
+  /** Jobs that could belong here but whose origin is not proven. */
+  uncertainJobs: CountedLiveJob[];
   elsewhereCount: number;
   finishedClaimCount: number;
   /** The assignments that may still spend, wherever they run and however their places are counted. */
@@ -188,8 +204,13 @@ export interface TerminalCapacityReport {
 const TTY_PATH_RE = /^\/dev\/(?:pts\/[0-9]+|tty[A-Za-z0-9_.-]+)$/;
 const TMUX_PANE_RE = /^%[0-9]+$/;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+/** Terminal session IDs are not worker conversation IDs; existing clean IDs may contain colons. */
+function validTerminalSessionId(value: string): boolean {
+  return value.length > 0 && value === value.trim() && !/[\r\n\0]/.test(value);
+}
 const CODEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const PAIRING_KEY_RE = /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*:\d+-\d+-\d+:\d+-\d+-\d+$/;
+const PAIRING_KEY_RE =
+  /^\d+:\d+:\d+:\d+:\d+-\d+(?:,\d+-\d+)*:\d+-\d+-\d+:\d+-\d+-\d+:[a-f0-9]{64}$/;
 const DEFAULT_TERMINAL_PROBE_TIMEOUT_MS = 5_000;
 
 const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
@@ -202,6 +223,8 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   thread_lock_unreadable:
     "file lock table could not be read to verify the Codex thread writer lock",
   thread_lock_competing: "another process holds a competing lock on the Codex thread writer lock",
+  sibling_lock_unreadable: "a sibling Codex writer lock could not be verified",
+  sibling_lock_competing: "a sibling Codex writer has a competing lock",
   thread_lock_not_held:
     "caller Codex app server does not hold the exclusive writer lock for this thread",
   thread_binding_missing: "Codex thread has no verified terminal snapshot binding",
@@ -217,7 +240,7 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   server_not_listening: "caller Codex app server is not listening on the installed control socket",
   pane_process_missing: "claimed tmux pane process is not running",
   no_connected_pane_client:
-    "no live interactive Codex client connected to the shared server was found in the claimed tmux pane",
+    "Director cannot link this conversation to a live Codex client in the recorded pane.",
   ambiguous_pane_clients: "multiple live interactive Codex clients matched the claimed tmux pane",
   verification_changed: "interactive Codex client verification changed during check",
 };
@@ -522,7 +545,8 @@ is_competing_snapshot_predating() {
  *    Codex client inside the claimed tmux pane (attached to the pane tty) holds an established
  *    bidirectional Unix domain socket pair to that daemon.
  * 4. Across both verification passes, the server PID/PPID, client PID/PPID, and exact kernel
- *    socket connection inode pair remain unchanged.
+ *    socket connection inode pair remain unchanged. Only job accounting can group stable
+ *    sibling conversations. A unique session is still required by default.
  *
  * Reads only `/proc/<pid>/status` (`Name`, `PPid`), `/proc/<pid>/exe`, `/proc/<pid>/fd/*`,
  * `TMUX`/`TMUX_PANE` lines from the thread's shell snapshot, and kernel Unix socket pairs from
@@ -535,6 +559,7 @@ async function defaultVerifySharedCodexTerminal(
   threadId: string,
   env: (name: string) => string | undefined,
   timeoutMs: number,
+  purpose: TerminalProofPurpose,
   expectedPairingKey?: string,
 ): Promise<SharedCodexTerminalCheck> {
   if (
@@ -563,6 +588,7 @@ thread_id=$5
 expected_tmux_sock=$6
 expected_tmux_srv_pid=$7
 expected_tmux_pane=$8
+purpose=$9
 server_bin="$home/.codex/packages/app-server-daemon/current/bin/codex"
 client_bin="$home/.codex/packages/standalone/current/bin/codex"
 control_link="$home/.codex/app-server-control/app-server-control.sock"
@@ -623,10 +649,18 @@ parse_snapshot_tmux() {
   return 0
 }
 
-verify_exclusive_lock() {
-  local fail_not_held=$1 fail_competing=$2
+# The caller must own a writer lock. For siblings only, record a verified absence
+# separately from an existing unlocked inode. Neither result retires a job.
+check_writer_lock() {
+  local fail_not_held=$1 fail_competing=$2 thread_lock=$3 role=$4
+  if [[ "$role" == sibling && ! -e "$thread_lock" && ! -L "$thread_lock" ]]; then
+    lock_devino_key=absent
+    return 0
+  fi
   local lstat lmaj lmin lino locks_snap line _idx ltype _lcls lmode lpid ldevino _start _end
   local dmaj dmin dino
+  local fail_unreadable=thread_lock_unreadable
+  [[ "$role" == sibling ]] && fail_unreadable=sibling_lock_unreadable
   if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
     printf 'FAIL:%s\\n' "$fail_not_held"
     exit 0
@@ -634,12 +668,12 @@ verify_exclusive_lock() {
   lstat=$(stat -c '%Hd:%Ld:%i' "$thread_lock" 2>/dev/null || true)
   IFS=: read -r lmaj lmin lino <<< "$lstat"
   if [[ ! "$lmaj" =~ ^[0-9]+$ || ! "$lmin" =~ ^[0-9]+$ || ! "$lino" =~ ^[0-9]+$ ]]; then
-    printf 'FAIL:thread_lock_unreadable\\n'
+    printf 'FAIL:%s\\n' "$fail_unreadable"
     exit 0
   fi
   lock_devino_key="$lmaj-$lmin-$lino"
   locks_snap=$(<"/proc/locks") 2>/dev/null || {
-    printf 'FAIL:thread_lock_unreadable\\n'
+    printf 'FAIL:%s\\n' "$fail_unreadable"
     exit 0
   }
   local server_ex=0 competing=0
@@ -662,6 +696,10 @@ verify_exclusive_lock() {
     exit 0
   fi
   if (( server_ex == 0 )); then
+    if [[ "$role" == sibling ]]; then
+      lock_devino_key="unlocked-$lock_devino_key"
+      return 0
+    fi
     printf 'FAIL:%s\\n' "$fail_not_held"
     exit 0
   fi
@@ -718,7 +756,7 @@ if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
   printf 'FAIL:thread_lock_missing\\n'
   exit 0
 fi
-verify_exclusive_lock thread_lock_not_held thread_lock_competing
+check_writer_lock thread_lock_not_held thread_lock_competing "$thread_lock" caller
 first_lock_key=$lock_devino_key
 
 newest_snap=; snap_ts_ns=0; snap_tie=0
@@ -960,7 +998,18 @@ if ! is_snapshot_fresh_for_client "$snap_ts_ns" "$snap_mtime_ns" "$client_start_
   exit 0
 fi
 
-# Reject if another thread has a relevant snapshot that claims this pane OR cannot be ruled out (unreadable/ambiguous/malformed).
+# Compare only validated UUID keys. A conversation claiming this client cannot
+# also claim another location, even if the conflicting record sorts first.
+ambiguous_binding() { printf 'FAIL:thread_binding_ambiguous\\n'; exit 0; }
+lock_dir="$home/.codex/thread-writer-locks"
+[[ -d "$lock_dir" && ! -L "$lock_dir" && -O "$lock_dir" && -r "$lock_dir" && -x "$lock_dir" ]] || {
+  printf 'FAIL:thread_lock_unreadable\\n'
+  exit 0
+}
+[[ -d "$snap_dir" && -r "$snap_dir" && -x "$snap_dir" ]] || ambiguous_binding
+declare -A locations latest ties live_siblings
+evidence="$start_ticks"
+
 for other_snap in "$snap_dir/"*.sh; do
   obase=\${other_snap##*/}
   if [[ ! "$obase" =~ ^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.([0-9]+)\\.sh$ ]]; then
@@ -968,41 +1017,60 @@ for other_snap in "$snap_dir/"*.sh; do
   fi
   other_thread=\${BASH_REMATCH[1]}
   other_ts=\${BASH_REMATCH[2]}
-  [[ "$other_thread" == "$thread_id" ]] && continue
-  if ! normalize_ts_ns "$other_ts"; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
-  fi
+  [[ "$other_thread" == "$thread_id" && "$purpose" != capacity ]] && continue
+  normalize_ts_ns "$other_ts" || ambiguous_binding
   other_ts_ns=$norm_ns
   if is_competing_snapshot_predating "$other_ts_ns" "$norm_unit_ns" "$client_start_lower_ns" "$snap_ts_ns"; then
     continue
   fi
-  if [[ ! -f "$other_snap" || -L "$other_snap" || ! -O "$other_snap" || ! -r "$other_snap" ]]; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
-  fi
+  [[ -f "$other_snap" && ! -L "$other_snap" && -O "$other_snap" && -r "$other_snap" ]] || ambiguous_binding
   parse_snapshot_tmux "$other_snap"
   other_rc=$?
-  if (( other_rc == 3 )); then
-    # Clean non-tmux snapshot (neither TMUX nor TMUX_PANE present).
-    continue
+  location=elsewhere
+  if (( other_rc == 0 )); then
+    IFS=, read -r osock osrv orest <<< "$parsed_tmux"
+    [[ "$osock" == /* && "$osrv" =~ ^[0-9]+$ && -n "$orest" && "$parsed_pane" =~ ^%[0-9]+$ ]] || ambiguous_binding
+    osock_real=$(readlink -f "$osock" 2>/dev/null || printf '%s' "$osock")
+    if [[ "$osock_real" == "$expected_tmux_sock" && "$osrv" == "$expected_tmux_srv_pid" && "$parsed_pane" == "$expected_tmux_pane" ]]; then
+      [[ "$purpose" == capacity ]] || ambiguous_binding
+      location=here
+    fi
+  elif (( other_rc != 3 )); then
+    ambiguous_binding
   fi
-  if (( other_rc != 0 )); then
-    # Unreadable, partial, or conflicting assignments: cannot rule out a competing claim on this pane.
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
+  [[ "\${locations[$other_thread]:-$location}" == "$location" ]] || ambiguous_binding
+  locations[$other_thread]=$location
+  [[ "$location" == here ]] || continue
+
+  other_mtime_ns=$(date -r "$other_snap" +%s%N 2>/dev/null) || ambiguous_binding
+  is_snapshot_fresh_for_client "$other_ts_ns" "$other_mtime_ns" "$client_start_upper_ns" || ambiguous_binding
+  if (( other_ts_ns > \${latest[$other_thread]:-0} )); then
+    latest[$other_thread]=$other_ts_ns
+    ties[$other_thread]=0
+  elif (( other_ts_ns == \${latest[$other_thread]:-0} )); then
+    ties[$other_thread]=1
   fi
-  IFS=, read -r osock osrv orest <<< "$parsed_tmux"
-  if [[ -z "$osock" || "$osock" != /* || ! "$osrv" =~ ^[0-9]+$ || -z "$orest" || ! "$parsed_pane" =~ ^%[0-9]+$ ]]; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
+  if [[ "$other_thread" == "$thread_id" ]]; then
+    lock_devino_key=$first_lock_key
+  else
+    check_writer_lock sibling_lock_unreadable sibling_lock_competing "$lock_dir/$other_thread.lock" sibling
+    if [[ "$lock_devino_key" != absent && "$lock_devino_key" != unlocked-* ]]; then
+      live_siblings[$other_thread]=1
+    fi
   fi
-  osock_real=$(readlink -f "$osock" 2>/dev/null || printf '%s' "$osock")
-  if [[ "$osock_real" == "$expected_tmux_sock" && "$osrv" == "$expected_tmux_srv_pid" && "$parsed_pane" == "$expected_tmux_pane" ]]; then
-    printf 'FAIL:thread_binding_ambiguous\\n'
-    exit 0
-  fi
+  # Bind membership, inode, parsed location and lock state across the two probes.
+  # Only the digest leaves the verifier, never paths, shell contents or thread IDs.
+  identity=$(stat -c '%Hd:%Ld:%i:%s:%y:%z' "$other_snap" 2>/dev/null) || ambiguous_binding
+  printf -v row '%q ' "$obase" "$identity" "$parsed_tmux" "$parsed_pane" "$lock_devino_key"
+  evidence+=" $row"
 done
+if [[ "$purpose" == capacity ]]; then
+  [[ "\${latest[$thread_id]}" == "$snap_ts_ns" ]] || ambiguous_binding
+  for tie in "\${ties[@]}"; do
+    (( tie == 0 )) || ambiguous_binding
+  done
+fi
+digest=$(printf '%s' "$evidence" | sha256sum) || ambiguous_binding
 
 read_status "$server_pid" && [[ "$st_name" == codex && "$st_ppid" == "$server_ppid" && "/proc/$server_pid/exe" -ef "$server_bin" ]] || {
   printf 'FAIL:verification_changed\\n'
@@ -1023,17 +1091,18 @@ if (( still_holds_lock == 0 )); then
   printf 'FAIL:verification_changed\\n'
   exit 0
 fi
-verify_exclusive_lock verification_changed verification_changed
+check_writer_lock verification_changed verification_changed "$thread_lock" caller
 if [[ "$lock_devino_key" != "$first_lock_key" ]]; then
   printf 'FAIL:verification_changed\\n'
   exit 0
 fi
-pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid:$verified_conn_sig:$first_lock_key:$snap_devino_key"
+pair="$server_pid:$server_ppid:$verified_client:$verified_client_ppid:$verified_conn_sig:$first_lock_key:$snap_devino_key:\${digest%% *}"
 if [[ -n "$expected" && "$pair" != "$expected" ]]; then
   printf 'FAIL:verification_changed\\n'
   exit 0
 fi
-printf 'OK:%s\\n' "$pair"`;
+sibling_csv=$(printf '%s\\n' "\${!live_siblings[@]}" | LC_ALL=C sort | paste -sd, -)
+printf 'OK:%s|%s\\n' "$pair" "$sibling_csv"`;
   try {
     const result = await runBoundedCommand(
       "/bin/bash",
@@ -1049,6 +1118,7 @@ printf 'OK:%s\\n' "$pair"`;
         observedSocket,
         String(pane.serverPid),
         pane.paneId,
+        purpose,
       ],
       safeEnv,
       timeoutMs,
@@ -1067,15 +1137,21 @@ printf 'OK:%s\\n' "$pair"`;
     }
     const output = result.stdout.trim();
     if (output.startsWith("OK:")) {
-      const pairingKey = output.slice(3);
-      if (PAIRING_KEY_RE.test(pairingKey)) {
-        return { ok: true, pairingKey };
+      const [pairingKey, siblingCsv, extra] = output.slice(3).split("|");
+      const siblingThreads = siblingCsv ? siblingCsv.split(",") : [];
+      if (
+        PAIRING_KEY_RE.test(pairingKey) && extra === undefined &&
+        siblingCsv !== undefined && siblingThreads.every((id) => CODEX_UUID_RE.test(id)) &&
+        new Set(siblingThreads).size === siblingThreads.length
+      ) {
+        return { ok: true, pairingKey, siblingThreads };
       }
     }
     if (output.startsWith("FAIL:")) {
       const code = output.slice(5);
       return {
         ok: false,
+        failureCode: code,
         failureReason: SHARED_TERMINAL_FAILURE_REASONS[code] ??
           "shared Codex server terminal verification failed",
       };
@@ -1169,9 +1245,18 @@ function validOrigin(origin: TerminalOrigin | undefined): TerminalOrigin | undef
     if (
       !origin.tmuxSocket?.startsWith("/") ||
       !Number.isSafeInteger(origin.tmuxServerPid) || (origin.tmuxServerPid ?? 0) <= 0 ||
-      !origin.tmuxPane || !TMUX_PANE_RE.test(origin.tmuxPane)
+      !origin.tmuxPane || !TMUX_PANE_RE.test(origin.tmuxPane) ||
+      origin.id !== `tmux:${origin.tmuxSocket}:${origin.tmuxServerPid}:${origin.tmuxPane}`
     ) return undefined;
   }
+  if (
+    origin.kind === "tty" &&
+    (!origin.tty || !TTY_PATH_RE.test(origin.tty) || origin.id !== `tty:${origin.tty}`)
+  ) return undefined;
+  if (
+    origin.kind === "session" &&
+    (!origin.id.startsWith("session:") || !validTerminalSessionId(origin.id.slice(8)))
+  ) return undefined;
   return origin;
 }
 
@@ -1189,9 +1274,15 @@ function validOrigin(origin: TerminalOrigin | undefined): TerminalOrigin | undef
  */
 export async function resolveTerminalOriginDetail(
   options: DirectorOptions = {},
+  purpose: TerminalProofPurpose = "unique",
 ): Promise<TerminalOriginResolution> {
   if (options.readTerminalOrigin) {
-    const origin = validOrigin(await options.readTerminalOrigin());
+    let origin: TerminalOrigin | undefined;
+    try {
+      origin = validOrigin(await options.readTerminalOrigin());
+    } catch {
+      return { failureReason: "supplied terminal origin could not be read" };
+    }
     return origin
       ? { origin }
       : { failureReason: "supplied terminal origin is missing or invalid" };
@@ -1246,6 +1337,7 @@ export async function resolveTerminalOriginDetail(
       tmuxPane: info.paneId,
       tty: info.paneTty,
     };
+    let siblingListings: Map<string, NativeListing> | undefined;
     const requireOwnershipCheck = Boolean(
       options.readCallerPids || options.verifySharedCodexTerminal ||
         (!options.readCallerAncestry && !options.readTmuxPane),
@@ -1296,7 +1388,7 @@ export async function resolveTerminalOriginDetail(
         expectedPairingKey?: string,
       ): Promise<SharedCodexTerminalCheck> =>
         options.verifySharedCodexTerminal
-          ? options.verifySharedCodexTerminal(targetPane, expectedPairingKey, threadId!)
+          ? options.verifySharedCodexTerminal(targetPane, expectedPairingKey, threadId!, purpose)
           : defaultVerifySharedCodexTerminal(
             home!,
             observedSocket,
@@ -1304,8 +1396,19 @@ export async function resolveTerminalOriginDetail(
             threadId!,
             env,
             probeTimeoutMs,
+            purpose,
             expectedPairingKey,
           );
+      const siblingFailureCodes = new Set([
+        "thread_binding_ambiguous",
+        "sibling_lock_unreadable",
+        "sibling_lock_competing",
+        "verification_changed",
+      ]);
+      const failedShared = (failureReason: string, siblingUncertain: boolean) => ({
+        failureReason,
+        ...(purpose === "capacity" && siblingUncertain ? { capacityBlocked: true } : {}),
+      });
       let firstCheck: SharedCodexTerminalCheck;
       try {
         firstCheck = await verifyShared(info);
@@ -1313,17 +1416,18 @@ export async function resolveTerminalOriginDetail(
         return { failureReason: "shared Codex server terminal verification could not be read" };
       }
       if (!firstCheck.ok) {
-        return {
-          failureReason: firstCheck.failureReason ??
-            "shared Codex server terminal verification failed",
-        };
+        return failedShared(
+          firstCheck.failureReason ?? "shared Codex server terminal verification failed",
+          siblingFailureCodes.has(firstCheck.failureCode ?? ""),
+        );
       }
+      const sawSiblings = (firstCheck.siblingThreads?.length ?? 0) > 0;
       if (!firstCheck.pairingKey) {
-        return { failureReason: SHARED_TERMINAL_FAILURE_REASONS.verification_changed };
+        return failedShared(SHARED_TERMINAL_FAILURE_REASONS.verification_changed, sawSiblings);
       }
       const secondPane = await readPane();
       if (!secondPane.ok) {
-        return { failureReason: "tmux pane state changed during verification" };
+        return failedShared("tmux pane state changed during verification", sawSiblings);
       }
       const secondSocket = await canonicalPath(secondPane.info.socketPath);
       if (
@@ -1333,25 +1437,63 @@ export async function resolveTerminalOriginDetail(
         secondPane.info.paneTty !== info.paneTty ||
         secondPane.info.panePid !== info.panePid
       ) {
-        return { failureReason: "tmux pane state changed during verification" };
+        return failedShared("tmux pane state changed during verification", sawSiblings);
       }
       let secondCheck: SharedCodexTerminalCheck;
       try {
         secondCheck = await verifyShared(secondPane.info, firstCheck.pairingKey);
       } catch {
-        return { failureReason: "shared Codex server terminal verification could not be read" };
+        return failedShared(
+          "shared Codex server terminal verification could not be read",
+          sawSiblings,
+        );
       }
       if (
         !secondCheck.ok || !secondCheck.pairingKey ||
-        secondCheck.pairingKey !== firstCheck.pairingKey
+        secondCheck.pairingKey !== firstCheck.pairingKey ||
+        JSON.stringify(secondCheck.siblingThreads ?? []) !==
+          JSON.stringify(firstCheck.siblingThreads ?? [])
       ) {
-        return {
-          failureReason: secondCheck.failureReason ??
-            SHARED_TERMINAL_FAILURE_REASONS.verification_changed,
-        };
+        return failedShared(
+          secondCheck.failureReason ?? SHARED_TERMINAL_FAILURE_REASONS.verification_changed,
+          sawSiblings || JSON.stringify(secondCheck.siblingThreads ?? []) !==
+              JSON.stringify(firstCheck.siblingThreads ?? []) ||
+            siblingFailureCodes.has(secondCheck.failureCode ?? ""),
+        );
+      }
+      if (purpose === "capacity" && (secondCheck.siblingThreads?.length ?? 0) > 0) {
+        siblingListings = new Map();
+        try {
+          for (const id of secondCheck.siblingThreads!) {
+            if (!CODEX_UUID_RE.test(id) || id === threadId || siblingListings.has(id)) {
+              throw new Error("invalid sibling evidence");
+            }
+            const siblingOptions = {
+              ...options,
+              env: (name: string) => name === "CODEX_THREAD_ID" ? id : env(name),
+            };
+            const listing = options.readNativeListing
+              ? await options.readNativeListing(id, siblingOptions)
+              : await readNativeListing(id, siblingOptions);
+            siblingListings.set(id, listing);
+          }
+          const finalCheck = await verifyShared(secondPane.info, firstCheck.pairingKey);
+          if (
+            !finalCheck.ok || finalCheck.pairingKey !== firstCheck.pairingKey ||
+            JSON.stringify(finalCheck.siblingThreads ?? []) !==
+              JSON.stringify(secondCheck.siblingThreads ?? [])
+          ) {
+            throw new Error("sibling evidence changed");
+          }
+        } catch {
+          throw new DirectorRefusal(
+            "unreadable",
+            "Sibling native worker activity cannot be verified",
+          );
+        }
       }
     }
-    return { origin };
+    return { origin, ...(siblingListings ? { siblingListings } : {}) };
   }
   const tty = env("TTY");
   if (tty && TTY_PATH_RE.test(tty.trim())) {
@@ -1360,7 +1502,7 @@ export async function resolveTerminalOriginDetail(
   }
   const termSession = env("TERM_SESSION_ID");
   if (termSession !== undefined) {
-    if (termSession.trim() && !/[\r\n\0]/.test(termSession)) {
+    if (!/[\r\n\0]/.test(termSession) && validTerminalSessionId(termSession.trim())) {
       const clean = termSession.trim();
       return { origin: { kind: "session", id: `session:${clean}` } };
     }
@@ -1382,16 +1524,35 @@ export async function resolveTerminalOriginDetail(
  */
 export async function resolveTerminalOrigin(
   options: DirectorOptions = {},
+  purpose: TerminalProofPurpose = "unique",
 ): Promise<TerminalOrigin | undefined> {
-  return (await resolveTerminalOriginDetail(options)).origin;
+  return (await resolveTerminalOriginDetail(options, purpose)).origin;
 }
 
 export function sameTerminalOrigin(
   a: TerminalOrigin | undefined,
   b: TerminalOrigin | undefined,
 ): boolean | "unknown" {
-  if (!a || !b) return "unknown";
-  return a.id === b.id;
+  if (!validOrigin(a) || !validOrigin(b) || !a || !b) return "unknown";
+  if (a.kind !== b.kind || a.id !== b.id) return false;
+  if (a.kind === "tmux") {
+    return a.tmuxSocket === b.tmuxSocket && a.tmuxServerPid === b.tmuxServerPid &&
+      a.tmuxPane === b.tmuxPane;
+  }
+  if (a.kind === "tty") return !!a.tty && a.tty === b.tty;
+  return true;
+}
+
+/** Recheck a saved reservation without replacing or releasing it on uncertain evidence. */
+export async function savedTerminalFailure(
+  saved: TerminalOrigin | undefined,
+  options: DirectorOptions,
+): Promise<string | undefined> {
+  if (!validOrigin(saved)) return "The saved terminal is missing or invalid";
+  const current = await resolveTerminalOriginDetail(options, "capacity");
+  if (!current.origin) return `Terminal origin could not be verified: ${current.failureReason}`;
+  if (sameTerminalOrigin(saved, current.origin) !== true) return "The reserved terminal changed";
+  return undefined;
 }
 
 /** Direct reviews happen inside a coordinator's own session and take 0 background places. */
@@ -1420,8 +1581,12 @@ export function latestVerifiedTurnStatus(
 
 /** Terminal origin where the current handoff or active continuation is running. */
 export function assignmentOrigin(assignment: Assignment): TerminalOrigin | undefined {
-  if (assignment.continuation && !assignment.continuation.outcome) {
-    return assignment.continuation.terminalOrigin ?? assignment.handoffs.at(-1)?.terminalOrigin;
+  if (
+    assignment.continuation &&
+    (assignment.continuation.outcome?.status !== "observed" ||
+      assignment.continuation.outcome.attempted)
+  ) {
+    return assignment.continuation.terminalOrigin;
   }
   return assignment.handoffs.at(-1)?.terminalOrigin;
 }
@@ -1603,6 +1768,56 @@ export async function readCoordinatorNativeListing(
   }
 }
 
+/** Turn verified sibling listings into anonymous activity, matching a Director handoff once. */
+export async function siblingNativeJobs(
+  resolution: TerminalOriginResolution,
+  runs: RunRecord[],
+): Promise<ExternalLocalJob[]> {
+  const jobs: ExternalLocalJob[] = [];
+  const matchedHandoffs = new Set<string>();
+  for (const [sessionId, listing] of resolution.siblingListings ?? []) {
+    for (const [path, status] of Object.entries(listing)) {
+      if (path === "/root" || (status !== "running" && status !== "idle")) continue;
+      const matches: string[] = [];
+      for (const run of runs) {
+        if (
+          run.coordinator.sessionId !== sessionId &&
+          !run.previousCoordinators.some((prev) => prev.sessionId === sessionId)
+        ) continue;
+        for (const assignment of run.assignments.filter(isActive)) {
+          const handoff = assignment.handoffs.at(-1);
+          if (!handoff || assignment.worker.tool !== "codex") continue;
+          const target = assignment.skill === "fix-pr"
+            ? (assignment.pullRequest?.number ?? assignment.number)
+            : assignment.number;
+          const task = await nativeTaskName(
+            handoff.id,
+            assignment.repository,
+            target,
+            assignment.skill,
+            assignment.worker.model,
+            assignment.worker.effort,
+            assignment.prAction?.promptDigest,
+          );
+          if (path.split("/").at(-1) === task) matches.push(handoff.id);
+        }
+      }
+      if (matches.length > 1) throw new Error("Sibling native worker ownership is ambiguous");
+      const handoffId = matches[0];
+      const firstMatch = handoffId && !matchedHandoffs.has(handoffId);
+      if (handoffId) matchedHandoffs.add(handoffId);
+      jobs.push({
+        id: `sibling-native-${jobs.length}`,
+        tool: "helper",
+        siblingNative: true,
+        ...(firstMatch ? { handoffId } : {}),
+        terminalOrigin: resolution.origin,
+      });
+    }
+  }
+  return jobs;
+}
+
 /** Convert a legacy string[] native worker list into a NativeListing where each entry is "running". */
 export function nativeWorkersToListing(workers: readonly string[]): NativeListing {
   const listing: NativeListing = { "/root": "running" };
@@ -1612,10 +1827,7 @@ export function nativeWorkersToListing(workers: readonly string[]): NativeListin
   return listing;
 }
 
-function summarizeWaitReason(
-  jobs: CountedLiveJob[],
-  originFailure?: string,
-): string | undefined {
+function summarizeJobKinds(jobs: CountedLiveJob[]): string[] {
   const counts = {
     running: 0,
     pending: 0,
@@ -1645,17 +1857,35 @@ function summarizeWaitReason(
       } without origin`,
     );
   }
-  if (!parts.length) {
-    return originFailure ? `Terminal origin could not be verified (${originFailure})` : undefined;
+  return parts;
+}
+
+function summarizeWaitReason(
+  jobs: CountedLiveJob[],
+  uncertainJobs: CountedLiveJob[],
+  originFailure?: string,
+): string | undefined {
+  const details: string[] = [];
+  const local = summarizeJobKinds(jobs);
+  const possible = summarizeJobKinds(uncertainJobs).map((part) =>
+    part.replace("live local", "live")
+  );
+  if (local.length) details.push(`Blocked by ${local.join(", ")} in this terminal`);
+  if (possible.length) details.push(`${possible.join(", ")} could belong here`);
+  for (const job of [...jobs, ...uncertainJobs]) {
+    if (job.holdReason) details.push(job.summary);
   }
-  const base = `Blocked by ${parts.join(", ")} in this terminal`;
-  return originFailure ? `${base}; terminal origin could not be verified (${originFailure})` : base;
+  if (originFailure) details.push(`Terminal origin could not be verified (${originFailure})`);
+  return details.length ? details.join("; ") : undefined;
 }
 
 export interface CountTerminalJobsInput {
+  options?: DirectorOptions;
   currentTerminal?: TerminalOrigin;
   /** Safe static reason explaining why `currentTerminal` could not be verified. */
   terminalOriginFailure?: string;
+  /** Shared sibling membership is uncertain, so a place cannot be granted. */
+  capacityBlocked?: boolean;
   coordinatorSessionId: string;
   runs: RunRecord[];
   nativeListing: NativeListing;
@@ -1687,7 +1917,7 @@ export interface CountTerminalJobsInput {
 export async function countTerminalLiveJobs(
   input: CountTerminalJobsInput,
 ): Promise<TerminalCapacityReport> {
-  return (await surveyTerminalJobs(input)).report;
+  return (await surveyTerminalJobs(input, true)).report;
 }
 
 /**
@@ -1807,13 +2037,16 @@ export async function verifyPendingClaimNotRunning(input: {
 
 async function surveyTerminalJobs(
   input: CountTerminalJobsInput,
+  recover = false,
 ): Promise<{ report: TerminalCapacityReport; observed: ObservedAttempts }> {
+  input = { ...input, currentTerminal: validOrigin(input.currentTerminal) };
   const observed: ObservedAttempts = new Map();
   const limit = Math.max(
     0,
     Math.min(DIRECTOR_TERMINAL_LIMIT, input.budget ?? DIRECTOR_TERMINAL_LIMIT),
   );
   const counted = new Map<string, CountedLiveJob>();
+  const uncertainCounted = new Map<string, CountedLiveJob>();
   const representedNative = new Set<string>();
   const matchedExternalIndices = new Set<number>();
   const externalJobs = input.externalJobs ?? [];
@@ -1936,10 +2169,13 @@ async function surveyTerminalJobs(
         assignment.prAction?.worktree;
       const seen = new Set<string>(nativeStatus === "running" ? [UNATTRIBUTED] : []);
       const matchingIndices: number[] = [];
+      let localNativeWorker = nativeStatus === "running" || nativeStatus === "idle";
+      let observedHere = false;
       for (let i = 0; i < externalJobs.length; i++) {
         const ext = externalJobs[i];
+        // A sibling listing entry names no tool. It stands for a handoff that has no native path here.
         const matches = (!!ext.handoffId && ext.handoffId === handoff.id &&
-          ext.tool === assignment.worker.tool) ||
+          (ext.siblingNative ? !nativePath : ext.tool === assignment.worker.tool)) ||
           (!!ext.continuationId && continuations.has(ext.continuationId)) ||
           (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
           (!!ext.sessionRef && ext.tool === assignment.worker.tool &&
@@ -1950,6 +2186,10 @@ async function surveyTerminalJobs(
           anonymousMatches.get(i) === assignment;
         if (matches) {
           matchingIndices.push(i);
+          if (sameTerminalOrigin(ext.terminalOrigin, input.currentTerminal) === true) {
+            observedHere = true;
+            if (ext.siblingNative) localNativeWorker = true;
+          }
           seen.add(
             ext.continuationId && continuations.has(ext.continuationId)
               ? ext.continuationId
@@ -1987,7 +2227,28 @@ async function surveyTerminalJobs(
       const verifiedFinished = !contradictedByLiveProcess && (launchRetired(assignment) ||
         (!pendingLaunch && !uncertain && verifiedTurn !== undefined));
 
-      if (verifiedFinished) {
+      let holdReason: string | undefined;
+      const followup = recover && assignment.skill === "fix-pr" && assignment.continuation &&
+        (pendingLaunch || uncertain);
+      if (followup) {
+        const sharedSession = input.runs.some((r) =>
+          r.assignments.some((a) =>
+            a !== assignment &&
+            a.worker.tool === assignment.worker.tool &&
+            a.worker.sessionRef === assignment.worker.sessionRef
+          )
+        );
+        holdReason = seen.size
+          ? "matching worker activity"
+          : sharedSession
+          ? "worker session is ambiguous"
+          : await (await import("./terminal_recovery.ts")).terminalHold(
+            run,
+            assignment,
+            input.options ?? {},
+          );
+      }
+      if (verifiedFinished || (followup && !holdReason)) {
         finishedClaimCount++;
         continue;
       }
@@ -1996,8 +2257,9 @@ async function surveyTerminalJobs(
       // This job is live, pending launch, or uncertain. Check terminal origin.
       const origin = assignmentOrigin(assignment);
       const relation = sameTerminalOrigin(origin, input.currentTerminal);
-      if (relation === false && !nativePath) {
-        // Known live job in a different terminal: does not fill this terminal.
+      // A live local match still consumes a slot when the saved terminal disagrees.
+      // Its listing has already been deduplicated against this handoff.
+      if (relation === false && !localNativeWorker && !observedHere) {
         elsewhereCount++;
         continue;
       }
@@ -2011,14 +2273,24 @@ async function surveyTerminalJobs(
         : "running";
 
       const jobId = `handoff:${run.runId}:${assignment.key.toLowerCase()}:${handoff.id}`;
-      counted.set(jobId, {
+      const target = input.currentTerminal &&
+          (relation === true || (relation === "unknown" && localNativeWorker))
+        ? counted
+        : uncertainCounted;
+      const title = run.pullRequests?.find((item) =>
+        item.pullRequest.number === assignment.pullRequest?.number &&
+        item.pullRequest.repository === assignment.repository
+      )?.pullRequest.title ?? assignment.prAction?.title;
+      target.set(jobId, {
         id: jobId,
         source: "handoff",
         kind: jobKind,
         runId: run.runId,
         assignmentKey: assignment.key,
-        summary:
-          `${assignment.key} (${assignment.worker.tool} ${assignment.worker.model}, ${jobKind})`,
+        ...(holdReason ? { holdReason } : {}),
+        summary: holdReason
+          ? `${title ?? "Repair follow-up"} (${assignment.key}) — ${holdReason}`
+          : `${assignment.key} (${assignment.worker.tool} ${assignment.worker.model}, ${jobKind})`,
       });
     }
   }
@@ -2032,7 +2304,7 @@ async function surveyTerminalJobs(
       if (externalJobs[i].nativePath === path) matchedExternalIndices.add(i);
     }
     const jobId = `native:${path}`;
-    counted.set(jobId, {
+    (input.currentTerminal ? counted : uncertainCounted).set(jobId, {
       id: jobId,
       source: "native",
       kind: "running",
@@ -2059,12 +2331,14 @@ async function surveyTerminalJobs(
       : ext.nativePath
       ? `native:${ext.nativePath}`
       : `external:${ext.id}`;
-    if (seenExternalKeys.has(dedupKey) || counted.has(dedupKey)) continue;
+    if (seenExternalKeys.has(dedupKey) || counted.has(dedupKey) || uncertainCounted.has(dedupKey)) {
+      continue;
+    }
     seenExternalKeys.add(dedupKey);
     const kind: CountedLiveJob["kind"] = !ext.terminalOrigin && input.currentTerminal
       ? "unattributed-origin"
       : "running";
-    counted.set(dedupKey, {
+    (relation === true ? counted : uncertainCounted).set(dedupKey, {
       id: dedupKey,
       source: "external",
       kind,
@@ -2073,10 +2347,17 @@ async function surveyTerminalJobs(
   }
 
   const jobs = [...counted.values()];
-  const occupied = jobs.length;
-  const remaining = Math.max(0, limit - occupied);
-  const originFailure = !input.currentTerminal ? input.terminalOriginFailure : undefined;
-  const waitReason = remaining === 0 ? summarizeWaitReason(jobs, originFailure) : undefined;
+  const uncertainJobs = [...uncertainCounted.values()];
+  const occupied = jobs.length + uncertainJobs.length;
+  const remaining = input.currentTerminal && !input.capacityBlocked
+    ? Math.max(0, limit - occupied)
+    : 0;
+  const originFailure = !input.currentTerminal
+    ? input.terminalOriginFailure ?? "terminal origin is missing"
+    : undefined;
+  const waitReason = remaining === 0
+    ? summarizeWaitReason(jobs, uncertainJobs, originFailure)
+    : undefined;
   const report = {
     limit,
     ...(input.currentTerminal ? { origin: input.currentTerminal } : {}),
@@ -2084,6 +2365,7 @@ async function surveyTerminalJobs(
     occupied,
     remaining,
     jobs,
+    uncertainJobs,
     elsewhereCount,
     finishedClaimCount,
     observed: observedAssignments,

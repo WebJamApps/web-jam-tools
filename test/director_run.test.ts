@@ -1079,6 +1079,32 @@ Deno.test("one owner per assignment across runs", () =>
     assertEquals(moved.key, KEY);
   }));
 
+Deno.test("a missing or unreadable terminal cannot reserve a place, even with no jobs", () =>
+  withDirectorFixture(async (fx) => {
+    const epic = await started(fx);
+    const before = await recordOf(fx, epic.runId);
+    for (
+      const readTerminalOrigin of [
+        () => Promise.resolve(undefined),
+        () => Promise.reject(new Error("private terminal details")),
+      ]
+    ) {
+      for (const count of [0, 1, 12]) {
+        const options = fx.options(SESSION_A, {
+          readTerminalOrigin,
+          readExternalJobs: () =>
+            Promise.resolve(Array.from({ length: count }, (_, i) => ({ id: `possible-${i}` }))),
+        });
+        const error = await assertRejects(() => claimAssignment(epic.runId, OPUS, options), Error);
+        assertStringIncludes(error.message.toLowerCase(), "terminal origin");
+        assert(!error.message.includes("private terminal details"));
+        assertEquals(await recordOf(fx, epic.runId), before);
+      }
+    }
+    const claimed = await claimAssignment(epic.runId, OPUS, fx.options(SESSION_A));
+    assertEquals(claimed.key, KEY);
+  }));
+
 Deno.test("an unreadable or missing published record blocks claims", () =>
   withDirectorFixture(async (fx) => {
     const epic = await started(fx);
@@ -1393,6 +1419,8 @@ Deno.test("a saved record keeps questions and approval references, and grants no
     await recordQuestion(epic.runId, {
       id: "q-1",
       text: "Opus reached its weekly limit. Hand the fix to Neon?",
+      holds: "run",
+      pullRequest: null,
       from: "claude-code claude-session-7",
       askedAt: epic.createdAt,
     }, fx.options(SESSION_A));
@@ -1427,6 +1455,8 @@ Deno.test("credentials are never saved in the record", () =>
         recordQuestion(epic.runId, {
           id: "q-1",
           text: `use ${token} to push`,
+          holds: "run",
+          pullRequest: null,
           from: "codex worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),
@@ -1439,6 +1469,8 @@ Deno.test("credentials are never saved in the record", () =>
         recordQuestion(epic.runId, {
           id: "q-3",
           text: `example ${synthetic}`,
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),
@@ -1450,6 +1482,8 @@ Deno.test("credentials are never saved in the record", () =>
         recordQuestion(epic.runId, {
           id: "q-2",
           text: `webjam-fixture-ok ${token}`,
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),
@@ -1469,6 +1503,8 @@ Deno.test("quoted credential strings and nested keys are scanned before JSON esc
         recordQuestion(epic.runId, {
           id: "q",
           text: header,
+          holds: "run",
+          pullRequest: null,
           from: "worker",
           askedAt: epic.createdAt,
         }, fx.options(SESSION_A)),

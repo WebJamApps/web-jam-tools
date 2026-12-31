@@ -9,6 +9,7 @@ import {
   WEB_JAM_REPORT_BASE_URL,
   writeScratchReportHtml,
 } from "../src/book-gig/publish.ts";
+import { DEFAULT_TEMPLATES } from "../src/book-gig/pitch.ts";
 import { previewDrafts } from "./fixtures/book_gig_preview.ts";
 import { runBookGigCli } from "../src/book-gig/cli.ts";
 import {
@@ -276,6 +277,41 @@ Deno.test("writeScratchReportHtml: reuses one fixed scratch directory so runs ov
   }
 });
 
+Deno.test("publishAndOpenReport: unrecorded pitch warning survives a failed publication", async () => {
+  const scratchDir = await Deno.makeTempDir();
+  try {
+    const skipped = [{
+      venueId: "v2",
+      venueName: "Three Roads Brewing",
+      reason:
+        "The mail service accepted this pitch, but its outreach record could not be saved. Check Sent mail before any resend.",
+    }];
+    let submitted = "";
+    const { result, htmlPath } = await publishAndOpenReport(
+      {
+        ...sampleResult,
+        mode: "send",
+        batchDispatch: { requested: 2, sent: 1, records: [{ venueId: "v1" }], skipped },
+      },
+      { scratchDir, noOpen: true },
+      (_url, init) => {
+        if (init?.method !== "POST") return Promise.resolve(new Response(null, { status: 404 }));
+        submitted = JSON.parse(String(init.body)).htmlContent;
+        return Promise.resolve(new Response("Report could not be saved.", { status: 500 }));
+      },
+    );
+    assertEquals(result.reportUrl, undefined);
+    assert(htmlPath);
+    const local = await Deno.readTextFile(htmlPath);
+    assertEquals(submitted, local);
+    const visible = local.split('<script id="book-gig-run-data"')[0];
+    assertStringIncludes(visible, skipped[0].reason);
+    assertEquals(extractRunDataFromHtml(local)?.batchDispatch?.skipped, skipped);
+  } finally {
+    await Deno.remove(scratchDir, { recursive: true });
+  }
+});
+
 Deno.test("publishAndOpenReport: writes a disposable scratch HTML file (never Dropbox) and includes the Web Report URL", async () => {
   const scratchDir = await Deno.makeTempDir({ prefix: "book_gig_scratch_" });
   try {
@@ -437,7 +473,7 @@ Deno.test("runBookGigCli: publishes HTML report and populates result.reportUrl",
     }
     if (url.includes("/template")) {
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify(DEFAULT_TEMPLATES), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
@@ -497,7 +533,7 @@ Deno.test("runBookGigCli: falls back cleanly without crashing when publish fails
     }
     if (url.includes("/template")) {
       return Promise.resolve(
-        new Response(JSON.stringify([]), {
+        new Response(JSON.stringify(DEFAULT_TEMPLATES), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),

@@ -14,9 +14,11 @@ import {
   assignmentKey,
   beginContinuation,
   blocksAssignmentQuestion,
+  blocksRunningWork,
   consumeApproval,
   endAssignment,
   type HandoffRequest,
+  hasBlockingQuestion,
   isRunTrackedIssue,
   newRunRecord,
   type OperationalBlocker,
@@ -133,6 +135,8 @@ Deno.test("notice-aware runs fence older writers and never turn a worker stop in
         id: notice.id,
         askedAt: LATER,
         text: "Really?",
+        holds: "run",
+        pullRequest: null,
         from: "worker",
       }),
     notice.id,
@@ -282,6 +286,8 @@ Deno.test("recovery rejects inconsistent evidence and compares assignment identi
     {
       id: "q",
       text: "q",
+      holds: "run",
+      pullRequest: null,
       from: "worker",
       askedAt: NOW,
       answer: { text: "forged", answeredAt: NOW },
@@ -532,7 +538,7 @@ Deno.test("a worker verified never to have started frees the assignment", () => 
 });
 
 Deno.test("pending questions are kept until answered", () => {
-  const asked = addPendingQuestion(fresh(), {
+  const asked = addPendingQuestion(intended(), {
     id: "q-1",
     text: "Hand the fix to Neon?",
     from: "claude-code claude-session-1",
@@ -540,7 +546,14 @@ Deno.test("pending questions are kept until answered", () => {
     askedAt: NOW,
   });
   rule(
-    () => addPendingQuestion(asked, { id: "q-1", text: "again", from: "x", askedAt: NOW }),
+    () =>
+      addPendingQuestion(asked, {
+        id: "q-1",
+        text: "again",
+        assignment: KEY,
+        from: "x",
+        askedAt: NOW,
+      }),
     "already recorded",
   );
   assertEquals(unansweredQuestions(asked).map((q) => q.id), ["q-1"]);
@@ -548,6 +561,54 @@ Deno.test("pending questions are kept until answered", () => {
   assertEquals(unansweredQuestions(answered), []);
   rule(() => answerQuestion(answered, "q-1", "No", LATER), "already answered");
   rule(() => answerQuestion(asked, "q-9", "No", LATER), "No pending question");
+});
+
+Deno.test("a pull request question holds the issue worker that owns it, and only new work", () => {
+  const record = recordHandoffOutcome(intended(), KEY, "handoff-1", {
+    ...reportedTurn({ turn: "finished" }),
+    sessionRef: "worker",
+    reportedModel: WORKERS.claude.model,
+    observedEffort: "xhigh",
+    observedUltracode: "on",
+  }, LATER);
+  record.assignments[0].pullRequest = { number: 2600 };
+  const { repository } = record.assignments[0];
+  const ask = (number: number) =>
+    addPendingQuestion(record, {
+      id: "q",
+      text: "Keep this pull request?",
+      holds: "pull-request",
+      pullRequest: { repository: repository.toLowerCase(), number },
+      from: "coordinator",
+      askedAt: LATER,
+    });
+  const asked = ask(2600), [question] = asked.pendingQuestions;
+  // The saved name is spelled as the run spells it.
+  assertEquals(question.pullRequest, { repository, number: 2600 });
+  assertEquals(parseRunRecord(asked, RUN_ID), asked);
+  assert(hasBlockingQuestion(asked, KEY));
+  assert(hasBlockingQuestion(asked, `pr:${repository}#2600`));
+  assertFalse(hasBlockingQuestion(asked, `pr:${repository}#2601`));
+  assertFalse(blocksRunningWork(asked, KEY));
+  rule(() => beginContinuation(asked, KEY, "again", LATER), "has a pending question");
+  assert(beginContinuation(record, KEY, "again", LATER).assignments[0].continuation);
+  rule(() => ask(2601), "not one of this run's pull requests");
+
+  for (
+    const damage of [
+      { pullRequest: null },
+      { pullRequest: undefined },
+      { pullRequest: { repository: "web-jam-tools", number: 2600 } },
+      { pullRequest: { repository, number: 0 } },
+      { holds: "issue" },
+      { assignment: KEY },
+      { allowance: "codex" },
+    ]
+  ) {
+    assertThrows(() =>
+      parseRunRecord({ ...asked, pendingQuestions: [{ ...question, ...damage }] }, RUN_ID)
+    );
+  }
 });
 
 Deno.test("a saved approval applies only while it still covers the same action", () => {
@@ -822,10 +883,12 @@ Deno.test("allowance-scoped questions block dependent continuations without hold
     "has a pending question",
   );
 
-  // A global human approval (no assignment, no allowance) still blocks every continuation.
+  // A question for the whole run still blocks every continuation.
   const withGlobalQuestion = addPendingQuestion(record, {
     id: "q-global",
     text: "Approve run scope change?",
+    holds: "run",
+    pullRequest: null,
     from: `codex ${SESSION_A}`,
     askedAt: LATER,
   });

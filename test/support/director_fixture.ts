@@ -1,6 +1,7 @@
 import { emptyHistory } from "../fixtures/agent_messages.ts";
 import { join } from "@std/path";
 import type { DirectorOptions } from "../../src/director/run.ts";
+import type { PullRequest } from "../../src/director/pull_requests.ts";
 import type { RunScope } from "../../src/director/record.ts";
 import { ownershipLockPath, runPaths } from "../../src/director/store.ts";
 
@@ -171,7 +172,12 @@ export async function withDirectorFixture(
     },
     env(id) {
       if (!envs.has(id)) {
-        envs.set(id, { HOME: join(root, "home"), CODEX_HOME: codexHome, CODEX_THREAD_ID: id });
+        envs.set(id, {
+          HOME: join(root, "home"),
+          CODEX_HOME: codexHome,
+          CODEX_THREAD_ID: id,
+          TERM_SESSION_ID: "fixture",
+        });
       }
       return envs.get(id)!;
     },
@@ -183,6 +189,15 @@ export async function withDirectorFixture(
         readRoster: () => Promise.resolve([...FIXTURE_ROSTER]),
         readCallerAncestry: () => Promise.resolve(["bash", "codex", "tmux"]),
         readExternalJobs: () => Promise.resolve([]),
+        ...(!extra.env && !extra.readTmuxPane && !env.TMUX && !env.TMUX_PANE && !env.TTY &&
+            env.TERM_SESSION_ID === "fixture"
+          ? {
+            readTerminalOrigin: () =>
+              Promise.resolve({ kind: "session" as const, id: "session:fixture" }),
+          }
+          : {}),
+        readPullRequest: (repository, number) =>
+          Promise.resolve(openPullRequest(repository, number)),
         lockWaitMs: 5_000,
         ...extra,
       };
@@ -202,6 +217,20 @@ export const locksHeld = (runId: string, options: DirectorOptions): boolean[] =>
     using lock = Deno.openSync(path, { write: true });
     return !lock.tryLockSync(true);
   });
+/** What GitHub answers for an open pull request. */
+export const openPullRequest = (repository: string, number: number): PullRequest => ({
+  repository,
+  number,
+  title: `PR ${number}`,
+  state: "open",
+  draft: false,
+  owner: "author",
+  headRepository: repository,
+  headBranch: "feature",
+  head: "a".repeat(40),
+  baseBranch: "dev",
+  base: "b".repeat(40),
+});
 
 /** Every file under `dir` with its bytes, so a refused action can be shown to change nothing. */
 export async function snapshot(dir: string): Promise<Record<string, string>> {

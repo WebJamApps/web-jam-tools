@@ -3,6 +3,7 @@
 // so a mock backend answers the Gate 1 lookup (with the revision and run list), records and
 // returns Gate 2, and stores the weekend report the review is kept in between invocations.
 
+import { DEFAULT_TEMPLATES } from "../../src/book-gig/pitch.ts";
 import { runBookGigCli } from "../../src/book-gig/cli.ts";
 
 export const RUN_REVISION = "rev-1";
@@ -17,6 +18,7 @@ export function approvedRunRoutes(
   let gate2: Record<string, unknown> | null = null;
   const json = (body: unknown, status = 200) => Promise.resolve(Response.json(body, { status }));
   return (url: string, init?: RequestInit): Promise<Response> | null => {
+    if (url.endsWith("/template")) return json(DEFAULT_TEMPLATES);
     const post = init?.method === "POST";
     if (url.includes("/outreach/approval/venue-set")) {
       return json({

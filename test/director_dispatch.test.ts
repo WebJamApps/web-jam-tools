@@ -254,7 +254,7 @@ Deno.test("a question before a Codex launch leaves the public command ready to r
     await assertRejects(
       () => directorCommand([...command, "Fixture"], { ...options, director: asking }),
       Error,
-      "has a pending question",
+      "Waiting for Josh to answer a question that holds this work",
     );
     assertEquals([asked, await cli.calls()], [true, []]);
     const held = async () => {

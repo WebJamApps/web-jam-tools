@@ -18,7 +18,7 @@ import {
   Gate2ReviewSession,
   isExplicitWholeBatchApproval,
 } from "../src/book-gig/gate2.ts";
-import { renderPitch } from "../src/book-gig/pitch.ts";
+import { DEFAULT_TEMPLATES, renderPitch } from "../src/book-gig/pitch.ts";
 import type { CandidateVenue, PitchEmail, TargetWeekend } from "../src/book-gig/types.ts";
 import { namingShown } from "./fixtures/shown_list.ts";
 
@@ -758,7 +758,7 @@ Deno.test("runBookGigCli: --record-gate2 refuses when explicit whole-batch appro
         return Promise.resolve(mockPreviewResponse(sampleCandidates, sampleWeekend, urlStr));
       }
       if (urlStr.includes("/template")) {
-        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        return Promise.resolve(new Response(JSON.stringify(DEFAULT_TEMPLATES), { status: 200 }));
       }
       if (urlStr.includes("/outreach/approval/draft-fingerprints")) {
         gate2Recorded = true;
@@ -836,7 +836,7 @@ Deno.test("runBookGigCli: --tweak-venue applies tweak, re-renders, holds in loop
         return Promise.resolve(mockPreviewResponse(sampleCandidates, sampleWeekend, urlStr));
       }
       if (urlStr.includes("/template")) {
-        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        return Promise.resolve(new Response(JSON.stringify(DEFAULT_TEMPLATES), { status: 200 }));
       }
       if (urlStr.includes("/outreach/approval/draft-fingerprints")) {
         gate2Recorded = true;
@@ -909,7 +909,7 @@ Deno.test("runBookGigCli: --record-gate2 with --confirm-all records draft finger
         return Promise.resolve(mockPreviewResponse(sampleCandidates, sampleWeekend, urlStr));
       }
       if (urlStr.includes("/template")) {
-        return Promise.resolve(new Response(JSON.stringify([]), { status: 200 }));
+        return Promise.resolve(new Response(JSON.stringify(DEFAULT_TEMPLATES), { status: 200 }));
       }
       if (urlStr.includes("/outreach/approval/draft-fingerprints")) {
         if (!init?.method || init.method === "GET") {

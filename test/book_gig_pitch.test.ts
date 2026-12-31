@@ -1,5 +1,6 @@
 import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import {
+  BACKEND_FOOTER_HTML,
   DEFAULT_TEMPLATES,
   detectConversationContext,
   formatNextGigDate,
@@ -1141,7 +1142,7 @@ Deno.test("renderPitchesFromBackend: returning call venue with apostrophes and a
       .replaceAll("[Booking Period]", "October 2026")
       .replaceAll("[Target Dates]", "October 16–18, 2026")
       .replace("[Custom Body]\n", "");
-    const body = `${renderedIntro}\n${bodyResolved}`;
+    const body = `${renderedIntro}\n${bodyResolved}${BACKEND_FOOTER_HTML}`;
 
     const results = [
       {
@@ -1212,6 +1213,37 @@ Deno.test("renderPitchesFromBackend: returning call venue with apostrophes and a
     failedResult.violations[0].reason,
     "Rendered body diverges from stored template",
   );
+});
+
+Deno.test("dispatchBatchOutreach: first pitch pauses on 502 without another attempt", async () => {
+  const message =
+    "dispatch paused: Blue Hall: Mail service unavailable. Check Sent mail before any resend.";
+  let sends = 0;
+  const fetchFn: typeof fetch = (url) => {
+    if (String(url).endsWith("/preflight")) {
+      return Promise.resolve(Response.json({ dispatchId: "paused" }));
+    }
+    sends++;
+    return Promise.resolve(Response.json({
+      message,
+      unsentVenues: ["Blue Hall", "Red Hall"],
+      detail: "internal-marker",
+    }, { status: 502 }));
+  };
+  const err = await assertRejects(
+    () =>
+      dispatchBatchOutreach({
+        weekend: UPCOMING_WEEKEND,
+        venueIds: ["blue", "red"],
+      }, fetchFn),
+    BatchDispatchError,
+  );
+  assertEquals(sends, 1);
+  assertEquals(err.status, 502);
+  assertEquals(err.partialResult, { requested: 2, sent: 0, skipped: [], records: [] });
+  assertEquals(err.unsentVenues.map((v) => v.venueName), ["Blue Hall", "Red Hall"]);
+  assertStringIncludes(err.message, message);
+  assertEquals(err.message.includes("internal-marker"), false);
 });
 
 // The server requires the whole remaining Gate 1/Gate 2 set before any send,

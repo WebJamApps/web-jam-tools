@@ -1,7 +1,12 @@
 /** Persist advisory planning against a freshly refreshed issue discovery snapshot. */
 import { type DiscoveryProducer, refreshDirectorDiscovery } from "./discovery_seam.ts";
-import { planDiscovery, type PlanEvidence, type PlannedIssue } from "./plan.ts";
-import { type DirectorOptions, reconcileWorkerNotices, updateRun } from "./run.ts";
+import { planDiscovery, type PlanEvidence, type PlannedIssue, questionHeld } from "./plan.ts";
+import {
+  type DirectorOptions,
+  holdingQuestions,
+  reconcileWorkerNotices,
+  updateRun,
+} from "./run.ts";
 import { workerChecks } from "./worker_notices.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { readRun } from "./store.ts";
@@ -40,6 +45,7 @@ export async function replanRun(
     ...evidence,
     places: Math.min(evidence.places, maxPlaces),
     active: [...new Set([...evidence.active, ...tracked.inside])],
+    held: questionHeld(current.record, snapshot),
   });
   const checks = workerChecks(current.record);
   for (const item of plan) {
@@ -58,6 +64,8 @@ export async function replanRun(
     (record) => {
       if (
         JSON.stringify(checks) !== JSON.stringify(workerChecks(record)) ||
+        JSON.stringify(holdingQuestions(record)) !==
+          JSON.stringify(holdingQuestions(current.record)) ||
         !Array.isArray(record.readyCandidates) ||
         record.readyCandidates.some((item) => typeof item !== "string") ||
         JSON.stringify([...record.readyCandidates].sort()) !== JSON.stringify(ready) ||

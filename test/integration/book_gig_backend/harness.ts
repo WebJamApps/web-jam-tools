@@ -26,6 +26,8 @@ export interface Backend {
   records: ProxyRecord[];
   /** When set, POST /outreach/batch is answered by the proxy and never reaches the backend. */
   blockDelivery: boolean;
+  /** Simulate a server response contract before it ships, without modifying stored approvals. */
+  overrideRead?: (path: string, reply: unknown) => Response | undefined;
   mongo(script: string): Promise<string>;
   deliveries(): Promise<Record<string, unknown>[]>;
   stop(): Promise<void>;
@@ -204,7 +206,17 @@ export async function startBackend(backendDir: string, seedScript: string): Prom
       try {
         reply = JSON.parse(text);
       } catch { /* an HTML report or plain text */ }
-      records.push({ method: req.method, path: url.pathname, body, status: res.status, reply });
+      const override = req.method === "GET" && res.ok
+        ? backend.overrideRead?.(url.pathname, reply)
+        : undefined;
+      records.push({
+        method: req.method,
+        path: url.pathname,
+        body,
+        status: override?.status ?? res.status,
+        reply,
+      });
+      if (override) return override;
       return new Response(text, { status: res.status, headers: res.headers });
     });
     backend.url = `http://127.0.0.1:${proxy.addr.port}`;

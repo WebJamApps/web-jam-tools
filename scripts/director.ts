@@ -58,12 +58,13 @@ import {
   type OperationalBlockerRequest,
   type OperationalBlockerSource,
   prepareMonitorWait,
+  type QuestionTarget,
   reconcileWorkerNotices,
   recordAnswer,
   recordObstacleReview,
   refreshPullRequestRun,
+  requestDecision,
   requestRepairForcePush,
-  requestWorkerDecision,
   startOrResumeRun,
   workerStatus,
 } from "../src/director/run.ts";
@@ -158,6 +159,7 @@ import {
   observePrWorktree,
   type PrWorktreeSource,
 } from "../src/director/pr_worktree_progress.ts";
+import { checkIssueDraft, type DraftSources } from "../src/director/issue_draft.ts";
 import { type IssuePrSource, observeIssuePr } from "../src/director/issue_pr_progress.ts";
 import { type IssueWorktreeSource, observeIssueWorktree } from "../src/director/issue_worktree.ts";
 import {
@@ -272,6 +274,7 @@ interface CommandOptions {
   planEvidence?: PlanEvidence;
   readPlanEvidence?: () => Promise<PlanEvidence>;
   planSource?: PlanSource;
+  draftSources?: DraftSources;
   issuePrSource?: IssuePrSource;
   inventorySource?: InventorySource;
   issueWorktreeSource?: IssueWorktreeSource;
@@ -419,6 +422,46 @@ function selectEffort(token: string | undefined, supported: string[]) {
   return choice;
 }
 
+/** A pull request with its full repository name, as `owner/repo#number`. */
+function pullRequestRef(token: string): { repository: string; number: number } {
+  const match = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([1-9]\d*)$/.exec(token);
+  if (!match || !Number.isSafeInteger(Number(match[2]))) {
+    throw new Error("Name the pull request as <owner/repo>#<number>");
+  }
+  return { repository: match[1], number: Number(match[2]) };
+}
+
+/** Read what an `ask` command holds. A command that leaves it out saves nothing. */
+function askedQuestion(rest: string[]): { target: QuestionTarget; text: string } {
+  const [, form, ...values] = rest;
+  if (form === "--pr" && values.length === 2) {
+    return {
+      target: { holds: "pull-request", pullRequest: pullRequestRef(values[0]) },
+      text: values[1],
+    };
+  }
+  if (form === "--whole-run" && values[0] === "--about" && values.length === 3) {
+    return {
+      target: {
+        holds: "run",
+        pullRequest: values[1] === "none" ? null : pullRequestRef(values[1]),
+      },
+      text: values[2],
+    };
+  }
+  if (form === "--whole-run" && values[0] !== "--about") {
+    throw new Error(
+      "Say what a question for the whole run is about: --about <owner/repo>#<number> or --about none",
+    );
+  }
+  if (rest.length === 3 && !form.startsWith("--")) {
+    return { target: { assignment: form }, text: values[0] };
+  }
+  throw new Error(
+    "Say what the question holds: ask <run-id> <assignment> <question>, ask <run-id> --pr <owner/repo>#<number> <question> or ask <run-id> --whole-run --about <owner/repo>#<number>|none <question>",
+  );
+}
+
 export async function directorCommand(
   args: string[],
   options: CommandOptions = {},
@@ -431,8 +474,9 @@ export async function directorCommand(
       : undefined;
     return await workerStatus(rest[0], options.director, inspect);
   }
-  if (command === "ask" && rest.length === 3) {
-    return await requestWorkerDecision(rest[0], rest[1], rest[2], options.director);
+  if (command === "ask" && !(rest.length > 3 && rest[2] === "--force-push")) {
+    const { target, text } = askedQuestion(rest);
+    return await requestDecision(rest[0], target, text, options.director);
   }
   if (command === "ask" && rest.length >= 3 && rest[2] === "--force-push") {
     const [runId, assignment, , ...flags] = rest;
@@ -487,6 +531,22 @@ export async function directorCommand(
       options.director,
     );
   }
+  if (command === "answer" && rest[1]?.startsWith("--")) {
+    const [id, form, ...values] = rest;
+    if (
+      !(form === "--pr" && values.length === 3) && !(form === "--whole-run" && values.length === 2)
+    ) {
+      throw new Error(
+        "Use answer <run-id> --pr <owner/repo>#<number> <question-id> <reply-id> or answer <run-id> --whole-run <question-id> <reply-id>",
+      );
+    }
+    const [question, reply] = values.slice(-2);
+    const target = form === "--pr"
+      ? { pullRequest: pullRequestRef(values[0]) }
+      : { wholeRun: true as const };
+    const saved = await recordAnswer(id, question, reply, options.director, target);
+    return saved.pendingQuestions.find((entry) => entry.id === question);
+  }
   if (
     command === "answer" &&
     (rest.length === 4 || (rest.length === 6 && rest[4] === "--checks-file"))
@@ -499,7 +559,7 @@ export async function directorCommand(
     const answerOptions = checksFile
       ? { ...options.director, repairChecksFile: checksFile }
       : options.director;
-    const saved = await recordAnswer(id, question, reply, answerOptions, assignment);
+    const saved = await recordAnswer(id, question, reply, answerOptions, { assignment });
     return saved.pendingQuestions.find((entry) => entry.id === question);
   }
   const nativeReceipt = {
@@ -1774,6 +1834,9 @@ export async function directorCommand(
     await observeCodexHandoff(rest[0], rest[1], rest[2], rest[3], options.director);
     return { observed: true };
   }
+  if (command === "check-issue-draft" && rest.length === 2) {
+    return await checkIssueDraft(runId, rest[1], options.director, options.draftSources);
+  }
   if (command === "observe-issue-pr" && rest.length === 3) {
     return await observeIssuePr(
       rest[0],
@@ -2420,7 +2483,7 @@ export async function directorCommand(
   const usage = [
     "Usage: director resume [run-id] | resume-claude|resume-agy|resume-codex <run-id> <assignment> <instructions> [--minimums JSON]",
     "prepare-wait|monitor <run-id>",
-    "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>] | answer <run-id> <assignment> <question-id> <reply-id> [--checks-file <file>]",
+    "status|observe-workers <run-id> | ask <run-id> <assignment> <question> | ask <run-id> --pr <owner/repo>#<number> <question> | ask <run-id> --whole-run --about <owner/repo>#<number>|none <question> | ask <run-id> <assignment> --force-push --handoff <id> --target <repo#pr> --repo-dir <path> --expected-local <sha> --expected-remote <sha> --expected-base <sha> --checks-file <file> --reason <text> [--outstanding-ci <text>] | answer <run-id> <assignment> <question-id> <reply-id> [--checks-file <file>] | answer <run-id> --pr <owner/repo>#<number> <question-id> <reply-id> | answer <run-id> --whole-run <question-id> <reply-id>",
     "watch-limit <run-id>",
     "start-epic <repo> <issue> <goal> | start-urgent|start-prs <repo> <goal>",
     "find-epics | discover <run-id>",
@@ -2473,6 +2536,7 @@ export async function directorCommand(
     "prepare-codex-continuation <run-id> <assignment> <instructions> [--minimums JSON] | read-codex-continuation <run-id> <assignment> <continuation-id> | observe-codex-continuation <run-id> <assignment> <continuation-id>",
     "observe-external-continuation <run-id> <assignment> <continuation-id>",
     "recover-issue-continuation <run-id> <assignment> <continuation-id> [--retry <instructions>] [--trace <trace-file>] [--minimums JSON]",
+    "check-issue-draft <run-id> <assignment>",
     "observe-issue-worktree <run-id> <assignment> | observe-issue-pr <run-id> <assignment> <pull-request>",
   ].join("\n");
   if ((command === "--help" || command === "help") && rest.length === 0) return usage;
@@ -2500,8 +2564,21 @@ async function startLimitWatcher(runId: string): Promise<void> {
     const value = Deno.env.get(name);
     if (value !== undefined) env[name] = value;
   }
-  const child = new Deno.Command(Deno.execPath(), {
+  // Codex cleans up a tool command's process group when it returns. When that command has no
+  // controlling terminal, keep the observer in its own session so it survives that cleanup.
+  // Preserve a controlling terminal when one is available for local alerts. Without --fork,
+  // the child handle still controls startup failures and timeouts.
+  let separateSession = Deno.build.os === "linux" && Boolean(Deno.env.get("CODEX_THREAD_ID"));
+  if (separateSession) {
+    try {
+      const tty = await Deno.open("/dev/tty", { write: true });
+      tty.close();
+      separateSession = false;
+    } catch { /* A tool call without a controlling terminal needs its own process session. */ }
+  }
+  const child = new Deno.Command(separateSession ? "/usr/bin/setsid" : Deno.execPath(), {
     args: [
+      ...(separateSession ? [Deno.execPath()] : []),
       "task",
       "--config",
       fromFileUrl(new URL("../deno.json", import.meta.url)),

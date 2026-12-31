@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { verifyAgyTransfer } from "../src/director/agy_transfer_guard.ts";
 import {
   dispatchClaude,
   matchesNativeSpawn,
@@ -13,7 +14,12 @@ import {
   type TransferSnapshot,
   type TransferSource,
 } from "../src/director/transfer.ts";
-import type { CapacityReport, IssueMetadata, PickupSource } from "../src/director/routing.ts";
+import {
+  type CapacityReport,
+  digest,
+  type IssueMetadata,
+  type PickupSource,
+} from "../src/director/routing.ts";
 import {
   activeAssignment,
   type Assignment,
@@ -774,7 +780,15 @@ for (const interrupt of [false, true]) {
         worktreeDigest: "b".repeat(64),
         findingsDigest: "c".repeat(64),
         checksDigest: "d".repeat(64),
-        metadataDigest: "e".repeat(64),
+        metadataDigest: await digest(
+          JSON.stringify({
+            number: 50,
+            state: "OPEN",
+            head: "feature",
+            oid: "a".repeat(40),
+            base: "dev",
+          }),
+        ),
         contributors: ["Opus"],
         reviewer: "Astra",
       };
@@ -943,22 +957,84 @@ for (const interrupt of [false, true]) {
           fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
         })
       );
+      const guardResults: Array<{ ok: boolean; unchanged: boolean }> = [];
       await launchOpusTransfer(run.runId, prepared.transferId, {
         source,
         pickup,
         director,
         stopped: () => Promise.resolve(true),
         fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
-        launchAgy: (input) => {
+        launchAgy: async (input) => {
           assertEquals(input.cwd, fx.root);
           assert(input.prompt.includes(prepared.handoffId));
-          return Promise.resolve({
+          const before = await readRun(run.runId, director);
+          for (const mode of ["changed", "unreadable", "stable"] as const) {
+            let late = false;
+            const output = (text: string) => ({
+              success: true,
+              stdout: new TextEncoder().encode(text),
+            });
+            const ok = await verifyAgyTransfer(
+              run.runId,
+              prior.key,
+              prepared.transferId,
+              input.model,
+              fx.root,
+              {
+                ...director,
+                readTerminalOrigin: () =>
+                  late && mode === "unreadable"
+                    ? Promise.reject(new Error("private fixture"))
+                    : Promise.resolve({
+                      kind: "session",
+                      id: late && mode === "changed" ? "session:other" : "session:fixture",
+                    }),
+                readAgyProcesses: () => Promise.resolve([]),
+                fingerprint: () => Promise.resolve(snapshot.worktreeDigest),
+                stopped: () => Promise.resolve(true),
+                command: (name, args) =>
+                  Promise.resolve(output(
+                    name === "gh"
+                      ? JSON.stringify({
+                        number: 50,
+                        state: "OPEN",
+                        headRefName: "feature",
+                        headRefOid: snapshot.branchHead,
+                        baseRefName: "dev",
+                        headRepository: { nameWithOwner: repo },
+                        isCrossRepository: false,
+                      })
+                      : args[0] === "rev-parse"
+                      ? snapshot.branchHead
+                      : args[0] === "branch"
+                      ? snapshot.localBranch
+                      : args[0] === "remote"
+                      ? `https://github.com/${repo}.git`
+                      : `${snapshot.baseCommit}\trefs/heads/dev\n`,
+                  )),
+                readIssue: () => {
+                  late = true;
+                  return Promise.resolve(structuredClone(issue));
+                },
+              },
+            );
+            guardResults.push({
+              ok,
+              unchanged:
+                JSON.stringify(await readRun(run.runId, director)) === JSON.stringify(before),
+            });
+          }
+          return {
             evidence: { reportedModel: input.model, sessionRef: "neon-session", exitCode: 0 },
             turn: "finished",
             worktree: fx.root,
-          });
+          };
         },
       });
+      assertEquals(guardResults, [{ ok: false, unchanged: true }, { ok: false, unchanged: true }, {
+        ok: true,
+        unchanged: true,
+      }]);
       const launched = await readRun(run.runId, director);
       assert("record" in launched);
       assertEquals(launched.record.transferIntents?.[0].status, "completed");

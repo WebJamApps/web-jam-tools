@@ -247,8 +247,12 @@ for (
       }, options);
       const saved = await readRun(runId, options);
       assert("record" in saved);
+      // No place is free for a terminal that was not verified, so count in the claim's own one.
+      const currentTerminal = saved.record.assignments[0].handoffs[0].terminalOrigin;
+      assert(currentTerminal);
       const count = async (externalJobs: ExternalLocalJob[]) =>
         (await countTerminalLiveJobs({
+          currentTerminal,
           coordinatorSessionId: SESSION_A,
           runs: [saved.record],
           nativeListing: {},
