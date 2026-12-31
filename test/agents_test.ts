@@ -261,6 +261,36 @@ Deno.test("attach preserves a custom session shell command", async () => {
   });
 });
 
+Deno.test("an explicitly selected non-Bash shell is preserved with a warning", async () => {
+  await withThrowawayTmux(async (socketName, dir) => {
+    const env = {
+      HOME: dir,
+      SHELL: "/bin/sh",
+      TMUX_TMPDIR: dir,
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const started = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(started.code, 0, started.stderr);
+    assert(started.stderr.includes("warning: non-Bash shell preserved"), started.stderr);
+    const option = await run("tmux", [
+      "-L",
+      socketName,
+      "show-options",
+      "-Av",
+      "-t",
+      "agents",
+      "default-command",
+    ], env);
+    assertEquals(option.code, 0, option.stderr);
+    assertEquals(option.stdout.trim(), "");
+    const attached = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(attached.code, 0, attached.stderr);
+    assert(attached.stderr.includes("warning: non-Bash shell preserved"), attached.stderr);
+  });
+});
+
 Deno.test("agents preserves inherited tmux startup overrides", async () => {
   for (
     const [option, value] of [["default-command", "exec /bin/sh"], ["default-shell", "/bin/sh"]]
@@ -423,6 +453,9 @@ async function run(
     // Default the laptop-window step, agy-config check, token-expiry, snap-update, health-report and fetch-repos checks to stubs so tests stay isolated.
     env: {
       ...Deno.env.toObject(),
+      // The standard fixture models a Bash session, regardless of the test runner's shell.
+      // Individual tests can still select another shell through their explicit env override.
+      SHELL: "/bin/bash",
       // Never inherit the tmux session the test runner happens to run in: its pane id (e.g. %0)
       // also names a pane on the throwaway server, so agents.sh would think it runs inside the
       // target session and send its output to the restart hold pane. agents.sh treats empty as unset.
