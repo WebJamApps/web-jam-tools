@@ -19,7 +19,12 @@ import {
 import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
 import { type DraftAuthorProof, isOwnDraft } from "./draft_author.ts";
 import { DraftHold } from "./draft_publication.ts";
-import { callsOff, type HumanMessage, readConversation, type ShownText } from "./human_messages.ts";
+import {
+  type HumanMessage,
+  readConversation,
+  type ShownText,
+  stopsEverything,
+} from "./human_messages.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { checkLocalWork } from "./local_work.ts";
@@ -147,26 +152,39 @@ const bareReply = (reply: string) =>
   reply.toLowerCase().replace(/['’]/g, "").replace(/[\s.,!?]+/g, " ")
     .replace(/\b(?:please|thanks|thank you|ok|okay)\b/g, "").replace(/ +/g, " ").trim();
 
-const REFUSAL_START =
-  /^(?:no|nope|none|neither|dont|do not|not yet|hold off|leave|skip|wait|cancel|stop)\b/i;
+const WHOLE_REFUSAL =
+  /^(?:(?:no|nope|nah)(?: |$))*(?:(?:no|nope|nah)|none(?: of them)?|neither(?: of them)?|not yet|hold off|wait|cancel|stop|never ?mind|forget (?:it|that)|scratch that|(?:dont|do not) (?:do it|proceed|hand(?: them| it)? over|take(?: them| it)? over)|leave (?:it|them|that|those)(?: alone| with (?:its|their) authors?)?|skip (?:it|them|that|those))(?: for now)?$/;
 
-const NEEDS_QUESTION =
-  /^(?:(?:yes|yeah|yep|approved|proceed|go ahead|do it|sure|sounds good)(?: |$)|(?:(?:yes|yeah|yep|sure|hand over|hand|take|pick up) )*(?:all(?: of them| \d+| two| three| four| five)?|both(?: of them)?|them all|them|those)(?: over)?)+$/;
+const BARE_ANSWER_WITHOUT_DRAFT =
+  /^(?:\d+|(?:(?:y|yes|yeah|yep|approved?|proceed|go ahead|do it|do that|sure|sounds good|yes i approve)(?: |$)|(?:(?:y|yes|yeah|yep|sure|hand over|hand|take|pick up) )*(?:to )?(?:all(?: of them| of those| \d+| two| three| four| five)?(?: of them| of those)?|both(?: of them| of those)?|them all|them|those|it|that(?: one)?|the ones? you listed)(?: over)?)+)$/;
 
 function isHandoverRefusal(text: string): boolean {
-  return callsOff(text) || REFUSAL_START.test(bareReply(text));
-}
-
-function needsQuestionReference(text: string): boolean {
   const answer = bareReply(text);
-  return answer.length > 0 && NEEDS_QUESTION.test(answer);
+  return answer.length > 0 && (WHOLE_REFUSAL.test(answer) || stopsEverything(answer));
 }
 
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const isWordChar = (ch: string | undefined) => !!ch && /[A-Za-z0-9_]/.test(ch);
 
-/** Whether the coordinator's shown question or list actually named this draft. */
-function questionNamesDraft(
-  questionText: string,
+/** Match a draft title case-insensitively on non-word boundaries without building a RegExp. */
+function containsTitle(haystack: string, title: string): boolean {
+  const needle = title.trim().toLowerCase();
+  if (needle.length < 4) return false;
+  const lower = haystack.toLowerCase();
+  let from = 0;
+  while (from <= lower.length - needle.length) {
+    const at = lower.indexOf(needle, from);
+    if (at < 0) return false;
+    const before = at > 0 ? lower[at - 1] : undefined;
+    const after = at + needle.length < lower.length ? lower[at + needle.length] : undefined;
+    if (!isWordChar(before) && !isWordChar(after)) return true;
+    from = at + 1;
+  }
+  return false;
+}
+
+/** Whether a coordinator question or operator message explicitly names this draft. */
+function textNamesDraft(
+  text: string,
   ref: { repository: string; number: number; title?: string },
   crossRepo: boolean,
 ): boolean {
@@ -176,7 +194,7 @@ function questionNamesDraft(
 
   // 1. Explicit #N or repo#N references. Never match numbered list bullets like "1.".
   const hashRefs = /(?:^|[^\w/.-])((?:[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+)?#(\d+)(?!\d)/g;
-  for (const match of questionText.matchAll(hashRefs)) {
+  for (const match of text.matchAll(hashRefs)) {
     if (match[2] !== num) continue;
     const prefix = match[1]?.toLowerCase();
     if (prefix) {
@@ -188,26 +206,23 @@ function questionNamesDraft(
 
   // 2. GitHub pull request URLs: github.com/owner/repo/pull/N
   const urlRefs = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?!\d)/gi;
-  for (const match of questionText.matchAll(urlRefs)) {
+  for (const match of text.matchAll(urlRefs)) {
     if (match[2] === num && match[1].toLowerCase() === repoFull) return true;
   }
 
-  // 3. Explicit "PR N", "pull request N", "draft N" (single-repo only).
+  // 3. Explicit singular or plural PR/draft lists (e.g. "PR 11", "PRs 11, 12 and 13", "drafts 11 and 12").
   if (!crossRepo) {
-    const wordRefs = /\b(?:pr|pull request|draft)\s*#?(\d+)(?!\d)/gi;
-    for (const match of questionText.matchAll(wordRefs)) {
-      if (match[1] === num) return true;
+    const listRefs =
+      /\b(?:prs?|pull requests?|drafts?):?[ \t]+(#?\d+(?:[ \t]*(?:,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+|[ \t]*&[ \t]*)#?\d+)*)(?!\d)/gi;
+    for (const match of text.matchAll(listRefs)) {
+      for (const n of match[1].matchAll(/\d+/g)) {
+        if (n[0] === num) return true;
+      }
     }
   }
 
-  // 4. Title fallback only when the question carries no explicit PR numbers at all.
-  const hasAnyNumberRef = /#\d+|\b(?:pr|pull request|draft)\s*#?\d+|\/pull\/\d+/i.test(
-    questionText,
-  );
-  if (!crossRepo && !hasAnyNumberRef && ref.title && ref.title.trim().length >= 4) {
-    const pattern = new RegExp(`(?:^|\\W)${escapeRegExp(ref.title.trim())}(?:$|\\W)`, "i");
-    if (pattern.test(questionText)) return true;
-  }
+  // 4. Exact title match (works even when the text cites another issue number).
+  if (!crossRepo && ref.title && containsTitle(text, ref.title)) return true;
 
   return false;
 }
@@ -319,13 +334,6 @@ async function readHandoverConversation(
     if ("shown" in item) {
       if (!item.shown.trim()) continue;
       shownSincePrevious.push(item);
-      if (item.coordinator && Number.isFinite(item.sentAt) && item.sentAt >= since) {
-        const timestamp = new Date(item.sentAt).toISOString();
-        const digest = await invocationDigest(
-          JSON.stringify([identity.sessionId, timestamp, item.shown]),
-        );
-        questions.push({ digest, timestamp, text: item.shown });
-      }
       continue;
     }
     const msg = item.josh;
@@ -345,7 +353,12 @@ async function readHandoverConversation(
           const digest = await invocationDigest(
             JSON.stringify([identity.sessionId, timestamp, entry.shown]),
           );
-          turnList.push({ digest, timestamp, text: entry.shown });
+          const q = { digest, timestamp, text: entry.shown };
+          turnList.push(q);
+          // Only coordinator messages that preceded a verified human message enter `questions`
+          // and the challenge digest, so status lines shown between challenge and attest never
+          // invalidate the handover.
+          questions.push(q);
         }
       }
       turnQuestions.set(msg.messageId, { allCoordinator, validTimes, questions: turnList });
@@ -379,10 +392,11 @@ async function readChallengeState(
     options,
   );
   const { drafts, problems } = await handoverDrafts(record, source);
-  // Hash only the conversation messages and coordinator questions, so a change to one draft
-  // does not block handing over unaffected drafts.
+  // Hash Josh's verified messages, the coordinator questions that preceded them, and the current
+  // drafts and problems. Coordinator text shown after Josh's latest message is omitted so status
+  // lines written between challenge and attest never invalidate the handover.
   const digest = await invocationDigest(
-    JSON.stringify([runId, identity.sessionId, messages, questions]),
+    JSON.stringify([runId, identity.sessionId, messages, questions, drafts, problems]),
   );
   const { tool, sessionId } = identity;
   return {
@@ -404,9 +418,9 @@ export async function challengeDraftHandover(
   options: DirectorOptions = {},
   source: HandoverSource = githubHandoverSource(),
 ) {
-  const { runId: id, tool, sessionId, messages, questions, drafts, digest } =
+  const { runId: id, tool, sessionId, messages, questions, drafts, problems, digest } =
     await readChallengeState(runId, options, source);
-  return { runId: id, tool, sessionId, messages, questions, drafts, digest };
+  return { runId: id, tool, sessionId, messages, questions, drafts, problems, digest };
 }
 
 /** Save Josh's handover of one or more drafts that his message names or answers a question for. */
@@ -453,15 +467,8 @@ export async function attestDraftHandover(
       throw new DraftHold("Josh's reply declined the handover");
     }
     questionRef = { digest: verifiedQuestion.digest, timestamp: verifiedQuestion.timestamp };
-  } else {
-    if (needsQuestionReference(message.text)) {
-      throw new DraftHold(
-        "Name the question that Josh answered so Director can verify which drafts were shown",
-      );
-    }
-    if (isHandoverRefusal(message.text)) {
-      throw new DraftHold("Josh's reply declined the handover");
-    }
+  } else if (isHandoverRefusal(message.text)) {
+    throw new DraftHold("Josh's reply declined the handover");
   }
 
   if (fits.length === 0) {
@@ -477,10 +484,14 @@ export async function attestDraftHandover(
     | { key: string; parsed: ParsedFit; candidate: HandoverCandidate }
     | { key: string; parsed: ParsedFit; candidate?: undefined; problem?: DraftProblem };
 
-  const formatNames = (list: HandoverCandidate[]) => {
-    const crossRepo = new Set(list.map(({ pullRequest }) => pullRequest.repository)).size > 1;
-    return list.map(({ pullRequest }) =>
-      `${crossRepo ? pullRequest.repository + "#" : ""}${pullRequest.number} "${pullRequest.title}"`
+  const formatTargets = (
+    list: Array<{ repository: string; number: number; title?: string }>,
+  ) => {
+    const crossRepo = new Set(list.map((item) => item.repository.toLowerCase())).size > 1;
+    return list.map((item) =>
+      `${crossRepo ? item.repository + "#" : ""}${item.number}${
+        item.title ? ` "${item.title}"` : ""
+      }`
     );
   };
 
@@ -494,8 +505,26 @@ export async function attestDraftHandover(
           pr.repository.toLowerCase() === parsed.repository.toLowerCase()
         : pr.number === parsed.number
     );
-    if (matchingDrafts.length > 1) {
-      const names = formatNames(matchingDrafts);
+    const matchingProblems = current.problems.filter((item) =>
+      parsed.repository
+        ? item.number === parsed.number &&
+          item.repository.toLowerCase() === parsed.repository.toLowerCase()
+        : item.number === parsed.number
+    );
+    const combined = [
+      ...matchingDrafts.map(({ pullRequest }) => ({
+        repository: pullRequest.repository,
+        number: pullRequest.number,
+        title: pullRequest.title,
+      })),
+      ...matchingProblems.map((p) => ({
+        repository: p.repository,
+        number: p.number,
+        title: p.title,
+      })),
+    ];
+    if (combined.length > 1) {
+      const names = formatTargets(combined);
       throw new DirectorRefusal(
         "conflict",
         `Several drafts fit; ask Josh which one he means: ${names.join(", ")}`,
@@ -511,30 +540,41 @@ export async function attestDraftHandover(
       }
       continue;
     }
-    const matchingProblems = current.problems.filter((item) =>
-      parsed.repository
-        ? item.number === parsed.number &&
-          item.repository.toLowerCase() === parsed.repository.toLowerCase()
-        : item.number === parsed.number
-    );
-    if (!allowSeveral) {
-      if (matchingProblems.length === 1) {
-        throw new DraftHold(matchingProblems[0].reason);
+    if (matchingProblems.length === 1) {
+      const problem = matchingProblems[0];
+      const key = `${problem.repository.toLowerCase()}#${problem.number}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        resolved.push({ key, parsed, problem });
       }
+      continue;
+    }
+    if (!allowSeveral) {
       throw new Error("The message or a draft is not in the current list");
     }
-    const problem = matchingProblems.length === 1 ? matchingProblems[0] : undefined;
-    const repoKey = (parsed.repository ?? problem?.repository ?? defaultRepo).toLowerCase();
+    const repoKey = (parsed.repository ?? defaultRepo).toLowerCase();
     const key = `${repoKey}#${parsed.number}`;
     if (!seenKeys.has(key)) {
       seenKeys.add(key);
-      resolved.push({ key, parsed, problem });
+      resolved.push({ key, parsed });
     }
   }
 
   if (!allowSeveral && resolved.length !== 1) {
-    const candidates = resolved.flatMap((item) => item.candidate ? [item.candidate] : []);
-    const names = formatNames(candidates);
+    const named = resolved.map((item) =>
+      item.candidate
+        ? {
+          repository: item.candidate.pullRequest.repository,
+          number: item.candidate.pullRequest.number,
+          title: item.candidate.pullRequest.title,
+        }
+        : {
+          repository: item.problem?.repository ?? item.parsed.repository ?? defaultRepo,
+          number: item.parsed.number,
+          title: item.problem?.title,
+        }
+    );
+    const names = formatTargets(named);
     throw new DirectorRefusal(
       "conflict",
       `${names.length ? "Several drafts fit" : "No open draft fits"}; ask Josh which one he means${
@@ -542,11 +582,18 @@ export async function attestDraftHandover(
       }`,
     );
   }
+  if (!allowSeveral && !resolved[0].candidate) {
+    if (resolved[0].problem) throw new DraftHold(resolved[0].problem.reason);
+    throw new Error("The message or a draft is not in the current list");
+  }
 
   const reposForNumber = (num: number) => {
     const repos = new Set<string>();
     for (const { pullRequest } of current.drafts) {
       if (pullRequest.number === num) repos.add(pullRequest.repository.toLowerCase());
+    }
+    for (const problem of current.problems) {
+      if (problem.number === num) repos.add(problem.repository.toLowerCase());
     }
     for (const link of savedLinks(current.record)) {
       if (link.number === num) repos.add(link.repository.toLowerCase());
@@ -554,9 +601,34 @@ export async function attestDraftHandover(
     return repos.size > 1;
   };
 
+  // When no question reference is supplied:
+  // - For multi-draft handovers, Josh's own message must identify the drafts; an answer to a
+  //   question without the question reference cannot prove which drafts he was shown.
+  // - For single-draft handovers, keep descriptions like "the calendar draft" working while still
+  //   requiring the question reference for bare answers ("yes", "1", "y", "approve", "all of those").
+  if (!verifiedQuestion) {
+    if (allowSeveral) {
+      const anyNamed = resolved.some((item) => {
+        const ref = item.candidate ? item.candidate.pullRequest : {
+          repository: item.problem?.repository ?? item.parsed.repository ?? defaultRepo,
+          number: item.parsed.number,
+          title: item.problem?.title,
+        };
+        return textNamesDraft(message.text, ref, reposForNumber(ref.number));
+      });
+      if (!anyNamed) {
+        throw new DraftHold(
+          "Name the question that Josh answered so Director can verify which drafts were shown",
+        );
+      }
+    } else if (BARE_ANSWER_WITHOUT_DRAFT.test(bareReply(message.text))) {
+      throw new DraftHold(
+        "Name the question that Josh answered so Director can verify which drafts were shown",
+      );
+    }
+  }
+
   const sentAt = Date.parse(message.timestamp);
-  const cutoff = verifiedQuestion ? Date.parse(verifiedQuestion.timestamp) : sentAt;
-  const what = verifiedQuestion ? "the question" : "Josh's message";
 
   const handedOver: Array<{
     repository: string;
@@ -585,20 +657,28 @@ export async function attestDraftHandover(
     if (!target.candidate) {
       const repo = target.parsed.repository ?? target.problem?.repository ?? defaultRepo;
       const crossRepo = reposForNumber(target.parsed.number);
-      if (
-        verifiedQuestion &&
-        !questionNamesDraft(
-          verifiedQuestion.text,
-          { repository: repo, number: target.parsed.number, title: target.problem?.title },
-          crossRepo,
-        )
-      ) {
+      const ref = { repository: repo, number: target.parsed.number, title: target.problem?.title };
+      const namedByQuestion = verifiedQuestion
+        ? textNamesDraft(verifiedQuestion.text, ref, crossRepo)
+        : false;
+      const namedByMessage = textNamesDraft(message.text, ref, crossRepo);
+      if (verifiedQuestion && !namedByQuestion && !namedByMessage) {
         held.push({
           draft: target.parsed.raw,
           ...(target.parsed.repository ? { repository: target.parsed.repository } : {}),
           number: target.parsed.number,
           ...(target.problem?.title ? { title: target.problem.title } : {}),
           reason: "the question did not name it",
+        });
+        continue;
+      }
+      if (!verifiedQuestion && allowSeveral && !namedByMessage) {
+        held.push({
+          draft: target.parsed.raw,
+          ...(target.parsed.repository ? { repository: target.parsed.repository } : {}),
+          number: target.parsed.number,
+          ...(target.problem?.title ? { title: target.problem.title } : {}),
+          reason: "Josh's message did not name it",
         });
         continue;
       }
@@ -618,16 +698,35 @@ export async function attestDraftHandover(
 
     const { pullRequest: pr, author, link } = target.candidate;
     try {
-      if (
-        verifiedQuestion &&
-        !questionNamesDraft(verifiedQuestion.text, pr, reposForNumber(pr.number))
-      ) {
-        throw new DraftHold("the question did not name it");
+      const crossRepo = reposForNumber(pr.number);
+      const namedByQuestion = verifiedQuestion
+        ? textNamesDraft(verifiedQuestion.text, pr, crossRepo)
+        : false;
+      const namedByMessage = textNamesDraft(message.text, pr, crossRepo);
+
+      let effectiveQuestion: DraftHandoverQuestionRef | undefined;
+      let cutoff = sentAt;
+      let what = "Josh's message";
+      if (verifiedQuestion) {
+        if (namedByQuestion) {
+          effectiveQuestion = questionRef;
+          cutoff = Date.parse(verifiedQuestion.timestamp);
+          what = "the question";
+        } else if (namedByMessage) {
+          // Reply explicitly added a draft alongside answering the question (e.g. "yes, and #14 too").
+          effectiveQuestion = undefined;
+          cutoff = sentAt;
+          what = "Josh's message";
+        } else {
+          throw new DraftHold("the question did not name it");
+        }
+      } else if (allowSeveral && !namedByMessage) {
+        throw new DraftHold("Josh's message did not name it");
       }
 
       const latestOwned = await requireOwnedRun(runId, options);
       const existingBefore = handoverFor(latestOwned.record, pr, link?.issues);
-      if (sameSavedReply(existingBefore, messageId, current.sessionId, questionRef)) {
+      if (sameSavedReply(existingBefore, messageId, current.sessionId, effectiveQuestion)) {
         alreadyHandedOver.push({
           repository: pr.repository,
           number: pr.number,
@@ -665,7 +764,7 @@ export async function attestDraftHandover(
         sessionId: current.sessionId,
         messageId,
         timestamp: message.timestamp,
-        ...(questionRef ? { question: questionRef } : {}),
+        ...(effectiveQuestion ? { question: effectiveQuestion } : {}),
         ...(link ? { linkedIssues: link.issues.map(issueKey).sort() } : {}),
       };
       // No new issue or PR claim may slip between the live ownership check and the save.
@@ -674,7 +773,7 @@ export async function attestDraftHandover(
       await withFileLock(ownershipLockPath(options), async () => {
         const fresh = await requireOwnedRun(runId, options);
         existingLocked = handoverFor(fresh.record, pr, link?.issues);
-        if (sameSavedReply(existingLocked, messageId, current.sessionId, questionRef)) {
+        if (sameSavedReply(existingLocked, messageId, current.sessionId, effectiveQuestion)) {
           alreadySaved = true;
           return;
         }

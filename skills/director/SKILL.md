@@ -307,8 +307,9 @@ at the new head. Leave both checkouts intact for the next review.
 When the queue returns `notices`, pass each one on to Josh once and keep the rest of the queue
 moving. Josh can hand over any standalone draft in his own words, and only he can for one from
 Antigravity. Run `challenge-draft-handover <run-id>`, compare his message with every listed draft
-and send `{"digest":"<challenge digest>","messageId":"<his message>","fits":[<PR number>]}` on
-stdin to `attest-draft-handover <run-id>` (add `"several":true` when he named several or answered a
+and problem draft and send
+`{"digest":"<challenge digest>","messageId":"<his message>","fits":[<PR number>]}` on stdin to
+`attest-draft-handover <run-id>` (add `"several":true` when he named several or answered a
 question naming them, and `"question":"<question digest>"` when he answered a question or list you
 showed). For matching numbers across repositories use `"WebJamApps/<repo>#<number>"`. List every
 draft that fits. If none fit, or if several fit when he meant one, ask him which one he means;

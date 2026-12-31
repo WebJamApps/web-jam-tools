@@ -1215,6 +1215,7 @@ async function multiHandoverFixture(
       messages: Array<{ messageId: string; timestamp: string; text: string }>;
       questions: Array<{ digest: string; timestamp: string; text: string }>;
       drafts: Array<{ pullRequest: PullRequest; author: string }>;
+      problems: Array<{ repository: string; number: number; title?: string; reason: string }>;
     };
   const attest = (assessmentInput: unknown) =>
     directorCommand(["attest-draft-handover", runId], { ...options, assessmentInput });
@@ -1286,6 +1287,8 @@ for (const hostTool of QUESTION_HOSTS) {
       const ch2 = await asked.challenge();
       const q = ch2.questions.find((item) => item.text === qText);
       assert(q, "coordinator question must appear in challenge-draft-handover");
+      // Text the coordinator shows after Josh's latest message must not invalidate the digest.
+      await asked.host.show("All three match. Saving the handover now.");
       const res2 = await asked.attest({
         digest: ch2.digest,
         messageId: msg2,
@@ -1307,6 +1310,20 @@ for (const hostTool of QUESTION_HOSTS) {
         assertEquals(saved.question?.timestamp, q.timestamp);
       }
       assert(!JSON.stringify(rec2).includes(qText));
+    });
+
+    // 3. Single handover also succeeds when the coordinator prints status text between challenge and attest.
+    await withDirectorFixture(async (fx) => {
+      const single = await multiHandoverFixture(fx, hostTool, "prs");
+      const msg = await single.host.say("hand over the header spacing draft");
+      const ch = await single.challenge();
+      await single.host.show("Header spacing matches. Saving the handover now.");
+      const res = await single.attest({
+        digest: ch.digest,
+        messageId: msg,
+        fits: [13],
+      }) as { handedOver: { number: number } };
+      assertEquals(res.handedOver.number, 13);
     });
   });
 }
@@ -1583,9 +1600,9 @@ Deno.test("multi-draft handover isolates unpublished edits, closure, changed iss
     );
     // Intervening message breaks the link between an earlier question and a later "yes".
     await guard.host.show("Hand over #11 and #12?");
+    await guard.host.say("wait, check CI first");
     const midCh = await guard.challenge();
     const earlierQ = midCh.questions.at(-1)!;
-    await guard.host.say("wait, check CI first");
     const lateYes = await guard.host.say("yes");
     const gChMid = await guard.challenge();
     await assertRejects(
@@ -1631,5 +1648,347 @@ Deno.test("multi-draft handover isolates unpublished edits, closure, changed iss
     );
     assert(noMsg.length > 0);
     assertEquals((await guard.record()).draftHandovers, undefined);
+  });
+});
+
+Deno.test("common question answers require the question ref, while single descriptions still work", async () => {
+  const answers = [
+    "1",
+    "y",
+    "approve",
+    "yes i approve",
+    "yes, do that",
+    "yes to all",
+    "yes to all three",
+    "yes, all three of them",
+    "all of those",
+    "the ones you listed",
+  ];
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "codex", "prs");
+    const d4 = await at.makeDraft(14, "Unshown draft");
+    at.open.push(d4.pr);
+    at.bodies.set(14, d4.body);
+    for (const reply of answers) {
+      await at.host.show("Hand over drafts 11, 12 and 13?");
+      const messageId = await at.host.say(reply);
+      const ch = await at.challenge();
+      await assertRejects(
+        () =>
+          at.attest({
+            digest: ch.digest,
+            messageId,
+            fits: [11, 12, 13, 14],
+            several: true,
+          }),
+        DraftHold,
+        "question",
+      );
+      await assertRejects(
+        () => at.attest({ digest: ch.digest, messageId, fits: [11] }),
+        DraftHold,
+        "question",
+      );
+    }
+    assertEquals((await at.record()).draftHandovers, undefined);
+
+    // Without a question ref, multi-draft handover only accepts drafts named in Josh's message.
+    const partialMsg = await at.host.say("hand over #11 and #12");
+    const chPartial = await at.challenge();
+    const partialRes = await at.attest({
+      digest: chPartial.digest,
+      messageId: partialMsg,
+      fits: [11, 12, 14],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(partialRes.handedOver.map((d) => d.number), [11, 12]);
+    assertEquals(partialRes.held.map((h) => h.number), [14]);
+    assertStringIncludes(partialRes.held[0].reason, "Josh's message did not name it");
+
+    // A single-draft description without a PR number still works without a question reference.
+    const descMsg = await at.host.say("hand over the header spacing draft");
+    const chDesc = await at.challenge();
+    const descRes = await at.attest({
+      digest: chDesc.digest,
+      messageId: descMsg,
+      fits: [13],
+    }) as { handedOver: { number: number } };
+    assertEquals(descRes.handedOver.number, 13);
+  });
+});
+
+Deno.test("mixed instructions succeed while whole-reply declines are refused", async () => {
+  const mixedDirect: Array<{ text: string; fits: number[] }> = [
+    { text: "leave #12 with its author and hand over #11 and #13", fits: [11, 13] },
+    { text: "skip #12, hand over #11 and #13", fits: [11, 13] },
+    { text: "wait on #12 but take over #11 and #13", fits: [11, 13] },
+    { text: "no problem, hand over #11 and #13", fits: [11, 13] },
+    { text: "none of them are active, hand over #11, #12 and #13", fits: [11, 12, 13] },
+  ];
+  for (const { text, fits } of mixedDirect) {
+    await withDirectorFixture(async (fx) => {
+      const at = await multiHandoverFixture(fx, "codex", "prs");
+      const messageId = await at.host.say(text);
+      const ch = await at.challenge();
+      const res = await at.attest({
+        digest: ch.digest,
+        messageId,
+        fits,
+        several: true,
+      }) as {
+        handedOver: Array<{ number: number }>;
+        held: Array<{ number?: number; reason: string }>;
+      };
+      assertEquals(res.handedOver.map((d) => d.number), fits);
+      assertEquals(res.held, []);
+    });
+  }
+
+  // "no, only #11" answering a question hands over #11.
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "claude-code", "prs");
+    await at.host.show("Hand over #11, #12, and #13?");
+    const messageId = await at.host.say("no, only #11");
+    const ch = await at.challenge();
+    const q = ch.questions.at(-1)!;
+    const res = await at.attest({
+      digest: ch.digest,
+      messageId,
+      question: q.digest,
+      fits: [11],
+    }) as { handedOver: { number: number } };
+    assertEquals(res.handedOver.number, 11);
+  });
+
+  // Plain declines remain refused.
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "codex", "prs");
+    for (
+      const decline of [
+        "no",
+        "no, leave them alone",
+        "none of them",
+        "not yet",
+        "hold off",
+        "leave them with their authors",
+      ]
+    ) {
+      await at.host.show("Hand over #11 and #12?");
+      const messageId = await at.host.say(decline);
+      const ch = await at.challenge();
+      const q = ch.questions.at(-1)!;
+      await assertRejects(
+        () =>
+          at.attest({
+            digest: ch.digest,
+            messageId,
+            question: q.digest,
+            fits: [11, 12],
+            several: true,
+          }),
+        DraftHold,
+        "declined",
+      );
+    }
+    assertEquals((await at.record()).draftHandovers, undefined);
+  });
+});
+
+Deno.test("challenge surfaces problem drafts so ambiguous singular handovers still ask Josh", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "codex", "epic");
+    // Make "Calendar colors" (#12) have an ambiguous issue link.
+    at.history.push({ ...at.history[1], number: 99 });
+    const messageId = await at.host.say("hand over the calendar draft");
+    const ch = await at.challenge();
+    assertEquals(ch.drafts.map((d) => d.pullRequest.number), [11, 13]);
+    assertEquals(ch.problems.length, 1);
+    assertEquals(ch.problems[0].number, 12);
+    assertEquals(ch.problems[0].title, "Calendar colors");
+    assertStringIncludes(ch.problems[0].reason, "ambiguous");
+    // Comparing against both drafts and problems finds #11 and #12, refusing singular handover.
+    await assertRejects(
+      () => at.attest({ digest: ch.digest, messageId, fits: [11, 12] }),
+      Error,
+      'Several drafts fit; ask Josh which one he means: 11 "Calendar fix", 12 "Calendar colors"',
+    );
+    assertEquals((await at.record()).draftHandovers, undefined);
+  }));
+
+Deno.test("question and reply naming handles plural lists, titles with issue refs, and reply additions", async () => {
+  // 1. Plural lists ("PRs 11, 12 and 13" and "drafts 11, 12 and 13"), plus bullet safety.
+  for (const question of ["Hand over PRs 11, 12 and 13?", "Hand over drafts 11, 12 and 13?"]) {
+    await withDirectorFixture(async (fx) => {
+      const at = await multiHandoverFixture(fx, "codex", "prs");
+      await at.host.show(question);
+      const messageId = await at.host.say("yes");
+      const ch = await at.challenge();
+      const q = ch.questions.at(-1)!;
+      const res = await at.attest({
+        digest: ch.digest,
+        messageId,
+        question: q.digest,
+        fits: [11, 12, 13],
+        several: true,
+      }) as {
+        handedOver: Array<{ number: number }>;
+        held: Array<{ number?: number; reason: string }>;
+      };
+      assertEquals(res.handedOver.map((d) => d.number), [11, 12, 13]);
+      assertEquals(res.held, []);
+    });
+  }
+
+  // Numbered list bullets after a newline must not match as a draft number.
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "codex", "prs");
+    const d1 = await at.makeDraft(1, "Unrelated bullet draft");
+    at.open.push(d1.pr);
+    at.bodies.set(1, d1.body);
+    await at.host.show("Hand over these drafts\n1. #11\n2. #12");
+    const messageId = await at.host.say("yes");
+    const ch = await at.challenge();
+    const q = ch.questions.at(-1)!;
+    const res = await at.attest({
+      digest: ch.digest,
+      messageId,
+      question: q.digest,
+      fits: [11, 12, 1],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(res.handedOver.map((d) => d.number), [11, 12]);
+    assertEquals(res.held.map((h) => h.number), [1]);
+    assertStringIncludes(res.held[0].reason, "did not name it");
+  });
+
+  // 2. Title matching still works when another issue number is cited, and handles metacharacters
+  // without RegExp while respecting word boundaries.
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "agy", "prs");
+    at.drafts.d3.pr.title = "Header (spacing) [v2+]";
+    const substringDraft = await at.makeDraft(14, "Calendar");
+    at.open.push(substringDraft.pr);
+    at.bodies.set(14, substringDraft.body);
+    await at.host.show(
+      'For web-jam-tools#2355, hand over "Calendar fix", "Calendar colors", and "Header (spacing) [v2+]"?',
+    );
+    const messageId = await at.host.say("yes");
+    const ch = await at.challenge();
+    const q = ch.questions.at(-1)!;
+    const res = await at.attest({
+      digest: ch.digest,
+      messageId,
+      question: q.digest,
+      fits: [11, 12, 13],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(res.handedOver.map((d) => d.number), [11, 12, 13]);
+    assertEquals(res.held, []);
+
+    // Word-boundary check: "Calendar fixes" must not match "Calendar fix".
+    await at.host.show('Hand over "Calendar fixes"?');
+    const msg2 = await at.host.say("yes, go ahead");
+    const ch2 = await at.challenge();
+    const q2 = ch2.questions.at(-1)!;
+    const res2 = await at.attest({
+      digest: ch2.digest,
+      messageId: msg2,
+      question: q2.digest,
+      fits: [11],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(res2.handedOver, []);
+    assertEquals(res2.held.map((h) => h.number), [11]);
+    assertStringIncludes(res2.held[0].reason, "did not name it");
+  });
+
+  // 3. "yes, and #14 too" checks #11-13 against the question time and #14 against Josh's message.
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "codex", "prs");
+    const d14 = await at.makeDraft(14, "Added in reply");
+    const d15 = await at.makeDraft(15, "Commit after reply");
+    const d16 = await at.makeDraft(16, "Not named anywhere");
+    at.open.push(d14.pr, d15.pr, d16.pr);
+    at.bodies.set(14, d14.body);
+    at.bodies.set(15, d15.body);
+    at.bodies.set(16, d16.body);
+
+    const baseAt = Date.now() + 1_000;
+    const qAt = baseAt + 1_000;
+    const betweenAt = baseAt + 5_000;
+    const msgAt = baseAt + 10_000;
+    const afterMsgAt = baseAt + 15_000;
+
+    // #12 got a commit AFTER the question (must be held), while #14 was opened & pushed AFTER
+    // the question but BEFORE Josh's reply (must succeed because Josh named #14 in his reply).
+    // #15 got a commit AFTER Josh's reply (must be held against Josh's message).
+    at.received.set(at.drafts.d2.pr.head, betweenAt);
+    d14.pr.createdAt = new Date(betweenAt).toISOString();
+    at.received.set(d14.pr.head, betweenAt);
+    at.received.set(d15.pr.head, afterMsgAt);
+
+    const qText = "Hand over #11, #12, and #13?";
+    const msgText = "yes, and #14 and #15 too";
+    const conversation = [
+      {
+        josh: {
+          messageId: "m0",
+          timestamp: new Date(baseAt).toISOString(),
+          text: "/director prs web-jam-tools",
+        },
+      },
+      { shown: qText, sentAt: qAt, coordinator: true },
+      { josh: { messageId: "m1", timestamp: new Date(msgAt).toISOString(), text: msgText } },
+    ];
+    const customOptions = {
+      director: {
+        ...at.director,
+        readConversation: () => Promise.resolve(conversation),
+      },
+      handoverSource: at.handoverSource,
+    };
+    const ch = await directorCommand(
+      ["challenge-draft-handover", at.runId],
+      customOptions,
+    ) as {
+      digest: string;
+      questions: Array<{ digest: string; timestamp: string; text: string }>;
+    };
+    const q = ch.questions.find((item) => item.text === qText)!;
+    const res = await directorCommand(["attest-draft-handover", at.runId], {
+      ...customOptions,
+      assessmentInput: {
+        digest: ch.digest,
+        messageId: "m1",
+        question: q.digest,
+        fits: [11, 12, 13, 14, 15, 16],
+        several: true,
+      },
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(res.handedOver.map((d) => d.number), [11, 13, 14]);
+    assertEquals(res.held.map((h) => h.number), [12, 15, 16]);
+    assertStringIncludes(res.held[0].reason, "after the question");
+    assertStringIncludes(res.held[1].reason, "after Josh's message");
+    assertStringIncludes(res.held[2].reason, "did not name it");
+
+    const saved = (await at.record()).draftHandovers!;
+    assertEquals(saved.find((h) => h.number === 11)?.question?.digest, q.digest);
+    assertEquals(saved.find((h) => h.number === 13)?.question?.digest, q.digest);
+    assertEquals(saved.find((h) => h.number === 14)?.question, undefined);
   });
 });
