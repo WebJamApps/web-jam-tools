@@ -27,7 +27,7 @@ import {
   startOrResumeRun,
   startRun,
 } from "../src/director/run.ts";
-import { readRun, saveRecord } from "../src/director/store.ts";
+import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import {
   type DirectorFixture,
@@ -38,6 +38,11 @@ import {
   withDirectorFixture,
 } from "./support/director_fixture.ts";
 import { DRAFT_AUTHORS, DRAFT_REPO, draftFixture } from "./support/draft_fixture.ts";
+import {
+  QUESTION_HOSTS,
+  questionHost,
+  type QuestionHostTool,
+} from "./support/question_host_fixture.ts";
 
 const AUTHOR = "agy — Gemini Hydrogen";
 const WORDS = "hand over the draft for the calendar fix, its session is gone";
@@ -446,7 +451,8 @@ Deno.test("linked handover requires the same selected issue and fresh, unique ev
     }
     await saveRecord(original, at.director);
     at.history.push({ ...at.history[0], number: 9 });
-    await assertRejects(() => at.challenge(), Error, "ambiguous");
+    assertEquals((await at.challenge()).drafts, []);
+    await assertRejects(() => at.handOver(), DraftHold, "ambiguous");
     at.history.pop();
     const { receivedAt } = at.handoverSource;
     at.handoverSource.receivedAt = async (...args) => {
@@ -1027,3 +1033,603 @@ Deno.test("a resumed run keeps the handover and never repeats a repair or a noti
       "its branch changed",
     );
   }));
+
+/** Multi-draft handover fixture across all three supported coordinator hosts. */
+async function multiHandoverFixture(
+  fx: DirectorFixture,
+  hostTool: QuestionHostTool,
+  kind: "prs" | "epic" = "prs",
+) {
+  const home = join(fx.root, "home"), sessions = join(home, ".claude", "sessions");
+  const locks = join(fx.codexHome, "thread-writer-locks");
+  await Deno.mkdir(sessions, { recursive: true });
+  await Deno.mkdir(join(home, ".claude", "projects"), { recursive: true });
+  await Deno.mkdir(locks, { recursive: true });
+  const agy: Array<{ pid: number; cwd?: string }> = [];
+  const host = await questionHost(
+    hostTool,
+    fx,
+    kind === "prs" ? "prs web-jam-tools" : "work on the Director epic",
+    { readAgyProcesses: () => Promise.resolve(agy) },
+  );
+  const director = host.options;
+  const publisher = await DRAFT_AUTHORS.Codex(fx);
+  const first = await draftFixture(fx, publisher);
+  await first.publish();
+  const { git, root, base } = first;
+  const linked = kind === "epic";
+  const author = linked ? "agy — Gemini Neon" : AUTHOR;
+  const model = linked ? "Neon" : "Hydrogen";
+
+  const makeDraft = async (number: number, title: string, issueNum?: number) => {
+    const dir = join(fx.root, `author-${number}`);
+    const headBranch = `feature/draft-${number}`;
+    await git(["worktree", "add", "-b", headBranch, dir, base], root);
+    await git(["commit", "--allow-empty", "-m", title], dir);
+    const head = await git(["rev-parse", "HEAD"], dir);
+    const tracking = `refs/remotes/origin/${headBranch}`;
+    await git(["update-ref", "--create-reflog", "-m", "update by push", tracking, head], dir);
+    const pr: PullRequest = {
+      repository: DRAFT_REPO,
+      number,
+      title,
+      state: "open",
+      draft: true,
+      owner: "author",
+      headRepository: DRAFT_REPO,
+      headBranch,
+      head,
+      base,
+      baseBranch: "dev",
+      createdAt: new Date(Date.now() - 7_200_000).toISOString(),
+    };
+    const body = `${issueNum ? `Closes #${issueNum}` : "Draft"}\n\n🤖 Work by ${author}`;
+    return { pr, checkout: dir, body, issueNum };
+  };
+
+  const d1 = await makeDraft(11, "Calendar fix", linked ? 2355 : undefined);
+  const d2 = await makeDraft(12, "Calendar colors", linked ? 2356 : undefined);
+  const d3 = await makeDraft(13, "Header spacing", linked ? 2357 : undefined);
+  const draftsList = [d1, d2, d3];
+  const open: PullRequest[] = draftsList.map((d) => d.pr);
+  const bodies = new Map<number, string>(draftsList.map((d) => [d.pr.number, d.body]));
+  const history: PrHistoryEntry[] = draftsList.map((d) => ({
+    number: d.pr.number,
+    repository: d.pr.repository,
+    headRepository: d.pr.headRepository,
+    headSha: d.pr.head,
+    headRefName: d.pr.headBranch!,
+    baseRefName: d.pr.baseBranch,
+    state: "open",
+    merged: false,
+    body: d.body,
+  }));
+  const issueHistory = () => ({
+    read: (repo: string) => Promise.resolve(history.filter((p) => p.repository === repo)),
+  });
+  const source = {
+    issueHistory,
+    read: ({ repo, number }: { repo: string; number: number }) => {
+      const pr = open.find((item) => item.number === number)!;
+      return Promise.resolve({
+        ref: { repo, number },
+        head: pr.head,
+        baseTip: pr.base,
+        baseBranch: "dev",
+        draft: pr,
+        body: bodies.get(number) ?? "",
+        commits: [pr.head],
+        comments: [],
+      });
+    },
+    label: (sig: string) => Promise.resolve(sig === author ? model : "Astra"),
+  };
+  const received = new Map<string, number>();
+  const handoverSource: HandoverSource = {
+    issueHistory,
+    open: () => Promise.resolve(open),
+    bodies: () => Promise.resolve(bodies),
+    receivedAt: (_repo, _branch, head) =>
+      Promise.resolve(received.get(head) ?? Date.now() - 3_600_000),
+  };
+  const pulls = {
+    open: () => Promise.resolve(open),
+    read: (_repo: string, number: number) =>
+      Promise.resolve(open.find((item) => item.number === number)!),
+    baseTip: () => Promise.resolve(base),
+  };
+  const { runId } = await startRun(
+    linked ? EPIC_SCOPE : { kind: "prs", repository: DRAFT_REPO, goal: "PRs" },
+    director,
+  );
+  if (!linked) {
+    await refreshPullRequestRun(runId, pulls, director);
+  } else {
+    await refreshDirectorDiscovery(runId, async (scope) => {
+      const snapshot = await discoverFixture(scope);
+      const t2 = { ...snapshot.issues[1], ref: { repo: DRAFT_REPO, number: 2356 } };
+      const t3 = { ...snapshot.issues[1], ref: { repo: DRAFT_REPO, number: 2357 } };
+      return {
+        ...snapshot,
+        selected: [...snapshot.selected, t2, t3],
+        issues: [...snapshot.issues, t2, t3],
+        children: [
+          ...snapshot.children,
+          { parent: snapshot.issues[0].ref, child: t2.ref },
+          { parent: snapshot.issues[0].ref, child: t3.ref },
+        ],
+        dependencyClear: [...snapshot.dependencyClear, t2, t3],
+      };
+    }, director);
+  }
+  const read: QueueRead = async (command, args, cwd) => {
+    if (command === "git") {
+      const result = await new Deno.Command("git", { args, cwd, stderr: "null" }).output();
+      return { code: result.code, stdout: new TextDecoder().decode(result.stdout) };
+    }
+    const num = Number(args.find((a) => /^\d+$/.test(a)));
+    const viewed = open.find((item) => item.number === num) ?? open[0];
+    const value = args[0] === "pr"
+      ? {
+        number: viewed.number,
+        state: "OPEN",
+        headRefOid: viewed.head,
+        headRefName: viewed.headBranch,
+        baseRefName: "dev",
+        baseRefOid: viewed.base,
+        headRepository: { nameWithOwner: DRAFT_REPO },
+        mergeable: "MERGEABLE",
+        reviews: [],
+        comments: [],
+        statusCheckRollup: [{ __typename: "StatusContext", context: "ci", state: "SUCCESS" }],
+      }
+      : args[1].includes("/compare/")
+      ? { base_commit: { sha: viewed.base }, merge_base_commit: { sha: base }, status: "ahead" }
+      : { permissions: { push: true } };
+    return { code: 0, stdout: JSON.stringify(value) };
+  };
+  const queueSource = githubQueueSource(
+    runId,
+    director,
+    pulls,
+    () => Promise.resolve({ worker: "stopped", worktree: "unchanged" }),
+    false,
+    (p, b, r, h, _run, ...rest) => githubQueueFacts(p, b, r, h, read, ...rest),
+    (path) => Promise.resolve(String(path)),
+    undefined,
+    undefined,
+    undefined,
+    source,
+  );
+  queueSource.issueHistory = issueHistory;
+  const options = {
+    director,
+    handoverSource,
+    queueSource,
+    pullRequests: pulls,
+    prAttributionSource: source,
+  };
+  const challenge = async () =>
+    await directorCommand(["challenge-draft-handover", runId], options) as {
+      digest: string;
+      messages: Array<{ messageId: string; timestamp: string; text: string }>;
+      questions: Array<{ digest: string; timestamp: string; text: string }>;
+      drafts: Array<{ pullRequest: PullRequest; author: string }>;
+    };
+  const attest = (assessmentInput: unknown) =>
+    directorCommand(["attest-draft-handover", runId], { ...options, assessmentInput });
+  const queue = () =>
+    directorCommand(["queue", runId], options) as Promise<{
+      items: Array<{ number: number; action: string; reason: string }>;
+      notices?: string[];
+    }>;
+  if (linked) await queue();
+  return {
+    runId,
+    host,
+    director,
+    open,
+    bodies,
+    history,
+    received,
+    handoverSource,
+    drafts: { d1, d2, d3 },
+    makeDraft,
+    challenge,
+    attest,
+    queue,
+    async record() {
+      const saved = await readRun(runId, director);
+      assert("record" in saved);
+      return saved.record;
+    },
+  };
+}
+
+for (const hostTool of QUESTION_HOSTS) {
+  Deno.test(`${hostTool} hands over three drafts named in one message, and from yes to a question`, async () => {
+    // 1. Name three drafts directly in one message.
+    await withDirectorFixture(async (fx) => {
+      const direct = await multiHandoverFixture(fx, hostTool, "prs");
+      const msg1 = await direct.host.say(
+        "hand over #11, #12, and #13 please, their sessions are gone",
+      );
+      const ch1 = await direct.challenge();
+      const res1 = await direct.attest({
+        digest: ch1.digest,
+        messageId: msg1,
+        fits: [11, 12, 13],
+        several: true,
+      }) as {
+        handedOver: Array<{ number: number }>;
+        held: Array<{ number?: number; reason: string }>;
+      };
+      assertEquals(res1.handedOver.map((d) => d.number), [11, 12, 13]);
+      assertEquals(res1.held, []);
+      const rec1 = await direct.record();
+      assertEquals(rec1.draftHandovers?.map((h) => h.number), [11, 12, 13]);
+      assertEquals(rec1.pendingQuestions, []);
+      assert(!JSON.stringify(rec1).includes("their sessions are gone"));
+      assertEquals(
+        (await direct.queue()).items.map(({ number, action }) => [number, action]),
+        [[11, "review"], [12, "review"], [13, "review"]],
+      );
+    });
+
+    // 2. Answer "yes" to a question that names three drafts, keeping both message and question refs.
+    await withDirectorFixture(async (fx) => {
+      const asked = await multiHandoverFixture(fx, hostTool, "prs");
+      const qText =
+        'Should I hand over web-jam-tools#11 "Calendar fix", web-jam-tools#12 "Calendar colors", and web-jam-tools#13 "Header spacing"?';
+      await asked.host.show(qText);
+      const msg2 = await asked.host.say("yes");
+      const ch2 = await asked.challenge();
+      const q = ch2.questions.find((item) => item.text === qText);
+      assert(q, "coordinator question must appear in challenge-draft-handover");
+      const res2 = await asked.attest({
+        digest: ch2.digest,
+        messageId: msg2,
+        question: q.digest,
+        fits: [11, 12, 13],
+        several: true,
+      }) as {
+        handedOver: Array<{ number: number }>;
+        held: Array<{ number?: number; reason: string }>;
+      };
+      assertEquals(res2.handedOver.map((d) => d.number), [11, 12, 13]);
+      assertEquals(res2.held, []);
+      const rec2 = await asked.record();
+      assertEquals(rec2.pendingQuestions, []);
+      assertEquals(rec2.draftHandovers?.length, 3);
+      for (const saved of rec2.draftHandovers!) {
+        assertEquals(saved.messageId, msg2);
+        assertEquals(saved.question?.digest, q.digest);
+        assertEquals(saved.question?.timestamp, q.timestamp);
+      }
+      assert(!JSON.stringify(rec2).includes(qText));
+    });
+  });
+}
+
+Deno.test("multi-draft handover isolates unpublished edits, closure, changed issue link, interruption and fourth drafts", async () => {
+  // A. Unpublished edits in one draft leave the other two handed over.
+  await withDirectorFixture(async (fx) => {
+    const edits = await multiHandoverFixture(fx, "codex", "prs");
+    const dirtyFile = join(edits.drafts.d2.checkout, "wip.ts");
+    await Deno.writeTextFile(dirtyFile, "uncommitted");
+    await edits.host.show("Hand over #11, #12, and #13?");
+    const editMsg = await edits.host.say("yes");
+    const editCh = await edits.challenge();
+    const editQ = editCh.questions.at(-1)!;
+    const editRes = await edits.attest({
+      digest: editCh.digest,
+      messageId: editMsg,
+      question: editQ.digest,
+      fits: [11, 12, 13],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(editRes.handedOver.map((d) => d.number), [11, 13]);
+    assertEquals(editRes.held.length, 1);
+    assertEquals(editRes.held[0].number, 12);
+    assertStringIncludes(editRes.held[0].reason, "holds unpublished edits");
+    assertEquals((await edits.record()).draftHandovers?.map((h) => h.number), [11, 13]);
+  });
+
+  // B. One draft closes after the question; the other two are still handed over.
+  await withDirectorFixture(async (fx) => {
+    const closed = await multiHandoverFixture(fx, "claude-code", "prs");
+    await closed.host.show("Hand over #11, #12, and #13?");
+    const closedMsg = await closed.host.say("all of them");
+    // #12 closes after the question.
+    closed.open.splice(1, 1);
+    const closedCh = await closed.challenge();
+    const closedQ = closedCh.questions.at(-1)!;
+    const closedRes = await closed.attest({
+      digest: closedCh.digest,
+      messageId: closedMsg,
+      question: closedQ.digest,
+      fits: [11, 12, 13],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(closedRes.handedOver.map((d) => d.number), [11, 13]);
+    assertEquals(closedRes.held.length, 1);
+    assertEquals(closedRes.held[0].number, 12);
+    assertStringIncludes(closedRes.held[0].reason, "closed");
+    assertEquals((await closed.record()).draftHandovers?.map((h) => h.number), [11, 13]);
+  });
+
+  // C. One linked draft's issue link changes after the question; the other two are still handed over.
+  await withDirectorFixture(async (fx) => {
+    const linked = await multiHandoverFixture(fx, "agy", "epic");
+    await linked.host.show("Hand over #11, #12, and #13?");
+    const linkedMsg = await linked.host.say("yes");
+    // #12's body changes to point at a different issue.
+    linked.bodies.set(12, "Closes #9999\n\n🤖 Work by agy — Gemini Neon");
+    linked.history[1].body = "Closes #9999\n\n🤖 Work by agy — Gemini Neon";
+    const linkedCh = await linked.challenge();
+    const linkedQ = linkedCh.questions.at(-1)!;
+    const linkedRes = await linked.attest({
+      digest: linkedCh.digest,
+      messageId: linkedMsg,
+      question: linkedQ.digest,
+      fits: [11, 12, 13],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(linkedRes.handedOver.map((d) => d.number), [11, 13]);
+    assertEquals(linkedRes.held.length, 1);
+    assertEquals(linkedRes.held[0].number, 12);
+    assertStringIncludes(linkedRes.held[0].reason, "issue link");
+    assertEquals((await linked.record()).draftHandovers?.map((h) => h.number), [11, 13]);
+  });
+
+  // C2. Another PR makes one linked draft ambiguous; the other two are still handed over.
+  await withDirectorFixture(async (fx) => {
+    const ambigLink = await multiHandoverFixture(fx, "codex", "epic");
+    await ambigLink.host.show("Hand over #11, #12, and #13?");
+    const msg = await ambigLink.host.say("yes");
+    ambigLink.history.push({ ...ambigLink.history[1], number: 99 });
+    const ch = await ambigLink.challenge();
+    const q = ch.questions.at(-1)!;
+    const res = await ambigLink.attest({
+      digest: ch.digest,
+      messageId: msg,
+      question: q.digest,
+      fits: [11, 12, 13],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(res.handedOver.map((d) => d.number), [11, 13]);
+    assertEquals(res.held.length, 1);
+    assertEquals(res.held[0].number, 12);
+    assertStringIncludes(res.held[0].reason, "ambiguous");
+    assertEquals((await ambigLink.record()).draftHandovers?.map((h) => h.number), [11, 13]);
+  });
+
+  // D. Interrupt after the first save; retrying continues with the remaining two once each.
+  await withDirectorFixture(async (fx) => {
+    const interrupted = await multiHandoverFixture(fx, "codex", "prs");
+    await interrupted.host.show("Hand over #11, #12, and #13?");
+    const intMsg = await interrupted.host.say("yes");
+    const intCh = await interrupted.challenge();
+    const intQ = intCh.questions.at(-1)!;
+    const origReceived = interrupted.handoverSource.receivedAt;
+    const runDir = runPaths(interrupted.runId, interrupted.director).dir;
+    let crashed = false;
+    interrupted.handoverSource.receivedAt = async (repo, branch, head) => {
+      if (!crashed && head === interrupted.drafts.d2.pr.head) {
+        crashed = true;
+        // Make state.tmp creation fail during the second save after #11 is already persisted.
+        await Deno.chmod(runDir, 0o500);
+      }
+      return await origReceived(repo, branch, head);
+    };
+    try {
+      await assertRejects(() =>
+        interrupted.attest({
+          digest: intCh.digest,
+          messageId: intMsg,
+          question: intQ.digest,
+          fits: [11, 12, 13],
+          several: true,
+        })
+      );
+    } finally {
+      await Deno.chmod(runDir, 0o700);
+      interrupted.handoverSource.receivedAt = origReceived;
+    }
+    // First draft was saved durably before the interruption.
+    assertEquals((await interrupted.record()).draftHandovers?.map((h) => h.number), [11]);
+    // Retry with the same reply: #11 is already saved, #12 and #13 follow once each.
+    const resumedRes = await interrupted.attest({
+      digest: intCh.digest,
+      messageId: intMsg,
+      question: intQ.digest,
+      fits: [11, 12, 13],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      alreadyHandedOver?: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(resumedRes.alreadyHandedOver?.map((d) => d.number), [11]);
+    assertEquals(resumedRes.handedOver.map((d) => d.number), [12, 13]);
+    assertEquals(resumedRes.held, []);
+    assertEquals((await interrupted.record()).draftHandovers?.map((h) => h.number), [11, 12, 13]);
+    // Resuming the run keeps all three handed over and schedules each once.
+    await fx.invocation(SESSION_A, `resume ${interrupted.runId}`);
+    await resumeRun(interrupted.runId, interrupted.director);
+    assertEquals(
+      (await interrupted.queue()).items.map(({ number, action }) => [number, action]),
+      [[11, "review"], [12, "review"], [13, "review"]],
+    );
+  });
+
+  // D2. An unreadable check on one draft holds only that draft while others proceed.
+  await withDirectorFixture(async (fx) => {
+    const unreadable = await multiHandoverFixture(fx, "codex", "prs");
+    const uOrigReceived = unreadable.handoverSource.receivedAt;
+    unreadable.handoverSource.receivedAt = (repo, branch, head) => {
+      if (head === unreadable.drafts.d2.pr.head) return Promise.reject(new Error("offline"));
+      return uOrigReceived(repo, branch, head);
+    };
+    const uMsg = await unreadable.host.say("hand over #11, #12, and #13");
+    const uCh = await unreadable.challenge();
+    const uRes = await unreadable.attest({
+      digest: uCh.digest,
+      messageId: uMsg,
+      fits: [11, 12, 13],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(uRes.handedOver.map((d) => d.number), [11, 13]);
+    assertEquals(uRes.held.length, 1);
+    assertEquals(uRes.held[0].number, 12);
+    assertStringIncludes(
+      uRes.held[0].reason,
+      "GitHub's record of when this commit arrived cannot be read",
+    );
+  });
+
+  // E. A fourth draft left out of the question, or opened after it, stays with its author.
+  await withDirectorFixture(async (fx) => {
+    const fourth = await multiHandoverFixture(fx, "codex", "prs");
+    const leftOut = await fourth.makeDraft(14, "Left out draft");
+    const numberedBullet = await fourth.makeDraft(1, "Unrelated draft number one");
+    const openedLater = await fourth.makeDraft(15, "Opened later draft");
+    fourth.open.push(leftOut.pr, numberedBullet.pr, openedLater.pr);
+    fourth.bodies.set(14, leftOut.body);
+    fourth.bodies.set(1, numberedBullet.body);
+    fourth.bodies.set(15, openedLater.body);
+    const listQ = [
+      "Should I hand over these three drafts?",
+      '1. web-jam-tools#11 "Calendar fix"',
+      '2. web-jam-tools#12 "Calendar colors"',
+      '3. web-jam-tools#13 "Header spacing"',
+    ].join("\n");
+    await fourth.host.show(listQ);
+    // #15 opened after the question (even if named in a bad fits list).
+    openedLater.pr.createdAt = new Date(Date.now() + 5_000).toISOString();
+    // #12 gets a new commit after the question (even before Josh replies "yes").
+    fourth.received.set(fourth.drafts.d2.pr.head, Date.now() + 5_000);
+    const fourthMsg = await fourth.host.say("yes");
+    const fourthCh = await fourth.challenge();
+    const fourthQ = fourthCh.questions.find((item) => item.text === listQ)!;
+    const fourthRes = await fourth.attest({
+      digest: fourthCh.digest,
+      messageId: fourthMsg,
+      question: fourthQ.digest,
+      fits: [11, 12, 13, 14, 1, 15],
+      several: true,
+    }) as {
+      handedOver: Array<{ number: number }>;
+      held: Array<{ number?: number; reason: string }>;
+    };
+    assertEquals(fourthRes.handedOver.map((d) => d.number), [11, 13]);
+    assertEquals(fourthRes.held.map((h) => h.number), [12, 14, 1, 15]);
+    assertStringIncludes(fourthRes.held[0].reason, "after the question");
+    assertStringIncludes(fourthRes.held[1].reason, "did not name it");
+    assertStringIncludes(fourthRes.held[2].reason, "did not name it");
+    assertEquals((await fourth.record()).draftHandovers?.map((h) => h.number), [11, 13]);
+  });
+
+  // F. Nearest valid refusals: bare yes without question, refusal reply, ambiguous singular,
+  // intervening human message, invalid question digest, and unreadable conversation.
+  await withDirectorFixture(async (fx) => {
+    const guard = await multiHandoverFixture(fx, "codex", "prs");
+    await guard.host.show("Hand over #11 and #12?");
+    const bareYes = await guard.host.say("yes");
+    const gCh1 = await guard.challenge();
+    await assertRejects(
+      () =>
+        guard.attest({ digest: gCh1.digest, messageId: bareYes, fits: [11, 12], several: true }),
+      DraftHold,
+      "question",
+    );
+    const noMsg = await guard.host.say("no, leave them alone");
+    await guard.host.show("Hand over #11 and #12?");
+    const noReply = await guard.host.say("no");
+    const gCh2 = await guard.challenge();
+    const gQ2 = gCh2.questions.at(-1)!;
+    await assertRejects(
+      () =>
+        guard.attest({
+          digest: gCh2.digest,
+          messageId: noReply,
+          question: gQ2.digest,
+          fits: [11, 12],
+          several: true,
+        }),
+      DraftHold,
+    );
+    const ambigMsg = await guard.host.say("hand over the calendar draft");
+    const gCh3 = await guard.challenge();
+    await assertRejects(
+      () => guard.attest({ digest: gCh3.digest, messageId: ambigMsg, fits: [11, 12] }),
+      Error,
+      'Several drafts fit; ask Josh which one he means: 11 "Calendar fix", 12 "Calendar colors"',
+    );
+    // Intervening message breaks the link between an earlier question and a later "yes".
+    await guard.host.show("Hand over #11 and #12?");
+    const midCh = await guard.challenge();
+    const earlierQ = midCh.questions.at(-1)!;
+    await guard.host.say("wait, check CI first");
+    const lateYes = await guard.host.say("yes");
+    const gChMid = await guard.challenge();
+    await assertRejects(
+      () =>
+        guard.attest({
+          digest: gChMid.digest,
+          messageId: lateYes,
+          question: earlierQ.digest,
+          fits: [11, 12],
+          several: true,
+        }),
+      DraftHold,
+      "cannot be verified",
+    );
+    // Unreadable question digest hands over nothing.
+    await guard.host.show("Hand over #11 and #12?");
+    const yesAgain = await guard.host.say("yes");
+    const gCh4 = await guard.challenge();
+    await assertRejects(
+      () =>
+        guard.attest({
+          digest: gCh4.digest,
+          messageId: yesAgain,
+          question: "0".repeat(64),
+          fits: [11, 12],
+          several: true,
+        }),
+      DraftHold,
+      "cannot be verified",
+    );
+    // Unreadable conversation fails closed and hands over nothing.
+    await assertRejects(
+      () =>
+        directorCommand(["challenge-draft-handover", guard.runId], {
+          director: {
+            ...guard.director,
+            readConversation: () => Promise.reject(new Error("transcript corrupt")),
+          },
+          handoverSource: guard.handoverSource,
+        }),
+      Error,
+      "transcript corrupt",
+    );
+    assert(noMsg.length > 0);
+    assertEquals((await guard.record()).draftHandovers, undefined);
+  });
+});

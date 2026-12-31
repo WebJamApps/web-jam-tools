@@ -2521,7 +2521,7 @@ export async function directorCommand(
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
     "release-draft <repo> <pr> (the draft's own author)",
     "challenge-draft-handover <run-id>",
-    'attest-draft-handover <run-id> (stdin: {"digest":"...","messageId":"...","fits":[<pr>,...]})',
+    'attest-draft-handover <run-id> (stdin: {"digest":"...","messageId":"...","fits":[<pr>,...][,"several":true][,"question":"..."]})',
     "claude-usage",
     "reconcile-limit <run-id> <codex|claude-code|agy-gemini|agy-claude-gpt>",
     "refresh-prs|plan|queue|complete-prs|complete-issues <run-id>",
