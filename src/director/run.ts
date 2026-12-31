@@ -99,6 +99,7 @@ import {
   recordNativeRead,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
+  repliedElsewhere,
   reservationReleased,
   resolveUsageLimit,
   reviewObstacle,
@@ -1945,6 +1946,8 @@ export function recordQueueSnapshot(
 /**
  * Change a run in a way that can restore what its finished work holds, such as a pull request that
  * reopened. Every capacity decision holds the ownership lock, so none of them can miss the change.
+ * Asking or settling a question uses it too, because one message can concern questions in several
+ * runs.
  */
 function changeCommitments(...change: Parameters<typeof changeRun>): Promise<RunRecord> {
   const options = change[3];
@@ -2149,20 +2152,22 @@ export async function requestDecision(
       : question.holds === target.holds &&
         samePullRequest(question.pullRequest, target.pullRequest));
   const owned = await readOwned(runId, await verifyCoordinator(options), options);
-  const others = (await listRuns(options)).flatMap((run) =>
-    "record" in run && run.runId !== runId ? run.record.pendingQuestions : []
-  );
-  const replied = alreadyReplied(owned, target, text, others);
+  const elsewhere = async () =>
+    (await listRuns(options)).flatMap((run) =>
+      "record" in run && run.runId !== runId ? run.record.pendingQuestions : []
+    );
+  const replied = alreadyReplied(owned, target, text, await elsewhere());
   if (replied) return { question: replied, created: false };
   const question = { id, ...target, from: "coordinator", text, askedAt: nowIso(options) };
   // A question that is already saved needs no new check of its pull request.
   const add = owned.pendingQuestions.some(matches)
     ? undefined
     : await refusing(() => checkedQuestion(runId, question, options));
-  const record = await changeRun(
+  const record = await changeCommitments(
     runId,
-    (record) => {
-      if (alreadyReplied(record, target, text, others)) {
+    async (record) => {
+      // Josh can have replied in another run while GitHub was read.
+      if (alreadyReplied(record, target, text, await elsewhere())) {
         throw new DirectorRefusal("conflict", "Josh has just replied to this question; read it");
       }
       if (record.pendingQuestions.some(matches)) return;
@@ -2508,7 +2513,7 @@ export async function attestReply(
   input: unknown,
   options: DirectorOptions = {},
 ): Promise<PendingQuestion> {
-  const saved = await changeRun(
+  const saved = await changeCommitments(
     runId,
     async (record) => {
       await classifyWorkerNotices(record, options.env);
@@ -2549,7 +2554,7 @@ export function recordAnswer(
       "conflict",
       "Josh's reply to this question cannot be verified in the coordinator's session; read it with challenge-reply",
     );
-  return changeRun(
+  return changeCommitments(
     runId,
     async (record) => {
       await classifyWorkerNotices(record, options.env);
@@ -2593,7 +2598,8 @@ export function recordAnswer(
         ) throw unverified();
         return undefined;
       }
-      const open = (await otherRuns(runId, options)).filter(({ status }) => status !== "complete");
+      const others = await otherRuns(runId, options);
+      const open = others.filter(({ status }) => status !== "complete");
       if (!request) throw unverified();
       const since = Date.parse(request.timestamp);
       const conversation = await (options.readConversation ?? readConversation)({
@@ -2723,12 +2729,17 @@ export function recordAnswer(
         !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since) ||
         !((reply.typedAt ?? Date.parse(reply.timestamp)) >= since)
       ) throw unverified();
-      return answerQuestion(record, id, reply.text, nowIso(options), {
-        tool,
-        sessionId,
-        messageId,
-        timestamp: reply.timestamp,
-      });
+      const ref = { tool, sessionId, messageId, timestamp: reply.timestamp };
+      const questions = [record, ...others].flatMap((run) => run.pendingQuestions);
+      const { settled, unclear } = repliedElsewhere(questions, id, ref);
+      const [used] = [...settled, ...unclear];
+      if (used) {
+        throw new DirectorRefusal(
+          "conflict",
+          `That message already replied to question ${used.id}; wait for what Josh sends about this one`,
+        );
+      }
+      return answerQuestion(record, id, reply.text, nowIso(options), ref);
     },
     true,
     options,

@@ -19,6 +19,7 @@ import {
   type CoordinatorRecord,
   type PendingQuestion,
   questionHold,
+  repliedElsewhere,
   type ReplyRef,
   type RunRecord,
 } from "./record.ts";
@@ -33,6 +34,10 @@ interface JoshMessage {
   asked: string[];
   /** He started or resumed work with it, so it is never a reply. */
   command?: true;
+  /** Another question that it already settled, in any run. */
+  settled?: string;
+  /** Other questions that it already left unclear. */
+  unclear?: string[];
   /** The end of what he was shown last, for a message sent since the question was asked. */
   shown?: string;
 }
@@ -42,7 +47,13 @@ export interface ReplyEvidence {
   question: PendingQuestion;
   holds: string;
   /** Every unanswered question in an unfinished run, for judging which one his words fit. */
-  open: { id: string; runId: string; text: string }[];
+  open: {
+    id: string;
+    runId: string;
+    text: string;
+    /** He has already had the one follow-up about it. */
+    clarified?: true;
+  }[];
   /** Everything Josh sent to this run's coordinators, oldest first. */
   messages: JoshMessage[];
   /** Sessions that may hold his reply but cannot be read, or whose time with the run is unknown. */
@@ -191,7 +202,22 @@ export async function replyEvidence(
       .map(({ until }) => Number.isNaN(until) ? Infinity : until)
       .filter((until) => until >= asked);
     if (lost.length) gaps.push({ session, until: Math.max(...lost) });
-    if (rows) messages.push(...sentIn(rows, owner, questionsIn, held, asked));
+    if (rows) {
+      const { tool = "codex", sessionId } = owner;
+      for (const message of sentIn(rows, owner, questionsIn, held, asked)) {
+        const { messageId } = saved(message);
+        const { settled: [settled], unclear } = repliedElsewhere(questions, questionId, {
+          tool,
+          sessionId,
+          messageId,
+        });
+        messages.push({
+          ...message,
+          ...(settled ? { settled: settled.id } : {}),
+          ...(unclear.length ? { unclear: unclear.map(({ id }) => id) } : {}),
+        });
+      }
+    }
   }
   messages.sort((a, b) => a.at - b.at);
   const gapEnd = Math.max(...gaps.map(({ until }) => until));
@@ -203,6 +229,7 @@ export async function replyEvidence(
       id,
       runId,
       text,
+      ...(clarifying(questions, id).length ? { clarified: true as const } : {}),
     })),
     messages: messages.map(({ at: _, ...message }) => message),
     unreadable: gaps.map(({ session }) => session),
@@ -379,6 +406,12 @@ export function judgeReply(
   ) {
     throw refuse("Name this question and every other open question that his words fit");
   }
+  const clarified = evidence.open.find((item) => item.clarified && fits.includes(item.id));
+  if (followUp !== undefined && clarified) {
+    throw refuse(
+      `Josh has already had one follow-up about question ${clarified.id}; save what is missing there and ask only about the others`,
+    );
+  }
   const several = new Set(fits).size > 1;
   if (reading !== undefined && several) {
     throw refuse("His words fit more than one question; ask him which one he means");
@@ -403,8 +436,17 @@ export function judgeReply(
     if (FORCE_PUSH_REPLY.test(reply.text)) {
       throw refuse("A force push keeps its own exact reply; use answer");
     }
-    if (reply.asked.length && !fits.some((id) => reply.asked.includes(id))) {
+    // Words that left the question he was shown unclear can still need a follow-up about this one.
+    const about = followUp === undefined ? fits : [...fits, ...reply.unclear ?? []];
+    if (reply.asked.length && !about.some((id) => reply.asked.includes(id))) {
       throw refuse("That message answered another question");
+    }
+    // An unclear message can still need a follow-up about another question, but it settles none.
+    const used = reply.settled ?? (reading === undefined ? undefined : reply.unclear?.at(0));
+    if (used) {
+      throw refuse(
+        `That message already replied to question ${used}; wait for what Josh sends about this one`,
+      );
     }
     const later = evidence.messages.slice(evidence.messages.indexOf(reply) + 1);
     if (later.length && given.noLaterCorrection !== true) {

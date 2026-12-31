@@ -562,7 +562,11 @@ as `reply` and every open question that his words fit in `fits`:
   from then on. His next reply settles the original question the same way. If he meant the other
   question, settle that one; this one still needs its own answer.
 - After a second unclear reply, put what is still unknown in `missing`, tell him in one line and
-  hold only that work.
+  hold only that work. An open question marked `clarified` has had its one follow-up. If the same
+  words also fit a question without that mark, save `missing` first, then ask one follow-up about
+  that question alone.
+- Each message settles one question, in any run. Never use one marked `settled` for another
+  question. One marked `unclear` can still support a follow-up, never a `reading`.
 
 Add `"noLaterCorrection":true` only after reading everything he sent after that reply. If the
 command says a session cannot be read, tell him so and ask once with `followUp`, leaving `reply` out

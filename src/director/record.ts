@@ -603,6 +603,25 @@ export interface PendingQuestion {
 export const clarifying = <Q extends PendingQuestion>(questions: readonly Q[], id: string): Q[] =>
   questions.filter(({ followUp }) => followUp?.about.includes(id));
 
+/** The other questions that one message from Josh already replied to, in any run. */
+export function repliedElsewhere<Q extends PendingQuestion>(
+  questions: readonly Q[],
+  id: string,
+  reply: Omit<ReplyRef, "timestamp">,
+): { settled: Q[]; unclear: Q[] } {
+  // Two sessions or tools can number their messages alike.
+  const same = (ref?: ReplyRef) =>
+    ref?.messageId === reply.messageId && ref.sessionId === reply.sessionId &&
+    ref.tool === reply.tool;
+  const others = questions.filter((question) => question.id !== id);
+  return {
+    settled: others.filter(({ answer }) => same(answer?.reply)),
+    unclear: others.filter(({ followUp, missing }) =>
+      same(followUp?.reply) || same(missing?.reply)
+    ),
+  };
+}
+
 export function sameRepairPushBinding(
   a?: RepairPushQuestionBinding,
   b?: RepairPushQuestionBinding,
@@ -5454,7 +5473,7 @@ export function answerQuestion(
     if (!(sent >= Date.parse(question.askedAt))) {
       throw new RecordRuleError(`That reply was sent before question ${id} was asked`);
     }
-    if (next.pendingQuestions.some((item) => sameReplyRef(item.answer?.reply, reply))) {
+    if (repliedElsewhere(next.pendingQuestions, id, reply).settled.length) {
       throw new RecordRuleError("That reply already answered another question");
     }
   }
