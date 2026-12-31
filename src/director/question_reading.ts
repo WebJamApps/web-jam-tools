@@ -15,6 +15,7 @@ import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { plainQuestion } from "./question_reply.ts";
 import {
+  clarifying,
   type CoordinatorRecord,
   type PendingQuestion,
   questionHold,
@@ -44,8 +45,12 @@ export interface ReplyEvidence {
   open: { id: string; runId: string; text: string }[];
   /** Everything Josh sent to this run's coordinators, oldest first. */
   messages: JoshMessage[];
-  /** Sessions that may hold his reply but cannot be read. */
+  /** Sessions that may hold his reply but cannot be read, or whose time with the run is unknown. */
   unreadable: string[];
+  /** When the last of those lost the run. Absent when that is unknown. */
+  unreadableUntil?: string;
+  /** Every follow-up about this question, including one saved under another question. */
+  clarifications: Pick<PendingQuestion, "followUp" | "missing">[];
   /** He was asked to clear this up, so only a message sent after this time can settle it. */
   unclearUntil?: string;
   digest: string;
@@ -91,6 +96,31 @@ const sessionName = (
   { tool = "codex", sessionId }: Pick<CoordinatorRecord, "tool" | "sessionId">,
 ) => `${tool} ${sessionId}`;
 
+/** One coordinator's time with the run, in milliseconds. An unknown time is NaN. */
+interface Term {
+  session: string;
+  from: number;
+  until: number;
+}
+
+/**
+ * When each coordinator held the run. Only the current one has no end yet. A former one without a
+ * saved end lost the run when the very next one took it over.
+ */
+function termsOf({ previousCoordinators, coordinator }: RunRecord): Term[] {
+  const owners = [...previousCoordinators, coordinator];
+  return owners.map((owner, index) => {
+    const next = owners.at(index + 1), ended = Date.parse(owner.endedAt ?? "");
+    const until = !next
+      ? Infinity
+      : Number.isNaN(ended) && next.generation === owner.generation + 1
+      ? Date.parse(next.since)
+      : ended;
+    const from = Date.parse(owner.invocation?.timestamp ?? owner.since);
+    return { session: sessionName(owner), from, until };
+  });
+}
+
 /** Collect what Josh sent to every coordinator session recorded for the run. Changes nothing. */
 export async function replyEvidence(
   record: RunRecord,
@@ -132,12 +162,15 @@ export async function replyEvidence(
     return [...found];
   };
 
-  const unclearUntil = questions.filter(({ followUp }) => followUp?.about.includes(questionId))
+  const clarifications = clarifying(questions, questionId)
+    .map(({ followUp, missing }) => ({ followUp, ...(missing ? { missing } : {}) }));
+  const unclearUntil = clarifications
     .flatMap(({ followUp, missing }) => [followUp!.askedAt, missing?.reply.timestamp ?? ""])
     .filter((time) => time)
     .sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
 
-  const unreadable: string[] = [];
+  const terms = termsOf(record);
+  const gaps: { session: string; until: number }[] = [];
   const messages: (JoshMessage & { at: number })[] = [];
   const conversations = await Promise.all(sessions.map(async (owner) => {
     const acting = sessionName(owner) === current;
@@ -145,19 +178,19 @@ export async function replyEvidence(
     return { owner, acting, rows: await read(session, { env, acting }).catch(() => undefined) };
   }));
   for (const { owner, acting, rows } of conversations) {
-    if (!rows) {
-      if (acting) {
-        throw new DirectorRefusal("unreadable", "The coordinator's own session cannot be read");
-      }
-      // One that ended before the question was asked cannot hold a reply to it.
-      const last = owners.findLast((item) => sessionName(item) === sessionName(owner))!;
-      if (!(Date.parse(last.endedAt ?? "") < asked)) unreadable.push(sessionName(owner));
-      continue;
+    if (!rows && acting) {
+      throw new DirectorRefusal("unreadable", "The coordinator's own session cannot be read");
     }
-    const owned = owners.filter((item) => sessionName(item) === sessionName(owner));
-    messages.push(...sentIn(rows, owner, questionsIn, owned, asked));
+    const session = sessionName(owner), held = terms.filter((term) => term.session === session);
+    // A term that ended before the question was asked cannot hold a reply to it.
+    const lost = held.filter(({ from, until }) => !rows || Number.isNaN(from + until))
+      .map(({ until }) => Number.isNaN(until) ? Infinity : until)
+      .filter((until) => until >= asked);
+    if (lost.length) gaps.push({ session, until: Math.max(...lost) });
+    if (rows) messages.push(...sentIn(rows, owner, questionsIn, held, asked));
   }
   messages.sort((a, b) => a.at - b.at);
+  const gapEnd = Math.max(...gaps.map(({ until }) => until));
   const evidence = {
     runId: record.runId,
     question,
@@ -168,24 +201,23 @@ export async function replyEvidence(
       text,
     })),
     messages: messages.map(({ at: _, ...message }) => message),
-    unreadable,
+    unreadable: gaps.map(({ session }) => session),
+    ...(Number.isFinite(gapEnd) ? { unreadableUntil: new Date(gapEnd).toISOString() } : {}),
+    clarifications,
     ...(unclearUntil ? { unclearUntil } : {}),
   };
   return { ...evidence, digest: await invocationDigest(JSON.stringify(evidence)) };
 }
 
 /** Whether a session coordinated the run at that time. It can lose the run and take it back. */
-const coordinated = (owners: readonly CoordinatorRecord[], at: number): boolean =>
-  owners.some(({ invocation, since, endedAt }) =>
-    at >= Date.parse(invocation?.timestamp ?? since) &&
-    (endedAt === undefined || at <= Date.parse(endedAt))
-  );
+const coordinated = (held: readonly Term[], at: number): boolean =>
+  held.some(({ from, until }) => at >= from && at <= until);
 
 function sentIn(
   rows: readonly ConversationMessage[],
   { tool = "codex", sessionId }: CoordinatorRecord,
   questionsIn: (texts: string[]) => string[],
-  owned: readonly CoordinatorRecord[],
+  held: readonly Term[],
   asked: number,
 ): (JoshMessage & { at: number })[] {
   const sent: (JoshMessage & { at: number })[] = [];
@@ -197,7 +229,7 @@ function sentIn(
     }
     const { messageId, timestamp, text }: HumanMessage = row.josh;
     const at = Date.parse(timestamp);
-    if (coordinated(owned, at)) {
+    if (coordinated(held, at)) {
       const shown = at >= asked ? texts.at(-1)?.slice(-500) : undefined;
       sent.push({
         ref: refOf({ tool, sessionId, messageId }),
@@ -303,7 +335,7 @@ export function judgeReply(
   input: unknown,
   now: string,
 ): Pick<PendingQuestion, "answer" | "followUp" | "missing"> | undefined {
-  const given = judgment(input), { question } = evidence;
+  const given = judgment(input), { question, clarifications } = evidence;
   const { reading, followUp, missing } = given;
   const find = (ref: string) => {
     const [message, ...copies] = evidence.messages.filter((item) => item.ref === ref);
@@ -321,17 +353,18 @@ export function judgeReply(
     ) return undefined;
     throw refuse("This question is already answered; follow the saved answer");
   }
-  if (followUp !== undefined && question.followUp) {
-    const { text, reply, about } = question.followUp;
-    if (
-      text === followUp && same(reply) &&
-      [...about].sort().join() === [...new Set(given.fits)].sort().join()
-    ) return undefined;
+  if (followUp !== undefined && clarifications.length) {
+    const fits = [...new Set(given.fits)].sort().join();
+    const saved = clarifications.some(({ followUp: asked }) =>
+      asked!.text === followUp && same(asked!.reply) && [...asked!.about].sort().join() === fits
+    );
+    if (saved) return undefined;
     throw refuse("Josh has already had one follow-up; hold this work and save what is missing");
   }
-  if (missing !== undefined && question.missing?.text === missing && same(question.missing.reply)) {
-    return undefined;
-  }
+  if (
+    missing !== undefined &&
+    clarifications.some((item) => item.missing?.text === missing && same(item.missing.reply))
+  ) return undefined;
   if (evidence.digest !== given.digest) {
     throw refuse("Josh's messages or the questions changed; read them again");
   }
@@ -376,10 +409,12 @@ export function judgeReply(
   }
 
   if (missing !== undefined) {
-    if (!question.followUp) {
+    const asked = question.followUp ?? clarifications.at(0)?.followUp;
+    if (!asked) {
       throw refuse("Ask Josh one follow-up before holding this work for a clearer reply");
     }
-    return { missing: { text: missing, reply: saved(reply!) } };
+    // A shared follow-up can be saved in another run, so keep it here with what is still missing.
+    return { followUp: asked, missing: { text: missing, reply: saved(reply!) } };
   }
   if (followUp !== undefined) {
     checkFollowUp(followUp, evidence, given.rejects);
@@ -392,14 +427,21 @@ export function judgeReply(
       },
     };
   }
-  // A reply to the follow-up counts even when an older session is gone. He was asked again.
-  if (evidence.unreadable.length && !unclearUntil) {
-    throw new DirectorRefusal(
-      "unreadable",
-      `Josh's reply may be in a session that cannot be read (${
-        evidence.unreadable.join(", ")
-      }); say so and ask him once with a follow-up`,
-    );
+  // A reply to the follow-up counts once nothing in a lost session can be later than it.
+  if (evidence.unreadable.length) {
+    const lost = evidence.unreadable.join(", ");
+    if (!unclearUntil) {
+      throw new DirectorRefusal(
+        "unreadable",
+        `Josh's reply may be in a session that cannot be read (${lost}); say so and ask him once with a follow-up`,
+      );
+    }
+    if (!(Date.parse(reply!.timestamp) > Date.parse(evidence.unreadableUntil ?? ""))) {
+      throw new DirectorRefusal(
+        "unreadable",
+        `A session that cannot be read (${lost}) may hold a later correction; say so and hold this work`,
+      );
+    }
   }
   const direction = given.direction === undefined ? undefined : find(given.direction);
   if (

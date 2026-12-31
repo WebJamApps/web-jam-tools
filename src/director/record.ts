@@ -599,6 +599,10 @@ export interface PendingQuestion {
   missing?: { text: string; reply: ReplyRef };
 }
 
+/** The questions whose one follow-up also covers this one. A follow-up can be about several. */
+export const clarifying = <Q extends PendingQuestion>(questions: readonly Q[], id: string): Q[] =>
+  questions.filter(({ followUp }) => followUp?.about.includes(id));
+
 export function sameRepairPushBinding(
   a?: RepairPushQuestionBinding,
   b?: RepairPushQuestionBinding,

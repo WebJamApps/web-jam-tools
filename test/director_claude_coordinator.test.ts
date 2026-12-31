@@ -40,6 +40,7 @@ import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import {
   newRunRecord,
   type PendingQuestion,
+  type RunRecord,
   type RunScope,
   unansweredQuestions,
 } from "../src/director/record.ts";
@@ -2315,15 +2316,15 @@ async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture, count?:
     return question;
   };
   /** Another Codex session takes the run over. Josh can have been talking to it before that. */
-  const takeOver = async (earlier?: string) => {
-    await fx.session(SESSION_B);
+  const takeOver = async (earlier?: string, next = SESSION_B) => {
+    await fx.session(next);
     if (earlier) {
-      await fx.human(SESSION_B, earlier);
+      await fx.human(next, earlier);
       await new Promise((resolve) => setTimeout(resolve, 2));
     }
-    await fx.invocation(SESSION_B, `resume ${run.runId}`);
+    await fx.invocation(next, `resume ${run.runId}`);
     const first = run.options.readConversation ?? readConversation;
-    director = fx.options(SESSION_B, {
+    director = fx.options(next, {
       allowanceMinimums: run.options.allowanceMinimums,
       readAllowanceBalances: run.options.readAllowanceBalances,
       readPullRequest: run.options.readPullRequest,
@@ -2331,6 +2332,24 @@ async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture, count?:
         (session.sessionId === SESSION_A ? first : readConversation)(session, options),
     });
     await resumeRun(run.runId, director);
+  };
+  /** Josh writes to a later Codex coordinator, clearly after it took the run over. */
+  const sayTo = async (session: string, text: string) => {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return await fx.human(session, text);
+  };
+  /** One session's conversation is gone. */
+  const lose = (lost: string) => {
+    const read = director.readConversation!;
+    director.readConversation = (session, options) =>
+      session.sessionId === lost ? Promise.reject(new Error("gone")) : read(session, options);
+  };
+  /** Change the saved run as an incomplete record would have it. */
+  const damage = async (change: (record: RunRecord) => void) => {
+    const read = await readRun(run.runId, director);
+    assert("record" in read);
+    change(read.record);
+    await saveRecord(read.record, director);
   };
   const actions = async () =>
     (await refreshReviewQueue(run.runId, run.source, undefined, director)).items
@@ -2341,8 +2360,11 @@ async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture, count?:
     actions,
     attest,
     challenge,
+    damage,
     legacy,
+    lose,
     refused,
+    sayTo,
     takeOver,
     using: () => director,
   };
@@ -2593,9 +2615,7 @@ for (const tool of QUESTION_HOSTS) {
     await run.show(HAIKU_QUESTION);
     await run.say(LUNA_OR_TERRA);
     await run.takeOver();
-    const options = run.using(), read = options.readConversation!;
-    options.readConversation = (session, how) =>
-      session.sessionId === SESSION_A ? Promise.reject(new Error("gone")) : read(session, how);
+    run.lose(SESSION_A);
     const { unreadable, messages } = await run.challenge(question.id);
     assertEquals(unreadable.length, 1);
     assert(unreadable[0].endsWith(SESSION_A));
@@ -2604,6 +2624,112 @@ for (const tool of QUESTION_HOSTS) {
     await run.refused("Name the message", question.id, undefined, { reading: "Luna." });
     await run.attest(question.id, undefined, { followUp: "Which model should update it?" });
     assertEquals(await run.actions(), held);
+  });
+
+  reads("a former coordinator without an end time is read only until the next one", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await run.takeOver();
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    const late = await run.say("use sol for everything");
+    await run.damage((record) => delete record.previousCoordinators[0].endedAt);
+    const { messages, unreadable } = await run.challenge(question.id);
+    assertEquals(unreadable, []);
+    assertEquals(messages.filter(({ text }) => text === "use sol for everything"), []);
+    await run.refused("Name the message", question.id, late, { reading: "Sol." });
+    await run.attest(question.id, reply, { reading: "Luna or Terra.", noLaterCorrection: true });
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a former coordinator whose end is unknown keeps the hold", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await run.takeOver();
+    // An owner between these two is missing, so nobody knows when the first one lost the run.
+    await run.damage((record) => {
+      delete record.previousCoordinators[0].endedAt;
+      record.coordinator.generation = 3;
+    });
+    const { messages, unreadable } = await run.challenge(question.id);
+    assertEquals(unreadable.length, 1);
+    assert(unreadable[0].includes(SESSION_A));
+    assertEquals(messages.filter(({ text }) => text === LUNA_OR_TERRA), []);
+    await run.refused("Name the message", question.id, reply, { reading: "Luna or Terra." });
+    await run.attest(question.id, undefined, { followUp: "Which model should update it?" });
+    const answer = await run.sayTo(SESSION_B, "use luna");
+    await run.refused("may hold a later correction", question.id, answer, { reading: "Luna." });
+    assertEquals(await run.actions(), held);
+  });
+
+  reads("a follow-up never covers for a session that was lost after it", async (run) => {
+    const one = `${ORDERED_REPO}#1`, two = `${ORDERED_REPO}#2`;
+    const { question: first } = await run.ask("--pr", one, "Who fixes one?\n1. Haiku\n2. Hold");
+    const { question: second } = await run.ask("--pr", two, "Who fixes two?\n1. Luna\n2. Hold");
+    await run.show(`${first.text}\n\n${second.text}`);
+    const reply = await run.say("use terra for that one");
+    const followUp = "Should Terra take pull request 1 or pull request 2?";
+    await run.attest(first.id, reply, { fits: [first.id, second.id], followUp });
+    await run.show(followUp);
+    const named = await run.say("the second");
+    await run.takeOver();
+    await run.sayTo(SESSION_B, "no, leave the second alone");
+    await run.takeOver(undefined, SESSION_C);
+    run.lose(SESSION_B);
+    const { unreadable } = await run.challenge(second.id);
+    assertEquals(unreadable.length, 1);
+    assert(unreadable[0].endsWith(SESSION_B));
+    await run.refused("may hold a later correction", second.id, named, {
+      reading: "Terra fixes pull request 2.",
+      noLaterCorrection: true,
+    });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    // Nothing in the lost session can be later than what he sends after it lost the run.
+    const latest = await run.sayTo(SESSION_C, "terra takes the second");
+    await run.attest(second.id, latest, { reading: "Terra fixes pull request 2." });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+  });
+
+  reads("a follow-up about two questions is the only one for both", async (run) => {
+    const one = `${ORDERED_REPO}#1`, two = `${ORDERED_REPO}#2`;
+    const { question: first } = await run.ask("--pr", one, "Who fixes one?\n1. Haiku\n2. Hold");
+    const { question: second } = await run.ask("--pr", two, "Who fixes two?\n1. Luna\n2. Hold");
+    await run.show(`${first.text}\n\n${second.text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [first.id, second.id];
+    const followUp = "Should Terra take pull request 1 or pull request 2?";
+    const { followUp: asked } = await run.attest(first.id, reply, { fits, followUp });
+    // Repeating it from the other question saves nothing.
+    const before = await snapshot(run.stateDir);
+    await run.attest(second.id, reply, { fits, followUp });
+    assertEquals(await snapshot(run.stateDir), before);
+    await assertRejects(
+      () => run.ask("--pr", two, "Which one fixes two?\n1. Luna\n2. Hold"),
+      DirectorRefusal,
+      "already replied to these choices",
+    );
+    await run.show(followUp);
+    const again = await run.say("whichever");
+    await run.refused("already had one follow-up", second.id, again, {
+      fits,
+      followUp: "Which pull request did you mean?",
+    });
+    const missing = "Which pull request Terra takes.";
+    const saved = await run.attest(second.id, again, { fits, missing });
+    assertObjectMatch(saved, { followUp: asked!, missing: { text: missing } });
+    // It is saved once for both, and neither can be settled by the unclear words.
+    const after = await snapshot(run.stateDir);
+    await run.attest(first.id, again, { fits, missing });
+    assertEquals(await snapshot(run.stateDir), after);
+    for (const { id } of [first, second]) {
+      await run.refused("already had one follow-up", id, again, { fits, followUp: "Which?" });
+      await run.refused("asked to clear this up", id, again, { reading: "Terra." });
+    }
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    const clear = await run.say("terra takes the second");
+    await run.attest(second.id, clear, { reading: "Terra fixes pull request 2." });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
   });
 
   reads("a reading never gives permission to force push", async (run) => {

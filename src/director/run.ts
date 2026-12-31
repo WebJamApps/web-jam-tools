@@ -62,6 +62,7 @@ import {
   beginContinuation,
   bindClaim,
   blocksRunningWork,
+  clarifying,
   consumeApproval,
   type ContinuationEvidenceSource,
   continuationHold,
@@ -2088,9 +2089,8 @@ function alreadyReplied(
   text: string,
 ): PendingQuestion | undefined {
   for (const question of record.pendingQuestions.toReversed()) {
-    if (
-      (!question.answer && !question.followUp) || !repeatsQuestion(question.text, text)
-    ) continue;
+    const clarified = clarifying(record.pendingQuestions, question.id).length > 0;
+    if ((!question.answer && !clarified) || !repeatsQuestion(question.text, text)) continue;
     const run = !question.assignment && !question.allowance && question.holds !== "pull-request";
     const same = "assignment" in target
       ? question.assignment === target.assignment
@@ -2100,7 +2100,7 @@ function alreadyReplied(
       : question.holds === "pull-request" &&
         samePullRequest(question.pullRequest, target.pullRequest);
     if (same && plainQuestion(question.text) === plainQuestion(text)) return question;
-    const ownWords = question.answer?.reading !== undefined || question.followUp;
+    const ownWords = question.answer?.reading !== undefined || clarified;
     if (ownWords && (same || (run && !question.pullRequest))) {
       throw new DirectorRefusal(
         "conflict",
