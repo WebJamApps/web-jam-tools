@@ -1,5 +1,12 @@
-import { assertEquals, assertThrows } from "@std/assert";
-import { humanMessages, latestHumanSkillCall } from "../src/director/human_messages.ts";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { join } from "@std/path";
+import { emptyHistory, json, linkDelivery } from "./fixtures/agent_messages.ts";
+import { matchAgyHistory, parseAgyHistory } from "../src/director/agy_session.ts";
+import {
+  humanMessages,
+  latestHumanSkillCall,
+  readConversation,
+} from "../src/director/human_messages.ts";
 
 function entry(role: string, text: string, id: string, kinds: string[]) {
   return JSON.stringify({
@@ -37,4 +44,131 @@ Deno.test("only direct user text supplies a durable human invocation", () => {
     Error,
     "ambiguous",
   );
+});
+
+Deno.test("Antigravity typed history reader matches real display/ms format, first message without conversationId, and excludes injected agent messages", async () => {
+  const root = await Deno.makeTempDir({ prefix: "agy-hist-" });
+  try {
+    const home = join(root, "home");
+    const agyDir = join(home, ".gemini", "antigravity-cli");
+    const brainRoot = join(agyDir, "brain");
+    const convA = "conv-a";
+    const convB = "conv-b";
+    const logsA = join(brainRoot, convA, ".system_generated", "logs");
+    const logsB = join(brainRoot, convB, ".system_generated", "logs");
+    await Deno.mkdir(logsA, { recursive: true });
+    await Deno.mkdir(logsB, { recursive: true });
+    const historyFile = join(agyDir, "history.jsonl");
+    const transcriptA = join(logsA, "transcript_full.jsonl");
+    const transcriptB = join(logsB, "transcript_full.jsonl");
+    const t0 = Date.parse("2026-12-31T10:00:00.000Z");
+    const t1 = Date.parse("2026-12-31T10:01:00.000Z");
+    const t2 = Date.parse("2026-12-31T10:02:00.000Z");
+    const firstCmd = "/director work on the Director epic";
+    const scriptPrompt = "/director script supplied prompt";
+    const agentPrompt = "please approve this injected message";
+
+    // Real Antigravity history.jsonl shape: `display` + numeric ms `timestamp`; first message omits `conversationId`.
+    await Deno.writeTextFile(
+      historyFile,
+      [
+        JSON.stringify({ display: firstCmd, timestamp: t0 + 1_200, workspace: home }),
+        JSON.stringify({
+          display: agentPrompt,
+          timestamp: t2 + 500,
+          workspace: home,
+          conversationId: convA,
+        }),
+      ].join("\n") + "\n",
+    );
+    const parsed = parseAgyHistory(await Deno.readTextFile(historyFile));
+    assertEquals(parsed.length, 2);
+    assertEquals(parsed[0].conversationId, null);
+    assertEquals(parsed[1].conversationId, convA);
+
+    await Deno.writeTextFile(
+      transcriptA,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t0).toISOString(),
+          content: `<USER_REQUEST>\n${firstCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t1).toISOString(),
+          content: `<USER_REQUEST>\n${scriptPrompt}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 2,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(t2).toISOString(),
+          content: `<USER_REQUEST>\n${agentPrompt}\n</USER_REQUEST>`,
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
+
+    // Record a verified agent delivery for `agentPrompt` so Check 4 sets it aside.
+    const sentLedger = emptyHistory(home);
+    const delivery = linkDelivery("agy", convA, transcriptA, agentPrompt);
+    await Deno.writeTextFile(sentLedger, json(delivery), { append: true });
+
+    const conv = await readConversation(
+      { tool: "agy", sessionId: convA, transcriptPath: transcriptA },
+      { env: (name) => name === "HOME" ? home : undefined },
+    );
+    // Only the typed human first message survives: scriptPrompt (not in history.jsonl) and agentPrompt (agent delivery) are excluded.
+    const joshTexts = conv.flatMap((m) => "josh" in m ? [m.josh.text] : []);
+    assertEquals(joshTexts, [firstCmd]);
+
+    // Two equally good conversations with the same first message within 5 seconds fail closed as ambiguous.
+    await Deno.writeTextFile(
+      transcriptB,
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: new Date(t0 + 2_000).toISOString(),
+        content: `<USER_REQUEST>\n${firstCmd}\n</USER_REQUEST>`,
+      }) + "\n",
+    );
+    const ambig = await matchAgyHistory(parsed, convA, firstCmd, t0, true, brainRoot);
+    assertEquals(ambig.kind, "ambiguous");
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convA, transcriptPath: transcriptA },
+          { env: (name) => name === "HOME" ? home : undefined },
+        ),
+      Error,
+      "Check 3",
+    );
+
+    // Two equally good history entries for the same conversation within 5 seconds also fail closed.
+    const dupHistory = parseAgyHistory(
+      [
+        JSON.stringify({ display: firstCmd, timestamp: t0, conversationId: convA }),
+        JSON.stringify({ display: firstCmd, timestamp: t0 + 1_000, conversationId: convA }),
+      ].join("\n") + "\n",
+    );
+    assertEquals(
+      (await matchAgyHistory(dupHistory, convA, firstCmd, t0, false, brainRoot)).kind,
+      "ambiguous",
+    );
+
+    // Unreadable or malformed history.jsonl fails closed.
+    assertThrows(() => parseAgyHistory('{"display":"hi","timestamp":"bad"}\n'), Error, "timestamp");
+    assertThrows(() => parseAgyHistory('{"display":"hi","timestamp":1000}'), Error, "incomplete");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
 });

@@ -1953,3 +1953,56 @@ Deno.test("older pre-feature records reload cleanly and interrupted operational-
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("record validation accepts agy as CoordinatorTool on coordinator, question reply and approval", () => {
+  const base = newRunRecord({
+    runId: "20261231T100000Z-agycoord",
+    scope: {
+      kind: "epic",
+      repository: "WebJamApps/web-jam-tools",
+      epic: 2575,
+      goal: "Neon Director",
+    },
+    coordinator: {
+      tool: "agy",
+      sessionId: "conv-neon-1",
+      author: "agy — Gemini Neon",
+      invocation: { messageId: "0", timestamp: NOW, digest: "a".repeat(64) },
+    },
+    now: NOW,
+  });
+  const withReplyAndApproval: RunRecord = {
+    ...base,
+    pendingQuestions: [{
+      id: "q-1",
+      text: "Proceed?",
+      holds: "run",
+      pullRequest: null,
+      from: "coordinator",
+      askedAt: NOW,
+      answer: {
+        text: "yes",
+        answeredAt: LATER,
+        reply: { tool: "agy", sessionId: "conv-neon-1", messageId: "2", timestamp: LATER },
+      },
+    }],
+    approvals: [{
+      id: "a-1",
+      action: "expand-urgent-epic",
+      target: "webjamapps/web-jam-tools#2575",
+      scope: "run",
+      tool: "agy",
+      sessionId: "conv-neon-1",
+      recordedAt: LATER,
+    }],
+  };
+  const parsed = parseRunRecord(withReplyAndApproval, base.runId);
+  assertEquals(parsed.coordinator.tool, "agy");
+  assertEquals(parsed.pendingQuestions[0].answer?.reply?.tool, "agy");
+  assertEquals(parsed.approvals[0].tool, "agy");
+  const bad = structuredClone(withReplyAndApproval) as unknown as {
+    coordinator: { tool: string };
+  };
+  bad.coordinator.tool = "unknown-tool";
+  assertThrows(() => parseRunRecord(bad, base.runId), Error, "coordinator.tool");
+});

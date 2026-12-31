@@ -1,10 +1,14 @@
+import { join } from "@std/path";
+import { publishAgyIdentity } from "../hooks/lib/agy_identity.ts";
 import { checkIn, emptyHistory, json, linkDelivery, offer } from "./fixtures/agent_messages.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { replay } from "./support/director_delivery_fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { claimAssignment, resumeRun, startRun, updateRun } from "../src/director/run.ts";
+import { listRuns } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
+  FIXTURE_ROSTER,
   SESSION_A,
   URGENT_SCOPE,
   withDirectorFixture,
@@ -181,3 +185,144 @@ for (const tool of ["codex", "claude"] as const) {
       }),
   );
 }
+
+Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors first message without conversationId, and refuses invalid evidence before any write", () =>
+  withDirectorFixture(async (fx) => {
+    const home = join(fx.root, "home");
+    const agyDir = join(home, ".gemini", "antigravity-cli");
+    const brainRoot = join(agyDir, "brain");
+    const identityDir = join(fx.root, "agy-identities");
+    const historyPath = join(agyDir, "history.jsonl");
+    const command = "deno task director start-epic WebJamApps/web-jam-tools 2352";
+    const baseMs = Date.parse("2026-12-31T10:00:00.000Z");
+
+    const setupConv = async (
+      convId: string,
+      promptText: string,
+      opts: {
+        omitHistoryId?: boolean;
+        omitFromHistory?: boolean;
+        model?: string;
+        includeDelivery?: boolean;
+      } = {},
+    ) => {
+      const logs = join(brainRoot, convId, ".system_generated", "logs");
+      await Deno.mkdir(logs, { recursive: true });
+      const transcriptPath = join(logs, "transcript_full.jsonl");
+      const model = opts.model ?? "gemini-4-neon-high";
+      await Deno.writeTextFile(
+        transcriptPath,
+        [
+          {
+            step_index: 0,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: new Date(baseMs).toISOString(),
+            content: `<USER_REQUEST>\n${promptText}\n</USER_REQUEST>`,
+          },
+          {
+            step_index: 1,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            model,
+            created_at: new Date(baseMs + 5_000).toISOString(),
+            tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+          },
+        ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+      );
+      if (!opts.omitFromHistory) {
+        const entry = opts.omitHistoryId
+          ? { display: promptText, timestamp: baseMs + 500, workspace: home }
+          : {
+            display: promptText,
+            timestamp: baseMs + 500,
+            workspace: home,
+            conversationId: convId,
+          };
+        await Deno.writeTextFile(historyPath, JSON.stringify(entry) + "\n", { append: true });
+      }
+      if (opts.includeDelivery) {
+        const sent = emptyHistory(home);
+        await Deno.writeTextFile(
+          sent,
+          json(linkDelivery("agy", convId, transcriptPath, promptText)),
+          { append: true },
+        );
+      }
+      const expectedUid = (await Deno.stat(fx.root)).uid!;
+      const published = await publishAgyIdentity(
+        { conversationId: convId, modelName: model, transcriptPath },
+        { identityDir, expectedUid, now: () => new Date(baseMs + 6_000) },
+      );
+      assertEquals(published.ok, true);
+      const vars: Record<string, string | undefined> = {
+        HOME: home,
+        AGY_CONVERSATION_ID: convId,
+        AGY_MODEL_NAME: model,
+        AGY_TRANSCRIPT_PATH: transcriptPath,
+      };
+      return {
+        transcriptPath,
+        options: {
+          env: (name: string) => vars[name],
+          stateDir: fx.stateDir,
+          identityDir,
+          now: () => new Date(baseMs + 6_000),
+          readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+          readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
+          readAgyCallShells: () =>
+            Promise.resolve([{ launchedAt: baseMs + 6_000, args: `/bin/bash -c ${command} ` }]),
+        },
+      };
+    };
+
+    // Denied before any write: missing history.jsonl, script-launched prompt (omitted from history.jsonl), injected agent message, wrong model, bad skill prefix.
+    const scriptConv = await setupConv("conv-script", "/director work on epic 2352", {
+      omitFromHistory: true,
+    });
+    await assertRejects(() => startRun(EPIC_SCOPE, scriptConv.options), Error, "typed history");
+    assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+    await Deno.writeTextFile(historyPath, "");
+    await assertRejects(() => startRun(EPIC_SCOPE, scriptConv.options), Error, "missing");
+    assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+
+    const injectedConv = await setupConv(
+      "conv-injected",
+      "/director work on epic 2352",
+      { includeDelivery: true },
+    );
+    await assertRejects(() => startRun(EPIC_SCOPE, injectedConv.options), Error, "missing");
+    assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+
+    const wrongModelConv = await setupConv("conv-helium", "/director work on epic 2352", {
+      model: "gemini-helium-high",
+    });
+    await assertRejects(() => startRun(EPIC_SCOPE, wrongModelConv.options), Error, "only Neon");
+    assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+
+    const dollarConv = await setupConv("conv-dollar", "$director work on epic 2352");
+    await assertRejects(() => startRun(EPIC_SCOPE, dollarConv.options), Error, "missing");
+    assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+
+    // Permitted: first message without conversationId using `/webjam-tasks:director`.
+    const pluginConv = await setupConv(
+      "conv-plugin-first",
+      "/webjam-tasks:director work on epic 2352",
+      { omitHistoryId: true },
+    );
+    const run = await startRun(EPIC_SCOPE, pluginConv.options);
+    assertEquals(run.coordinator.tool, "agy");
+    assertEquals(run.coordinator.sessionId, "conv-plugin-first");
+    assertEquals(run.coordinator.author, "agy — Gemini Neon");
+
+    // Permitted: `/director` starts a second scope (Urgent) cleanly.
+    const directConv = await setupConv(
+      "conv-direct",
+      "/director urgent issues web-jam-back",
+    );
+    const urgent = await startRun(URGENT_SCOPE, directConv.options);
+    assertEquals(urgent.coordinator.tool, "agy");
+    assertEquals(urgent.coordinator.sessionId, "conv-direct");
+  }));

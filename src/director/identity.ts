@@ -18,7 +18,17 @@ import {
   type RunningModelOptions,
 } from "../shared/codex_running_model.ts";
 import { isHumanStartedCodexMeta } from "../../hooks/lib/codex_session_reader.ts";
+import { verifyAgyIdentity } from "../../hooks/lib/agy_identity.ts";
+import { resolveAntigravityTokenOwnerSync } from "../../hooks/lib/agy_session_reader.ts";
+import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import { matchesClaudeModel } from "../../scripts/running-model.ts";
+import {
+  agyCallByShell,
+  agyCallShells,
+  type AgyListedCall,
+  newestAgyModel,
+  readAgyRecord,
+} from "./agy_session.ts";
 import {
   callByShell,
   callingReply,
@@ -31,7 +41,8 @@ import {
 } from "./claude_session.ts";
 
 import { CodexTurns } from "./codex_turns.ts";
-import type { CoordinatorTool } from "./record.ts";
+import type { CoordinatorTool, RunRecord } from "./record.ts";
+import { listRuns } from "./store.ts";
 
 /** Roster entries that may coordinate a Director run. A later model is added here, by name. */
 export const PERMITTED_COORDINATORS: readonly string[] = ["GPT-6.3 Astra"];
@@ -41,6 +52,9 @@ export const PERMITTED_COORDINATORS: readonly string[] = ["GPT-6.3 Astra"];
  * recorded version is checked here before it is reduced to a roster name.
  */
 export const PERMITTED_CLAUDE_MODELS: readonly string[] = ["claude-opus-5-6"];
+
+/** Model labels permitted to coordinate a Director run in Antigravity (any effort Josh chose). */
+export const PERMITTED_AGY_LABELS: readonly string[] = ["Neon"];
 
 export type { CoordinatorTool };
 
@@ -81,6 +95,10 @@ export interface CoordinatorIdentity {
   rosterName: string;
   /** Claude Code only: the main conversation's call that is running this command. */
   call?: ListedCall;
+  /** Antigravity only: the main conversation's `run_command` call that is running this command. */
+  agyCall?: AgyListedCall;
+  /** Antigravity only: verified transcript path from the private conversation identity record. */
+  transcriptPath?: string;
 }
 
 /** The verified Codex native worker: session, parent, agent path, model, effort and active turn. */
@@ -165,6 +183,18 @@ export interface CoordinatorCheckOptions extends RunningModelOptions {
   readPrLauncher?: () => Promise<PrLauncher | undefined>;
   /** Supplies this command's Claude Code shell, then others launched with it; used by fixtures. */
   readCallShells?: () => Promise<CallShell[]>;
+  /** Supplies this command's Antigravity shell, then others launched with it; used by fixtures. */
+  readAgyCallShells?: () => Promise<CallShell[]>;
+  /** Private Antigravity identity directory override; used by isolated fixtures. */
+  identityDir?: string;
+  /** Diagnostic log path override whose sibling `.identities` holds private identity records. */
+  recordPath?: string;
+  /** Expected UID for private Antigravity identity directory verification in fixtures. */
+  expectedUid?: number;
+  /** Clock source for identity freshness verification in fixtures. */
+  now?: () => Date;
+  /** Director state directory for checking whether an Antigravity conversation is an assigned worker. */
+  stateDir?: string;
   /** Verifies the exact nested installed launch route instead of direct caller names. */
   nestedRoute?: NestedRouteExpectation;
 }
@@ -613,22 +643,28 @@ async function verifyCaller(
   } catch {
     throw new DirectorRefusal("missing", "The calling process ancestry cannot be read");
   }
-  const host = tool === "codex" ? "codex" : "claude";
-  // A Claude Code worker keeps no record of the tool that launched it, so none may stand above it.
+  const host = tool === "codex" ? "codex" : tool === "agy" ? "agy" : "claude";
+  // A Claude Code or Antigravity worker keeps no record of the tool that launched it, so none may stand above it.
   const refusedAbove = tool === "codex" ? ["codex"] : ["claude", "codex", "agy"];
   const caller = names.indexOf(host);
   const intermediaries = names.slice(0, caller);
   const paired = tool === "codex" && verifiedPair && names[caller + 1] === "codex";
   const above = names.slice(caller + (paired ? 2 : 1));
+  // Antigravity's agy-skill-run.sh runs `exec bash -c` inside agy's shell, so two adjacent bash hops are normal.
+  const maxIntermediaries = tool === "agy" ? 5 : 4;
+  const duplicateShellForbidden = !scripted && tool !== "agy";
   if (
     caller < 0 || above.some((name) => refusedAbove.includes(name)) ||
-    intermediaries.length > 4 ||
+    intermediaries.length > maxIntermediaries ||
     intermediaries.some((name) => !["deno", "bash", "sh"].includes(name)) ||
-    (!scripted && intermediaries.some((name, i) => i > 0 && name === intermediaries[i - 1]))
+    (duplicateShellForbidden &&
+      intermediaries.some((name, i) => i > 0 && name === intermediaries[i - 1]))
   ) {
     throw new DirectorRefusal(
       "ineligible",
-      `The caller is not a direct ${tool === "codex" ? "Codex" : "Claude Code"} invocation`,
+      `The caller is not a direct ${
+        tool === "codex" ? "Codex" : tool === "agy" ? "Antigravity" : "Claude Code"
+      } invocation`,
     );
   }
   return paired ? verifiedPair : undefined;
@@ -791,6 +827,182 @@ async function verifyCodexSurface(
   return { env, callerPair };
 }
 
+function isDirectorAssignedAgyWorker(
+  runs: readonly RunRecord[],
+  conversationId: string,
+): boolean {
+  return runs.some((run) =>
+    run.assignments.some((assignment) => {
+      if (assignment.worker.tool !== "agy") return false;
+      if (assignment.worker.sessionRef === conversationId) return true;
+      if (assignment.handoffs.some((h) => h.outcome?.sessionRef === conversationId)) return true;
+      if (assignment.continuation?.external?.sessionId === conversationId) return true;
+      if (
+        assignment.previousContinuations?.some((c) => c.external?.sessionId === conversationId)
+      ) {
+        return true;
+      }
+      return false;
+    })
+  );
+}
+
+async function verifyAgyCoordinator(
+  options: CoordinatorCheckOptions,
+  env: (name: string) => string | undefined,
+): Promise<CoordinatorIdentity> {
+  if (env("CLAUDECODE") || env("CLAUDE_CODE_SESSION_ID") || env("CODEX_THREAD_ID")) {
+    throw new DirectorRefusal(
+      "ambiguous",
+      "Antigravity and another tool both claim this session; a worker cannot coordinate",
+    );
+  }
+  if (env("WJT_UNATTENDED") === "1") {
+    throw new DirectorRefusal(
+      "ineligible",
+      "Check 5 (exclude workers and helpers) failed: an unattended Antigravity session cannot coordinate a Director run; type the request again as its own message",
+    );
+  }
+  if (env("DIRECTOR_WORK_REPORT")) {
+    throw new DirectorRefusal(
+      "ineligible",
+      "Check 5 (exclude workers and helpers) failed: an Antigravity worker conversation cannot coordinate a Director run; type the request again as its own message",
+    );
+  }
+  // Check 1a: launched directly by the Antigravity process in Josh's terminal.
+  await verifyCaller("agy", options);
+  // Check 2: verify the private conversation identity record (never the shared temp log) and Neon model.
+  const identityResult = await verifyAgyIdentity({
+    env,
+    conversationId: options.invocationContext?.conversationId,
+    modelName: options.invocationContext?.modelName,
+    transcriptPath: options.invocationContext?.transcriptPath,
+    identityDir: options.identityDir,
+    recordPath: options.recordPath,
+    expectedUid: options.expectedUid,
+    now: options.now,
+  });
+  if (!identityResult.ok) {
+    throw new DirectorRefusal(
+      "missing",
+      `Check 2 (model and private identity record) failed: ${identityResult.reason}; type the request again as its own message`,
+    );
+  }
+  const { conversationId, modelName, transcriptPath } = identityResult.record;
+  const label = agyModelLabel(modelName);
+  if (!label || !PERMITTED_AGY_LABELS.includes(label)) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Check 2 (model) failed: ${modelName} may not coordinate a Director run in Antigravity; only Neon is permitted`,
+    );
+  }
+  let entries: string[];
+  try {
+    entries = (await (options.readRoster ?? readAuthorRoster)()).filter((entry) =>
+      entry === `Gemini ${label}`
+    );
+  } catch (error) {
+    throw classify(error);
+  }
+  if (entries.length !== 1) {
+    throw new DirectorRefusal(
+      entries.length ? "ambiguous" : "ineligible",
+      `Check 2 (model) failed: ${entries.length} author roster entries stand for ${modelName}; exactly one is required`,
+    );
+  }
+  // Check 5: exclude conversations with a parent conversation (helpers/subagents).
+  let tokenOwner: string;
+  try {
+    tokenOwner = resolveAntigravityTokenOwnerSync({
+      conversationId,
+      transcriptPath,
+      env,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new DirectorRefusal(
+      /Ambiguous/.test(message) ? "ambiguous" : "missing",
+      `Check 5 (exclude workers and helpers) failed: ${message}; type the request again as its own message`,
+    );
+  }
+  if (tokenOwner !== conversationId) {
+    throw new DirectorRefusal(
+      "ineligible",
+      "Check 5 (exclude workers and helpers) failed: an Antigravity helper conversation with a parent conversation cannot coordinate a Director run",
+    );
+  }
+  // Check 5: exclude conversations belonging to any Director assignment.
+  const stored = await listRuns({ env, stateDir: options.stateDir });
+  if (stored.some((item) => "unreadable" in item)) {
+    throw new DirectorRefusal(
+      "unreadable",
+      "Check 5 (exclude workers and helpers) failed: saved Director runs cannot be read to verify this conversation is not an assigned worker",
+    );
+  }
+  const runs = stored.flatMap((item) => "record" in item ? [item.record] : []);
+  if (isDirectorAssignedAgyWorker(runs, conversationId)) {
+    throw new DirectorRefusal(
+      "ineligible",
+      "Check 5 (exclude workers and helpers) failed: this Antigravity conversation belongs to a Director assignment and cannot coordinate",
+    );
+  }
+  // Check 1b: match the running command's text and start time to one command in the main conversation.
+  let record;
+  try {
+    record = await readAgyRecord(conversationId, env, transcriptPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new DirectorRefusal(
+      "missing",
+      `Check 1 (match the command) failed: ${message}; type the request again as its own message`,
+    );
+  }
+  let shells: CallShell[];
+  try {
+    shells = await (options.readAgyCallShells ?? agyCallShells)();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new DirectorRefusal(
+      "missing",
+      `Check 1 (match the command) failed: ${message}; type the request again as its own message`,
+    );
+  }
+  const call = agyCallByShell(record, shells);
+  if (call === "ambiguous") {
+    throw new DirectorRefusal(
+      "ambiguous",
+      "Check 1 (match the command) failed: the same command was started twice at the same moment; type the request again as its own message",
+    );
+  }
+  if (!call) {
+    throw new DirectorRefusal(
+      "missing",
+      "Check 1 (match the command) failed: the main Antigravity conversation did not run this command; helpers and scripts cannot coordinate; type the request again as its own message",
+    );
+  }
+  if (call.model !== undefined && agyModelLabel(call.model) !== label) {
+    throw new DirectorRefusal(
+      "ineligible",
+      `Check 2 (model) failed: the recorded command turn used ${call.model}, not Neon`,
+    );
+  }
+  const newest = newestAgyModel(record);
+  if (newest !== undefined && agyModelLabel(newest) !== label) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Check 2 (model) failed: the Antigravity model changed away from Neon; type the request again as its own message",
+    );
+  }
+  return {
+    tool: "agy",
+    sessionId: conversationId,
+    author: `agy — ${entries[0]}`,
+    rosterName: entries[0],
+    agyCall: call,
+    transcriptPath,
+  };
+}
+
 /**
  * Verify that this session may coordinate a Director run. Throws a {@link DirectorRefusal} for a
  * missing, ambiguous or ineligible identity, including a session another tool also claims.
@@ -801,19 +1013,22 @@ export async function verifyCoordinator(
   const read = options.env ?? ((name: string) => Deno.env.get(name));
   if (!read("CODEX_THREAD_ID")) {
     const claudeSession = read("CLAUDE_CODE_SESSION_ID");
-    if (!claudeSession) {
-      throw new DirectorRefusal(
-        "missing",
-        "Director runs only in a Codex or Claude Code session; CODEX_THREAD_ID and CLAUDE_CODE_SESSION_ID are unset",
-      );
+    if (claudeSession) {
+      if (isAgySession({ ...options, env: read })) {
+        throw new DirectorRefusal(
+          "ambiguous",
+          "Claude Code and Antigravity both claim this session; a worker cannot coordinate",
+        );
+      }
+      return await verifyClaudeCoordinator(claudeSession, options, read);
     }
     if (isAgySession({ ...options, env: read })) {
-      throw new DirectorRefusal(
-        "ambiguous",
-        "Claude Code and Antigravity both claim this session; a worker cannot coordinate",
-      );
+      return await verifyAgyCoordinator(options, read);
     }
-    return await verifyClaudeCoordinator(claudeSession, options, read);
+    throw new DirectorRefusal(
+      "missing",
+      "Director runs only in a Codex, Claude Code or Antigravity session; CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID and AGY_CONVERSATION_ID are unset",
+    );
   }
   const { env, callerPair } = await verifyCodexSurface(options, "a worker cannot coordinate");
   let identity;

@@ -1,6 +1,8 @@
 import { installCallerPair } from "./support/director_caller_loss.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { publishAgyIdentity } from "../hooks/lib/agy_identity.ts";
+import { rewriteCommand } from "../hooks/lib/check_agy_skill_run.ts";
 import {
   DirectorRefusal,
   type NestedProcessChain,
@@ -14,6 +16,8 @@ import {
   verifyCodexWorker,
   verifyCoordinator,
 } from "../src/director/identity.ts";
+import { claimAssignment, recordOutcome, startRun } from "../src/director/run.ts";
+import { EPIC_SCOPE } from "./support/director_fixture.ts";
 import {
   codexRunningModel,
   readAuthorRoster,
@@ -808,5 +812,250 @@ Deno.test("nested route verification authorizes only the expected installed prog
         })),
       "ambiguous",
       "both claim this session",
+    );
+  }));
+
+Deno.test("Starting Director with Neon: all 5 identity checks, efforts, helpers, workers and private record", () =>
+  withDirectorFixture(async (fx) => {
+    const home = join(fx.root, "home");
+    const convId = "conv-neon-main";
+    const brainRoot = join(home, ".gemini", "antigravity-cli", "brain");
+    const logsDir = join(brainRoot, convId, ".system_generated", "logs");
+    const transcriptPath = join(logsDir, "transcript_full.jsonl");
+    const identityDir = join(fx.root, "agy-identities");
+    await Deno.mkdir(logsDir, { recursive: true });
+    const command = "deno task director status";
+    const now = new Date("2026-12-31T10:00:00.000Z");
+    const plannerAt = "2026-12-31T09:59:59.000Z";
+    const writeTranscript = async (rows: unknown[], target = transcriptPath) => {
+      await Deno.writeTextFile(target, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    };
+    const plannerRow = (model = "gemini-4-neon-high", cmd = command, step = 1) => ({
+      step_index: step,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      model,
+      created_at: plannerAt,
+      tool_calls: [{ name: "run_command", args: { CommandLine: cmd } }],
+    });
+    const userRow = (text = "/director work on the Director epic", step = 0) => ({
+      step_index: step,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-12-31T09:59:55.000Z",
+      content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`,
+    });
+    await writeTranscript([userRow(), plannerRow()]);
+
+    const expectedUid = (await Deno.stat(fx.root)).uid!;
+    const publish = async (modelName = "gemini-4-neon-high", at = now) => {
+      const res = await publishAgyIdentity(
+        { conversationId: convId, modelName, transcriptPath },
+        { identityDir, expectedUid, now: () => at },
+      );
+      assertEquals(res.ok, true);
+    };
+    await publish();
+
+    const makeOptions = (
+      envOverrides: Record<string, string | undefined> = {},
+      extra: Partial<Parameters<typeof verifyCoordinator>[0]> = {},
+    ) => {
+      const vars: Record<string, string | undefined> = {
+        HOME: home,
+        AGY_CONVERSATION_ID: convId,
+        AGY_MODEL_NAME: "gemini-4-neon-high",
+        AGY_TRANSCRIPT_PATH: transcriptPath,
+        ...envOverrides,
+      };
+      const rewritten = rewriteCommand(command, {
+        conversationId: vars.AGY_CONVERSATION_ID,
+        modelName: vars.AGY_MODEL_NAME,
+        transcriptPath: vars.AGY_TRANSCRIPT_PATH,
+      });
+      return {
+        env: (name: string) => vars[name],
+        readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+        readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "bash", "agy", "tmux"]),
+        readAgyCallShells: () =>
+          Promise.resolve([{ launchedAt: now.getTime(), args: `/bin/bash -c ${rewritten} ` }]),
+        identityDir,
+        stateDir: fx.stateDir,
+        now: () => now,
+        ...extra,
+      };
+    };
+
+    // Permitted: Neon with agy-skill-run.sh rewrite and with direct bash -c, at any effort Josh chose.
+    const verified = await verifyCoordinator(makeOptions());
+    assertEquals(verified.tool, "agy");
+    assertEquals(verified.sessionId, convId);
+    assertEquals(verified.author, "agy — Gemini Neon");
+    assertEquals(verified.rosterName, "Gemini Neon");
+    assertEquals(verified.agyCall?.command, command);
+
+    for (
+      const effortModel of ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-xhigh"]
+    ) {
+      await publish(effortModel);
+      await writeTranscript([userRow(), plannerRow(effortModel)]);
+      const res = await verifyCoordinator(
+        makeOptions(
+          { AGY_MODEL_NAME: effortModel },
+          {
+            readAgyCallShells: () =>
+              Promise.resolve([{ launchedAt: now.getTime(), args: `/bin/bash -c ${command} ` }]),
+          },
+        ),
+      );
+      assertEquals(res.author, "agy — Gemini Neon");
+    }
+    await publish("gemini-4-neon-high");
+    await writeTranscript([userRow(), plannerRow("gemini-4-neon-high")]);
+
+    // Check 1 failures: indirect ancestry, wrong command, two simultaneous shells, stale time, newer USER_INPUT.
+    await refusedAs(
+      () =>
+        verifyCoordinator(
+          makeOptions({}, { readCallerAncestry: () => Promise.resolve(["bash", "agy", "codex"]) }),
+        ),
+      "ineligible",
+      "direct Antigravity invocation",
+    );
+    await refusedAs(
+      () =>
+        verifyCoordinator(
+          makeOptions({}, {
+            readAgyCallShells: () =>
+              Promise.resolve([{ launchedAt: now.getTime(), args: "/bin/bash -c echo other " }]),
+          }),
+        ),
+      "missing",
+      "Check 1",
+    );
+    await refusedAs(
+      () =>
+        verifyCoordinator(
+          makeOptions({}, {
+            readAgyCallShells: () =>
+              Promise.resolve([
+                { launchedAt: now.getTime(), args: `/bin/bash -c ${command} ` },
+                { launchedAt: now.getTime() + 10, args: `/bin/bash -c ${command} ` },
+              ]),
+          }),
+        ),
+      "ambiguous",
+      "Check 1",
+    );
+    await refusedAs(
+      () =>
+        verifyCoordinator(
+          makeOptions({}, {
+            readAgyCallShells: () =>
+              Promise.resolve([{
+                launchedAt: now.getTime() + 60_000,
+                args: `/bin/bash -c ${command} `,
+              }]),
+          }),
+        ),
+      "missing",
+      "Check 1",
+    );
+
+    // Check 2 failures: Helium/Carbon model, expired private record, shared temp log proves nothing, conflicting tools.
+    for (const wrongModel of ["gemini-helium-high", "gemini-4-carbon-high"]) {
+      await publish(wrongModel);
+      await writeTranscript([userRow(), plannerRow(wrongModel)]);
+      await refusedAs(
+        () => verifyCoordinator(makeOptions({ AGY_MODEL_NAME: wrongModel })),
+        "ineligible",
+        "only Neon is permitted",
+      );
+    }
+    await publish("gemini-4-neon-high");
+    await writeTranscript([userRow(), plannerRow("gemini-4-neon-high")]);
+    await refusedAs(
+      () =>
+        verifyCoordinator(
+          makeOptions({}, { now: () => new Date(now.getTime() + 86_400_000) }),
+        ),
+      "missing",
+      "Check 2",
+    );
+    await refusedAs(
+      () => verifyCoordinator(makeOptions({ CLAUDECODE: "1" })),
+      "ambiguous",
+      "both claim this session",
+    );
+    // Mid-turn model switch away from Neon in transcript refuses with conflict.
+    await writeTranscript([
+      userRow(),
+      plannerRow("gemini-4-neon-high", command, 1),
+      {
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-helium-high",
+        created_at: "2026-12-31T10:00:00.000Z",
+        tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+      },
+    ]);
+    await refusedAs(() => verifyCoordinator(makeOptions()), "ineligible", "Check 2");
+    await writeTranscript([userRow(), plannerRow("gemini-4-neon-high")]);
+
+    // Check 5 failures: unattended, worker env, helper with parent subagent file, Director-assigned worker.
+    await refusedAs(
+      () => verifyCoordinator(makeOptions({ WJT_UNATTENDED: "1" })),
+      "ineligible",
+      "Check 5",
+    );
+    await refusedAs(
+      () => verifyCoordinator(makeOptions({ DIRECTOR_WORK_REPORT: "1" })),
+      "ineligible",
+      "Check 5",
+    );
+    const parentSubagentDir = join(brainRoot, "parent-conv", ".system_generated", "subagents");
+    await Deno.mkdir(parentSubagentDir, { recursive: true });
+    const subagentRecord = join(parentSubagentDir, `${convId}.json`);
+    await Deno.writeTextFile(subagentRecord, JSON.stringify({ conversationId: convId }));
+    await refusedAs(
+      () => verifyCoordinator(makeOptions()),
+      "ineligible",
+      "parent conversation",
+    );
+    await Deno.remove(subagentRecord);
+
+    // A conversation recorded as an assigned Director worker cannot coordinate.
+    await fx.session(SESSION_A);
+    const codexRun = await startRun(EPIC_SCOPE, fx.options(SESSION_A));
+    const claim = await claimAssignment(
+      codexRun.runId,
+      {
+        repository: EPIC_SCOPE.repository,
+        number: 2355,
+        skill: "work-issue",
+        worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
+      },
+      fx.options(SESSION_A),
+    );
+    await recordOutcome(
+      codexRun.runId,
+      claim.key,
+      claim.handoffId,
+      {
+        reportedModel: "gemini-4-neon-high",
+        observedEffort: "high",
+        sessionRef: convId,
+        turnStatus: "finished",
+      },
+      fx.options(SESSION_A),
+    );
+    await refusedAs(
+      () => verifyCoordinator(makeOptions()),
+      "ineligible",
+      "belongs to a Director assignment",
     );
   }));

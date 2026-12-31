@@ -35,6 +35,17 @@ export async function invocationDigest(text: string): Promise<string> {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function isDirectorCommandFor(
+  tool: CoordinatorIdentity["tool"],
+  call: { name: string; text: string },
+): boolean {
+  if (tool === "agy") {
+    return call.text.trimStart().startsWith("/") &&
+      (call.name === "director" || call.name === "webjam-tasks:director");
+  }
+  return call.name.split(":").at(-1) === "director";
+}
+
 export async function readDirectorInvocation(
   identity: CoordinatorIdentity,
   options: CoordinatorCheckOptions = {},
@@ -44,18 +55,24 @@ export async function readDirectorInvocation(
   if (env("WJT_UNATTENDED") === "1") {
     throw new Error("An unattended session cannot authorize a Director run");
   }
-  const current = env(identity.tool === "codex" ? "CODEX_THREAD_ID" : "CLAUDE_CODE_SESSION_ID");
+  const current = env(
+    identity.tool === "codex"
+      ? "CODEX_THREAD_ID"
+      : identity.tool === "claude-code"
+      ? "CLAUDE_CODE_SESSION_ID"
+      : "AGY_CONVERSATION_ID",
+  );
   const call = latestHumanSkillCall(
     await readHumanMessages(identity, { env, recordingRefusal: purpose === "record-refusal" }),
   );
   if (
     current !== identity.sessionId || !call ||
-    call.name.split(":").at(-1) !== "director" || call.cancelled
+    !isDirectorCommandFor(identity.tool, call) || call.cancelled
   ) {
     throw new Error("The current human Director invocation is missing, changed or cancelled");
   }
   // A watcher left over from before Josh's latest request does not act for that request.
-  if (identity.tool === "claude-code" && call.beforeCall !== true) {
+  if ((identity.tool === "claude-code" || identity.tool === "agy") && call.beforeCall !== true) {
     throw new Error("This command started before the current Director request");
   }
   const digest = await invocationDigest(call.text);
@@ -417,7 +434,7 @@ export async function verifyListRequest(
     const sent = messages.filter((message) => message.messageId === saved.messageId);
     const call = sent.length === 1 ? skillCallIn(sent[0]) : null;
     if (
-      !call || call.name.split(":").at(-1) !== "director" ||
+      !call || !isDirectorCommandFor(owner.tool ?? "codex", call) ||
       sent[0].timestamp !== saved.timestamp || await invocationDigest(call.text) !== saved.digest
     ) throw new Error("A request that controlled this run is missing from its session");
     const invocation = { ...saved, sessionId: owner.sessionId, arguments: call.arguments };

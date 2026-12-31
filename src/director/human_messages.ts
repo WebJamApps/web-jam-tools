@@ -1,5 +1,6 @@
 /** Provenance-checked direct human messages from the coordinator's own session. */
 import { humanTurns, readAgentMessages } from "../../hooks/lib/agent_messages.ts";
+import { parseAntigravityBrainRoot } from "../../hooks/lib/agy_session_reader.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import {
   type CodexSkillCall,
@@ -12,6 +13,16 @@ import {
   hasValidHumanSessionMeta,
   type HumanMessage,
 } from "../agent-message/prompts.ts";
+import {
+  type AgyHistoryEntry,
+  type AgyListedCall,
+  matchAgyHistory,
+  matchAgyHistorySync,
+  parseAgyHistory,
+  parseAgyTranscript,
+  readAgyHistory,
+  readAgyRecord,
+} from "./agy_session.ts";
 import {
   callingReply,
   type ClaudeRecord,
@@ -152,7 +163,13 @@ function claudeConversation(record: ClaudeRecord, call?: ListedCall): Conversati
  * Codex turn in progress must also name one coordinator model.
  */
 export async function readConversation(
-  session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
+  session: {
+    tool: CoordinatorTool;
+    sessionId: string;
+    call?: ListedCall;
+    agyCall?: AgyListedCall;
+    transcriptPath?: string;
+  },
   options: {
     env?: (name: string) => string | undefined;
     acting?: boolean;
@@ -162,10 +179,20 @@ export async function readConversation(
 ): Promise<ConversationMessage[]> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const { sessionId } = session;
-  const tool = session.tool === "claude-code" ? "claude" : "codex";
+  const home = env("HOME") ?? "";
+  const tool = session.tool === "claude-code" ? "claude" : session.tool === "agy" ? "agy" : "codex";
   let raw: string;
   let messages: ConversationMessage[];
-  if (tool === "claude") {
+  if (tool === "agy") {
+    const record = await readAgyRecord(sessionId, env, session.transcriptPath);
+    const historyEntries = await readAgyHistory(home);
+    const brainRoot = parseAntigravityBrainRoot(record.path, sessionId);
+    raw = record.raw;
+    messages = await collectAgyMessagesAsync(record.rows, sessionId, historyEntries, {
+      call: session.agyCall,
+      brainRoot,
+    });
+  } else if (tool === "claude") {
     const record = await readClaudeRecord(sessionId, env);
     raw = record.raw;
     messages = claudeConversation(record, session.call);
@@ -180,7 +207,7 @@ export async function readConversation(
     messages = codexConversation(text, options.acting);
   }
   const byId = new Map(sentByJosh(messages).map((m) => [m.messageId, m]));
-  const history = readAgentMessages({ tool, session: sessionId }, raw, env("HOME") ?? "");
+  const history = readAgentMessages({ tool, session: sessionId }, raw, home);
   const verified = humanTurns(history, (turn, later) => {
     // Recording that no worker started grants nothing. A bare number cannot be an
     // invocation or stop. All other uncertainties still prevent even this write.
@@ -202,7 +229,13 @@ export async function readConversation(
 
 /** Read only what Josh sent to one coordinator session. */
 export async function readHumanMessages(
-  session: { tool: CoordinatorTool; sessionId: string; call?: ListedCall },
+  session: {
+    tool: CoordinatorTool;
+    sessionId: string;
+    call?: ListedCall;
+    agyCall?: AgyListedCall;
+    transcriptPath?: string;
+  },
   options: {
     env?: (name: string) => string | undefined;
     recordingRefusal?: boolean;
@@ -213,32 +246,67 @@ export async function readHumanMessages(
   return sentByJosh(await (options.readConversation ?? readConversation)(session, options));
 }
 
-interface AgyHistoryRow {
-  conversationId?: unknown;
-  timestamp?: unknown;
-  text?: unknown;
+function parseAgyUserRow(row: ReturnType<typeof parseAgyTranscript>[number]): {
+  text: string;
+  messageId: string;
+  timestamp: string;
+  sentAt: number;
+} {
+  const match = typeof row.content === "string" &&
+    /^<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>(?:\n|$)/.exec(row.content);
+  const step = row.step_index;
+  const timestamp = typeof row.created_at === "string" ? row.created_at : "";
+  const sentAt = Date.parse(timestamp);
+  if (!match || !Number.isSafeInteger(step) || Number(step) < 0 || !Number.isFinite(sentAt)) {
+    throw new Error("Invalid Antigravity user input step");
+  }
+  return { text: match[1], messageId: String(step), timestamp, sentAt };
 }
 
-function matchesAgyHistory(
-  history: readonly AgyHistoryRow[],
+async function collectAgyMessagesAsync(
+  rows: ReturnType<typeof parseAgyTranscript>,
   sessionId: string,
-  text: string,
-  sentAt: number,
-  isFirstMessage: boolean,
-): boolean {
-  const exact = history.filter((row) =>
-    row.conversationId === sessionId && row.text === text &&
-    typeof row.timestamp === "string" &&
-    Math.abs(Date.parse(row.timestamp) - sentAt) <= 5_000
-  );
-  if (exact.length === 1) return true;
-  if (exact.length > 1 || !isFirstMessage) return false;
-  const first = history.filter((row) =>
-    (row.conversationId === undefined || row.conversationId === null) &&
-    row.text === text && typeof row.timestamp === "string" &&
-    Math.abs(Date.parse(row.timestamp) - sentAt) <= 5_000
-  );
-  return first.length === 1;
+  historyEntries: readonly AgyHistoryEntry[],
+  options: { call?: AgyListedCall; brainRoot?: string },
+): Promise<ConversationMessage[]> {
+  const messages: ConversationMessage[] = [];
+  let userCount = 0;
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const row = rows[rowIndex];
+    if (row.type === "PLANNER_RESPONSE" && row.source === "MODEL") {
+      const content = typeof row.content === "string" ? row.content : "";
+      const sentAt = Date.parse(String(row.created_at ?? row.timestamp));
+      const coordinator = row.status === "DONE" &&
+        typeof row.model === "string" && agyModelLabel(row.model) === "Neon";
+      messages.push({ shown: content, sentAt, coordinator });
+    } else if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
+      const { text, messageId, timestamp, sentAt } = parseAgyUserRow(row);
+      const isFirst = userCount++ === 0;
+      const matched = await matchAgyHistory(
+        historyEntries,
+        sessionId,
+        text,
+        sentAt,
+        isFirst,
+        options.brainRoot,
+      );
+      if (matched.kind === "ambiguous") {
+        throw new Error(
+          `Check 3 (typed history) failed: ${matched.reason}; type the request again as its own message`,
+        );
+      }
+      if (matched.kind === "unmatched") continue;
+      messages.push({
+        josh: {
+          text,
+          messageId,
+          timestamp,
+          ...(options.call !== undefined ? { beforeCall: rowIndex < options.call.rowIndex } : {}),
+        },
+      });
+    }
+  }
+  return messages;
 }
 
 /**
@@ -250,48 +318,16 @@ export function readAgyConversation(
   sessionId: string,
   raw: string,
   home: string,
-  options: { historyRaw?: string } = {},
+  options: { historyRaw?: string; call?: AgyListedCall } = {},
 ): ConversationMessage[] {
-  if (!raw || !raw.endsWith("\n")) {
-    throw new Error("The Antigravity conversation record is incomplete");
-  }
-  const historyRows: AgyHistoryRow[] = [];
-  if (options.historyRaw !== undefined) {
-    for (const line of options.historyRaw.split("\n")) {
-      if (!line.trim()) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        throw new Error("The Antigravity typed history is unreadable");
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("Invalid Antigravity typed history entry");
-      }
-      historyRows.push(parsed as AgyHistoryRow);
-    }
-  }
+  const rows = parseAgyTranscript(raw, sessionId);
+  const historyRows = options.historyRaw !== undefined
+    ? parseAgyHistory(options.historyRaw)
+    : undefined;
   const messages: ConversationMessage[] = [];
   let userCount = 0;
-  for (const line of raw.slice(0, -1).split("\n")) {
-    if (!line.trim()) continue;
-    let value: unknown;
-    try {
-      value = JSON.parse(line);
-    } catch {
-      throw new Error("The Antigravity conversation record is unreadable");
-    }
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("Invalid Antigravity conversation entry");
-    }
-    const row = value as Record<string, unknown>;
-    if (
-      (row.conversationId !== undefined && row.conversationId !== sessionId) ||
-      (row.conversation_id !== undefined && row.conversation_id !== sessionId) ||
-      row.parentConversationId !== undefined
-    ) {
-      throw new Error("Foreign or nested Antigravity conversation");
-    }
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const row = rows[rowIndex];
     if (row.type === "PLANNER_RESPONSE" && row.source === "MODEL") {
       const content = typeof row.content === "string" ? row.content : "";
       const sentAt = Date.parse(String(row.created_at ?? row.timestamp));
@@ -299,26 +335,23 @@ export function readAgyConversation(
         typeof row.model === "string" && agyModelLabel(row.model) === "Neon";
       messages.push({ shown: content, sentAt, coordinator });
     } else if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
-      const match = typeof row.content === "string" &&
-        /^<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>(?:\n|$)/.exec(row.content);
-      const step = row.step_index;
-      const timestamp = typeof row.created_at === "string" ? row.created_at : "";
-      const sentAt = Date.parse(timestamp);
-      if (!match || !Number.isSafeInteger(step) || Number(step) < 0 || !Number.isFinite(sentAt)) {
-        throw new Error("Invalid Antigravity user input step");
-      }
+      const { text, messageId, timestamp, sentAt } = parseAgyUserRow(row);
       const isFirst = userCount++ === 0;
-      if (
-        options.historyRaw !== undefined &&
-        !matchesAgyHistory(historyRows, sessionId, match[1], sentAt, isFirst)
-      ) {
-        continue;
+      if (historyRows !== undefined) {
+        const matched = matchAgyHistorySync(historyRows, sessionId, text, sentAt, isFirst);
+        if (matched.kind === "ambiguous") {
+          throw new Error(
+            `Check 3 (typed history) failed: ${matched.reason}; type the request again as its own message`,
+          );
+        }
+        if (matched.kind === "unmatched") continue;
       }
       messages.push({
         josh: {
-          text: match[1],
-          messageId: String(step),
+          text,
+          messageId,
           timestamp,
+          ...(options.call !== undefined ? { beforeCall: rowIndex < options.call.rowIndex } : {}),
         },
       });
     }
