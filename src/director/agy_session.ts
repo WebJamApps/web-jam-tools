@@ -140,10 +140,17 @@ export function agyCallShells(): Promise<CallShell[]> {
   })();
 }
 
+/** Format any Check 3 (Antigravity typed history) failure with its cause and recovery step. */
+export function agyHistoryCheck3Error(cause: string): Error {
+  return new Error(
+    `Check 3 (typed history) failed: ${cause}; type the request again as its own message`,
+  );
+}
+
 /** Parse Antigravity's typed terminal history (`history.jsonl`). Malformed entries fail closed. */
 export function parseAgyHistory(raw: string): AgyHistoryEntry[] {
   if (raw && !raw.endsWith("\n")) {
-    throw new Error("The Antigravity typed history is incomplete");
+    throw agyHistoryCheck3Error("The Antigravity typed history is incomplete");
   }
   const entries: AgyHistoryEntry[] = [];
   for (const line of raw.split("\n")) {
@@ -152,50 +159,50 @@ export function parseAgyHistory(raw: string): AgyHistoryEntry[] {
     try {
       parsed = JSON.parse(line);
     } catch {
-      throw new Error("The Antigravity typed history is unreadable");
+      throw agyHistoryCheck3Error("The Antigravity typed history is unreadable");
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("Invalid Antigravity typed history entry");
+      throw agyHistoryCheck3Error("Invalid Antigravity typed history entry");
     }
     const row = parsed as Record<string, unknown>;
     const hasDisplay = row.display !== undefined;
     const hasText = row.text !== undefined;
     if (!hasDisplay && !hasText) {
-      throw new Error("Invalid Antigravity typed history entry");
+      throw agyHistoryCheck3Error("Invalid Antigravity typed history entry");
     }
     if (hasDisplay && typeof row.display !== "string") {
-      throw new Error("Invalid Antigravity typed history entry");
+      throw agyHistoryCheck3Error("Invalid Antigravity typed history entry");
     }
     if (hasText && typeof row.text !== "string") {
-      throw new Error("Invalid Antigravity typed history entry");
+      throw agyHistoryCheck3Error("Invalid Antigravity typed history entry");
     }
     if (hasDisplay && hasText && row.display !== row.text) {
-      throw new Error("Conflicting text fields in Antigravity typed history entry");
+      throw agyHistoryCheck3Error("Conflicting text fields in Antigravity typed history entry");
     }
     const text = (hasDisplay ? row.display : row.text) as string;
     let timestampMs: number;
     if (typeof row.timestamp === "number") {
       if (!Number.isFinite(row.timestamp) || row.timestamp <= 0) {
-        throw new Error("Invalid Antigravity typed history timestamp");
+        throw agyHistoryCheck3Error("Invalid Antigravity typed history timestamp");
       }
       timestampMs = row.timestamp;
     } else if (typeof row.timestamp === "string") {
       timestampMs = Date.parse(row.timestamp);
       if (!Number.isFinite(timestampMs)) {
-        throw new Error("Invalid Antigravity typed history timestamp");
+        throw agyHistoryCheck3Error("Invalid Antigravity typed history timestamp");
       }
     } else {
-      throw new Error("Invalid Antigravity typed history timestamp");
+      throw agyHistoryCheck3Error("Invalid Antigravity typed history timestamp");
     }
     let conversationId: string | null = null;
     if (row.conversationId !== undefined && row.conversationId !== null) {
       if (typeof row.conversationId !== "string" || !row.conversationId.trim()) {
-        throw new Error("Invalid Antigravity typed history conversationId");
+        throw agyHistoryCheck3Error("Invalid Antigravity typed history conversationId");
       }
       conversationId = row.conversationId;
     }
     if (row.workspace !== undefined && typeof row.workspace !== "string") {
-      throw new Error("Invalid Antigravity typed history workspace");
+      throw agyHistoryCheck3Error("Invalid Antigravity typed history workspace");
     }
     entries.push({
       conversationId,
@@ -215,7 +222,7 @@ export async function readAgyHistory(home: string): Promise<AgyHistoryEntry[]> {
     try {
       raw = await Deno.readTextFile(path);
     } catch {
-      throw new Error(`The Antigravity typed history cannot be read: ${path}`);
+      throw agyHistoryCheck3Error(`The Antigravity typed history cannot be read: ${path}`);
     }
     try {
       return parseAgyHistory(raw);

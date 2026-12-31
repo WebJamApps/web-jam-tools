@@ -264,9 +264,193 @@ Deno.test("Antigravity typed history reader matches real display/ms format, firs
       ["0", "1"],
     );
 
-    // Unreadable or malformed history.jsonl fails closed.
-    assertThrows(() => parseAgyHistory('{"display":"hi","timestamp":"bad"}\n'), Error, "timestamp");
-    assertThrows(() => parseAgyHistory('{"display":"hi","timestamp":1000}'), Error, "incomplete");
+    // Unreadable or malformed history.jsonl fails closed with Check 3 guidance and cause.
+    const badTs = assertThrows(
+      () => parseAgyHistory('{"display":"hi","timestamp":"bad"}\n'),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+    assertEquals(badTs.message.includes("timestamp"), true);
+    assertEquals(badTs.message.includes("type the request again as its own message"), true);
+    const incomplete = assertThrows(
+      () => parseAgyHistory('{"display":"hi","timestamp":1000}'),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+    assertEquals(incomplete.message.includes("incomplete"), true);
+    assertEquals(incomplete.message.includes("type the request again as its own message"), true);
+    const badJson = assertThrows(
+      () => parseAgyHistory("{not-json\n"),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+    assertEquals(badJson.message.includes("unreadable"), true);
+    assertEquals(badJson.message.includes("type the request again as its own message"), true);
+
+    // Absent history.jsonl also reports Check 3, its path cause, and the recovery instruction.
+    await Deno.remove(dupHistoryPath);
+    const missingErr = await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convDupTurns, transcriptPath: dupTranscript },
+          { env: (name) => name === "HOME" ? home : undefined },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+    assertEquals(missingErr.message.includes(dupHistoryPath), true);
+    assertEquals(missingErr.message.includes("cannot be read"), true);
+    assertEquals(missingErr.message.includes("type the request again as its own message"), true);
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("Antigravity Check 3 lets a later verified /director invocation supersede unrelated older ambiguity while refusing the original ambiguous turns", async () => {
+  const root = await Deno.makeTempDir({ prefix: "agy-ambig-recover-" });
+  try {
+    const home = join(root, "home");
+    const agyDir = join(home, ".gemini", "antigravity-cli");
+    const brainRoot = join(agyDir, "brain");
+    const historyFile = join(agyDir, "history.jsonl");
+    const env = (name: string) => name === "HOME" ? home : undefined;
+    const baseMs = Date.parse("2026-12-31T10:30:00.000Z");
+
+    const writeConv = async (
+      convId: string,
+      turns: Array<{ step: number; text: string; ms: number }>,
+      historyRows: Array<{ display: string; timestamp: number; conversationId?: string }>,
+    ) => {
+      const logs = join(brainRoot, convId, ".system_generated", "logs");
+      await Deno.mkdir(logs, { recursive: true });
+      const transcriptPath = join(logs, "transcript_full.jsonl");
+      await Deno.writeTextFile(
+        transcriptPath,
+        turns.map((t) =>
+          JSON.stringify({
+            step_index: t.step,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: new Date(t.ms).toISOString(),
+            content: `<USER_REQUEST>\n${t.text}\n</USER_REQUEST>`,
+          })
+        ).join("\n") + "\n",
+      );
+      await Deno.writeTextFile(
+        historyFile,
+        historyRows.map((h) => JSON.stringify({ ...h, workspace: home })).join("\n") + "\n",
+      );
+      return transcriptPath;
+    };
+
+    // Case 1: Two earlier `1` replies a second apart with matching history rows, followed by a
+    // uniquely matched `/director` request at +20s. The fresh request recovers while both `1` turns
+    // remain excluded from verified messages.
+    const convOnes = "conv-ones-then-director";
+    const freshCmd = "/director work on epic 2352";
+    const onesTranscript = await writeConv(
+      convOnes,
+      [
+        { step: 0, text: "1", ms: baseMs },
+        { step: 1, text: "1", ms: baseMs + 1_000 },
+        { step: 2, text: freshCmd, ms: baseMs + 20_000 },
+      ],
+      [
+        { display: "1", timestamp: baseMs + 200, conversationId: convOnes },
+        { display: "1", timestamp: baseMs + 1_200, conversationId: convOnes },
+        { display: freshCmd, timestamp: baseMs + 20_200, conversationId: convOnes },
+      ],
+    );
+    emptyHistory(home);
+    const recovered = await readConversation(
+      { tool: "agy", sessionId: convOnes, transcriptPath: onesTranscript },
+      { env },
+    );
+    assertEquals(
+      recovered.flatMap((m) => "josh" in m ? [[m.josh.messageId, m.josh.text]] : []),
+      [["2", freshCmd]],
+    );
+
+    // Case 2: Retyping an ambiguous `/director` command at +20s recovers with the retyped turn
+    // only, leaving both earlier ambiguous command turns excluded.
+    const convRetry = "conv-retype-director";
+    const retryTranscript = await writeConv(
+      convRetry,
+      [
+        { step: 0, text: freshCmd, ms: baseMs },
+        { step: 1, text: freshCmd, ms: baseMs + 2_000 },
+        { step: 2, text: freshCmd, ms: baseMs + 20_000 },
+      ],
+      [
+        { display: freshCmd, timestamp: baseMs + 200, conversationId: convRetry },
+        { display: freshCmd, timestamp: baseMs + 20_200, conversationId: convRetry },
+      ],
+    );
+    const retried = await readConversation(
+      { tool: "agy", sessionId: convRetry, transcriptPath: retryTranscript },
+      { env },
+    );
+    assertEquals(
+      retried.flatMap((m) => "josh" in m ? [[m.josh.messageId, m.josh.text]] : []),
+      [["2", freshCmd]],
+    );
+
+    // Case 3: Ambiguous turns followed only by an agent-delivered `/director`, `$director`, or
+    // another `1` reply do NOT supersede ambiguity and still throw Check 3 failure.
+    const convAgentAfter = "conv-agent-after-ambig";
+    const agentTranscript = await writeConv(
+      convAgentAfter,
+      [
+        { step: 0, text: "1", ms: baseMs },
+        { step: 1, text: "1", ms: baseMs + 1_000 },
+        { step: 2, text: freshCmd, ms: baseMs + 20_000 },
+      ],
+      [
+        { display: "1", timestamp: baseMs + 200, conversationId: convAgentAfter },
+        { display: "1", timestamp: baseMs + 1_200, conversationId: convAgentAfter },
+        { display: freshCmd, timestamp: baseMs + 20_200, conversationId: convAgentAfter },
+      ],
+    );
+    const sentLedger = emptyHistory(home);
+    await Deno.writeTextFile(
+      sentLedger,
+      json(linkDelivery("agy", convAgentAfter, agentTranscript, freshCmd)),
+      { append: true },
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convAgentAfter, transcriptPath: agentTranscript },
+          { env },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+
+    const convOnlyOneAfter = "conv-one-after-ambig";
+    const oneAfterTranscript = await writeConv(
+      convOnlyOneAfter,
+      [
+        { step: 0, text: "1", ms: baseMs },
+        { step: 1, text: "1", ms: baseMs + 1_000 },
+        { step: 2, text: "1", ms: baseMs + 20_000 },
+      ],
+      [
+        { display: "1", timestamp: baseMs + 200, conversationId: convOnlyOneAfter },
+        { display: "1", timestamp: baseMs + 1_200, conversationId: convOnlyOneAfter },
+        { display: "1", timestamp: baseMs + 20_200, conversationId: convOnlyOneAfter },
+      ],
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convOnlyOneAfter, transcriptPath: oneAfterTranscript },
+          { env },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
   } finally {
     await Deno.remove(root, { recursive: true });
   }

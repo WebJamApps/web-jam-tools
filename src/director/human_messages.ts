@@ -14,6 +14,7 @@ import {
   type HumanMessage,
 } from "../agent-message/prompts.ts";
 import {
+  agyHistoryCheck3Error,
   type AgyHistoryEntry,
   type AgyListedCall,
   matchAgyTurns,
@@ -184,16 +185,18 @@ export async function readConversation(
   const tool = session.tool === "claude-code" ? "claude" : session.tool === "agy" ? "agy" : "codex";
   let raw: string;
   let messages: ConversationMessage[];
+  let agyBuilt: AgyBuiltConversation | undefined;
   if (tool === "agy") {
     const record = await readAgyRecord(sessionId, env, session.transcriptPath);
     const historyEntries = await readAgyHistory(home);
     const brainRoot = parseAntigravityBrainRoot(record.path, sessionId);
     raw = record.raw;
-    messages = await collectAgyMessagesAsync(record.rows, sessionId, historyEntries, {
+    agyBuilt = await collectAgyMessagesAsync(record.rows, sessionId, historyEntries, {
       call: session.agyCall,
       brainRoot,
       onUnmatchedAgyDirector: options.onUnmatchedAgyDirector,
     });
+    messages = agyBuilt.entries.map((entry) => entry.message);
   } else if (tool === "claude") {
     const record = await readClaudeRecord(sessionId, env);
     raw = record.raw;
@@ -220,12 +223,18 @@ export async function readConversation(
       const message = byId.get(ref);
       if (!message) return false;
       const call = skillCallIn(message);
-      return call?.name.split(":").at(-1) === "director" ||
+      const isDirectorInvocation = tool === "agy"
+        ? isAgyDirectorPrompt(message.text)
+        : call?.name.split(":").at(-1) === "director";
+      return isDirectorInvocation ||
         (turn.text.trim() === "1" &&
           (message.text.trim() === "1" || callsOff(message.text)));
     });
   });
   const ids = new Set(verified.map((turn) => turn.ref));
+  if (agyBuilt) {
+    return resolveAgyAmbiguity(agyBuilt, ids, session.agyCall);
+  }
   return messages.filter((m) => !("josh" in m) || ids.has(m.josh.messageId));
 }
 
@@ -266,10 +275,15 @@ function parseAgyUserRow(row: ReturnType<typeof parseAgyTranscript>[number]): {
   return { text: match[1], messageId: String(step), timestamp, sentAt };
 }
 
-function isUnmatchedAgyDirectorPrompt(text: string): boolean {
+function isAgyDirectorPrompt(text: string): boolean {
   if (!text.trimStart().startsWith("/")) return false;
   const call = codexSkillCall(text);
   return !!call && (call.name === "director" || call.name === "webjam-tasks:director");
+}
+
+interface AgyBuiltConversation {
+  entries: Array<{ rowIndex: number; message: ConversationMessage }>;
+  ambiguous: Array<{ rowIndex: number; reason: string }>;
 }
 
 function buildAgyConversation(
@@ -279,8 +293,9 @@ function buildAgyConversation(
     call?: AgyListedCall;
     onUnmatchedAgyDirector?: (step: number, reason: string) => void;
   },
-): ConversationMessage[] {
-  const messages: ConversationMessage[] = [];
+): AgyBuiltConversation {
+  const entries: Array<{ rowIndex: number; message: ConversationMessage }> = [];
+  const ambiguous: Array<{ rowIndex: number; reason: string }> = [];
   let userIndex = 0;
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
     const row = rows[rowIndex];
@@ -289,38 +304,75 @@ function buildAgyConversation(
       const sentAt = Date.parse(String(row.created_at ?? row.timestamp));
       const coordinator = row.status === "DONE" &&
         typeof row.model === "string" && agyModelLabel(row.model) === "Neon";
-      messages.push({ shown: content, sentAt, coordinator });
+      entries.push({ rowIndex, message: { shown: content, sentAt, coordinator } });
     } else if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
       const { text, messageId, timestamp } = parseAgyUserRow(row);
       const outcome = outcomes?.[userIndex++];
       if (outcome) {
         if (outcome.kind === "ambiguous") {
-          throw new Error(
-            `Check 3 (typed history) failed: ${outcome.reason}; type the request again as its own message`,
-          );
+          ambiguous.push({ rowIndex, reason: outcome.reason });
+          continue;
         }
         if (outcome.kind === "unmatched") {
           const beforeCall = options.call === undefined || rowIndex < options.call.rowIndex;
-          if (beforeCall && isUnmatchedAgyDirectorPrompt(text)) {
+          if (beforeCall && isAgyDirectorPrompt(text)) {
             options.onUnmatchedAgyDirector?.(
               Number(messageId),
-              "Check 3 (typed history) failed: the Director request was not found in Antigravity's typed history; type the request again as its own message",
+              agyHistoryCheck3Error(
+                "the Director request was not found in Antigravity's typed history",
+              ).message,
             );
           }
           continue;
         }
       }
-      messages.push({
-        josh: {
-          text,
-          messageId,
-          timestamp,
-          ...(options.call !== undefined ? { beforeCall: rowIndex < options.call.rowIndex } : {}),
+      entries.push({
+        rowIndex,
+        message: {
+          josh: {
+            text,
+            messageId,
+            timestamp,
+            ...(options.call !== undefined ? { beforeCall: rowIndex < options.call.rowIndex } : {}),
+          },
         },
       });
     }
   }
-  return messages;
+  return { entries, ambiguous };
+}
+
+/**
+ * Resolve Check 3 ambiguity after Check 4 confirms which turns are genuine human input.
+ * A later independently verified Antigravity Director invocation supersedes unrelated older
+ * ambiguity for that invocation and anything after it, while discarding all earlier entries so
+ * neither the ambiguous turns nor anything depending on them can authorize an answer, approval,
+ * or saved request.
+ */
+function resolveAgyAmbiguity(
+  built: AgyBuiltConversation,
+  verifiedIds: ReadonlySet<string>,
+  call?: AgyListedCall,
+): ConversationMessage[] {
+  const filtered = built.entries.filter((entry) =>
+    !("josh" in entry.message) || verifiedIds.has(entry.message.josh.messageId)
+  );
+  if (built.ambiguous.length === 0) {
+    return filtered.map((entry) => entry.message);
+  }
+  const lastAmbiguous = built.ambiguous.at(-1)!;
+  const recovery = filtered.find((entry) =>
+    entry.rowIndex > lastAmbiguous.rowIndex &&
+    "josh" in entry.message &&
+    (call === undefined || entry.message.josh.beforeCall === true) &&
+    isAgyDirectorPrompt(entry.message.josh.text)
+  );
+  if (!recovery) {
+    throw agyHistoryCheck3Error(lastAmbiguous.reason);
+  }
+  return filtered
+    .filter((entry) => entry.rowIndex >= recovery.rowIndex)
+    .map((entry) => entry.message);
 }
 
 function collectAgyUserTurns(rows: ReturnType<typeof parseAgyTranscript>) {
@@ -343,7 +395,7 @@ async function collectAgyMessagesAsync(
     brainRoot?: string;
     onUnmatchedAgyDirector?: (step: number, reason: string) => void;
   },
-): Promise<ConversationMessage[]> {
+): Promise<AgyBuiltConversation> {
   const turns = collectAgyUserTurns(rows);
   const outcomes = await matchAgyTurns(historyEntries, sessionId, turns, options.brainRoot);
   return buildAgyConversation(rows, outcomes, options);
@@ -371,11 +423,11 @@ export function readAgyConversation(
   const outcomes = historyRows !== undefined
     ? matchAgyTurnsSync(historyRows, sessionId, collectAgyUserTurns(rows))
     : undefined;
-  const messages = buildAgyConversation(rows, outcomes, options);
+  const built = buildAgyConversation(rows, outcomes, options);
   const history = readAgentMessages({ tool: "agy", session: sessionId }, raw, home);
   const verified = humanTurns(history);
   const ids = new Set(verified.map((turn) => turn.ref));
-  return messages.filter((message) => !("josh" in message) || ids.has(message.josh.messageId));
+  return resolveAgyAmbiguity(built, ids, options.call);
 }
 
 /** The skill call that one message makes, or null for ordinary text. */

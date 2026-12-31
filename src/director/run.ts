@@ -2447,11 +2447,20 @@ export function recordAnswer(
       }
       const { tool = "codex", sessionId, invocation: request } = record.coordinator;
       const saved = question.answer;
-      if (
-        saved?.reply && saved.reply.tool === tool && saved.reply.sessionId === sessionId &&
-        saved.reply.messageId === messageId
-      ) {
+      if (saved?.reply?.messageId === messageId) {
         const { reply } = saved;
+        const sameOwner = reply.tool === tool && reply.sessionId === sessionId;
+        if (!sameOwner) {
+          // A new owner can repeat an already-saved reply only when that messageId is not a
+          // distinct message in the current owner's own session (e.g. per-session step indices).
+          const currentMessages = await readHumanMessages({ tool, sessionId }, {
+            env: options.env,
+            readConversation: options.readConversation,
+          }).catch(() => undefined);
+          if (!currentMessages || currentMessages.some((m) => m.messageId === messageId)) {
+            throw unverified();
+          }
+        }
         const [original, ...copies] = (await readHumanMessages(reply, {
           env: options.env,
           readConversation: options.readConversation,

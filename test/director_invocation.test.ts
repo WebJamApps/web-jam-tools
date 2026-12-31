@@ -4,7 +4,16 @@ import { checkIn, emptyHistory, json, linkDelivery, offer } from "./fixtures/age
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { replay } from "./support/director_delivery_fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { claimAssignment, resumeRun, startRun, updateRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  recordAnswer,
+  recordQuestion,
+  resumeRun,
+  startRun,
+  updateRun,
+} from "../src/director/run.ts";
+import { readHumanMessages } from "../src/director/human_messages.ts";
+import { DirectorRefusal } from "../src/director/identity.ts";
 import { listRuns } from "../src/director/store.ts";
 import {
   EPIC_SCOPE,
@@ -13,7 +22,11 @@ import {
   URGENT_SCOPE,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
-import { invocationMatchesScope } from "../src/director/invocation.ts";
+import {
+  invocationDigest,
+  invocationMatchesScope,
+  verifyListRequest,
+} from "../src/director/invocation.ts";
 
 Deno.test("repository PR invocation binds both mode and repository", () => {
   const scope = { kind: "prs" as const, repository: "WebJamApps/web-jam-tools", goal: "PRs" };
@@ -278,13 +291,38 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
       };
     };
 
-    // Denied before any write: missing history.jsonl, script-launched prompt (empty history.jsonl),
-    // duplicate prompts 2s apart with one history row, injected agent message, wrong model, bad prefix.
+    // Denied before any write: missing history.jsonl, malformed JSON in history.jsonl,
+    // script-launched prompt (empty history.jsonl), duplicate prompts 2s apart with one history row,
+    // injected agent message, wrong model, bad prefix.
     const scriptConv = await setupConv("conv-script", "/director work on epic 2352", {
       omitFromHistory: true,
     });
-    await assertRejects(() => startRun(EPIC_SCOPE, scriptConv.options), Error, "typed history");
+    const missingHistErr = await assertRejects(
+      () => startRun(EPIC_SCOPE, scriptConv.options),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+    assertEquals((missingHistErr as Error).message.includes("cannot be read"), true);
+    assertEquals((missingHistErr as Error).message.includes(historyPath), true);
+    assertEquals(
+      (missingHistErr as Error).message.includes("type the request again as its own message"),
+      true,
+    );
     assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+
+    await Deno.writeTextFile(historyPath, "{malformed-json\n");
+    const malformedErr = await assertRejects(
+      () => startRun(EPIC_SCOPE, scriptConv.options),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+    assertEquals((malformedErr as Error).message.includes("unreadable"), true);
+    assertEquals(
+      (malformedErr as Error).message.includes("type the request again as its own message"),
+      true,
+    );
+    assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+
     await Deno.writeTextFile(historyPath, "");
     const emptyErr = await assertRejects(
       () => startRun(EPIC_SCOPE, scriptConv.options),
@@ -373,4 +411,266 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
     const urgent = await startRun(URGENT_SCOPE, directConv.options);
     assertEquals(urgent.coordinator.tool, "agy");
     assertEquals(urgent.coordinator.sessionId, "conv-direct");
+
+    // Recovery after earlier ambiguity: two `1` replies a second apart followed by a uniquely
+    // matched `/director` at +20s starts the run while keeping both original `1` turns refused as
+    // answers.
+    const convRecoverOnes = "conv-recover-ones";
+    const recoverCmd = "/director prs web-jam-tools";
+    const recoverLogs = join(brainRoot, convRecoverOnes, ".system_generated", "logs");
+    await Deno.mkdir(recoverLogs, { recursive: true });
+    const recoverTranscript = join(recoverLogs, "transcript_full.jsonl");
+    const recoverBase = baseMs + 60_000;
+    const prQuestion = "Choose an option:\n1. Proceed";
+    await Deno.writeTextFile(
+      recoverTranscript,
+      [
+        {
+          step_index: 0,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(recoverBase - 2_000).toISOString(),
+          content: prQuestion,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(recoverBase).toISOString(),
+          content: "<USER_REQUEST>\n1\n</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(recoverBase + 1_000).toISOString(),
+          content: "<USER_REQUEST>\n1\n</USER_REQUEST>",
+        },
+        {
+          step_index: 3,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(recoverBase + 20_000).toISOString(),
+          content: `<USER_REQUEST>\n${recoverCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 4,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(recoverBase + 25_000).toISOString(),
+          content: prQuestion,
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      historyPath,
+      [
+        {
+          display: "1",
+          timestamp: recoverBase + 200,
+          workspace: home,
+          conversationId: convRecoverOnes,
+        },
+        {
+          display: "1",
+          timestamp: recoverBase + 1_200,
+          workspace: home,
+          conversationId: convRecoverOnes,
+        },
+        {
+          display: recoverCmd,
+          timestamp: recoverBase + 20_200,
+          workspace: home,
+          conversationId: convRecoverOnes,
+        },
+      ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+      { append: true },
+    );
+    const expectedUid = (await Deno.stat(fx.root)).uid!;
+    assertEquals(
+      (await publishAgyIdentity(
+        {
+          conversationId: convRecoverOnes,
+          modelName: "gemini-4-neon-high",
+          transcriptPath: recoverTranscript,
+        },
+        { identityDir, expectedUid, now: () => new Date(recoverBase + 26_000) },
+      )).ok,
+      true,
+    );
+    const recoverVars: Record<string, string | undefined> = {
+      HOME: home,
+      AGY_CONVERSATION_ID: convRecoverOnes,
+      AGY_MODEL_NAME: "gemini-4-neon-high",
+      AGY_TRANSCRIPT_PATH: recoverTranscript,
+    };
+    const recoverOptions = {
+      env: (name: string) => recoverVars[name],
+      stateDir: fx.stateDir,
+      identityDir,
+      now: () => new Date(recoverBase + 26_000),
+      readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+      readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
+      readAgyCallShells: () =>
+        Promise.resolve([{ launchedAt: recoverBase + 26_000, args: `/bin/bash -c ${command} ` }]),
+    };
+    const prsScope = {
+      kind: "prs" as const,
+      repository: "WebJamApps/web-jam-tools",
+      goal: "Review PRs",
+    };
+    const recoveredRun = await startRun(prsScope, recoverOptions);
+    assertEquals(recoveredRun.coordinator.invocation?.messageId, "3");
+    await recordQuestion(
+      recoveredRun.runId,
+      {
+        id: "q-ambig",
+        text: prQuestion,
+        holds: "run",
+        pullRequest: null,
+        from: "coordinator",
+        askedAt: new Date(recoverBase - 2_000).toISOString(),
+      },
+      recoverOptions,
+    );
+    // Neither original ambiguous `1` turn can answer the question.
+    for (const ambigStep of ["1", "2"]) {
+      await assertRejects(
+        () => recordAnswer(recoveredRun.runId, "q-ambig", ambigStep, recoverOptions),
+        DirectorRefusal,
+        "cannot be verified",
+      );
+    }
+
+    // Retyping an ambiguous `/director` command at +20s recovers, while any saved request pointing
+    // to the original ambiguous command steps remains refused.
+    const retypeCmd = "/director prs web-jam-back";
+    const retypeBase = baseMs + 120_000;
+    const convRetype = "conv-retype-cmd";
+    const retypeLogs = join(brainRoot, convRetype, ".system_generated", "logs");
+    await Deno.mkdir(retypeLogs, { recursive: true });
+    const retypeTranscript = join(retypeLogs, "transcript_full.jsonl");
+    await Deno.writeTextFile(
+      retypeTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(retypeBase).toISOString(),
+          content: `<USER_REQUEST>\n${retypeCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(retypeBase + 2_000).toISOString(),
+          content: `<USER_REQUEST>\n${retypeCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 2,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(retypeBase + 20_000).toISOString(),
+          content: `<USER_REQUEST>\n${retypeCmd}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 3,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(retypeBase + 25_000).toISOString(),
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      historyPath,
+      [
+        {
+          display: retypeCmd,
+          timestamp: retypeBase + 200,
+          workspace: home,
+          conversationId: convRetype,
+        },
+        {
+          display: retypeCmd,
+          timestamp: retypeBase + 20_200,
+          workspace: home,
+          conversationId: convRetype,
+        },
+      ].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+      { append: true },
+    );
+    assertEquals(
+      (await publishAgyIdentity(
+        {
+          conversationId: convRetype,
+          modelName: "gemini-4-neon-high",
+          transcriptPath: retypeTranscript,
+        },
+        { identityDir, expectedUid, now: () => new Date(retypeBase + 26_000) },
+      )).ok,
+      true,
+    );
+    const retypeVars: Record<string, string | undefined> = {
+      HOME: home,
+      AGY_CONVERSATION_ID: convRetype,
+      AGY_MODEL_NAME: "gemini-4-neon-high",
+      AGY_TRANSCRIPT_PATH: retypeTranscript,
+    };
+    const retypeOptions = {
+      env: (name: string) => retypeVars[name],
+      stateDir: fx.stateDir,
+      identityDir,
+      now: () => new Date(retypeBase + 26_000),
+      readRoster: () => Promise.resolve(FIXTURE_ROSTER),
+      readCallerAncestry: () => Promise.resolve(["bash", "deno", "bash", "agy", "tmux"]),
+      readAgyCallShells: () =>
+        Promise.resolve([{ launchedAt: retypeBase + 26_000, args: `/bin/bash -c ${command} ` }]),
+    };
+    const retriedBackRun = await startRun(
+      { kind: "prs", repository: "WebJamApps/web-jam-back", goal: "Retried PRs" },
+      retypeOptions,
+    );
+    assertEquals(retriedBackRun.coordinator.invocation?.messageId, "2");
+    const savedDigest = await invocationDigest(retypeCmd);
+    for (const [stepId, ts] of [["0", retypeBase], ["1", retypeBase + 2_000]] as const) {
+      const forged = {
+        ...retriedBackRun,
+        coordinator: {
+          ...retriedBackRun.coordinator,
+          invocation: {
+            messageId: stepId,
+            timestamp: new Date(ts).toISOString(),
+            digest: savedDigest,
+          },
+        },
+      };
+      await assertRejects(
+        () =>
+          verifyListRequest(
+            forged,
+            (owner) =>
+              readHumanMessages(
+                { tool: owner.tool ?? "agy", sessionId: owner.sessionId },
+                { env: retypeOptions.env },
+              ),
+          ),
+        Error,
+        "missing from its session",
+      );
+    }
   }));
