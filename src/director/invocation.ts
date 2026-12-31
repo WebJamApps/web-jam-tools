@@ -62,9 +62,25 @@ export async function readDirectorInvocation(
       ? "CLAUDE_CODE_SESSION_ID"
       : "AGY_CONVERSATION_ID",
   );
+  let unmatchedAgyReason: string | undefined;
+  let unmatchedAgyStep = -1;
   const call = latestHumanSkillCall(
-    await readHumanMessages(identity, { env, recordingRefusal: purpose === "record-refusal" }),
+    await readHumanMessages(identity, {
+      env,
+      recordingRefusal: purpose === "record-refusal",
+      onUnmatchedAgyDirector: (step, reason) => {
+        unmatchedAgyStep = step;
+        unmatchedAgyReason = reason;
+      },
+    }),
   );
+  if (
+    current === identity.sessionId && identity.tool === "agy" && unmatchedAgyReason &&
+    (!call || !isDirectorCommandFor(identity.tool, call) ||
+      Number(call.messageId) < unmatchedAgyStep)
+  ) {
+    throw new Error(unmatchedAgyReason);
+  }
   if (
     current !== identity.sessionId || !call ||
     !isDirectorCommandFor(identity.tool, call) || call.cancelled

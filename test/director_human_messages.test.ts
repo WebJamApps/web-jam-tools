@@ -165,6 +165,105 @@ Deno.test("Antigravity typed history reader matches real display/ms format, firs
       "ambiguous",
     );
 
+    // Reverse uniqueness: two identical prompts 2 seconds apart with only ONE typed history row
+    // must fail closed as ambiguous rather than crediting both transcript steps to Josh.
+    const dupHistoryPath = join(home, ".gemini", "antigravity-cli", "history.jsonl");
+    const convDupTurns = "conv-agy-dup-turns";
+    const dupTranscriptDir = join(brainRoot, convDupTurns, ".system_generated", "logs");
+    await Deno.mkdir(dupTranscriptDir, { recursive: true });
+    const dupTranscript = join(dupTranscriptDir, "transcript_full.jsonl");
+    const dupPrompt = "/director prs web-jam-tools";
+    const d0 = Date.parse("2026-12-31T10:10:00.000Z");
+    const d1 = d0 + 2_000;
+    await Deno.writeTextFile(
+      dupTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(d0).toISOString(),
+          content: `<USER_REQUEST>\n${dupPrompt}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(d1).toISOString(),
+          content: `<USER_REQUEST>\n${dupPrompt}\n</USER_REQUEST>`,
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      dupHistoryPath,
+      JSON.stringify({
+        display: dupPrompt,
+        timestamp: d0,
+        workspace: home,
+        conversationId: convDupTurns,
+      }) + "\n",
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: convDupTurns, transcriptPath: dupTranscript },
+          { env: (name) => name === "HOME" ? home : undefined },
+        ),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+
+    // Distinct prompts separated by more than 5 seconds with one matching history row each succeed.
+    const dLater = d0 + 10_000;
+    await Deno.writeTextFile(
+      dupTranscript,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(d0).toISOString(),
+          content: `<USER_REQUEST>\n${dupPrompt}\n</USER_REQUEST>`,
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(dLater).toISOString(),
+          content: `<USER_REQUEST>\n${dupPrompt}\n</USER_REQUEST>`,
+        },
+      ].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
+    await Deno.writeTextFile(
+      dupHistoryPath,
+      [
+        JSON.stringify({
+          display: dupPrompt,
+          timestamp: d0,
+          workspace: home,
+          conversationId: convDupTurns,
+        }),
+        JSON.stringify({
+          display: dupPrompt,
+          timestamp: dLater,
+          workspace: home,
+          conversationId: convDupTurns,
+        }),
+      ].join("\n") + "\n",
+    );
+    const separated = await readConversation(
+      { tool: "agy", sessionId: convDupTurns, transcriptPath: dupTranscript },
+      { env: (name) => name === "HOME" ? home : undefined },
+    );
+    assertEquals(
+      separated.flatMap((m) => "josh" in m ? [m.josh.messageId] : []),
+      ["0", "1"],
+    );
+
     // Unreadable or malformed history.jsonl fails closed.
     assertThrows(() => parseAgyHistory('{"display":"hi","timestamp":"bad"}\n'), Error, "timestamp");
     assertThrows(() => parseAgyHistory('{"display":"hi","timestamp":1000}'), Error, "incomplete");

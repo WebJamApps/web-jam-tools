@@ -2006,3 +2006,85 @@ Deno.test("record validation accepts agy as CoordinatorTool on coordinator, ques
   bad.coordinator.tool = "unknown-tool";
   assertThrows(() => parseRunRecord(bad, base.runId), Error, "coordinator.tool");
 });
+
+Deno.test("answerQuestion scopes duplicate reply detection to (tool, sessionId, messageId)", () => {
+  const T1 = "2026-12-31T10:01:00.000Z";
+  const T2 = "2026-12-31T10:02:00.000Z";
+  const T3 = "2026-12-31T10:03:00.000Z";
+  let rec = newRunRecord({
+    runId: "20261231T100000Z-agyreply",
+    scope: {
+      kind: "epic",
+      repository: "WebJamApps/web-jam-tools",
+      epic: 2575,
+      goal: "Neon Director",
+    },
+    coordinator: {
+      tool: "agy",
+      sessionId: "conv-A",
+      author: "agy — Gemini Neon",
+      invocation: { messageId: "0", timestamp: NOW, digest: "a".repeat(64) },
+    },
+    now: NOW,
+  });
+  rec = addPendingQuestion(rec, {
+    id: "q-1",
+    text: "First question?",
+    holds: "run",
+    pullRequest: null,
+    from: "coordinator",
+    askedAt: NOW,
+  });
+  rec = addPendingQuestion(rec, {
+    id: "q-2",
+    text: "Second question?",
+    holds: "run",
+    pullRequest: null,
+    from: "coordinator",
+    askedAt: T1,
+  });
+  rec = addPendingQuestion(rec, {
+    id: "q-3",
+    text: "Third question?",
+    holds: "run",
+    pullRequest: null,
+    from: "coordinator",
+    askedAt: T2,
+  });
+  // Conversation A answers q-1 at step 2.
+  rec = answerQuestion(rec, "q-1", "yes", T1, {
+    tool: "agy",
+    sessionId: "conv-A",
+    messageId: "2",
+    timestamp: T1,
+  });
+  // After takeover to conversation B, step 2 of conv-B is a distinct reply and answers q-2 cleanly.
+  rec = answerQuestion(rec, "q-2", "yes", T2, {
+    tool: "agy",
+    sessionId: "conv-B",
+    messageId: "2",
+    timestamp: T2,
+  });
+  assertEquals(rec.pendingQuestions[0].answer?.reply?.sessionId, "conv-A");
+  assertEquals(rec.pendingQuestions[1].answer?.reply?.sessionId, "conv-B");
+  // Reusing step 2 of conv-A (same tool, session, and messageId) to answer q-3 is still refused.
+  assertThrows(
+    () =>
+      answerQuestion(rec, "q-3", "yes", T3, {
+        tool: "agy",
+        sessionId: "conv-A",
+        messageId: "2",
+        timestamp: T3,
+      }),
+    RecordRuleError,
+    "already answered another question",
+  );
+  // Same sessionId and messageId on a different tool is distinct.
+  rec = answerQuestion(rec, "q-3", "yes", T3, {
+    tool: "codex",
+    sessionId: "conv-A",
+    messageId: "2",
+    timestamp: T3,
+  });
+  assertEquals(rec.pendingQuestions[2].answer?.reply?.tool, "codex");
+});

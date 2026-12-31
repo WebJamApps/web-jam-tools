@@ -2445,8 +2445,12 @@ export function recordAnswer(
             } ${id} <reply-id>`,
         );
       }
+      const { tool = "codex", sessionId, invocation: request } = record.coordinator;
       const saved = question.answer;
-      if (saved?.reply?.messageId === messageId) {
+      if (
+        saved?.reply && saved.reply.tool === tool && saved.reply.sessionId === sessionId &&
+        saved.reply.messageId === messageId
+      ) {
         const { reply } = saved;
         const [original, ...copies] = (await readHumanMessages(reply, {
           env: options.env,
@@ -2470,7 +2474,6 @@ export function recordAnswer(
       const open = others.flatMap((run) =>
         "record" in run && run.record.status !== "complete" ? [run.record] : []
       );
-      const { tool = "codex", sessionId, invocation: request } = record.coordinator;
       if (!request) throw unverified();
       const since = Date.parse(request.timestamp);
       const conversation = await (options.readConversation ?? readConversation)({

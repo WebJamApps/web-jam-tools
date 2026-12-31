@@ -5378,6 +5378,12 @@ export function resolveUsageLimit(record: RunRecord, id: string, now: string): R
   return next;
 }
 
+/** Whether two reply references identify the exact same message in the same tool and session. */
+export function sameReplyRef(a: ReplyRef | undefined, b: ReplyRef | undefined): boolean {
+  if (!a || !b) return false;
+  return a.tool === b.tool && a.sessionId === b.sessionId && a.messageId === b.messageId;
+}
+
 /** Record Josh's answer as the coordinator received it. Nothing a worker sends is an answer. */
 export function answerQuestion(
   record: RunRecord,
@@ -5395,7 +5401,7 @@ export function answerQuestion(
     if (!(sent >= Date.parse(question.askedAt))) {
       throw new RecordRuleError(`That reply was sent before question ${id} was asked`);
     }
-    if (next.pendingQuestions.some((item) => item.answer?.reply?.messageId === reply.messageId)) {
+    if (next.pendingQuestions.some((item) => sameReplyRef(item.answer?.reply, reply))) {
       throw new RecordRuleError("That reply already answered another question");
     }
   }

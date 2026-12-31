@@ -36,6 +36,7 @@ import {
   claimAssignment,
   completeIssueRun,
   finishAssignment,
+  recordAnswer,
   recordApproval,
   recordAssignmentProgress,
   recordOutcome,
@@ -1826,4 +1827,97 @@ Deno.test("a change to a run with no saved record, or no writable folder, is ref
     } finally {
       await Deno.chmod(paths.dir, 0o700);
     }
+  }));
+
+Deno.test("recordAnswer compares (tool, sessionId, messageId) on takeover and retry", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.session(SESSION_B);
+    const t0 = Date.now();
+    const t1 = t0 + 1_000;
+    const t2 = t0 + 2_000;
+    const t3 = t0 + 3_000;
+    const t4 = t0 + 4_000;
+    const t5 = t0 + 5_000;
+    const q1Text = "Proceed with step one?";
+    const q2Text = "Proceed with step two?";
+    const convA = [
+      { shown: q1Text, sentAt: t1, coordinator: true },
+      { josh: { text: "yes", messageId: "2", timestamp: new Date(t2).toISOString() } },
+    ];
+    const convB = [
+      { shown: q2Text, sentAt: t4, coordinator: true },
+      { josh: { text: "yes", messageId: "2", timestamp: new Date(t5).toISOString() } },
+    ];
+    const readConversation = (session: { sessionId: string }) =>
+      Promise.resolve(session.sessionId === SESSION_A ? convA : convB);
+
+    const optsA = (nowMs: number) =>
+      fx.options(SESSION_A, {
+        now: () => new Date(nowMs),
+        readInvocation: () =>
+          Promise.resolve({
+            sessionId: SESSION_A,
+            messageId: "0",
+            timestamp: new Date(t0).toISOString(),
+            digest: "a".repeat(64),
+            arguments: "work on the Director epic",
+          }),
+        readConversation,
+      });
+    const optsB = (nowMs: number) =>
+      fx.options(SESSION_B, {
+        now: () => new Date(nowMs),
+        readInvocation: () =>
+          Promise.resolve({
+            sessionId: SESSION_B,
+            messageId: "0",
+            timestamp: new Date(t3).toISOString(),
+            digest: "b".repeat(64),
+            arguments: "resume",
+          }),
+        readConversation,
+      });
+
+    const run = await startRun(EPIC_SCOPE, optsA(t0));
+    await recordQuestion(
+      run.runId,
+      {
+        id: "q-1",
+        text: q1Text,
+        holds: "run",
+        pullRequest: null,
+        from: "coordinator",
+        askedAt: new Date(t1).toISOString(),
+      },
+      optsA(t1),
+    );
+    // Answer q-1 at step 2 of SESSION_A, then retry idempotently in SESSION_A.
+    await recordAnswer(run.runId, "q-1", "2", optsA(t2));
+    await recordAnswer(run.runId, "q-1", "2", optsA(t2 + 100));
+
+    // Take over in SESSION_B and ask q-2.
+    await resumeRun(run.runId, optsB(t3));
+    await recordQuestion(
+      run.runId,
+      {
+        id: "q-2",
+        text: q2Text,
+        holds: "run",
+        pullRequest: null,
+        from: "coordinator",
+        askedAt: new Date(t4).toISOString(),
+      },
+      optsB(t4),
+    );
+    // Calling recordAnswer on already-answered q-1 with messageId "2" from SESSION_B must NOT hit SESSION_A's retry shortcut.
+    await assertRejects(
+      () => recordAnswer(run.runId, "q-1", "2", optsB(t5)),
+      Error,
+    );
+    // Answering q-2 with messageId "2" from SESSION_B succeeds cleanly.
+    const after = await recordAnswer(run.runId, "q-2", "2", optsB(t5));
+    assertEquals(after.pendingQuestions[0].answer?.reply?.sessionId, SESSION_A);
+    assertEquals(after.pendingQuestions[1].answer?.reply?.sessionId, SESSION_B);
+    assertEquals(after.pendingQuestions[1].answer?.reply?.messageId, "2");
   }));

@@ -1,6 +1,6 @@
 import { installCallerPair } from "./support/director_caller_loss.ts";
-import { assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { assertEquals, assertFalse, assertRejects, assertStringIncludes } from "@std/assert";
+import { fromFileUrl, join } from "@std/path";
 import { publishAgyIdentity } from "../hooks/lib/agy_identity.ts";
 import { rewriteCommand } from "../hooks/lib/check_agy_skill_run.ts";
 import {
@@ -16,7 +16,12 @@ import {
   verifyCodexWorker,
   verifyCoordinator,
 } from "../src/director/identity.ts";
-import { claimAssignment, recordOutcome, startRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  recordAgyWorkerStart,
+  recordOutcome,
+  startRun,
+} from "../src/director/run.ts";
 import { EPIC_SCOPE } from "./support/director_fixture.ts";
 import {
   codexRunningModel,
@@ -1028,7 +1033,8 @@ Deno.test("Starting Director with Neon: all 5 identity checks, efforts, helpers,
     );
     await Deno.remove(subagentRecord);
 
-    // A conversation recorded as an assigned Director worker cannot coordinate.
+    // A conversation recorded as an assigned Director worker cannot coordinate — even during the
+    // interval after recordAgyWorkerStart before any outcome is recorded (including after restart).
     await fx.session(SESSION_A);
     const codexRun = await startRun(EPIC_SCOPE, fx.options(SESSION_A));
     const claim = await claimAssignment(
@@ -1040,6 +1046,20 @@ Deno.test("Starting Director with Neon: all 5 identity checks, efforts, helpers,
         worker: { tool: "agy", model: "gemini-4-neon-high", effort: "high" },
       },
       fx.options(SESSION_A),
+    );
+    await recordAgyWorkerStart(
+      codexRun.runId,
+      claim.key,
+      claim.handoffId,
+      convId,
+      "gemini-4-neon-high",
+      "/tmp/agy-worker-2355",
+      fx.options(SESSION_A),
+    );
+    await refusedAs(
+      () => verifyCoordinator(makeOptions()),
+      "ineligible",
+      "belongs to a Director assignment",
     );
     await recordOutcome(
       codexRun.runId,
@@ -1057,5 +1077,76 @@ Deno.test("Starting Director with Neon: all 5 identity checks, efforts, helpers,
       () => verifyCoordinator(makeOptions()),
       "ineligible",
       "belongs to a Director assignment",
+    );
+  }));
+
+Deno.test("installed deno task director permits reading DIRECTOR_WORK_REPORT both absent and present", () =>
+  withDirectorFixture(async (fx) => {
+    const repoRoot = fromFileUrl(new URL("../", import.meta.url));
+    const home = join(fx.root, "installed-agy-home");
+    const convId = "conv-installed-env";
+    const transcriptPath = join(
+      home,
+      ".gemini",
+      "antigravity-cli",
+      "brain",
+      convId,
+      ".system_generated",
+      "logs",
+      "transcript_full.jsonl",
+    );
+    await Deno.mkdir(join(home, ".gemini", "antigravity-cli", "brain", convId), {
+      recursive: true,
+    });
+    const baseEnv: Record<string, string> = {
+      HOME: home,
+      PATH: Deno.env.get("PATH") ?? "/usr/local/bin:/usr/bin:/bin",
+      TMPDIR: "/tmp",
+      WJT_SURFACE: "agy",
+      AGY_CONVERSATION_ID: convId,
+      AGY_MODEL_NAME: "gemini-4-neon-high",
+      AGY_TRANSCRIPT_PATH: transcriptPath,
+    };
+    const denoDir = Deno.env.get("DENO_DIR");
+    if (denoDir) baseEnv.DENO_DIR = denoDir;
+
+    const runInstalled = async (extraEnv: Record<string, string> = {}) => {
+      const out = await new Deno.Command(Deno.execPath(), {
+        args: [
+          "task",
+          "--config",
+          join(repoRoot, "deno.json"),
+          "director",
+          "status",
+          "20261231T100000Z-fixture1",
+        ],
+        cwd: repoRoot,
+        clearEnv: true,
+        env: { ...baseEnv, ...extraEnv },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      return {
+        code: out.code,
+        stdout: new TextDecoder().decode(out.stdout),
+        stderr: new TextDecoder().decode(out.stderr),
+      };
+    };
+
+    const absent = await runInstalled();
+    assertFalse(
+      absent.stderr.includes('Requires env access to "DIRECTOR_WORK_REPORT"'),
+      `expected DIRECTOR_WORK_REPORT env permission, got: ${absent.stderr}`,
+    );
+
+    const present = await runInstalled({ DIRECTOR_WORK_REPORT: "/tmp/worker-report.json" });
+    assertEquals(present.code, 1);
+    assertFalse(
+      present.stderr.includes('Requires env access to "DIRECTOR_WORK_REPORT"'),
+      `expected DIRECTOR_WORK_REPORT env permission, got: ${present.stderr}`,
+    );
+    assertStringIncludes(
+      present.stderr,
+      "Check 5 (exclude workers and helpers) failed",
     );
   }));

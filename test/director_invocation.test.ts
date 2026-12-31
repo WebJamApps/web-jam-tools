@@ -278,14 +278,62 @@ Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors
       };
     };
 
-    // Denied before any write: missing history.jsonl, script-launched prompt (omitted from history.jsonl), injected agent message, wrong model, bad skill prefix.
+    // Denied before any write: missing history.jsonl, script-launched prompt (empty history.jsonl),
+    // duplicate prompts 2s apart with one history row, injected agent message, wrong model, bad prefix.
     const scriptConv = await setupConv("conv-script", "/director work on epic 2352", {
       omitFromHistory: true,
     });
     await assertRejects(() => startRun(EPIC_SCOPE, scriptConv.options), Error, "typed history");
     assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
     await Deno.writeTextFile(historyPath, "");
-    await assertRejects(() => startRun(EPIC_SCOPE, scriptConv.options), Error, "missing");
+    const emptyErr = await assertRejects(
+      () => startRun(EPIC_SCOPE, scriptConv.options),
+      Error,
+      "Check 3 (typed history) failed",
+    );
+    assertEquals(
+      (emptyErr as Error).message.includes("type the request again as its own message"),
+      true,
+    );
+    assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+
+    // Two identical prompts 2 seconds apart with one history entry refuse ambiguity before any write.
+    const dupConv = await setupConv("conv-dup-steps", "/director work on epic 2352");
+    await Deno.writeTextFile(
+      dupConv.transcriptPath,
+      [
+        {
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(baseMs).toISOString(),
+          content: "<USER_REQUEST>\n/director work on epic 2352\n</USER_REQUEST>",
+        },
+        {
+          step_index: 1,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          status: "DONE",
+          created_at: new Date(baseMs + 2_000).toISOString(),
+          content: "<USER_REQUEST>\n/director work on epic 2352\n</USER_REQUEST>",
+        },
+        {
+          step_index: 2,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          model: "gemini-4-neon-high",
+          created_at: new Date(baseMs + 5_000).toISOString(),
+          tool_calls: [{ name: "run_command", args: { CommandLine: command } }],
+        },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await assertRejects(
+      () => startRun(EPIC_SCOPE, dupConv.options),
+      Error,
+      "Check 3 (typed history) failed",
+    );
     assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
 
     const injectedConv = await setupConv(

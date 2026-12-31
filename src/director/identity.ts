@@ -835,7 +835,16 @@ function isDirectorAssignedAgyWorker(
     run.assignments.some((assignment) => {
       if (assignment.worker.tool !== "agy") return false;
       if (assignment.worker.sessionRef === conversationId) return true;
-      if (assignment.handoffs.some((h) => h.outcome?.sessionRef === conversationId)) return true;
+      if (
+        assignment.handoffs.some((h) =>
+          h.started?.sessionRef === conversationId ||
+          h.outcome?.sessionRef === conversationId ||
+          h.verifiedTarget?.workerSession === conversationId ||
+          h.previousVerifiedTargets?.some((t) => t.workerSession === conversationId)
+        )
+      ) {
+        return true;
+      }
       if (assignment.continuation?.external?.sessionId === conversationId) return true;
       if (
         assignment.previousContinuations?.some((c) => c.external?.sessionId === conversationId)

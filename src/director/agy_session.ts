@@ -390,9 +390,15 @@ export async function hasPeerFirstMessageMatch(
 }
 
 export type HistoryMatchOutcome =
-  | { kind: "matched"; entry: AgyHistoryEntry; unattributed: boolean }
+  | { kind: "matched"; entry: AgyHistoryEntry; entryIndex: number; unattributed: boolean }
   | { kind: "unmatched" }
   | { kind: "ambiguous"; reason: string };
+
+export interface AgyUserTurnInput {
+  text: string;
+  sentAtMs: number;
+  isFirstMessage: boolean;
+}
 
 /** Match a user turn against typed history synchronously (peer check runs separately when async). */
 export function matchAgyHistorySync(
@@ -402,11 +408,24 @@ export function matchAgyHistorySync(
   sentAtMs: number,
   isFirstMessage: boolean,
 ): HistoryMatchOutcome {
-  const exact = history.filter((row) =>
-    row.conversationId === sessionId && row.text === text &&
-    Math.abs(row.timestampMs - sentAtMs) <= AGY_HISTORY_WINDOW_MS
-  );
-  if (exact.length === 1) return { kind: "matched", entry: exact[0], unattributed: false };
+  const exact: Array<{ entry: AgyHistoryEntry; index: number }> = [];
+  for (let index = 0; index < history.length; index++) {
+    const row = history[index];
+    if (
+      row.conversationId === sessionId && row.text === text &&
+      Math.abs(row.timestampMs - sentAtMs) <= AGY_HISTORY_WINDOW_MS
+    ) {
+      exact.push({ entry: row, index });
+    }
+  }
+  if (exact.length === 1) {
+    return {
+      kind: "matched",
+      entry: exact[0].entry,
+      entryIndex: exact[0].index,
+      unattributed: false,
+    };
+  }
   if (exact.length > 1) {
     return {
       kind: "ambiguous",
@@ -414,10 +433,16 @@ export function matchAgyHistorySync(
     };
   }
   if (!isFirstMessage) return { kind: "unmatched" };
-  const unattributed = history.filter((row) =>
-    row.conversationId === null && row.text === text &&
-    Math.abs(row.timestampMs - sentAtMs) <= AGY_HISTORY_WINDOW_MS
-  );
+  const unattributed: Array<{ entry: AgyHistoryEntry; index: number }> = [];
+  for (let index = 0; index < history.length; index++) {
+    const row = history[index];
+    if (
+      row.conversationId === null && row.text === text &&
+      Math.abs(row.timestampMs - sentAtMs) <= AGY_HISTORY_WINDOW_MS
+    ) {
+      unattributed.push({ entry: row, index });
+    }
+  }
   if (unattributed.length === 0) return { kind: "unmatched" };
   if (unattributed.length > 1) {
     return {
@@ -425,7 +450,49 @@ export function matchAgyHistorySync(
       reason: "More than one unattributed first-message history entry matches within five seconds",
     };
   }
-  return { kind: "matched", entry: unattributed[0], unattributed: true };
+  return {
+    kind: "matched",
+    entry: unattributed[0].entry,
+    entryIndex: unattributed[0].index,
+    unattributed: true,
+  };
+}
+
+/**
+ * Match all user turns in a conversation against typed history synchronously, enforcing a unique
+ * match in both directions so one typed history entry can never authenticate two transcript turns.
+ */
+export function matchAgyTurnsSync(
+  history: readonly AgyHistoryEntry[],
+  sessionId: string,
+  turns: readonly AgyUserTurnInput[],
+): HistoryMatchOutcome[] {
+  const outcomes = turns.map((turn) =>
+    matchAgyHistorySync(history, sessionId, turn.text, turn.sentAtMs, turn.isFirstMessage)
+  );
+  // Reverse uniqueness: if any matched history entry falls within 5 seconds of more than one
+  // same-text turn in this conversation (or is selected by two turns), mark every such turn ambiguous.
+  const entryCounts = new Map<number, number>();
+  for (const outcome of outcomes) {
+    if (outcome.kind !== "matched") continue;
+    entryCounts.set(outcome.entryIndex, (entryCounts.get(outcome.entryIndex) ?? 0) + 1);
+  }
+  return outcomes.map((outcome) => {
+    if (outcome.kind !== "matched") return outcome;
+    const { entry, entryIndex } = outcome;
+    const matchingTurns = turns.filter((turn) =>
+      turn.text === entry.text &&
+      Math.abs(entry.timestampMs - turn.sentAtMs) <= AGY_HISTORY_WINDOW_MS
+    );
+    if ((entryCounts.get(entryIndex) ?? 0) > 1 || matchingTurns.length > 1) {
+      return {
+        kind: "ambiguous",
+        reason:
+          "More than one transcript turn matches the same typed history entry within five seconds",
+      };
+    }
+    return outcome;
+  });
 }
 
 /** Match a user turn against typed history, enforcing unique conversation for unattributed first messages. */
@@ -451,6 +518,40 @@ export async function matchAgyHistory(
     };
   }
   return outcome;
+}
+
+/** Match all user turns in a conversation against typed history with peer-conversation uniqueness. */
+export async function matchAgyTurns(
+  history: readonly AgyHistoryEntry[],
+  sessionId: string,
+  turns: readonly AgyUserTurnInput[],
+  brainRoot?: string,
+): Promise<HistoryMatchOutcome[]> {
+  const outcomes = matchAgyTurnsSync(history, sessionId, turns);
+  const resolved: HistoryMatchOutcome[] = [];
+  for (let i = 0; i < outcomes.length; i++) {
+    const outcome = outcomes[i];
+    if (outcome.kind !== "matched" || !outcome.unattributed) {
+      resolved.push(outcome);
+      continue;
+    }
+    if (!brainRoot) {
+      throw new Error(
+        "Cannot verify unique first-message conversation without Antigravity brain root",
+      );
+    }
+    if (
+      await hasPeerFirstMessageMatch(brainRoot, sessionId, turns[i].text, outcome.entry.timestampMs)
+    ) {
+      resolved.push({
+        kind: "ambiguous",
+        reason: "Another Antigravity conversation has the same first message within five seconds",
+      });
+      continue;
+    }
+    resolved.push(outcome);
+  }
+  return resolved;
 }
 
 /**
