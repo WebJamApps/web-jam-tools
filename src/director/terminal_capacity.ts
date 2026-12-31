@@ -2381,15 +2381,23 @@ export async function readAttemptActivity(
   options: DirectorOptions,
 ) {
   const coordinatorSessionId = run.coordinator.sessionId;
-  const currentTerminal = (await resolveTerminalOriginDetail(options)).origin;
+  const native = assignment.worker.tool === "codex";
+  const resolution = await resolveTerminalOriginDetail(options, native ? "capacity" : "unique");
+  if (resolution.capacityBlocked) return () => true;
+  const currentTerminal = resolution.origin;
+  if (native && resolution.siblingListings) {
+    // After takeover the previous coordinator may still see this worker.
+    // Its native task name identifies the handoff but cannot distinguish turns.
+    const handoffId = assignment.handoffs.at(-1)?.id;
+    const siblings = await siblingNativeJobs(resolution, [run]);
+    if (handoffId && siblings.some((job) => job.handoffId === handoffId)) return () => true;
+  }
   const { observed } = await surveyTerminalJobs({
     runs: [run],
     coordinatorSessionId,
     currentTerminal,
     externalJobs: await readExternalLocalJobs(currentTerminal, options),
-    nativeListing: assignment.worker.tool === "codex"
-      ? await readCoordinatorNativeListing(coordinatorSessionId, options)
-      : {},
+    nativeListing: native ? await readCoordinatorNativeListing(coordinatorSessionId, options) : {},
   });
   const seen = observed.get(activityKey(run, assignment));
   return (id?: string) => seen?.has(UNATTRIBUTED) || seen?.has(id ?? ORIGINAL_ATTEMPT);

@@ -44,6 +44,7 @@ import { nativeTaskName } from "../src/director/native_handoff.ts";
 import {
   observeContinuation,
   parseRunRecord,
+  recordHandoffOutcome,
   type RunRecord,
   takeOver,
 } from "../src/director/record.ts";
@@ -3016,6 +3017,46 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
       "The reserved terminal changed",
     );
     assertEquals(await resolveTerminalOrigin(delivery), undefined);
+
+    // The previous coordinator in this pane can still see a worker after takeover.
+    const finished = recordHandoffOutcome(
+      heldRun(reservation({ codex: 0.15, "claude-code": 0.12 }), TERRA),
+      OTHER_KEY,
+      "handoff-1",
+      {
+        sessionRef: "worker-1",
+        reportedModel: TERRA.model,
+        observedEffort: "high",
+        turnStatus: "finished",
+      },
+      AFTER,
+    );
+    const owned = takeOver(finished, run.coordinator, AFTER);
+    const item = owned.assignments[0];
+    item.issueReviewer = "Opus";
+    const task = await nativeTaskName(
+      item.handoffs[0].id,
+      item.repository,
+      item.number,
+      item.skill,
+      TERRA.model,
+      TERRA.effort,
+    );
+    const held = await reconcileAllowances(owned, {
+      ...delivery,
+      readNativeListing: (session) =>
+        Promise.resolve(
+          {
+            "/root": "running",
+            ["/root/" + task]: session === SESSION_B ? "running" : "completed",
+          } as const,
+        ),
+    }, AFTER);
+    assertEquals(held.assignments[0].handoffs[0].allowanceReservation?.activityUnverified, true);
+    assertEquals(activeAllowanceReservations([held]).minimums.codex, 0.15);
+    const cleared = await reconcileAllowances(held, delivery, AFTER);
+    assertEquals(cleared.assignments[0].handoffs[0].allowanceReservation?.releases?.length, 1);
+    assertEquals(activeAllowanceReservations([cleared]).minimums["claude-code"], 0.12);
 
     for (
       const scenario of [
