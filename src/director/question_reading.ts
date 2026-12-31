@@ -140,9 +140,13 @@ export async function replyEvidence(
   const owners = [...record.previousCoordinators, record.coordinator];
   const current = sessionName(record.coordinator);
   const sessions = [...new Map(owners.map((owner) => [sessionName(owner), owner])).values()];
-  const runs = [record, ...others];
-  const questions = runs.flatMap((run) =>
-    run.pendingQuestions.map((item) => ({ ...item, runId: run.runId }))
+  // A finished run has no open question, but Josh was still shown what it asked.
+  const questions = [record, ...others].flatMap((run) =>
+    run.pendingQuestions.map((item) => ({
+      ...item,
+      runId: run.runId,
+      open: !item.answer && run.status !== "complete",
+    }))
   );
   // Remove a longer wording first, so that a shorter one inside it is not counted as shown.
   const wordings = questions.flatMap(({ id, text, followUp }) => [
@@ -195,7 +199,7 @@ export async function replyEvidence(
     runId: record.runId,
     question,
     holds: questionHold(question),
-    open: questions.filter(({ answer }) => !answer).map(({ id, runId, text }) => ({
+    open: questions.filter(({ open }) => open).map(({ id, runId, text }) => ({
       id,
       runId,
       text,

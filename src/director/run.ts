@@ -2087,9 +2087,11 @@ function alreadyReplied(
   record: RunRecord,
   target: QuestionTarget,
   text: string,
+  /** The questions of every other run. A follow-up saved there can be about one of this run's. */
+  others: readonly PendingQuestion[],
 ): PendingQuestion | undefined {
   for (const question of record.pendingQuestions.toReversed()) {
-    const clarified = clarifying(record.pendingQuestions, question.id).length > 0;
+    const clarified = clarifying([...record.pendingQuestions, ...others], question.id).length > 0;
     if ((!question.answer && !clarified) || !repeatsQuestion(question.text, text)) continue;
     const run = !question.assignment && !question.allowance && question.holds !== "pull-request";
     const same = "assignment" in target
@@ -2147,7 +2149,10 @@ export async function requestDecision(
       : question.holds === target.holds &&
         samePullRequest(question.pullRequest, target.pullRequest));
   const owned = await readOwned(runId, await verifyCoordinator(options), options);
-  const replied = alreadyReplied(owned, target, text);
+  const others = (await listRuns(options)).flatMap((run) =>
+    "record" in run && run.runId !== runId ? run.record.pendingQuestions : []
+  );
+  const replied = alreadyReplied(owned, target, text, others);
   if (replied) return { question: replied, created: false };
   const question = { id, ...target, from: "coordinator", text, askedAt: nowIso(options) };
   // A question that is already saved needs no new check of its pull request.
@@ -2157,7 +2162,7 @@ export async function requestDecision(
   const record = await changeRun(
     runId,
     (record) => {
-      if (alreadyReplied(record, target, text)) {
+      if (alreadyReplied(record, target, text, others)) {
         throw new DirectorRefusal("conflict", "Josh has just replied to this question; read it");
       }
       if (record.pendingQuestions.some(matches)) return;
@@ -2455,8 +2460,8 @@ function answersQuestion(target: AnswerTarget, question: PendingQuestion): boole
   return !question.assignment && !question.allowance && question.holds !== "pull-request";
 }
 
-/** The other unfinished runs. One conversation can show the questions of several. */
-async function otherOpenRuns(runId: string, options: DirectorOptions): Promise<RunRecord[]> {
+/** Every other run. One conversation can show the questions of several. */
+async function otherRuns(runId: string, options: DirectorOptions): Promise<RunRecord[]> {
   const others = (await listRuns(options)).filter((run) => run.runId !== runId);
   const unreadable = others.find((run) => "unreadable" in run);
   if (unreadable) {
@@ -2465,15 +2470,13 @@ async function otherOpenRuns(runId: string, options: DirectorOptions): Promise<R
       `Run ${unreadable.runId} cannot be read, so whether Josh answered its question is unknown`,
     );
   }
-  return others.flatMap((run) =>
-    "record" in run && run.record.status !== "complete" ? [run.record] : []
-  );
+  return others.flatMap((run) => "record" in run ? [run.record] : []);
 }
 
 const repliesTo = async (record: RunRecord, id: string, options: DirectorOptions) =>
   await replyEvidence(
     record,
-    await otherOpenRuns(record.runId, options),
+    await otherRuns(record.runId, options),
     id,
     options.readConversation ?? readConversation,
     options.env,
@@ -2590,7 +2593,7 @@ export function recordAnswer(
         ) throw unverified();
         return undefined;
       }
-      const open = await otherOpenRuns(runId, options);
+      const open = (await otherRuns(runId, options)).filter(({ status }) => status !== "complete");
       if (!request) throw unverified();
       const since = Date.parse(request.timestamp);
       const conversation = await (options.readConversation ?? readConversation)({

@@ -2732,6 +2732,70 @@ for (const tool of QUESTION_HOSTS) {
     assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
   });
 
+  reads("a follow-up saved in another run still counts once that run finishes", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");
+    // The same coordinator has a second run, with its own open question.
+    const read = await readRun(run.runId, run.options);
+    assert("record" in read);
+    const text = "Who fixes the old branch?\n1. Haiku\n2. Hold";
+    const other: RunRecord = {
+      ...read.record,
+      runId: "20260101T000000Z-0000000a",
+      pendingQuestions: [{ id: "other", text, from: "coordinator", askedAt: question.askedAt }],
+    };
+    await Deno.mkdir(runPaths(other.runId, run.options).dir, { recursive: true });
+    await saveRecord(other, run.options);
+    const settle = async (reply: string, rest: Record<string, unknown>) => {
+      const { digest, messages } = await challengeReply(other.runId, "other", run.options);
+      const { ref } = messages.find((message) => message.ref.endsWith(`/${reply}`))!;
+      await attestReply(other.runId, "other", { digest, reply: ref, ...rest }, run.options);
+    };
+    await run.show(`${question.text}\n\n${text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [question.id, "other"], followUp = "Do you mean pull request 1 or the old branch?";
+    await settle(reply, { fits, followUp });
+    const again = async () => {
+      await assertRejects(
+        () => run.ask("--pr", pr, "Which one fixes it?\n1. Luna\n2. Hold"),
+        DirectorRefusal,
+        "already replied to these choices",
+      );
+      await run.refused("already had one follow-up", question.id, reply, {
+        followUp: "Which pull request?",
+      });
+      await run.refused("asked to clear this up", question.id, reply, {
+        reading: "Terra.",
+        noLaterCorrection: true,
+      });
+    };
+    await again();
+    await run.show(followUp);
+    const named = await run.say("the old branch");
+    await settle(named, { fits: ["other"], reading: "Terra fixes the old branch." });
+    const answered = await readRun(other.runId, run.options);
+    assert("record" in answered);
+    await saveRecord({ ...answered.record, status: "complete" }, run.options);
+    await again();
+    // Its questions are closed, but his next reply still settles this one.
+    const { open } = await run.challenge(question.id);
+    assertEquals(open.map(({ id }) => id), [question.id]);
+    await run.refused("every other open question", question.id, named, {
+      fits,
+      reading: "Terra.",
+    });
+    const unclear = await run.say("whichever");
+    const missing = "Who updates pull request 1.";
+    assertObjectMatch(await run.attest(question.id, unclear, { missing }), {
+      followUp: { text: followUp },
+      missing: { text: missing },
+    });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+    const clear = await run.say("luna takes pull request 1");
+    await run.attest(question.id, clear, { reading: "Luna fixes pull request 1." });
+    assertEquals(await run.actions(), moving);
+  });
+
   reads("a reading never gives permission to force push", async (run) => {
     const pr = `${ORDERED_REPO}#1`;
     const { question } = await run.ask("--pr", pr, PR_QUESTION);
