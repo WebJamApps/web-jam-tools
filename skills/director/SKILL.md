@@ -559,8 +559,8 @@ as `reply` and every open question that his words fit in `fits`:
 - When his words fit two questions, could mean two things or turn everything down with no earlier
   direction, put one short question in `followUp`, in different words and without the choices he
   turned down. Send its saved text once, in its own message, and alert him once. Show only that text
-  from then on. His next reply settles the original question the same way. If he meant the other question, settle
-  that one; this one still needs its own answer.
+  from then on. His next reply settles the original question the same way. If he meant the other
+  question, settle that one; this one still needs its own answer.
 - After a second unclear reply, put what is still unknown in `missing`, tell him in one line and
   hold only that work.
 
