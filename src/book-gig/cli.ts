@@ -214,6 +214,11 @@ export function distinctById<T extends CandidateVenue>(candidates: T[]): T[] {
   });
 }
 
+function printSkipped(skipped: BatchDispatchResult["skipped"]): void {
+  console.log(`  • Skipped: ${skipped.length}`);
+  for (const venue of skipped) console.log(`    - ${venue.venueName}: ${venue.reason}`);
+}
+
 export async function runBookGigCli(
   args: string[],
   fetchFn: typeof fetch = fetch,
@@ -746,20 +751,17 @@ export async function runBookGigCli(
         console.log(`\n📤 Batch Outreach Dispatch Summary:`);
         console.log(`  • Requested: ${batchDispatch.requested}`);
         console.log(`  • Successfully Dispatched: ${batchDispatch.sent}`);
-        console.log(`  • Skipped: ${batchDispatch.skipped.length}`);
+        printSkipped(batchDispatch.skipped);
 
-        if (batchDispatch.skipped.length > 0) {
-          for (const s of batchDispatch.skipped) {
-            console.log(`    - ${s.venueName}: ${s.reason}`);
-          }
+        // A skipped pitch may have been accepted by the mailer but never recorded.
+        if (batchDispatch.skipped.length === 0) {
+          console.log(
+            `\n✅ Email touches recorded on venue timelines and active campaigns created in MongoDB.`,
+          );
+          console.log(
+            `📧 Each pitch CC'd Josh & Maria (joshua.v.sherman@gmail.com, chemmariasherman@gmail.com).`,
+          );
         }
-
-        console.log(
-          `\n✅ Email touches recorded on venue timelines and active campaigns created in MongoDB.`,
-        );
-        console.log(
-          `📧 Each pitch CC'd Josh & Maria (joshua.v.sherman@gmail.com, chemmariasherman@gmail.com).`,
-        );
       } catch (err) {
         if (!(err instanceof BatchDispatchError)) {
           console.error(`❌ Batch dispatch failed: ${(err as Error).message}`);
@@ -782,7 +784,7 @@ export async function runBookGigCli(
         console.log(
           `\n📤 Dispatch stopped. Emails sent before the stop: ${err.partialResult.sent}`,
         );
-        console.log(`  • Skipped: ${err.partialResult.skipped.length}`);
+        printSkipped(batchDispatch.skipped);
         console.log(`  • Unsent venues (${err.unsentVenues.length}):`);
         for (const v of err.unsentVenues) console.log(`    - ${v.venueName}`);
       }
@@ -815,9 +817,7 @@ export async function runBookGigCli(
   } catch (publishErr) {
     // The dispatch refusal is the primary failure; do not let a failed publish mask it.
     if (dispatchError) {
-      console.error(
-        `❌ Could not publish the partial-dispatch report: ${(publishErr as Error).message}`,
-      );
+      console.error("❌ Could not publish the partial-dispatch report.");
       throw dispatchError;
     }
     throw publishErr;
