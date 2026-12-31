@@ -5118,6 +5118,7 @@ export function addPendingQuestion(
     ...(question.allowance ? { allowance: question.allowance } : {}),
     ...(question.repairPush ? { repairPush: { ...question.repairPush } } : {}),
     askedAt: question.askedAt,
+    ...(question.savedAt ? { savedAt: question.savedAt } : {}),
   });
   return next;
 }

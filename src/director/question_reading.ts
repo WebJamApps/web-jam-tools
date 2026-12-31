@@ -46,6 +46,8 @@ export interface ReplyEvidence {
   messages: JoshMessage[];
   /** Sessions that may hold his reply but cannot be read. */
   unreadable: string[];
+  /** He was asked to clear this up, so only a message sent after this time can settle it. */
+  unclearUntil?: string;
   digest: string;
 }
 
@@ -106,9 +108,6 @@ export async function replyEvidence(
   if (!Number.isFinite(asked)) throw refuse("When this question was asked is unknown");
 
   const owners = [...record.previousCoordinators, record.coordinator];
-  const since = Math.min(
-    ...owners.map(({ invocation, since }) => Date.parse(invocation?.timestamp ?? since)),
-  );
   const current = sessionName(record.coordinator);
   const sessions = [...new Map(owners.map((owner) => [sessionName(owner), owner])).values()];
   const runs = [record, ...others];
@@ -133,6 +132,11 @@ export async function replyEvidence(
     return [...found];
   };
 
+  const unclearUntil = questions.filter(({ followUp }) => followUp?.about.includes(questionId))
+    .flatMap(({ followUp, missing }) => [followUp!.askedAt, missing?.reply.timestamp ?? ""])
+    .filter((time) => time)
+    .sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
+
   const unreadable: string[] = [];
   const messages: (JoshMessage & { at: number })[] = [];
   const conversations = await Promise.all(sessions.map(async (owner) => {
@@ -150,7 +154,8 @@ export async function replyEvidence(
       if (!(Date.parse(last.endedAt ?? "") < asked)) unreadable.push(sessionName(owner));
       continue;
     }
-    messages.push(...sentIn(rows, owner, questionsIn, since, asked));
+    const owned = owners.filter((item) => sessionName(item) === sessionName(owner));
+    messages.push(...sentIn(rows, owner, questionsIn, owned, asked));
   }
   messages.sort((a, b) => a.at - b.at);
   const evidence = {
@@ -164,15 +169,23 @@ export async function replyEvidence(
     })),
     messages: messages.map(({ at: _, ...message }) => message),
     unreadable,
+    ...(unclearUntil ? { unclearUntil } : {}),
   };
   return { ...evidence, digest: await invocationDigest(JSON.stringify(evidence)) };
 }
+
+/** Whether a session coordinated the run at that time. It can lose the run and take it back. */
+const coordinated = (owners: readonly CoordinatorRecord[], at: number): boolean =>
+  owners.some(({ invocation, since, endedAt }) =>
+    at >= Date.parse(invocation?.timestamp ?? since) &&
+    (endedAt === undefined || at <= Date.parse(endedAt))
+  );
 
 function sentIn(
   rows: readonly ConversationMessage[],
   { tool = "codex", sessionId }: CoordinatorRecord,
   questionsIn: (texts: string[]) => string[],
-  since: number,
+  owned: readonly CoordinatorRecord[],
   asked: number,
 ): (JoshMessage & { at: number })[] {
   const sent: (JoshMessage & { at: number })[] = [];
@@ -184,7 +197,7 @@ function sentIn(
     }
     const { messageId, timestamp, text }: HumanMessage = row.josh;
     const at = Date.parse(timestamp);
-    if (at >= since) {
+    if (coordinated(owned, at)) {
       const shown = at >= asked ? texts.at(-1)?.slice(-500) : undefined;
       sent.push({
         ref: refOf({ tool, sessionId, messageId }),
@@ -301,11 +314,19 @@ export function judgeReply(
   };
   const same = (ref?: ReplyRef) => given.reply === (ref && refOf(ref));
   if (question.answer) {
-    if (reading !== undefined && same(question.answer.reply)) return undefined;
-    throw refuse("This question is already answered");
+    const { reply, direction } = question.answer;
+    if (
+      reading !== undefined && question.answer.reading === reading && same(reply) &&
+      (direction?.reply && refOf(direction.reply)) === given.direction
+    ) return undefined;
+    throw refuse("This question is already answered; follow the saved answer");
   }
   if (followUp !== undefined && question.followUp) {
-    if (question.followUp.text === followUp && same(question.followUp.reply)) return undefined;
+    const { text, reply, about } = question.followUp;
+    if (
+      text === followUp && same(reply) &&
+      [...about].sort().join() === [...new Set(given.fits)].sort().join()
+    ) return undefined;
     throw refuse("Josh has already had one follow-up; hold this work and save what is missing");
   }
   if (missing !== undefined && question.missing?.text === missing && same(question.missing.reply)) {
@@ -327,9 +348,10 @@ export function judgeReply(
   }
 
   const reply = given.reply === undefined ? undefined : find(given.reply);
-  // A reply to the follow-up counts even when an older session is gone. He was asked again.
-  const answersFollowUp = !!reply && !!question.followUp &&
-    Date.parse(reply.timestamp) > Date.parse(question.followUp.askedAt);
+  const { unclearUntil } = evidence;
+  if (unclearUntil && !(Date.parse(reply?.timestamp ?? "") > Date.parse(unclearUntil))) {
+    throw refuse("Josh was asked to clear this up; wait for what he sends after that");
+  }
   if (!reply) {
     if (followUp === undefined || !evidence.unreadable.length) {
       throw refuse("Name the message that replies to this question");
@@ -354,7 +376,7 @@ export function judgeReply(
   }
 
   if (missing !== undefined) {
-    if (!answersFollowUp) {
+    if (!question.followUp) {
       throw refuse("Ask Josh one follow-up before holding this work for a clearer reply");
     }
     return { missing: { text: missing, reply: saved(reply!) } };
@@ -370,7 +392,8 @@ export function judgeReply(
       },
     };
   }
-  if (evidence.unreadable.length && !answersFollowUp) {
+  // A reply to the follow-up counts even when an older session is gone. He was asked again.
+  if (evidence.unreadable.length && !unclearUntil) {
     throw new DirectorRefusal(
       "unreadable",
       `Josh's reply may be in a session that cannot be read (${
@@ -379,8 +402,10 @@ export function judgeReply(
     );
   }
   const direction = given.direction === undefined ? undefined : find(given.direction);
-  if (direction && Date.parse(direction.timestamp) > Date.parse(reply!.timestamp)) {
-    throw refuse("That direction came after the reply; name it as the reply");
+  if (
+    direction && evidence.messages.indexOf(direction) >= evidence.messages.indexOf(reply!)
+  ) {
+    throw refuse("Name a direction that Josh gave before the reply; a reply cannot be its own");
   }
   if (given.rejects && !direction) {
     throw refuse("Josh turned the choices down; name his earlier direction or ask what he wants");

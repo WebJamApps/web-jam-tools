@@ -1,4 +1,4 @@
-/** Three pull requests awaiting review, listed newest first, for runs ordered oldest first. */
+/** Pull requests awaiting review, three unless a test asks for more, listed newest first, for runs ordered oldest first. */
 import type { PrSelection } from "../../src/director/pr_handoff.ts";
 import type { StartCheck } from "../../src/director/queue_run.ts";
 import type { QueueItemEvidence } from "../../src/director/review_queue.ts";
@@ -8,9 +8,9 @@ import { SESSION_A, withDirectorFixture } from "./director_fixture.ts";
 export const ORDERED_REPO = "WebJamApps/web-jam-tools";
 export const ORDERED_BASE = "b".repeat(40);
 
-export function orderedQueueSource() {
+export function orderedQueueSource(count = 3) {
   const base = ORDERED_BASE;
-  const rows = [3, 2, 1].map((number) => ({
+  const rows = Array.from({ length: count }, (_, index) => count - index).map((number) => ({
     repository: ORDERED_REPO,
     number,
     title: `PR ${number}`,

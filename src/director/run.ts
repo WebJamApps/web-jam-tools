@@ -2009,7 +2009,7 @@ async function checkedQuestion(
   runId: string,
   question: NewQuestion,
   options: DirectorOptions,
-): Promise<(record: RunRecord) => RunRecord> {
+): Promise<(record: RunRecord, at?: string) => RunRecord> {
   const saved = await readRun(runId, options);
   if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
   const about = questionPullRequest(addPendingQuestion(saved.record, question), question);
@@ -2034,11 +2034,11 @@ async function checkedQuestion(
       );
     }
   }
-  return (record) => {
+  return (record, at) => {
     if (JSON.stringify(questionPullRequest(record, question)) !== JSON.stringify(about)) {
       throw new DirectorRefusal("conflict", "The question's pull request changed; ask again");
     }
-    return addPendingQuestion(record, question);
+    return addPendingQuestion(record, at ? { ...question, askedAt: at, savedAt: at } : question);
   };
 }
 
@@ -2048,7 +2048,7 @@ export async function recordQuestion(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   const add = await refusing(() => checkedQuestion(runId, question, options));
-  return await changeRun(runId, add, true, options);
+  return await changeRun(runId, (record) => add(record), true, options);
 }
 
 export interface RepairForcePushRequest {
@@ -2078,8 +2078,9 @@ const samePullRequest = (one: PendingQuestion["pullRequest"], other: typeof one)
   one?.repository.toLowerCase() === other?.repository.toLowerCase();
 
 /**
- * Never ask again what Josh has answered in his own words, or what already has a follow-up. The
- * same question for the same work returns the saved one. The same choices are refused.
+ * Never ask again what Josh has answered, or what already has a follow-up. The same question for
+ * the same work returns the saved one. The same choices are refused once he replied in his own
+ * words. After a listed choice, they can be a new decision.
  */
 function alreadyReplied(
   record: RunRecord,
@@ -2088,8 +2089,7 @@ function alreadyReplied(
 ): PendingQuestion | undefined {
   for (const question of record.pendingQuestions.toReversed()) {
     if (
-      (question.answer?.reading === undefined && !question.followUp) ||
-      !repeatsQuestion(question.text, text)
+      (!question.answer && !question.followUp) || !repeatsQuestion(question.text, text)
     ) continue;
     const run = !question.assignment && !question.allowance && question.holds !== "pull-request";
     const same = "assignment" in target
@@ -2100,7 +2100,8 @@ function alreadyReplied(
       : question.holds === "pull-request" &&
         samePullRequest(question.pullRequest, target.pullRequest);
     if (same && plainQuestion(question.text) === plainQuestion(text)) return question;
-    if (same || (run && !question.pullRequest)) {
+    const ownWords = question.answer?.reading !== undefined || question.followUp;
+    if (ownWords && (same || (run && !question.pullRequest))) {
       throw new DirectorRefusal(
         "conflict",
         `Josh has already replied to these choices in question ${question.id}; follow his words`,
@@ -2173,7 +2174,8 @@ export async function requestDecision(
           }; say in the wording what this one is about`,
         );
       }
-      return add(record);
+      // Josh can answer only a saved question, so it counts as asked from now.
+      return add(record, nowIso(options));
     },
     true,
     { ...options, readUnder: options.readUnder ?? owned.coordinator },

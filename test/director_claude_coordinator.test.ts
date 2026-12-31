@@ -38,6 +38,7 @@ import type { DirectorOptions } from "../src/director/run.ts";
 import { preparePrHandoff } from "../src/director/pr_handoff.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import {
+  newRunRecord,
   type PendingQuestion,
   type RunScope,
   unansweredQuestions,
@@ -70,6 +71,7 @@ import {
   URGENT_SCOPE,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+import { replyEvidence } from "../src/director/question_reading.ts";
 import { ORDERED_REPO, orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
 import {
   QUESTION_HOSTS,
@@ -2029,10 +2031,14 @@ for (const tool of ["claude-code", "codex"] as const) {
 }
 
 const ORDERED = "prs web-jam-tools oldest first";
+/** The same next action for every pull request in the run. */
+function every(action: string, count = 3) {
+  return Array.from({ length: count }, (_, index) => [index + 1, action]);
+}
 const PR_QUESTION = "Update the branch?\n1. Rebase\n2. Hold";
 
-/** An oldest-first run over three open pull requests, asked and answered with the commands. */
-async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
+/** An oldest-first run over open pull requests, three by default, asked and answered with the commands. */
+async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture, count = 3) {
   const reads: number[] = [];
   const host = await questionHost(tool, fx, ORDERED, {
     allowanceMinimums: { codex: 0.1 },
@@ -2042,7 +2048,7 @@ async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
       return Promise.resolve(openPullRequest(repository, number));
     },
   });
-  const { source } = orderedQueueSource();
+  const { source } = orderedQueueSource(count);
   const { runId } = await startRun({
     kind: "prs",
     repository: ORDERED_REPO,
@@ -2068,7 +2074,7 @@ async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
     }
     assertEquals(await snapshot(fx.stateDir), before);
   };
-  assertEquals(await actions(), [[1, "review"], [2, "review"], [3, "review"]]);
+  assertEquals(await actions(), every("review", count));
   return { ...host, runId, source, reads, actions, command, ask, mismatched };
 }
 
@@ -2261,12 +2267,12 @@ const HAIKU_QUESTION = [
 ].join("\n\n");
 const LUNA_OR_TERRA = "option 3 -- i said to use luna or terra, why are you asking for haiku!?";
 const NEITHER = "i do not agree with either of those choices";
-const held = [[1, "blocked"], [2, "blocked"], [3, "blocked"]];
-const moving = [[1, "review"], [2, "review"], [3, "review"]];
+const held = every("blocked");
+const moving = every("review");
 
 /** A question trial with the commands that read a reply in Josh's own words. */
-async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture) {
-  const run = await questionTrial(tool, fx);
+async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture, count?: number) {
+  const run = await questionTrial(tool, fx, count);
   let director = run.options;
   const command = (args: string[], assessmentInput?: unknown) =>
     directorCommand([args[0], run.runId, ...args.slice(1)], { director, assessmentInput });
@@ -2308,9 +2314,13 @@ async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture) {
     await saveRecord(read.record, director);
     return question;
   };
-  /** Another Codex session takes the run over. */
-  const takeOver = async () => {
+  /** Another Codex session takes the run over. Josh can have been talking to it before that. */
+  const takeOver = async (earlier?: string) => {
     await fx.session(SESSION_B);
+    if (earlier) {
+      await fx.human(SESSION_B, earlier);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
     await fx.invocation(SESSION_B, `resume ${run.runId}`);
     const first = run.options.readConversation ?? readConversation;
     director = fx.options(SESSION_B, {
@@ -2325,16 +2335,27 @@ async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture) {
   const actions = async () =>
     (await refreshReviewQueue(run.runId, run.source, undefined, director)).items
       .map((item) => [item.number, item.action]);
-  return { ...run, actions, attest, challenge, legacy, refused, takeOver, using: () => director };
+  return {
+    ...run,
+    stateDir: fx.stateDir,
+    actions,
+    attest,
+    challenge,
+    legacy,
+    refused,
+    takeOver,
+    using: () => director,
+  };
 }
 
 for (const tool of QUESTION_HOSTS) {
   const reads = (
     name: string,
     test: (run: Awaited<ReturnType<typeof readingTrial>>) => Promise<void>,
+    count?: number,
   ) =>
     Deno.test(`${name} (${tool})`, () =>
-      withDirectorFixture(async (fx) => await test(await readingTrial(tool, fx))));
+      withDirectorFixture(async (fx) => await test(await readingTrial(tool, fx, count))));
 
   reads("a reply that names another worker is saved as the answer", async (run) => {
     const pr = `${ORDERED_REPO}#1`;
@@ -2356,6 +2377,11 @@ for (const tool of QUESTION_HOSTS) {
     const after = await readRun(run.runId, run.options);
     assertEquals(await run.attest(question.id, reply, { reading }), saved);
     assertEquals(await run.ask("--pr", pr, question.text), { question: saved, created: false });
+    await run.refused("already answered", question.id, reply, { reading: "Hold everything." });
+    await run.refused("already answered", question.id, reply, {
+      reading,
+      direction: (await run.challenge(question.id)).messages[0].ref.split("/").at(-1),
+    });
     await assertRejects(
       () => run.ask("--pr", pr, "Which one updates the branch?\n1. Haiku\n2. Hold"),
       DirectorRefusal,
@@ -2367,14 +2393,14 @@ for (const tool of QUESTION_HOSTS) {
   reads("replies before a change of coordinator settle an older question", async (run) => {
     const direction = await run.say("use luna for simple rebases and terra for conflicts");
     const question = await run.legacy(HAIKU_QUESTION);
-    assertEquals(await run.actions(), held);
+    assertEquals(await run.actions(), every("blocked", 6));
     await run.show(HAIKU_QUESTION);
     const first = await run.say(LUNA_OR_TERRA);
     await run.show(HAIKU_QUESTION);
     const second = await run.say(NEITHER);
     await run.show(HAIKU_QUESTION);
     await run.takeOver();
-    assertEquals(await run.actions(), held);
+    assertEquals(await run.actions(), every("blocked", 6));
 
     const { messages, unreadable } = await run.challenge(question.id);
     assertEquals(unreadable, []);
@@ -2390,6 +2416,12 @@ for (const tool of QUESTION_HOSTS) {
       rejects: true,
       noLaterCorrection: true,
     });
+    await run.refused("a reply cannot be its own", question.id, second, {
+      reading,
+      rejects: true,
+      direction: second,
+      noLaterCorrection: true,
+    });
     const saved = await run.attest(question.id, second, {
       reading,
       rejects: true,
@@ -2400,8 +2432,8 @@ for (const tool of QUESTION_HOSTS) {
       answer: { text: NEITHER, reading, reply: { sessionId: SESSION_A } },
     });
     assertEquals(saved.answer!.direction!.reply.messageId, direction);
-    assertEquals(await run.actions(), moving);
-  });
+    assertEquals(await run.actions(), every("review", 6));
+  }, 6);
 
   reads("a plain rejection gets one follow-up without the rejected choices", async (run) => {
     const question = await run.legacy(HAIKU_QUESTION);
@@ -2429,6 +2461,8 @@ for (const tool of QUESTION_HOSTS) {
     await run.refused("already had one follow-up", question.id, reply, {
       followUp: "Which model do you prefer?",
     });
+    // What was unclear before the follow-up is still unclear after it.
+    await run.refused("asked to clear this up", question.id, reply, { reading: "Luna." });
     await run.show(followUp);
     const answer = await run.say("use luna");
     assertObjectMatch(
@@ -2452,6 +2486,8 @@ for (const tool of QUESTION_HOSTS) {
     });
     const followUp = "Should Terra take pull request 1 or pull request 2?";
     await run.attest(first.id, reply, { fits, followUp });
+    // The follow-up is about both, so the unclear words settle neither.
+    await run.refused("asked to clear this up", second.id, reply, { reading: "Terra." });
     await run.show(followUp);
     const named = await run.say("the second");
     await run.attest(second.id, named, { reading: "Terra fixes pull request 2." });
@@ -2477,10 +2513,79 @@ for (const tool of QUESTION_HOSTS) {
     assertObjectMatch(await run.attest(question.id, again, { missing }), {
       missing: { text: missing },
     });
+    await run.refused("asked to clear this up", question.id, again, { reading: "Rebase it." });
     assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
     const clear = await run.say("ok rebase it with terra");
     await run.attest(question.id, clear, { reading: "Terra rebases it." });
     assertEquals(await run.actions(), moving);
+  });
+
+  reads("only what Josh sent to the coordinator of that time counts", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await run.takeOver("use sol for everything");
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    const late = await run.say("use terra");
+    const { messages } = await run.challenge(question.id);
+    const texts = messages.map(({ text }) => text);
+    assert(texts.includes(LUNA_OR_TERRA));
+    assert(!texts.includes("use terra") && !texts.includes("use sol for everything"));
+    const before = await readRun(run.runId, run.using());
+    await run.refused("Name the message", question.id, late, { reading: "Terra." });
+    assertEquals(await readRun(run.runId, run.using()), before);
+    await run.attest(question.id, reply, { reading: "Luna or Terra.", noLaterCorrection: true });
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a message sent before the question was saved is no reply", async (run) => {
+    const read = run.options.readPullRequest!;
+    let early = "";
+    run.options.readPullRequest = async (...pr) => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      early = await run.say("use terra");
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return await read(...pr);
+    };
+    const { question } = await run.ask("--pr", `${ORDERED_REPO}#1`, PR_QUESTION);
+    assertEquals(question.savedAt, question.askedAt);
+    await run.refused("sent before this question", question.id, early, { reading: "Terra." });
+  });
+
+  reads("saving an older question again keeps the replies to it", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    assertEquals(await run.actions(), held);
+    const saved = await run.attest(question.id, reply, { reading: "Luna or Terra." });
+    assertEquals(saved.askedAt, question.askedAt);
+    assert(saved.savedAt! > saved.answer!.reply!.timestamp);
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a question answered with a listed choice is not asked again", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    for (
+      const [target, text, choice] of [
+        [["--pr", pr], PR_QUESTION, "1"],
+        [["--whole-run", "--about", "none"], "Pause new work?", "no"],
+        [["--whole-run", "--about", pr], "Start now?\n1. Start\n2. Wait", "2"],
+      ] as const
+    ) {
+      const { question, created } = await run.ask(...target, text);
+      assert(created);
+      await run.show(text);
+      const reply = await run.say(choice);
+      const form = target[0] === "--pr" ? target : ["--whole-run"];
+      const answered = await run.command("answer", ...form, question.id, reply);
+      const before = await snapshot(run.stateDir);
+      assertEquals(await run.ask(...target, text), { question: answered, created: false });
+      assertEquals(await snapshot(run.stateDir), before);
+      assertEquals(await run.actions(), moving);
+    }
+    // The same question about other work is a new decision.
+    assert((await run.ask("--pr", `${ORDERED_REPO}#2`, PR_QUESTION)).created);
   });
 
   reads("an unreadable session leads to one question and no guess", async (run) => {
@@ -2533,6 +2638,51 @@ for (const tool of QUESTION_HOSTS) {
     await run.attest(question.id, later, { reading: "Luna does it." });
   });
 }
+
+Deno.test("a coordinator that returns is read only for the times it held the run", async () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+  const owner = (sessionId: string, generation: number, from: number, to?: number) => ({
+    tool: "codex" as const,
+    sessionId,
+    author: "Codex — GPT-6.3 Astra",
+    generation,
+    // Josh's request comes a minute before the run changes hands.
+    invocation: { messageId: `${generation}`, timestamp: at(from), digest: "d".repeat(64) },
+    since: at(from + 1),
+    ...(to === undefined ? {} : { endedAt: at(to) }),
+  });
+  const record = newRunRecord({
+    runId: "20260101T000000Z-00000000",
+    scope: { kind: "prs", repository: ORDERED_REPO, goal: "PRs" },
+    coordinator: owner(SESSION_A, 3, 20),
+    now: at(0),
+  });
+  record.coordinator = owner(SESSION_A, 3, 20);
+  record.previousCoordinators = [owner(SESSION_A, 1, 0, 11), owner(SESSION_B, 2, 10, 21)];
+  record.pendingQuestions = [{ id: "q", text: "Which?", from: "coordinator", askedAt: at(2) }];
+  const sent = (minute: number) => ({
+    josh: { messageId: `m${minute}`, timestamp: at(minute), text: `minute ${minute}` },
+  });
+  const rows = { [SESSION_A]: [5, 11, 15, 20, 25], [SESSION_B]: [5, 10, 15, 21, 25] };
+  const { messages } = await replyEvidence(
+    record,
+    [],
+    "q",
+    (session) => Promise.resolve(rows[session.sessionId as keyof typeof rows].map(sent)),
+  );
+  assertEquals(
+    messages.map(({ ref }) => ref.replace(/^codex\//, "")),
+    [
+      `${SESSION_A}/m5`,
+      `${SESSION_B}/m10`,
+      `${SESSION_A}/m11`,
+      `${SESSION_B}/m15`,
+      `${SESSION_A}/m20`,
+      `${SESSION_B}/m21`,
+      `${SESSION_A}/m25`,
+    ],
+  );
+});
 
 // Terminal ownership and sibling activity are proven through a shared Codex server only for a Codex
 // caller, so a Claude Code coordinator plans in its own pane without any Codex thread.
