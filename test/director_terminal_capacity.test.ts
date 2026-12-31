@@ -3224,6 +3224,11 @@ Deno.test("verifyPendingClaimNotRunning refuses exact running native or external
       );
 
       const origin = { kind: "tty" as const, id: "tty:/dev/pts/9", tty: "/dev/pts/9" };
+      saved.record.assignments[0].handoffs[0].terminalOrigin = {
+        kind: "tty",
+        id: "tty:/dev/pts/8",
+        tty: "/dev/pts/8",
+      };
       const siblingJobs = await siblingNativeJobs({
         origin,
         siblingListings: new Map([[SESSION_A, {
@@ -3231,15 +3236,26 @@ Deno.test("verifyPendingClaimNotRunning refuses exact running native or external
           [`/root/${task}`]: "running",
         }]]),
       }, [saved.record]);
-      const siblingReport = await countTerminalLiveJobs({
+      const siblingInput = {
         currentTerminal: origin,
         coordinatorSessionId: SESSION_B,
         runs: [saved.record],
-        nativeListing: { "/root": "running" },
+        nativeListing: { "/root": "running" as const },
         externalJobs: siblingJobs,
-      });
+      };
+      const siblingReport = await countTerminalLiveJobs(siblingInput);
       assertEquals(siblingReport.occupied, 1);
       assertEquals(siblingReport.remaining, 2);
+      assertEquals(siblingReport.uncertainJobs.length, 1);
+      assertEquals(siblingReport.elsewhereCount, 0);
+
+      const elsewhere = await countTerminalLiveJobs({ ...siblingInput, externalJobs: [] });
+      assertEquals([elsewhere.occupied, elsewhere.elsewhereCount], [0, 1]);
+
+      const sameTerminal = structuredClone(saved.record);
+      sameTerminal.assignments[0].handoffs[0].terminalOrigin = origin;
+      const local = await countTerminalLiveJobs({ ...siblingInput, runs: [sameTerminal] });
+      assertEquals([local.occupied, local.jobs.length, local.uncertainJobs.length], [1, 1, 0]);
 
       const takeover = structuredClone(saved.record);
       takeover.previousCoordinators.push({

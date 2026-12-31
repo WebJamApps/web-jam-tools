@@ -2124,6 +2124,7 @@ async function surveyTerminalJobs(
         assignment.prAction?.worktree;
       const seen = new Set<string>(nativeStatus === "running" ? [UNATTRIBUTED] : []);
       let externalMatchesRunning = false;
+      let localNativeWorker = !!nativePath;
       for (let i = 0; i < externalJobs.length; i++) {
         const ext = externalJobs[i];
         const matches = (!!ext.handoffId && ext.handoffId === handoff.id &&
@@ -2139,6 +2140,12 @@ async function surveyTerminalJobs(
         if (matches) {
           matchedExternalIndices.add(i);
           externalMatchesRunning = true;
+          if (
+            ext.siblingNative &&
+            sameTerminalOrigin(ext.terminalOrigin, input.currentTerminal) === true
+          ) {
+            localNativeWorker = true;
+          }
           seen.add(
             ext.continuationId && continuations.has(ext.continuationId)
               ? ext.continuationId
@@ -2178,8 +2185,9 @@ async function surveyTerminalJobs(
       // This job is live, pending launch, or uncertain. Check terminal origin.
       const origin = assignmentOrigin(assignment);
       const relation = sameTerminalOrigin(origin, input.currentTerminal);
-      if (relation === false && !nativePath) {
-        // Known live job in a different terminal: does not fill this terminal.
+      // A local native match consumes a slot even if the saved terminal disagrees.
+      // The matching sibling listing was already deduplicated against this handoff.
+      if (relation === false && !localNativeWorker) {
         elsewhereCount++;
         continue;
       }
@@ -2193,10 +2201,10 @@ async function surveyTerminalJobs(
         : "running";
 
       const jobId = `handoff:${run.runId}:${assignment.key.toLowerCase()}:${handoff.id}`;
-      const target =
-        input.currentTerminal && (relation === true || (relation === "unknown" && nativePath))
-          ? counted
-          : uncertainCounted;
+      const target = input.currentTerminal &&
+          (relation === true || (relation === "unknown" && localNativeWorker))
+        ? counted
+        : uncertainCounted;
       target.set(jobId, {
         id: jobId,
         source: "handoff",
