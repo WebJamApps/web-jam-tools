@@ -1,5 +1,6 @@
 import { parseArgs } from "@std/cli/parse-args";
 import { type CommandRunner } from "../shared/repos.ts";
+import { urgentEpicLimit } from "../shared/priority_settings.ts";
 import { readRepository } from "./github.ts";
 import { type Judgment, rankIssues, type RankResult } from "./rank.ts";
 import { readSnapshot, repositoryFacts } from "./snapshot.ts";
@@ -58,7 +59,7 @@ export async function runRankCli(args: string[], options: CliOptions = {}): Prom
 Read-only: ranks one repository and proposes Priority moves.
 Judgments are keyed by issue number, each with liveBroken and costlyDefect booleans
 and a one-line reason. Below 20 non-Epics, and for Epics with no child Priority (regardless of size), also supply levelFromTests using file-issue.
-The task reads inputs only from /tmp/backlog-groom. With --snapshot it makes no GitHub reads;
+The task reads ranking inputs from /tmp/backlog-groom and the local Urgent Epic limit. With --snapshot it makes no GitHub reads;
 snapshots must be complete, match the active repos, and be under one hour old.`,
       );
       return 0;
@@ -71,7 +72,14 @@ snapshots must be complete, match the active repos, and be under one hour old.`,
     const { issues, milestones } = flags.snapshot
       ? repositoryFacts(await readSnapshot(flags.snapshot, options.readTextFile), flags.repo)
       : await readRepository(flags.repo, options.runner);
-    const result = rankIssues(flags.repo, issues, judgments, milestones, flags.focus);
+    const result = rankIssues(
+      flags.repo,
+      issues,
+      judgments,
+      milestones,
+      flags.focus,
+      urgentEpicLimit(),
+    );
     log(flags.json ? JSON.stringify(result, null, 2) : formatReport(result));
     return 0;
   } catch (error) {

@@ -2029,6 +2029,56 @@ function probeDeps(
   };
 }
 
+Deno.test("create-issue: a fourth counted Urgent Epic is refused before creation and in preview", async () => {
+  const { deps } = probeDeps("## What this builds\nBody", { code: 0, stderr: "" });
+  const run = deps.runCmd;
+  const rows = [1, 2, 3].map((number) => ({
+    number,
+    state: "open",
+    type: { name: "Epic" },
+    labels: [],
+    repository_url: "https://api.github.com/repos/WebJamApps/web-jam-tools",
+    issue_field_values: [{
+      issue_field_name: "Priority",
+      single_select_option: { name: "Urgent" },
+    }],
+  }));
+  deps.urgentEpicLimit = () => 3;
+  deps.runCmd = (args) => {
+    if (args[2]?.includes("?state=open&type=Epic")) {
+      assertEquals(args.slice(-2), ["--paginate", "--slurp"]);
+      return Promise.resolve({
+        code: 0,
+        stdout: JSON.stringify([rows.slice(0, 2), rows.slice(2)]),
+        stderr: "",
+      });
+    }
+    if (args.includes("create") || args.join(" ").includes("mutation")) {
+      throw new Error("unexpected write");
+    }
+    return run(args);
+  };
+  const create = (dryRun: boolean) =>
+    realCreateIssueAndVerify(
+      {
+        title: "Epic capacity fixture",
+        type: "Epic",
+        priority: "Urgent",
+        author: TEST_AUTHOR,
+        labels: ["Terra"],
+        bodyFile: "/fixture.md",
+        dryRun,
+      },
+      deps,
+      APPROVE_ALL,
+    );
+  for (const dryRun of [true, false]) {
+    await assertRejects(() => create(dryRun), Error, "limit of 3");
+  }
+  rows.pop();
+  assertStringIncludes(await create(true), "dry run");
+});
+
 Deno.test("createIssueAndVerify writes the Authored-by footer as the last line, after ## Duplicate check", async () => {
   const { deps } = probeDeps("## What this builds\nBody", { code: 0, stderr: "" });
   const result = await realCreateIssueAndVerify(

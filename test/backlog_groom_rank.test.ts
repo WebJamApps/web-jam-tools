@@ -56,6 +56,22 @@ function rank(rows: IssueFacts[], changes: Record<string, Partial<Judgment>> = {
   return rankIssues("web-jam-tools", rows, judgments(rows, changes));
 }
 
+Deno.test("Epic promotions respect local capacity without choosing winners by input order", () => {
+  const rows = [1, 2, 3, 4, 5].map((n) =>
+    issue(n, {
+      epic: true,
+      priority: n < 3 ? "Urgent" : "High",
+      labels: n === 5 ? ["Needs Design"] : [],
+      children: [{ number: 100 + n, priority: "Urgent" }],
+    })
+  );
+  const limited = rankIssues("web-jam-tools", rows, {}, [], undefined, 3);
+  assertEquals(limited.moves.map((m) => m.number), [5]);
+  assertStringIncludes(limited.notices[0], "2 of 3");
+  const allowed = rankIssues("web-jam-tools", rows, {}, [], undefined, 4);
+  assertEquals(allowed.moves.map((m) => m.number), [3, 4, 5]);
+});
+
 Deno.test("19 non-Epics use caller level tests without shares or focus-based promotion", () => {
   const rows = issues(19);
   const answers = judgments(rows, {

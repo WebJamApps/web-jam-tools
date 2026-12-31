@@ -1,4 +1,6 @@
 /** Pure, proposal-only ranking. Human level tests remain owned by skills/file-issue. */
+import { countsTowardEpicLimit, DEFAULT_URGENT_EPIC_LIMIT } from "../shared/priority_settings.ts";
+
 export const LEVELS = ["Urgent", "High", "Medium", "Low"] as const;
 export type Priority = typeof LEVELS[number];
 export type LevelCounts = Record<Priority, number>;
@@ -116,6 +118,7 @@ export function rankIssues(
   judgments: Readonly<Record<string, Judgment>>,
   milestones: readonly string[] = [],
   focus?: string,
+  limitPerRepo = DEFAULT_URGENT_EPIC_LIMIT,
 ): RankResult {
   const active = issues;
   const regular = active.filter((issue) => !issue.epic);
@@ -206,7 +209,14 @@ export function rankIssues(
       }
     }
   }
-  for (const epic of active.filter((issue) => issue.epic)) {
+  const notices = focus && effectiveFocus === null
+    ? [`Milestone "${focus}" does not exist in ${repo}; ranking without the focus step.`]
+    : [];
+  const epics = active.filter((issue) => issue.epic);
+  const occupied =
+    epics.filter((e) => e.priority === "Urgent" && countsTowardEpicLimit(e.labels)).length;
+  const promotions = new Set<number>();
+  for (const epic of epics) {
     const childLevels = epic.children.map((child) => child.priority).filter(isPriority);
     let target: Priority;
     let reason: string;
@@ -219,6 +229,7 @@ export function rankIssues(
       reason = `Caller level tests give ${target}; ${judgment.reason}`;
     }
     if (epic.priority !== target) {
+      if (target === "Urgent" && countsTowardEpicLimit(epic.labels)) promotions.add(epic.number);
       moves.push({
         number: epic.number,
         title: epic.title,
@@ -229,12 +240,22 @@ export function rankIssues(
       });
     }
   }
+  // A proposal cannot assume that Josh will accept a separate demotion, or pick
+  // winners by the order GitHub returned the issues.
+  if (promotions.size && occupied + promotions.size > limitPerRepo) {
+    notices.push(
+      `Urgent Epic limit in ${repo}: ${occupied} of ${limitPerRepo} occupied. Choose among ${
+        [...promotions].map((n) => "#" + n).join(", ")
+      } before promotion.`,
+    );
+    for (let i = moves.length - 1; i >= 0; i--) {
+      if (promotions.has(moves[i].number)) moves.splice(i, 1);
+    }
+  }
   return {
     repo,
     focus: effectiveFocus,
-    notices: focus && effectiveFocus === null
-      ? [`Milestone "${focus}" does not exist in ${repo}; ranking without the focus step.`]
-      : [],
+    notices,
     count: regular.length,
     shares,
     counts,

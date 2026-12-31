@@ -79,6 +79,32 @@ Deno.test("Priority: proposed rows and link changes include external waits and r
   );
 });
 
+function urgentEpics(...numbers: number[]) {
+  return numbers.map((n) => issue(n, "Urgent", { type: "Epic" }));
+}
+
+Deno.test("Priority: each repository admits three open Urgent Epics and refuses a fourth", () => {
+  const facts = [
+    ...urgentEpics(1, 2, 3, 4).map((epic) => ({ ...epic, priority: "High" })),
+    ...urgentEpics(5, 6, 7).map((epic, i) => ({ ...epic, id: id(i + 1, other) })),
+    issue(8, "Urgent", { type: "Epic", open: false }),
+    issue(9, "Urgent", { type: "Epic", labels: ["needs DESIGN"] }),
+    issue(10, "Urgent"),
+  ];
+  const changes = [1, 2, 3, 4].map((n) => ({ id: id(n), priority: "Urgent" }));
+  for (const count of [1, 2, 3]) {
+    const plan = checkPriorityChain(facts, changes.slice(0, count), false, 3);
+    assertEquals(plan.conflicts, []);
+    assertEquals(plan.steps, changes.slice(0, count));
+  }
+  assertEquals(checkPriorityChain(facts, changes, false, 4).conflicts, []);
+  const refused = checkPriorityChain(facts, changes, false, 3);
+  assertEquals(refused.steps, []);
+  assertEquals(refused.conflicts.length, 4);
+  assertStringIncludes(refused.conflicts[0], "limit of 3 Urgent Epics");
+  for (const { id } of changes) assertStringIncludes(refused.conflicts[0], id);
+});
+
 Deno.test("Priority: switch releases the outgoing branch from leaves up before advancing the new branch", () => {
   const outgoing = issue(1, "Urgent", { type: "Epic" });
   const incoming = issue(2, "High", { type: "Epic" });
@@ -89,8 +115,10 @@ Deno.test("Priority: switch releases the outgoing branch from leaves up before a
     issue(11, "Urgent", { parent: outgoing.id }),
   ];
   const plan = checkPriorityChain(
-    facts,
+    [...facts, ...urgentEpics(4, 5)],
     facts.map((i) => ({ id: i.id, priority: i.priority === "High" ? "Urgent" : "High" })),
+    false,
+    3,
   );
   assertEquals(plan.conflicts, []);
   assertEquals(plan.steps.map((s) => s.id), [id(11), id(1), id(2), id(22)]);
@@ -107,6 +135,7 @@ Deno.test("Priority: nested Epics need distinct Urgent positions, exemptions onl
   const urgent = [{ id: child.id, priority: "Urgent" }];
   const same = checkPriorityChain(facts, urgent);
   assertStringIncludes(same.conflicts.join(" "), outer.id);
+  assertEquals(checkPriorityChain(facts, urgent, false, 2).conflicts, []);
   outer.id = id(1, other);
   inner.parent = outer.id;
   assertEquals(checkPriorityChain(facts, urgent).conflicts, []);
@@ -177,7 +206,13 @@ function github(
   const record = (i: PriorityIssue) => ({ ...wire(i), ...summaries(i) });
   const log: string[] = [];
   const reads: string[] = [];
-  const settings = { failPath: "", failWrite: "", stale: "", beforeRead: (_path: string) => {} };
+  const settings = {
+    limit: 3,
+    failPath: "",
+    failWrite: "",
+    stale: "",
+    beforeRead: (_path: string) => {},
+  };
   const reply = (value: unknown, code = 0) =>
     Promise.resolve({ stdout: JSON.stringify(value), stderr: "", code });
   const find = (key: string) => issues.find((i) => i.id === key)!;
@@ -258,6 +293,7 @@ function github(
     console.log = console.error = (...values: unknown[]) => output.push(values.join(" "));
     try {
       const code = await run(["--repo", repo, "--issue", "10", ...args], {
+        urgentEpicLimit: () => settings.limit,
         runCmd,
         readFileText: () => Promise.reject(new Error("Unexpected file read")),
         sleep: () => Promise.resolve(),
@@ -426,11 +462,28 @@ Deno.test("edit-issue: a prerequisite cannot be raised above its parent, even th
   assertEquals(g.log, []);
 });
 
+Deno.test("edit-issue: the next command picks up a changed limit without lowering any Epic", async () => {
+  const target = issue(10, "High", { type: "Epic" });
+  const g = github([target, ...urgentEpics(1, 2)]);
+  g.settings.limit = 2;
+  assertEquals((await g.edit("--priority", "Urgent")).code, 1);
+  assertEquals(g.log, []);
+  g.settings.limit = 3;
+  assertEquals((await g.edit("--priority", "Urgent")).code, 0);
+  assertEquals(g.log, [`set ${target.id} Urgent`, `verify ${target.id}`]);
+});
+
 Deno.test("edit-issue: count native Epics on page two before a conversion or design-label removal", async () => {
   const ordinary = issue(1, "Urgent", { type: "Epic" });
   const target = issue(10, "Urgent");
   const design = issue(2, "Urgent", { type: "Epic", labels: ["Needs Design"] });
-  const g = github([ordinary, target, design, issue(3, "Urgent", { open: false, type: "Epic" })]);
+  const g = github([
+    ordinary,
+    target,
+    design,
+    ...urgentEpics(4, 5),
+    issue(3, "Urgent", { open: false, type: "Epic" }),
+  ]);
   const denied = await g.edit("--type", "Epic");
   assertEquals(denied.code, 1);
   assertStringIncludes(denied.text, ordinary.id);
@@ -495,7 +548,7 @@ Deno.test("edit-issue: move across repositories checks descendants and the propo
 
 Deno.test("edit-issue: refresh catches a new rival and unreadable parent before writing", async () => {
   const target = issue(10, "High", { type: "Epic" });
-  const facts = [target];
+  const facts = [target, ...urgentEpics(3, 4)];
   const g = github(facts);
   let count = 0;
   g.settings.beforeRead = (path) => {
@@ -645,20 +698,21 @@ Deno.test("Priority: a capped waiting issue passes down its permitted level, not
 });
 
 Deno.test("Priority: existing conflicts compare kind and magnitude, not rival wording", () => {
-  // Edited Epic listed first among three Urgent Epics.
-  const epics = [
-    issue(1, "Urgent", { type: "Epic" }),
-    issue(2, "Urgent", { type: "Epic" }),
-    issue(3, "Urgent", { type: "Epic" }),
-  ];
-  const lowerOne = checkPriorityChain(epics, [{ id: id(1), priority: "High" }]);
+  // Releasing one position still leaves an existing conflict among four Epics.
+  const epics = urgentEpics(1, 2, 3, 4, 5);
+  const lowerOne = checkPriorityChain(epics, [{ id: id(1), priority: "High" }], false, 3);
   assertEquals(lowerOne.conflicts, []);
   assertEquals(lowerOne.steps, [{ id: id(1), priority: "High" }]);
 
-  const lowerTwo = checkPriorityChain(epics, [
-    { id: id(1), priority: "High" },
-    { id: id(2), priority: "High" },
-  ]);
+  const lowerTwo = checkPriorityChain(
+    epics,
+    [
+      { id: id(1), priority: "High" },
+      { id: id(2), priority: "High" },
+    ],
+    false,
+    3,
+  );
   assertEquals(lowerTwo.conflicts, []);
   assertEquals(lowerTwo.steps.length, 2);
 
@@ -758,11 +812,7 @@ Deno.test("edit-issue: refresh ignores unrelated concurrent edits to non-target 
 
 Deno.test("edit-issue: an Urgent child under a counted Epic reads the competing Epics, other edits do not", async () => {
   const child = issue(10, "High", { parent: id(1) });
-  const g = github([
-    child,
-    issue(1, "Urgent", { type: "Epic" }),
-    issue(2, "Urgent", { type: "Epic" }),
-  ]);
+  const g = github([child, ...urgentEpics(1, 2, 3, 4)]);
   g.reads.length = 0;
   assertEquals((await g.edit("--priority", "Medium", "--dry-run")).code, 0);
   assert(!g.reads.some((p) => p.includes("?state=open")));

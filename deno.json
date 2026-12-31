@@ -106,7 +106,7 @@
     "venue-mining:seed-sweep-history": "deno run --allow-read=$HOME/Dropbox/web-jam-llms/web-jam-llm.token --allow-env=HOME,WEB_JAM_LLM_TOKEN,WEB_JAM_BACK_URL --allow-net=webjamsalem.herokuapp.com,localhost src/venue-mining/seed_sweep_history.ts",
     "venue-mining:record-sweep": "deno run --allow-read=$HOME/Dropbox/web-jam-llms/web-jam-llm.token --allow-env=HOME,WEB_JAM_LLM_TOKEN,WEB_JAM_BACK_URL --allow-net=webjamsalem.herokuapp.com,localhost src/venue-mining/record_sweep.ts",
     "backlog-groom:collect": "deno run --allow-run=gh --allow-read=/tmp/backlog-groom --allow-write=/tmp/backlog-groom src/backlog-groom/collect_cli.ts",
-    "backlog-groom:rank": "deno run --allow-run=gh --allow-read=/tmp/backlog-groom src/backlog-groom/cli.ts",
+    "backlog-groom:rank": "deno run --allow-run=gh --allow-env=HOME,WJT_MAX_URGENT_EPICS --allow-read=/tmp/backlog-groom,\"$HOME/.config/web-jam-tools/priority.env\" src/backlog-groom/cli.ts",
     "backlog-groom:filter-labels": "deno run --allow-read=/tmp/backlog-groom,skills/fix-labels/model-labels.json --allow-write=/tmp/backlog-groom src/backlog-groom/filter_label_rules.ts",
     "fix-labels:diff": "deno run --allow-run=gh --allow-read=skills/fix-labels/labels.yaml src/fix-labels/diff.ts",
     "fix-labels:migrate": "deno run --no-prompt --allow-run=gh --allow-read=.,/tmp,$HOME/.local/state/web-jam-tools --allow-write=/tmp,$HOME/.local/state/web-jam-tools src/fix-labels/migrate.ts",
