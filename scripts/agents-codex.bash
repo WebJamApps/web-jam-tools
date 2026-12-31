@@ -72,7 +72,7 @@ _agents_codex_install() {
     printf '%s\n' 'agents: warning: existing codex definition preserved; independent startup could not be confirmed' >&2
     return
   fi
-  codex() { _agents_codex_run "$@"; }
+  function codex { _agents_codex_run "$@"; }
 }
 
 case ${1-} in

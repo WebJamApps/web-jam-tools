@@ -261,6 +261,78 @@ Deno.test("attach preserves a custom session shell command", async () => {
   });
 });
 
+Deno.test("agents preserves inherited tmux startup overrides", async () => {
+  for (
+    const [option, value] of [["default-command", "exec /bin/sh"], ["default-shell", "/bin/sh"]]
+  ) {
+    await withThrowawayTmux(async (socketName, dir) => {
+      const env = {
+        HOME: dir,
+        SHELL: "/bin/bash",
+        TMUX_TMPDIR: dir,
+        AGENTS_CLAUDE_CMD: "sleep 60",
+        AGENTS_CODEX_CMD: "sleep 60",
+        AGENTS_AGY_CMD: "sleep 60",
+      };
+      const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+      assertEquals((await tmux("new-session", "-d", "-s", "other", "sleep 60")).code, 0);
+      assertEquals((await tmux("set-option", "-g", option, value)).code, 0);
+      const start = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+      assertEquals(start.code, 0, start.stderr);
+      assert(
+        start.stderr.includes("independent Codex startup could not be confirmed"),
+        start.stderr,
+      );
+      assertEquals(
+        (await tmux("show-options", "-Av", "-t", "agents", option)).stdout.trim(),
+        value,
+      );
+      if (option === "default-shell") {
+        assertEquals(
+          (await tmux("show-options", "-Av", "-t", "agents", "default-command")).stdout.trim(),
+          "",
+        );
+      }
+    });
+  }
+});
+
+Deno.test("a login alias is preserved without a shell syntax error", async () => {
+  await withThrowawayTmux(async (socketName, dir) => {
+    await Deno.writeTextFile(`${dir}/.bash_profile`, "alias codex='printf existing'\n");
+    const env = {
+      HOME: dir,
+      SHELL: "/bin/bash",
+      TMUX_TMPDIR: dir,
+      PROMPT_COMMAND: "",
+      AGENTS_CLAUDE_CMD: "sleep 60",
+      AGENTS_CODEX_CMD: "sleep 60",
+      AGENTS_AGY_CMD: "sleep 60",
+    };
+    const tmux = (...args: string[]) => run("tmux", ["-L", socketName, ...args], env);
+    const start = await run("bash", [AGENTS_SCRIPT, "-L", socketName, "--no-attach"], env);
+    assertEquals(start.code, 0, start.stderr);
+    assertEquals((await tmux("new-window", "-d", "-t", "agents", "-n", "alias")).code, 0);
+    assertEquals(
+      (await tmux("send-keys", "-t", "agents:alias", 'type -t codex > "$HOME/alias-type"', "Enter"))
+        .code,
+      0,
+    );
+    let kind = "";
+    for (let i = 0; i < 100 && !kind; i++) {
+      kind = await Deno.readTextFile(`${dir}/alias-type`).catch(() => "");
+      if (!kind) await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assertEquals(kind.trim(), "alias");
+    const screen = (await tmux("capture-pane", "-p", "-t", "agents:alias")).stdout.replaceAll(
+      "\n",
+      "",
+    );
+    assert(screen.includes("existing codex definition preserved"), screen);
+    assert(!screen.includes("syntax error"), screen);
+  });
+});
+
 Deno.test("a profile replacing the setup keeps its prompt hook and receives a warning", async () => {
   await withThrowawayTmux(async (socketName, dir) => {
     await Deno.writeTextFile(

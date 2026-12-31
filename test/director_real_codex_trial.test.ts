@@ -161,7 +161,7 @@ Deno.test({
       await Deno.mkdir(join(home, ".claude/hooks"), { recursive: true });
       await Deno.writeTextFile(
         join(home, ".claude/hooks/agent-alert.sh"),
-        '#!/bin/bash\nif [[ $1 == codex && $2 == prompt ]]; then printf "%s\\n" "$4" >> "$HOME/permission-actions"; fi\n',
+        '#!/bin/bash\nif [[ $1 == codex && $2 == prompt ]]; then printf "%s\\n" "$4" >> "$HOME/permission-actions"; elif [[ $1 == codex && $2 == finished ]]; then printf "finished\\n" >> "$HOME/finished-actions"; fi\n',
         { mode: 0o755 },
       );
       await Deno.mkdir(bin);
@@ -225,12 +225,7 @@ Deno.test({
       command = `deno task --config ${
         shellQuote(join(fixtureRepo, "deno.json"))
       } director start-prs WebJamApps/web-jam-tools queue`;
-      const start = await run("bash", [
-        join(fixtureRepo, "scripts/agents.sh"),
-        "-S",
-        socket,
-        "--no-attach",
-      ], {
+      const launcherEnv = {
         AGENTS_CLAUDE_CMD: "sleep 120",
         AGENTS_AGY_CMD: "sleep 120",
         AGENTS_WEB_DIR: join(root, "web"),
@@ -244,7 +239,15 @@ Deno.test({
         AGENTS_HEALTH_REPORT_CMD: "true",
         AGENTS_WEB_CMD: "true",
         AGENTS_AGY_CONFIG_CMD: "printf 'toolPermission\\trequest-review\\n'",
-      });
+      };
+      const launch = () =>
+        run("bash", [
+          join(fixtureRepo, "scripts/agents.sh"),
+          "-S",
+          socket,
+          "--no-attach",
+        ], launcherEnv);
+      const start = await launch();
       assertEquals(start.code, 0, start.stderr);
       const sharedClient = await tmux(
         "new-window",
@@ -398,6 +401,19 @@ Deno.test({
       assertEquals(first.code, 0, first.output);
       assertStringIncludes(first.output, '"author": "Codex — GPT-6.3 Astra"');
       await assertIndependent("Fresh", first.output, initialPane);
+      await waitFor(async () => {
+        const actions = await Deno.readTextFile(join(home, "finished-actions")).catch(() => "");
+        return actions.includes("finished\n") ? true : undefined;
+      }, "initial completion notification");
+      const initialClient = readChain(first.output).find((item) => item.name === "codex");
+      assert(initialClient);
+      const initialClientStart = await processStart(initialClient.pid);
+      for (let attach = 0; attach < 2; attach++) {
+        const attached = await launch();
+        assertEquals(attached.code, 0, attached.stderr);
+        assertEquals(await paneInfo("agents:2"), initialPane);
+        assertEquals(await processStart(initialClient.pid), initialClientStart);
+      }
       const pane = initialPane.id;
       const session = /"sessionId": "([^"]+)"/.exec(first.output)?.[1];
       assert(session);
@@ -714,6 +730,9 @@ Deno.test({
       const splitTurn = await submit(splitPane, 7);
       assertEquals(splitTurn.code, 0, splitTurn.output);
       await assertIndependent("Split", splitTurn.output, await paneInfo(splitPane));
+      const splitOrigin = (readOrigin(splitTurn.output) as { origin: TerminalOrigin }).origin;
+      const splitCount = await count(splitOrigin);
+      assertEquals([splitCount.occupied, splitCount.remaining], [0, 3]);
       assertEquals((await tmux("send-keys", "-t", "agents:2", "-l", "codex")).code, 0);
       assertEquals((await tmux("send-keys", "-t", "agents:2", "Enter")).code, 0);
       const afterExit = await submit("agents:2", 8);
@@ -735,10 +754,20 @@ Deno.test({
         await Deno.readTextFile(join(home, "permission-actions")),
         "mark-only\nsend-only\n",
       );
+      command = `deno eval --config ${shellQuote(join(fixtureRepo, "deno.json"))} ${
+        shellQuote(alertSource)
+      }`;
+      const splitAlert = await submit(splitPane, 10);
+      assertEquals(splitAlert.code, 0, splitAlert.output);
+      assertStringIncludes(splitAlert.output, "ALERT_UNVERIFIED=true");
+      assertEquals(
+        await Deno.readTextFile(join(home, "permission-actions")),
+        "mark-only\nsend-only\n",
+      );
       command = `env TMUX_PANE=${shellQuote(otherPane)} deno eval --config ${
         shellQuote(join(fixtureRepo, "deno.json"))
       } ${shellQuote(alertSource)}`;
-      const unverifiedAlert = await submit("agents:2", 10);
+      const unverifiedAlert = await submit("agents:2", 11);
       assertEquals(unverifiedAlert.code, 0, unverifiedAlert.output);
       assertStringIncludes(unverifiedAlert.output, "ALERT_UNVERIFIED=true");
       assertEquals(

@@ -306,13 +306,14 @@ finish_restart() {
 
 # Preserve a custom tmux command and scope the managed shell to this session.
 configure_shell() {
-  local current managed
-  if [ "${USER_SHELL##*/}" != bash ]; then
+  local current managed default_shell
+  default_shell=$(tmux "${TMUX_ARGS[@]}" show-options -Av -t "$SESSION" default-shell) || return
+  if [ "${USER_SHELL##*/}" != bash ] || [ "${default_shell##*/}" != bash ]; then
     echo "warning: non-Bash shell preserved; independent Codex startup could not be confirmed" >&2
     return
   fi
   managed="bash $CODEX_SETUP_QUOTED login"
-  current=$(tmux "${TMUX_ARGS[@]}" show-options -v -t "$SESSION" default-command) || return
+  current=$(tmux "${TMUX_ARGS[@]}" show-options -Av -t "$SESSION" default-command) || return
   if [ -n "$current" ] && [ "$current" != "$managed" ]; then
     echo "warning: custom tmux default-command preserved; independent Codex startup could not be confirmed" >&2
     return
