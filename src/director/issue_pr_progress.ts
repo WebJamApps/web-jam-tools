@@ -2,6 +2,7 @@
 import { gitLine, gitText } from "./git_output.ts";
 import { stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { compareBaseToTip, isCommitSha } from "./branch_target.ts";
+import { checksOutcome } from "./pr_reading.ts";
 import type { Assignment } from "./record.ts";
 import { activeAssignment } from "./record.ts";
 import { worktreeFingerprint } from "./progress.ts";
@@ -15,6 +16,9 @@ interface WorkerPr {
   base: string;
   baseBranch?: string;
   baseTip?: string;
+  headBranch?: string;
+  checks?: ReturnType<typeof checksOutcome>;
+  mergeable?: unknown;
   draft: boolean;
   worktreeDigest: string;
 }
@@ -24,7 +28,7 @@ export interface IssuePrSource {
   inspect(assignment: Assignment, number: number, author: string): Promise<WorkerPr>;
 }
 
-function references(body: string, repo: string, number: number): boolean {
+export function references(body: string, repo: string, number: number): boolean {
   const regex =
     /\b(?:closes|fixes|resolves|part of)\s+((?:[a-z0-9_.-]+\/)?[a-z0-9_.-]+)?#([1-9][0-9]*)(?![0-9])/gi;
   const expected = repo.toLowerCase(), short = expected.split("/")[1];
@@ -36,6 +40,7 @@ function references(body: string, repo: string, number: number): boolean {
 export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
   command?: (name: string, args: string[], cwd?: string) => Promise<string>;
   fingerprint?: typeof worktreeFingerprint;
+  includeChecks?: boolean;
 } = {}): IssuePrSource {
   const recovery = localRecoverySource(options);
   const command = deps.command ?? (async (name: string, args: string[], cwd?: string) => {
@@ -69,7 +74,8 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
           "--repo",
           assignment.repository,
           "--json",
-          "number,state,isDraft,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body",
+          "number,state,isDraft,headRefName,headRefOid,headRepository,baseRefName,baseRefOid,body" +
+          (deps.includeChecks ? ",mergeable,statusCheckRollup" : ""),
         ]),
       );
       if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -145,6 +151,13 @@ export function githubIssuePrSource(options: DirectorOptions = {}, deps: {
         base: pr.baseRefOid,
         baseBranch: pr.baseRefName,
         baseTip,
+        ...(deps.includeChecks
+          ? {
+            headBranch: pr.headRefName,
+            checks: checksOutcome(pr.statusCheckRollup),
+            mergeable: pr.mergeable,
+          }
+          : {}),
         draft: pr.isDraft,
         worktreeDigest,
       };

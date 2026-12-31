@@ -13,8 +13,14 @@ Deno.test("worktree evidence detects tracked and untracked changes without recor
     await Deno.writeTextFile(join(root, "tracked"), "first\n");
     assert((await git(["add", "tracked"])).success);
     assert((await git(["commit", "-m", "fixture"])).success);
+    // Force stale index stat data without changing the tracked file's content.
+    const oldTime = new Date("2001-01-01T00:00:00Z");
+    await Deno.utime(join(root, "tracked"), oldTime, oldTime);
+    const index = await Deno.readFile(join(root, ".git", "index"));
     const clean = await worktreeFingerprint(root);
+    assertEquals(await Deno.readFile(join(root, ".git", "index")), index);
     assertEquals(await worktreeFingerprint(root), clean);
+    assertEquals(await Deno.readFile(join(root, ".git", "index")), index);
     await Deno.writeTextFile(join(root, "tracked"), "changed\n");
     const tracked = await worktreeFingerprint(root);
     assertNotEquals(tracked, clean);
