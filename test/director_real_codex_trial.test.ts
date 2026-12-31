@@ -10,6 +10,8 @@ import {
 } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { readRun, runPaths, runsDir, saveRecord, withFileLock } from "../src/director/store.ts";
+import { countTerminalLiveJobs } from "../src/director/terminal_capacity.ts";
+import type { TerminalOrigin } from "../src/director/record.ts";
 
 const enabled = Deno.env.get("DIRECTOR_REAL_CODEX_TRIAL") === "1";
 const repo = fromFileUrl(new URL("..", import.meta.url));
@@ -66,6 +68,7 @@ Deno.test({
       join(Deno.env.get("HOME")!, ".codex/packages/app-server-daemon/current/bin/codex");
     let sharedPid: number | undefined;
     let sharedStart: string | undefined;
+    const fixtureJobs: Array<{ pid: number; start: string; pane: string }> = [];
     const calls: Array<{ code: number; output: string }> = [];
     let command = "";
     const server = Deno.serve(
@@ -115,6 +118,7 @@ Deno.test({
     const address = server.addr as Deno.NetAddr;
     const env: Record<string, string> = {
       HOME: home,
+      SHELL: "/bin/bash",
       CODEX_HOME: codexHome,
       DENO_DIR: Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno"),
       PATH: `${bin}:${Deno.env.get("PATH") ?? "/usr/bin:/bin"}`,
@@ -154,6 +158,12 @@ Deno.test({
         { mode: 0o600 },
       );
       await Deno.mkdir(codexHome, { recursive: true });
+      await Deno.mkdir(join(home, ".claude/hooks"), { recursive: true });
+      await Deno.writeTextFile(
+        join(home, ".claude/hooks/agent-alert.sh"),
+        '#!/bin/bash\nif [[ $1 == codex && $2 == prompt ]]; then printf "%s\\n" "$4" >> "$HOME/permission-actions"; fi\n',
+        { mode: 0o755 },
+      );
       await Deno.mkdir(bin);
       await Deno.mkdir(fixtureRepo, { recursive: true });
       for (const name of ["src", "hooks", "codex", "skills"]) {
@@ -201,7 +211,7 @@ Deno.test({
       await Deno.symlink(installed, join(bin, "codex"));
       await Deno.writeTextFile(
         join(codexHome, "config.toml"),
-        `model = "gpt-6.3-astra"\nmodel_provider = "local"\napproval_policy = "never"\nsandbox_mode = "danger-full-access"\n[model_providers.local]\nname = "Offline trial"\nbase_url = "http://127.0.0.1:${address.port}/v1"\nwire_api = "responses"\nenv_key = "TRIAL_KEY"\n`,
+        `model = "gpt-6.3-astra"\nmodel_reasoning_effort = "high"\nmodel_provider = "local"\napproval_policy = "never"\nsandbox_mode = "danger-full-access"\n[model_providers.local]\nname = "Offline trial"\nbase_url = "http://127.0.0.1:${address.port}/v1"\nwire_api = "responses"\nenv_key = "TRIAL_KEY"\n`,
       );
       const sharedSocket = join(codexHome, "app-server-control/app-server-control.sock");
       await Deno.mkdir(join(codexHome, "app-server-control"));
@@ -221,9 +231,6 @@ Deno.test({
         socket,
         "--no-attach",
       ], {
-        AGENTS_CODEX_CMD: `${
-          shellQuote(installed)
-        } --no-daemon --dangerously-bypass-approvals-and-sandbox -C ${shellQuote(home)}`,
         AGENTS_CLAUDE_CMD: "sleep 120",
         AGENTS_AGY_CMD: "sleep 120",
         AGENTS_WEB_DIR: join(root, "web"),
@@ -421,17 +428,87 @@ Deno.test({
       command = `deno task --config ${
         shellQuote(join(fixtureRepo, "deno.json"))
       } director start-prs WebJamApps/web-jam-tools queue`;
-      const resumed = await tmux(
-        "new-window",
-        "-d",
-        "-t",
-        "agents",
-        "-n",
-        "resume",
-        `${shellQuote(installed)} --no-daemon --dangerously-bypass-approvals-and-sandbox -C ${
-          shellQuote(home)
-        } resume ${shellQuote(session)}`,
-      );
+      const managedWindow = async (name: string, text: string, jobs = 0) => {
+        const result = await tmux("new-window", "-d", "-t", "agents", "-n", name, "-c", home);
+        if (result.code === 0) {
+          const marker = join(root, `${name}-type`);
+          assertEquals(
+            (await tmux(
+              "send-keys",
+              "-t",
+              `agents:${name}`,
+              "-l",
+              `type -t codex > ${shellQuote(marker)}`,
+            )).code,
+            0,
+          );
+          assertEquals((await tmux("send-keys", "-t", `agents:${name}`, "Enter")).code, 0);
+          const kind = await waitFor(async () => {
+            try {
+              const value = await Deno.readTextFile(marker);
+              return value.trim() || undefined;
+            } catch (error) {
+              if (error instanceof Deno.errors.NotFound) return undefined;
+              throw error;
+            }
+          }, `managed ${name} shell`);
+          assertEquals(
+            kind,
+            "function",
+            (await tmux("capture-pane", "-p", "-t", `agents:${name}`)).stdout,
+          );
+          const supportedFile = join(root, `${name}-supported`);
+          assertEquals(
+            (await tmux(
+              "send-keys",
+              "-t",
+              `agents:${name}`,
+              "-l",
+              `_agents_codex_supported; printf '%s' "$?" > ${shellQuote(supportedFile)}`,
+            )).code,
+            0,
+          );
+          assertEquals((await tmux("send-keys", "-t", `agents:${name}`, "Enter")).code, 0);
+          const supported = await waitFor(async () => {
+            try {
+              const value = await Deno.readTextFile(supportedFile);
+              return value || undefined;
+            } catch (error) {
+              if (error instanceof Deno.errors.NotFound) return undefined;
+              throw error;
+            }
+          }, `managed ${name} syntax`);
+          assertEquals(
+            supported,
+            "0",
+            (await tmux("capture-pane", "-p", "-t", `agents:${name}`)).stdout,
+          );
+          if (jobs) {
+            const jobFile = join(root, `${name}-jobs`);
+            const startJobs =
+              `for ((n=0;n<${jobs};n++)); do sleep 180 >/dev/null 2>&1 & printf '%s\\n' "$!" >> ${
+                shellQuote(jobFile)
+              }; done`;
+            assertEquals(
+              (await tmux("send-keys", "-t", `agents:${name}`, "-l", startJobs)).code,
+              0,
+            );
+            assertEquals((await tmux("send-keys", "-t", `agents:${name}`, "Enter")).code, 0);
+            const pids = await waitFor(async () => {
+              const contents = await Deno.readTextFile(jobFile).catch(() => "");
+              const values = contents.trim().split("\n").filter(Boolean).map(Number);
+              return values.length === jobs ? values : undefined;
+            }, `managed ${name} jobs`);
+            for (const pid of pids) {
+              fixtureJobs.push({ pid, start: await processStart(pid), pane: name });
+            }
+          }
+          assertEquals((await tmux("send-keys", "-t", `agents:${name}`, "-l", text)).code, 0);
+          assertEquals((await tmux("send-keys", "-t", `agents:${name}`, "Enter")).code, 0);
+        }
+        return result;
+      };
+      const resumed = await managedWindow("resume", `codex resume ${shellQuote(session)}`);
       assertEquals(resumed.code, 0, resumed.stderr);
       await waitFor(async () => {
         const screen = await tmux("capture-pane", "-p", "-t", "agents:resume");
@@ -439,17 +516,7 @@ Deno.test({
           ? true
           : undefined;
       }, "held conversation refusal");
-      const fresh = await tmux(
-        "new-window",
-        "-d",
-        "-t",
-        "agents",
-        "-n",
-        "fresh",
-        `${shellQuote(installed)} --no-daemon --dangerously-bypass-approvals-and-sandbox -C ${
-          shellQuote(home)
-        }`,
-      );
+      const fresh = await managedWindow("fresh", "codex", 3);
       assertEquals(fresh.code, 0, fresh.stderr);
       const recovered = await submit("agents:fresh", 3);
       assertEquals(recovered.code, 0, recovered.output);
@@ -466,17 +533,21 @@ Deno.test({
       assert(freshPane !== pane);
 
       await tmux("kill-window", "-t", "agents:resume");
-      await tmux("kill-window", "-t", "agents:2");
-      const freeResume = await tmux(
-        "new-window",
-        "-d",
-        "-t",
-        "agents",
-        "-n",
+      assertEquals((await tmux("send-keys", "-t", "agents:2", "C-d")).code, 0);
+      await waitFor(async () => {
+        const current = await tmux(
+          "display-message",
+          "-p",
+          "-t",
+          "agents:2",
+          "#{pane_current_command}",
+        );
+        return current.stdout.trim() === "bash" ? true : undefined;
+      }, "initial client to exit to its shell");
+      const freeResume = await managedWindow(
         "free-resume",
-        `${shellQuote(installed)} --no-daemon --dangerously-bypass-approvals-and-sandbox -C ${
-          shellQuote(home)
-        } resume ${shellQuote(session)}`,
+        `codex resume ${shellQuote(session)}`,
+        2,
       );
       assertEquals(freeResume.code, 0, freeResume.stderr);
       await waitFor(async () => {
@@ -498,6 +569,31 @@ Deno.test({
       assertEquals(resumedRecord.record.assignments, []);
       const resumedPane = resumedInfo.id;
       assert(resumedPane !== pane);
+      const freshOrigin = (readOrigin(recovered.output) as { origin: TerminalOrigin }).origin;
+      const resumedOrigin = (readOrigin(resumedTurn.output) as { origin: TerminalOrigin }).origin;
+      const externalJobs = fixtureJobs.map((job) => ({
+        id: `pid:${job.pid}`,
+        tool: "helper" as const,
+        terminalOrigin: job.pane === "fresh" ? freshOrigin : resumedOrigin,
+      }));
+      for (const job of fixtureJobs) assertEquals(await processStart(job.pid), job.start);
+      const count = (origin: TerminalOrigin) =>
+        countTerminalLiveJobs({
+          currentTerminal: origin,
+          coordinatorSessionId: session,
+          runs: [],
+          nativeListing: { "/root": "running" },
+          externalJobs,
+        });
+      const full = await count(freshOrigin);
+      const available = await count(resumedOrigin);
+      assertEquals([full.occupied, full.remaining, available.occupied, available.remaining], [
+        3,
+        0,
+        2,
+        1,
+      ]);
+      console.log("Verified terminal counts: three jobs and no places; two jobs and one place.");
 
       const sharedInfo = await paneInfo("agents:shared");
       const sharedTurn = await submit("agents:shared", 5);
@@ -532,17 +628,7 @@ Deno.test({
       assertEquals(readOrigin(sharedTurn.output), {
         failureReason: "Codex thread has no verified terminal snapshot binding",
       });
-      const held = await tmux(
-        "new-window",
-        "-d",
-        "-t",
-        "agents",
-        "-n",
-        "held-shared",
-        `${shellQuote(installed)} --no-daemon --dangerously-bypass-approvals-and-sandbox -C ${
-          shellQuote(home)
-        } resume ${shellQuote(sharedSession)}`,
-      );
+      const held = await managedWindow("held-shared", `codex resume ${shellQuote(sharedSession)}`);
       assertEquals(held.code, 0, held.stderr);
       await waitFor(async () => {
         const screen = await tmux("capture-pane", "-p", "-t", "agents:held-shared");
@@ -550,17 +636,7 @@ Deno.test({
           ? true
           : undefined;
       }, "shared writer refusal");
-      const replacement = await tmux(
-        "new-window",
-        "-d",
-        "-t",
-        "agents",
-        "-n",
-        "replacement",
-        `${shellQuote(installed)} --no-daemon --dangerously-bypass-approvals-and-sandbox -C ${
-          shellQuote(home)
-        }`,
-      );
+      const replacement = await managedWindow("replacement", "codex");
       assertEquals(replacement.code, 0, replacement.stderr);
       const lockProbe = `const f=await Deno.open(${
         JSON.stringify(join(runPaths(runId, store).dir, "watch-5.lock"))
@@ -620,11 +696,67 @@ Deno.test({
           .length,
         1,
       );
+      const split = await tmux(
+        "split-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        "agents:1",
+        "-c",
+        home,
+      );
+      assertEquals(split.code, 0, split.stderr);
+      const splitPane = split.stdout.trim();
+      assertEquals((await tmux("send-keys", "-t", splitPane, "-l", "codex")).code, 0);
+      assertEquals((await tmux("send-keys", "-t", splitPane, "Enter")).code, 0);
+      const splitTurn = await submit(splitPane, 7);
+      assertEquals(splitTurn.code, 0, splitTurn.output);
+      await assertIndependent("Split", splitTurn.output, await paneInfo(splitPane));
+      assertEquals((await tmux("send-keys", "-t", "agents:2", "-l", "codex")).code, 0);
+      assertEquals((await tmux("send-keys", "-t", "agents:2", "Enter")).code, 0);
+      const afterExit = await submit("agents:2", 8);
+      assertEquals(afterExit.code, 0, afterExit.output);
+      await assertIndependent("After exit", afterExit.output, await paneInfo("agents:2"));
+      const alertSource = `import { readCodexSessionWithMeta, readCodexActiveTurn } from ${
+        JSON.stringify(new URL("../src/shared/codex_running_model.ts", import.meta.url).href)
+      }; const s = await readCodexSessionWithMeta(); const t = readCodexActiveTurn(s.text, s.path); const p = new Deno.Command("bash", {args:[${
+        JSON.stringify(join(repo, "hooks/codex-permission-alert.sh"))
+      }], stdin:"piped", stdout:"piped", stderr:"piped"}).spawn(); const w = p.stdin.getWriter(); await w.write(new TextEncoder().encode(JSON.stringify({session_id:s.threadId,turn_id:t.turnId,transcript_path:s.path}))); await w.close(); const r=await p.output(); console.log("ALERT_STATUS="+r.code); console.log("ALERT_UNVERIFIED="+new TextDecoder().decode(r.stderr).includes("cannot verify"));`;
+      command = `deno eval --config ${shellQuote(join(fixtureRepo, "deno.json"))} ${
+        shellQuote(alertSource)
+      }`;
+      const alert = await submit("agents:2", 9);
+      assertEquals(alert.code, 0, alert.output);
+      assertStringIncludes(alert.output, "ALERT_STATUS=0");
+      assertStringIncludes(alert.output, "ALERT_UNVERIFIED=false");
+      assertEquals(
+        await Deno.readTextFile(join(home, "permission-actions")),
+        "mark-only\nsend-only\n",
+      );
+      command = `env TMUX_PANE=${shellQuote(otherPane)} deno eval --config ${
+        shellQuote(join(fixtureRepo, "deno.json"))
+      } ${shellQuote(alertSource)}`;
+      const unverifiedAlert = await submit("agents:2", 10);
+      assertEquals(unverifiedAlert.code, 0, unverifiedAlert.output);
+      assertStringIncludes(unverifiedAlert.output, "ALERT_UNVERIFIED=true");
+      assertEquals(
+        await Deno.readTextFile(join(home, "permission-actions")),
+        "mark-only\nsend-only\n",
+      );
       console.log(
         "Stale and unreadable panes refused; the shared writer stayed held; one run and one current observer remained with no duplicate assignments.",
       );
     } finally {
       await (async () => {
+        for (const job of fixtureJobs) {
+          try {
+            if (await processStart(job.pid) === job.start) Deno.kill(job.pid, "SIGTERM");
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound)) throw error;
+          }
+        }
         await tmux("kill-server");
         if (sharedPid && sharedStart) {
           try {
