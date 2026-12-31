@@ -2118,6 +2118,30 @@ const REVISION_130_CASES: Revision110Case[] = [
     outcome: "refuse-dropbox",
     expectedText: "'financial'",
   },
+  {
+    name: "an escape for half a character is not the $ in a symlink's name",
+    buildCommand: (dir) => {
+      const secret = path.join(dir, "Dropbox/financial/a.txt");
+      fixtureIO("mkdir", [path.dirname(secret)]);
+      fixtureIO("mkdir", [path.join(dir, "work")]);
+      writeFixture(secret, "synthetic fixture");
+      fixtureIO("symlink", [secret, path.join(dir, "work/$link")]);
+      return "cat ./$'\\udc00link'";
+    },
+    commandDir: "work",
+    homeInDir: true,
+    outcome: "allow",
+  },
+  {
+    name: "a trim pattern that is one character outside the basic plane leaves the script's name",
+    buildCommand: (dir) => {
+      fixtureIO("mkdir", [path.join(dir, "work")]);
+      writeFixture(path.join(dir, "work/ok.sh"), "");
+      return 'V=\u{1f400}ok.sh; bash "${V#\u{1f400}}"';
+    },
+    commandDir: "work",
+    outcome: "allow",
+  },
 ];
 
 for (
@@ -2256,7 +2280,8 @@ Deno.test("the private-folder guard looks up exactly the name bash opens", () =>
     writeFixture(secret, "synthetic fixture");
     // `@` is the folder holding one symlink to the private file. Bash opens the first name; the
     // second is a different file, which the command never reads.
-    const rows: [command: string, name: string, other: string][] = [
+    // Where the first is null, bash opens a name that is not valid text, which no fixture can hold.
+    const rows: [command: string, name: string | null, other: string][] = [
       ['ls "@/pr-\\${sample}.txt"', "pr-${sample}.txt", "pr-$sample.txt"],
       ["ls @/pr-\\${sample}.txt", "pr-${sample}.txt", "pr-$sample.txt"],
       ["ls '@/pr-${sample}.txt'", "pr-${sample}.txt", "pr-$sample.txt"],
@@ -2272,11 +2297,29 @@ Deno.test("the private-folder guard looks up exactly the name bash opens", () =>
       ["V='\u{1f400}y'; ls \"@/${V:1}\"", "y", "$y"],
       ["V='\u{1f400}y'; ls \"@/${V%y}\"", "\u{1f400}", "$"],
       ["V='\u{1f400}y'; ls \"@/${V#?}\"", "y", "$y"],
+      ["V='\u{1f400}y'; ls \"@/${V#\u{1f400}}\"", "y", "\u{1f400}y"],
+      ["V='y\u{1f400}'; ls \"@/${V%%\u{1f400}*}\"", "y", "y\u{1f400}"],
+      ["V='\u{1f400}y'; ls \"@/${V#[\u{1f400}]}\"", "y", "\u{1f400}y"],
+      ['for f in @/\u{1f400}*; do cat "$f"; done', "\u{1f400}y", "$y"],
+      // Escapes that `$'...'` decodes: a whole character is that character, and half of one is
+      // neither a marker nor, beside another half or a marker, a whole character.
+      ["ls @/$'\\U0001f400y'", "\u{1f400}y", "$y"],
+      ["V=$'\\U0001f400y'; P=$'\\U0001f400'; ls \"@/${V#$P}\"", "y", "\u{1f400}y"],
+      ["ls @/$'\\udc00y'", null, "$y"],
+      ["ls @/$'it\\'s\\udc00y'", null, "it's$y"],
+      ["ls @/$'\\Udc03'", null, "?"],
+      ["ls @/$'\\U0000dc001'", null, "$1"],
+      ["V=$'\\udc00y'; ls \"@/$V\"", null, "$y"],
+      ["cat < @/$'\\udc00y'", null, "$y"],
+      ["for f in @/$'\\udc00y'; do cat \"$f\"; done", null, "$y"],
+      ["ls @/$'\\ud83d\\udc00y'", null, "\u{1f400}y"],
+      ["ls @/$'\\ud83d'\\$y", null, "\u{1f400}y"],
       ['FILE__WJT_SQ_TMP=abc; ls "@/$FILE__WJT_SQ_TMP"', "abc", "__WJT_SQ_TMP"],
       ['V=a; ls "@/$V\\$"', "a$", "a"],
     ];
     for (const [index, [command, name, other]] of rows.entries()) {
       for (const [folder, link] of [["hit", name], ["miss", other]]) {
+        if (link === null) continue;
         const links = path.join(dir, `${folder}${index}`);
         fixtureIO("mkdir", [links]);
         fixtureIO("symlink", [secret, path.join(links, link)]);

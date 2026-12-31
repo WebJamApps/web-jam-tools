@@ -243,6 +243,25 @@ function protectLiteral(text: string): string {
   );
 }
 
+// One backslash escape, with the digits of the two kinds that name a character by its number.
+const ANSI_C_ESCAPE = /\\(?:u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|[\s\S])/g;
+
+// The words of protected text. In `$'...'` the shared reader decodes an escape such as `\udc00` to
+// half of a surrogate pair, which would read as a placeholder. Bash writes bytes no filename read as
+// text can hold, so each such escape becomes the replacement character first.
+function shellWords(text: string): string[] {
+  return splitShellTokens(text.replace(
+    /\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'/g,
+    (part) =>
+      part.startsWith("$'")
+        ? part.replace(ANSI_C_ESCAPE, (escape, short?: string, long?: string) => {
+          const code = parseInt(short ?? long ?? "", 16);
+          return code >= 0xd800 && code <= 0xdfff ? "\\ufffd" : escape;
+        })
+        : part,
+  ));
+}
+
 // Each variable as `$NAME`, the form the path patterns read, or as `${NAME}` where the name would run
 // into the next characters once the quoting between them is gone (`"$V"x`, `$V\x`). It takes protected
 // text, where a `$` that is still there is one the shell expands.
@@ -346,7 +365,9 @@ function lookupPathVariable(name: string, context: InspectionContext): string | 
 function globToRegExp(glob: string): RegExp {
   let out = "";
   for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i];
+    // A whole character: the second half of a surrogate pair alone would read as a placeholder.
+    const ch = String.fromCodePoint(glob.codePointAt(i)!);
+    i += ch.length - 1;
     const close = ch === "[" ? glob.indexOf("]", i + 1) : -1;
     if (ch === "*") out += "[\\s\\S]*";
     else if (ch === "?") out += "[\\s\\S]";
@@ -1231,7 +1252,7 @@ function inspectLiteralLoop(
     .replaceAll(/__WJT_SUBSTITUTION_\d+__/g, "");
 
   const words: string[] = [];
-  for (const token of splitShellTokens(normalizedList)) {
+  for (const token of shellWords(normalizedList)) {
     let candidate = token;
     if (token.includes("$")) {
       try {
@@ -1565,7 +1586,7 @@ function shellSyntax(text: string): { text: string; patterns: string[]; redirect
         else if (/[\s;&|()<>]/.test(c)) break;
       }
       if (targetQuote || start === i) throw new Error("unreadable redirection target");
-      const target = splitShellTokens(text.slice(start, i))[0];
+      const target = shellWords(text.slice(start, i))[0];
       // Here-strings are data; >&file still opens a path, whereas >&1 copies a descriptor.
       if (redirect[0] === "<<<") result += keepPattern(text.slice(start, i));
       else if (
@@ -1681,7 +1702,7 @@ function inspectShell(
     context = { ...parentContext, variables: new Map(parentContext.variables) };
     const named = checkCommandForPrivateFolder(segment, context.folders);
     if (named) return named;
-    const rawTokens = splitShellTokens(normalizeVariables(protectSingleQuotedMetachars(segment)));
+    const rawTokens = shellWords(normalizeVariables(protectSingleQuotedMetachars(segment)));
     // Each argument's file:// addresses become the paths Deno and curl open, once the shell's
     // argument boundaries are fixed.
     const tokens = rawTokens.map(replaceSubstitutions).map(localFileArgument)
