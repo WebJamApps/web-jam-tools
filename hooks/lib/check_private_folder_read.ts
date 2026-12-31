@@ -184,6 +184,12 @@ function protectSingleQuotedMetachars(text: string): string {
   let quote = "";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
+    // Bash never expands a `$` or a backtick that a backslash escapes outside single quotes. The
+    // branches below consume `\\` as a pair, so only an odd backslash reaches one here.
+    if (quote !== "'" && ch === "\\" && (text[i + 1] === "$" || text[i + 1] === "`")) {
+      out += protectLiteral(text[++i]);
+      continue;
+    }
     if (quote === '"' && ch === "\\" && i + 1 < text.length) {
       const next = text[i + 1];
       // In double quotes, bash preserves '\' unless escaping '"', '\', '$', '`', or newline.
@@ -241,6 +247,27 @@ function unprotectSingleQuotedMetachars(text: string): string {
 function protectLiteral(text: string): string {
   return QUOTED_LITERALS.reduce(
     (out, [placeholder, literal]) => out.replaceAll(literal, placeholder),
+    text,
+  );
+}
+
+// A `$NAME` in protected text. A name ends where a placeholder starts, as it does at the literal
+// character itself: `$V\$` is the value of V and a dollar sign.
+const VARIABLE_NAME = String.raw`(?!__WJT_SQ_)[A-Za-z_](?:(?!__WJT_SQ_)[A-Za-z0-9_])*`;
+const BARE_VARIABLE = new RegExp(`^${VARIABLE_NAME}`);
+const SED_VARIABLE = new RegExp(String.raw`\$\{?(${VARIABLE_NAME})\}?`, "g");
+
+// Trims and slices count characters, so each placeholder stands as one private-use character there.
+function onePerCharacter(text: string): string {
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder], index) => out.replaceAll(placeholder, String.fromCharCode(0xe000 + index)),
+    text,
+  );
+}
+
+function placeholdersAgain(text: string): string {
+  return QUOTED_LITERALS.reduce(
+    (out, [placeholder], index) => out.replaceAll(String.fromCharCode(0xe000 + index), placeholder),
     text,
   );
 }
@@ -459,7 +486,11 @@ function resolveBracedExpression(
     const resolvedVal = expandVariablesText(raw, context, nextSeen, strict);
     const resolvedPat = expandVariablesText(rawPat, context, nextSeen, strict);
     if (resolvedVal === null || resolvedPat === null) return null;
-    return stripAffixGlob(resolvedVal, op as "%" | "%%" | "#" | "##", resolvedPat);
+    return placeholdersAgain(stripAffixGlob(
+      onePerCharacter(resolvedVal),
+      op as "%" | "%%" | "#" | "##",
+      onePerCharacter(resolvedPat),
+    ));
   }
 
   const sliceMatch = /^([A-Za-z_][A-Za-z0-9_]*):(?![-+?=])([^:]*)(?::(.*))?$/s.exec(inner);
@@ -473,12 +504,12 @@ function resolveBracedExpression(
     }
     const resolvedVal = expandVariablesText(raw, context, new Set(seen).add(name), strict);
     if (resolvedVal === null) return null;
-    const sliced = sliceBashSubstring(resolvedVal, offRaw, lenRaw);
+    const sliced = sliceBashSubstring(onePerCharacter(resolvedVal), offRaw, lenRaw);
     if (sliced === null) {
       if (strict) throw new UnresolvedPathError("unresolved path variable");
       return null;
     }
-    return sliced;
+    return placeholdersAgain(sliced);
   }
 
   if (strict) throw new UnresolvedPathError("unresolved path variable");
@@ -514,7 +545,7 @@ function expandVariablesText(
       i = close;
       continue;
     }
-    const bareMatch = /^[A-Za-z_][A-Za-z0-9_]*/.exec(text.slice(i + 1));
+    const bareMatch = BARE_VARIABLE.exec(text.slice(i + 1));
     if (bareMatch) {
       const name = bareMatch[0];
       if (seen.has(name)) throw new Error("cyclic path variable");
@@ -772,7 +803,7 @@ function privatePath(value: string, context: InspectionContext, allowRoot = fals
       if (folder.includes(CMD_VALUE)) {
         throw new Error("cannot resolve Dropbox folder from command output");
       }
-      if (!ALLOWED_FOLDERS.has(folder)) return folder;
+      if (!ALLOWED_FOLDERS.has(folder)) return unprotectSingleQuotedMetachars(folder);
     }
     if (hasCmdValue) {
       for (const home of homes) {
@@ -962,7 +993,7 @@ function pathOperands(argv: string[], context: InspectionContext): string[] {
     if (name === "sed" && /\$(?:[A-Za-z_{(0-9])|`/.test(pattern)) {
       // Only an unresolved variable is unsafe; an end-of-line regex anchor is literal.
       try {
-        pattern = pattern.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (_, name: string) => {
+        pattern = pattern.replace(SED_VARIABLE, (_, name: string) => {
           const value = name === "HOME"
             ? context.home
             : context.variables.get(name) ?? Deno.env.get(name);
@@ -1357,7 +1388,10 @@ function shellSubstitutions(text: string): { text: string; commands: string[] } 
         else if (text[end] === "`") break;
       }
       if (end === text.length) throw new Error("unterminated backtick");
-      commands.push(text.slice(i + 1, end));
+      // Bash removes these backslashes before it runs the command, so `\$V` in it is expanded.
+      commands.push(
+        text.slice(i + 1, end).replace(quote ? /\\([$`\\"])/g : /\\([$`\\])/g, "$1"),
+      );
       result += `$?__WJT_SUBSTITUTION_${commands.length - 1}__`;
       i = end;
       continue;
@@ -1791,7 +1825,7 @@ function inspectShell(
     if (resolved.kind === "nested") {
       const denied = inspectShell(
         unprotectSingleQuotedMetachars(resolved.command),
-        { ...context },
+        nestedShellContext(context),
         { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
       );
       if (denied) return denied;
@@ -1817,7 +1851,7 @@ function inspectShell(
       if (inline >= 0 && argv[inline + 1]) {
         const denied = inspectShell(
           unprotectSingleQuotedMetachars(argv[inline + 1]),
-          { ...context },
+          nestedShellContext(context),
           { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
         );
         if (denied) return denied;
@@ -1925,6 +1959,25 @@ function inspectShell(
     context = parentContext;
   }
   return null;
+}
+
+/**
+ * The context for the text given to `bash -c`. The outer shell can paste a variable's value into that
+ * text, where a literal `$` in it is expanded. So each value is worked out as the outer shell does,
+ * and only then loses its placeholders with the text.
+ */
+function nestedShellContext(context: InspectionContext): InspectionContext {
+  const variables = new Map<string, string>();
+  for (const [name, value] of context.variables) {
+    let known = value;
+    try {
+      known = expandVariablesText(value, context, new Set([name]), false);
+    } catch {
+      // A value built from itself stays as written, and is refused where a path uses it.
+    }
+    variables.set(name, unprotectSingleQuotedMetachars(known));
+  }
+  return { ...context, variables };
 }
 
 /** Every argument, at any depth, whose whole string value is a path (dropbox-guards-design.md). */

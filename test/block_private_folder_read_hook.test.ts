@@ -1843,7 +1843,9 @@ for (const entry of REVISION_227_CASES) {
 interface Revision110Case {
   name: string;
   buildCommand: (dir: string) => string;
-  outcome: "allow" | "refuse-dropbox" | "cannot-tell";
+  /** Run the hook with the case's own directory as the home folder. */
+  homeInDir?: boolean;
+  outcome: "allow" | "refuse-dropbox" | "cannot-tell" | "unreadable-script";
   expectedText?: string;
 }
 
@@ -2034,8 +2036,80 @@ const REVISION_110_CASES: Revision110Case[] = [
   },
 ];
 
-for (const entry of REVISION_110_CASES) {
-  Deno.test(`private-folder revision 1.1.0 (${entry.outcome}): ${entry.name}`, async () => {
+// --- Revision 1.3.0 (dropbox-guards-design.md): escaped backticks and `$` outside single quotes ---
+
+const REVISION_130_CASES: Revision110Case[] = [
+  ...[
+    'sed -i "s/\\`old\\`/\\`new\\`/" /tmp/x.md',
+    "sed -i \"s/\\`old\\`'s/\\`new\\`'s/\" /tmp/x.md",
+    "sed -i -e '4s/`a`/`b`/' -e \"9s/\\`c\\`'s/\\`d\\`'s/\" /tmp/x.md",
+    'sed -i "s/\\$(cmd)/x/" /tmp/x.md',
+    'sed -i "s/\\$UNSET_VAR/x/" /tmp/x.md',
+    "sed -i s/\\`old\\`/\\`new\\`/ /tmp/x.md",
+    "sed -i s/\\$UNSET_VAR/x/ /tmp/x.md",
+    'ls "\\$UNSET_VAR/a"',
+    'sed -i "s/`echo hi`/x/" /tmp/x.md',
+    'sed -i "s/\\\\`echo hi`/x/" /tmp/x.md',
+  ].map((command): Revision110Case => ({
+    name: command,
+    buildCommand: () => command,
+    outcome: "allow",
+  })),
+  ...[
+    'sed -i "s/`cat /home/joshua/Dropbox/financial/a.txt`/x/" /tmp/x.md',
+    'sed -i "s/\\\\`cat /home/joshua/Dropbox/financial/a.txt`/x/" /tmp/x.md',
+    'sed -i "s/\\`a\\`/x/; r /home/joshua/Dropbox/financial/a.txt" /tmp/x.md',
+    // Only the inner command's own variables reveal the folder.
+    'bash -c "D=Dropbox; V=financial; cat /home/joshua/\\$D/\\$V/a.txt"',
+  ].map((command): Revision110Case => ({
+    name: command,
+    buildCommand: () => command,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  })),
+  {
+    name: 'bash -c "V=financial; cat /home/joshua/Dropbox/\\$V/a.txt"',
+    buildCommand: () => 'bash -c "V=financial; cat /home/joshua/Dropbox/\\$V/a.txt"',
+    outcome: "refuse-dropbox",
+    // The outer text is checked first, and names the literal characters under Dropbox.
+    expectedText: "'$V'",
+  },
+  {
+    name: "a real substitution in a sed pattern runs a script that does not exist",
+    buildCommand: (dir) => 'sed -i "s/`' + dir + '/zz-missing-cmd.sh`/x/" /tmp/x.md',
+    outcome: "unreadable-script",
+    expectedText: "zz-missing-cmd.sh yet, so it cannot be checked",
+  },
+  {
+    name: "an escaped backslash leaves an unterminated real backtick",
+    buildCommand: () => 'sed -i "s/\\\\`/x/" /tmp/x.md',
+    outcome: "cannot-tell",
+    expectedText: "unterminated backtick",
+  },
+  {
+    name: "a symlink really named $link leads to a private folder",
+    buildCommand: (dir) => {
+      const allowed = path.join(dir, "Dropbox/web-jam-llms");
+      const secret = path.join(dir, "Dropbox/financial/a.txt");
+      fixtureIO("mkdir", [allowed]);
+      fixtureIO("mkdir", [path.dirname(secret)]);
+      writeFixture(secret, "synthetic fixture");
+      fixtureIO("symlink", [secret, path.join(allowed, "$link")]);
+      return `cat "${allowed}/\\$link"`;
+    },
+    homeInDir: true,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  },
+];
+
+for (
+  const { revision, entry } of [
+    ...REVISION_110_CASES.map((entry) => ({ revision: "1.1.0", entry })),
+    ...REVISION_130_CASES.map((entry) => ({ revision: "1.3.0", entry })),
+  ]
+) {
+  Deno.test(`private-folder revision ${revision} (${entry.outcome}): ${entry.name}`, async () => {
     const tempDir = createFixtureDir({ prefix: "pfr-110-" });
     try {
       const command = entry.buildCommand(tempDir);
@@ -2056,7 +2130,7 @@ for (const entry of REVISION_110_CASES) {
             : [SCRIPT_PATH],
           env: {
             AGY_HOOK_RECORD_PATH: "off",
-            HOME: FIXTURE_DIR,
+            HOME: entry.homeInDir ? tempDir : FIXTURE_DIR,
             DENO_DIR: Deno.env.get("DENO_DIR") ??
               path.join(Deno.env.get("HOME") || "/home/joshua", ".cache/deno"),
             CLAUDE_SETTINGS_PATH: FIXTURE_SETTINGS_PATH,
@@ -2093,6 +2167,9 @@ for (const entry of REVISION_110_CASES) {
         } else if (entry.outcome === "refuse-dropbox") {
           assertStringIncludes(reason, "Private Dropbox folders are protected", surface);
           if (entry.expectedText) assertStringIncludes(reason, entry.expectedText, surface);
+        } else if (entry.outcome === "unreadable-script") {
+          assertStringIncludes(reason, "Cannot read the script", surface);
+          if (entry.expectedText) assertStringIncludes(reason, entry.expectedText, surface);
         } else {
           assertEquals(stderr, "", surface);
         }
@@ -2102,6 +2179,35 @@ for (const entry of REVISION_110_CASES) {
     }
   });
 }
+
+Deno.test("private-folder escaped characters keep bash's word and value boundaries", () => {
+  const allowed = [
+    // A variable name ends at the escaped character.
+    'V=abc; sed "s/$V\\$/x/" /tmp/x.md',
+    'V=abc; sed "s/$V\\`/x/" /tmp/x.md',
+    'V=abc; ls "/tmp/$V\\$x/a"',
+  ];
+  const refused = [
+    'V=..; D=Dropbox; W=financial; cat "/tmp/$V\\$x/../../home/joshua/$D/$W/a.txt"',
+    // Bash drops these backslashes before the substitution's own command runs.
+    "V=Dropbox; W=financial; echo `cat /home/joshua/\\$V/\\$W/a.txt`",
+    'V=Dropbox; W=financial; echo "`cat /home/joshua/\\$V/\\$W/a.txt`"',
+    "V=Dropbox; W=financial; echo `echo \\`cat /home/joshua/\\$V/\\$W/a.txt\\``",
+    // A literal `$` counts as one character in a trim or a slice.
+    'V="\\$Dropbox"; W=financial; cat "/home/joshua/${V:1}/$W/a.txt"',
+    'V="\\$Dropbox"; W=financial; cat "/home/joshua/${V#?}/$W/a.txt"',
+    // The outer shell pastes the value into the text `bash -c` then expands.
+    'export V=Dropbox W=financial; C="/home/joshua/\\$V/\\$W/a.txt"; bash -c "cat $C"',
+    "export V=Dropbox W=financial; C='/home/joshua/$V/$W/a.txt'; bash -c \"cat $C\"",
+    'export V=Dropbox W=financial; C=/home/joshua/$V\\$V$V$V/$W; bash -c "cat $C"',
+  ];
+  for (const command of allowed) {
+    assertEquals(checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS), null, command);
+  }
+  for (const command of refused) {
+    assert(checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS) !== null, command);
+  }
+});
 
 Deno.test("private-folder revision 1.1.0 unit checks: parameter expansions, depth limits, and /proc edge cases", () => {
   const dir = createFixtureDir({ prefix: "pfr-110-unit-" });
