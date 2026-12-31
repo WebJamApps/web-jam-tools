@@ -129,7 +129,14 @@ CLAUDE_CMD="${AGENTS_CLAUDE_CMD:-claude --settings $CLAUDE_SETTINGS}"
 # $HOME expands here (the single quotes sit inside a double-quoted default); Codex runs
 # the notify argv without a shell, so it needs the real path.
 # shellcheck disable=SC2016 # false positive, see above
-CODEX_CMD="${AGENTS_CODEX_CMD:-codex -c 'notify=[\"$HOME/.claude/hooks/agent-alert.sh\", \"codex\", \"finished\"]'}"
+CODEX_SETUP="$REPO_DIR/scripts/agents-codex.bash"
+printf -v CODEX_SETUP_QUOTED '%q' "$CODEX_SETUP"
+printf -v CODEX_NOTIFY_QUOTED '%q' "notify=[\"$HOME/.claude/hooks/agent-alert.sh\", \"codex\", \"finished\"]"
+CODEX_CMD="${AGENTS_CODEX_CMD:-bash $CODEX_SETUP_QUOTED launch -c $CODEX_NOTIFY_QUOTED}"
+AFTER_SHELL="$USER_SHELL"
+if [ "${USER_SHELL##*/}" = bash ]; then
+  AFTER_SHELL="bash $CODEX_SETUP_QUOTED after"
+fi
 AGY_CMD="${AGENTS_AGY_CMD:-agy}"
 UPDATE_CMD="${AGENTS_UPDATE_CMD:-$REPO_DIR/scripts/update-all.sh}"
 CHECK_TOKEN_EXPIRY_CMD="${AGENTS_CHECK_TOKEN_EXPIRY_CMD:-deno task --config "$REPO_DIR/deno.json" check-token-expiry}"
@@ -297,8 +304,36 @@ finish_restart() {
   restart_hold=""
 }
 
+# Preserve a custom tmux command and scope the managed shell to this session.
+configure_shell() {
+  local current managed default_shell local_command global_command
+  managed="bash $CODEX_SETUP_QUOTED login"
+  local_command=$(tmux "${TMUX_ARGS[@]}" show-options -qv -t "$SESSION" default-command) || return
+  default_shell=$(tmux "${TMUX_ARGS[@]}" show-options -Av -t "$SESSION" default-shell) || return
+  if [ "${USER_SHELL##*/}" != bash ] || [ "${default_shell##*/}" != bash ]; then
+    if [ "$local_command" = "$managed" ]; then
+      tmux "${TMUX_ARGS[@]}" set-option -u -t "$SESSION" default-command
+    fi
+    echo "warning: non-Bash shell preserved; independent Codex startup could not be confirmed" >&2
+    return
+  fi
+  global_command=$(tmux "${TMUX_ARGS[@]}" show-options -gv default-command) || return
+  if [ "$local_command" = "$managed" ] && [ -n "$global_command" ] && [ "$global_command" != "$managed" ]; then
+    tmux "${TMUX_ARGS[@]}" set-option -u -t "$SESSION" default-command
+    echo "warning: custom tmux default-command preserved; independent Codex startup could not be confirmed" >&2
+    return
+  fi
+  current=$(tmux "${TMUX_ARGS[@]}" show-options -Av -t "$SESSION" default-command) || return
+  if [ -n "$current" ] && [ "$current" != "$managed" ]; then
+    echo "warning: custom tmux default-command preserved; independent Codex startup could not be confirmed" >&2
+    return
+  fi
+  tmux "${TMUX_ARGS[@]}" set-option -t "$SESSION" default-command "$managed"
+}
+
 # Attach to the session (or switch to it from inside tmux), then exit.
 attach_and_exit() {
+  configure_shell
   finish_restart
   start_web_server || true
   maybe_open_laptop_window || true
@@ -499,7 +534,7 @@ TAB1_PREAMBLE=""
 if [ "$inside_target_session" -eq 1 ] && [ ${#FETCH_REPORT_LINES[@]} -gt 0 ]; then
   printf -v TAB1_PREAMBLE 'printf "%%s\\n" %s; ' "$(printf '%q ' "${FETCH_REPORT_LINES[@]}")"
 fi
-if ! new_session_err=$(tmux "${TMUX_ARGS[@]}" new-session -d -s "$SESSION" -n claude -c "$HOME" "$TAB_ENV ${TAB1_PREAMBLE}$CLAUDE_CMD; exec $USER_SHELL" 2>&1); then
+if ! new_session_err=$(tmux "${TMUX_ARGS[@]}" new-session -d -s "$SESSION" -n claude -c "$HOME" "$TAB_ENV ${TAB1_PREAMBLE}$CLAUDE_CMD; exec $AFTER_SHELL" 2>&1); then
   if tmux "${TMUX_ARGS[@]}" has-session -t "$SESSION" 2>/dev/null; then
     attach_and_exit
   fi
@@ -522,11 +557,11 @@ tmux "${TMUX_ARGS[@]}" set-window-option -t "$SESSION" automatic-rename off
 tmux "${TMUX_ARGS[@]}" set-window-option -t "$SESSION:1" automatic-rename off
 
 # Create tab 2: codex in Josh's home folder.
-tmux "${TMUX_ARGS[@]}" new-window -t "$SESSION:2" -n codex -c "$HOME" "$TAB_ENV $CODEX_CMD; exec $USER_SHELL"
+tmux "${TMUX_ARGS[@]}" new-window -t "$SESSION:2" -n codex -c "$HOME" "$TAB_ENV $CODEX_CMD; exec $AFTER_SHELL"
 tmux "${TMUX_ARGS[@]}" set-window-option -t "$SESSION:2" automatic-rename off
 
 # Create tab 3: agy in Josh's home folder.
-tmux "${TMUX_ARGS[@]}" new-window -t "$SESSION:3" -n agy -c "$HOME" "$TAB_ENV $AGY_CMD; exec $USER_SHELL"
+tmux "${TMUX_ARGS[@]}" new-window -t "$SESSION:3" -n agy -c "$HOME" "$TAB_ENV $AGY_CMD; exec $AFTER_SHELL"
 tmux "${TMUX_ARGS[@]}" set-window-option -t "$SESSION:3" automatic-rename off
 
 # Start on tab 1 (claude).
