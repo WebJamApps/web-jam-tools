@@ -140,7 +140,7 @@ Deno.test("agy plan refuses missing record before any subprocess call", () =>
           },
         }),
       Error,
-      "Cannot read",
+      "Antigravity identity verification failed",
     );
     assertEquals(calls, []);
   }));

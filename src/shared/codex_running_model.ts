@@ -13,6 +13,8 @@ export interface RunningModelOptions {
   env?: (name: string) => string | undefined;
   readRoster?: () => Promise<string[]>;
   invocationContext?: InvocationContext | null;
+  /** Clock source for Antigravity identity freshness verification; defaults to current UTC time. */
+  now?: () => Date;
 }
 
 /** Whether the supplied environment identifies a Codex session. */

@@ -9,6 +9,7 @@ import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixt
 import {
   AGY_IDENTITIES,
   AGY_NEGATIVE_CONTROLS,
+  CLEAN_DIAGNOSTIC_LOG_ROW,
   NEON_XHIGH,
   withAgySigningFixture,
 } from "./support/agy_signing_fixture.ts";
@@ -43,6 +44,44 @@ for (const identity of AGY_IDENTITIES) {
       } else assertEquals(post[post.indexOf("--body") + 1], expected);
     }, identity));
 }
+
+Deno.test("agy review signs identically with a damaged diagnostic log and refuses damaged own identity", () =>
+  withAgySigningFixture(async (signing, env, identityPath) => {
+    const body = approvedReview("🤖 Reviewed by agy — Gemini Flash");
+    const postWith = async () => {
+      const calls: string[][] = [];
+      const code = await run(
+        ARGS,
+        fakeDeps({
+          signing,
+          readFileText: () => Promise.resolve(body),
+          runCmd: (cmd) => {
+            calls.push(cmd);
+            return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+          },
+        }),
+      );
+      return { code, calls };
+    };
+    const clean = await postWith();
+    assertEquals(clean.code, 0);
+    await Deno.writeTextFile(
+      env.AGY_HOOK_RECORD_PATH,
+      `{bad\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n`,
+    );
+    const damagedLog = await postWith();
+    assertEquals(damagedLog.code, 0);
+    assertEquals(damagedLog.calls, clean.calls);
+
+    await Deno.writeTextFile(
+      env.AGY_HOOK_RECORD_PATH,
+      `${CLEAN_DIAGNOSTIC_LOG_ROW}\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n`,
+    );
+    await Deno.writeTextFile(identityPath, "{bad", { mode: 0o600 });
+    const damagedIdentity = await postWith();
+    assertEquals(damagedIdentity.code, 1);
+    assertEquals(damagedIdentity.calls, []);
+  }, NEON_XHIGH));
 
 Deno.test("agy review refuses missing identity before any GitHub call", () =>
   withAgySigningFixture(async (signing, _env, recordPath) => {

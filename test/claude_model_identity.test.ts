@@ -21,7 +21,7 @@ import {
   withClaudeSigningFixture,
   writeHelper,
 } from "./support/claude_signing_fixture.ts";
-import { withAgySigningFixture } from "./support/agy_signing_fixture.ts";
+import { withAgySigningFixture, writeSigningIdentity } from "./support/agy_signing_fixture.ts";
 import { withSigningFixture } from "./support/codex_signing_fixture.ts";
 
 /** Every id the plan lists, with the roster entry each tool's own reader gives it. */
@@ -53,16 +53,13 @@ for (const [id, claude, agy, codex] of IDS) {
       [id],
       (options) => expectAuthor(() => resolveRunningModel(options), claude),
     );
-    await withAgySigningFixture(async (options, env, recordPath) => {
+    await withAgySigningFixture(async (options, env, identityPath) => {
       env.AGY_MODEL_NAME = id;
-      await Deno.writeTextFile(
-        recordPath,
-        JSON.stringify({
-          conversationId: env.AGY_CONVERSATION_ID,
-          modelName: id,
-          transcriptPath: env.AGY_TRANSCRIPT_PATH,
-        }) + "\n",
-      );
+      await writeSigningIdentity(identityPath, {
+        conversationId: env.AGY_CONVERSATION_ID,
+        modelName: id,
+        transcriptPath: env.AGY_TRANSCRIPT_PATH,
+      });
       await expectAuthor(() => resolveRunningModel(options), agy);
     });
     await withSigningFixture(async (options, _env, path) => {
@@ -574,10 +571,9 @@ Deno.test("the real comment command signs only as the Sonnet version its helper 
     const DENO_DIR = JSON.parse(new TextDecoder().decode(cache.stdout)).denoDir;
     for (const [helper, code] of [[S55, 0], [S56, 1]] as const) {
       await withClaudeSigningFixture([OPUS], async (_options, env) => {
-        const { CODEX_THREAD_ID: _codex, ...inherited } = Deno.env.toObject();
         const result = await new Deno.Command("deno", {
           args: ["task", "--config", `${ROOT}/deno.json`, "post-pr-comment", ...args],
-          env: { ...inherited, ...env, DENO_DIR },
+          env: { ...env, DENO_DIR, PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin" },
           clearEnv: true,
         }).output();
         assertEquals(result.code, code, new TextDecoder().decode(result.stderr));
