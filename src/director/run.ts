@@ -2542,7 +2542,7 @@ export function recordAnswer(
   const unverified = () =>
     new DirectorRefusal(
       "conflict",
-      "Josh's reply to this question cannot be verified in the coordinator's session",
+      "Josh's reply to this question cannot be verified in the coordinator's session; read it with challenge-reply",
     );
   return changeRun(
     runId,
