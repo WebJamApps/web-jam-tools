@@ -45,7 +45,14 @@ for (const key of ["CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"]) {
 }
 
 Deno.test("agy signing refuses unknown, mismatched, missing and unreadable evidence and ambiguous roster", () =>
-  withAgySigningFixture(async (options, env, recordPath) => {
+  withAgySigningFixture(async (options, env, identityPath) => {
+    // A damaged diagnostic log must not disrupt signing when the private identity record is intact.
+    await Deno.writeTextFile(
+      env.AGY_HOOK_RECORD_PATH,
+      `{bad\n{"event":"PreToolUse","toolCall":{"name":"read_file","args":{}}}\n`,
+    );
+    assertEquals(await resolveSigningAuthor("agy — Gemini Flash", options), AGY_IDENTITIES[0].author);
+
     for (const model of ["gemini-4-argon-medium", "gemini-3.8-flash-high"]) {
       env.AGY_MODEL_NAME = model;
       await assertRejects(() => resolveSigningAuthor("agy — Gemini Flash", options));
@@ -72,19 +79,27 @@ Deno.test("agy signing refuses unknown, mismatched, missing and unreadable evide
       Error,
       "unreadable roster",
     );
-    await Deno.chmod(recordPath, 0o000);
+    await Deno.chmod(identityPath, 0o000);
     try {
-      await assertRejects(() => resolveSigningAuthor(undefined, options), Error, "Cannot read");
+      await assertRejects(
+        () => resolveSigningAuthor(undefined, options),
+        Error,
+        "Antigravity identity verification failed",
+      );
     } finally {
-      await Deno.chmod(recordPath, 0o600);
+      await Deno.chmod(identityPath, 0o600);
     }
-    await Deno.writeTextFile(recordPath, "damaged\n");
-    await assertRejects(() => resolveSigningAuthor(undefined, options), Error, "Cannot read");
-    await Deno.remove(recordPath);
+    await Deno.writeTextFile(identityPath, "damaged\n");
+    await assertRejects(
+      () => resolveSigningAuthor(undefined, options),
+      Error,
+      "Antigravity identity verification failed",
+    );
+    await Deno.remove(identityPath);
     await assertRejects(
       () => resolveSigningAuthor("agy — Gemini Flash", options),
       Error,
-      "Cannot read",
+      "Antigravity identity verification failed",
     );
   }));
 

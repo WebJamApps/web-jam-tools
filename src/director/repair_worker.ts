@@ -1,14 +1,15 @@
 /** Independently read the recorded worker session before accepting a Director repair. */
 import type { WorkerRef } from "./record.ts";
 import {
+  readAuthorRoster,
   readCodexIdentity,
   readCodexSession,
   type RunningModelOptions,
 } from "../shared/codex_running_model.ts";
 import {
+  agyLaunchAuthor,
   claudeRecordedAuthor,
   claudeSessionRecord,
-  resolveRunningModel,
 } from "../../scripts/running-model.ts";
 import {
   extractEntryModel,
@@ -126,14 +127,6 @@ export async function verifiedWorkerAuthor(
   if (paths.size !== 1 || rows.some((row) => !matchesModel(row.modelName))) {
     throw new Error("The Antigravity worker identity changed or is ambiguous");
   }
-  const name = await resolveRunningModel({
-    ...options,
-    env: isolated,
-    invocationContext: {
-      conversationId: session,
-      modelName: latest.modelName as string,
-      transcriptPath: latest.transcriptPath as string,
-    },
-  });
-  return `agy — ${name}`;
+  const roster = await (options.readRoster ?? readAuthorRoster)();
+  return agyLaunchAuthor(latest.modelName as string, roster);
 }

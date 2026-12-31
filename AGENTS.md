@@ -110,13 +110,13 @@ rules and do not reconstruct them from memory or from this file.
 28. **Read Target Worktree `AGENTS.md` Upon Entering `REPO_DIR`:** Sessions launched from
     `/home/joshua` (such as agy) load `~/.agents/AGENTS.md`, which can be stale or truncated; read
     the target worktree's `AGENTS.md` after setup rather than relying on the home-directory copy.
-29. **Delete `/tmp/agy-hook-invocations.jsonl` When Non-Conversation Entries Block Agy Signing:**
-    When `handle-agy-tasks.sh`, `deno task push`, `deno task post-pr-comment`,
-    `deno task post-pr-review`, or `deno task running-model` refuses because lines in
-    `/tmp/agy-hook-invocations.jsonl` lack a `conversationId` (`The agy hook record names no
-    running conversation in /tmp/agy-hook-invocations.jsonl`), delete `/tmp/agy-hook-invocations.jsonl`
-    yourself (`rm -f /tmp/agy-hook-invocations.jsonl`) in its own command before retrying — it is a
-    disposable `/tmp` runtime log that agy's next `PreToolUse` hook call recreates cleanly. Always
+29. **Agy Signing Identity & Test Isolation:**
+    Agy signing (`handle-agy-tasks.sh`, `deno task push`, `deno task post-pr-comment`,
+    `deno task post-pr-review`, `deno task running-model`) verifies the calling conversation's
+    private identity record (`hooks/lib/agy_identity.ts`, `~/.claude/state/agy-identities/<conversationId>.json`)
+    rather than `/tmp/agy-hook-invocations.jsonl` — see "Signing from agy’s model record" in
+    `publications/model-tier-order-1.31.0.md` and "The agy conversation record" in
+    `hooks-design-2026-09-15.md` (no manual log deletion is needed). Always
     run `deno task test` / `deno task coverage:check` with `AGY_HOOK_RECORD_PATH=off` in agy
     sessions to avoid appending synthetic hook-test entries to `/tmp/agy-hook-invocations.jsonl`.
 

@@ -103,7 +103,7 @@ Deno.test("agy issue creation refuses missing record before any GitHub call", ()
           APPROVE_ALL,
         ),
       Error,
-      "Cannot read",
+      "Antigravity identity verification failed",
     );
     assertEquals(calls, []);
   }));

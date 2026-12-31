@@ -9,6 +9,7 @@ import { emptyHistory, historyFixture, linkDelivery, offer } from "./fixtures/ag
 
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
+import { publishAgyIdentity } from "../hooks/lib/agy_identity.ts";
 import {
   checkFixRun,
   fixPrInstructions,
@@ -352,6 +353,20 @@ Deno.test("web-jam-tools#1845: all 12 agy strict conversation-binding cases in r
       },
     ];
 
+    const expectedUid = (await Deno.lstat(harness.root)).uid;
+    const publishedConvA = await publishAgyIdentity(
+      {
+        conversationId: "conv-a",
+        transcriptPath: harness.convATranscript,
+        modelName: "gemini-4-hydrogen-high",
+      },
+      {
+        recordPath: harness.recordPath,
+        ...(expectedUid !== null ? { expectedUid } : {}),
+      },
+    );
+    assertEquals(publishedConvA.ok, true);
+
     for (const c of cases) {
       if (c.recordLines === null) {
         try {
@@ -509,6 +524,19 @@ Deno.test("resolveAntigravityWriteContext(true): fails closed when damaged lines
 
     // Empty AGY_TRANSCRIPT_PATH also fails closed in readTypedSkillCall.
     await Deno.writeTextFile(harness.recordPath, `${convARow}\n`);
+    const expectedUid = (await Deno.lstat(harness.root)).uid;
+    const published = await publishAgyIdentity(
+      {
+        conversationId: "conv-a",
+        transcriptPath: harness.convATranscript,
+        modelName: "gemini-4-hydrogen-high",
+      },
+      {
+        recordPath: harness.recordPath,
+        ...(expectedUid !== null ? { expectedUid } : {}),
+      },
+    );
+    assertEquals(published.ok, true);
     const call = await readTypedSkillCall(
       makeEnvReader({
         HOME: harness.root,
@@ -533,6 +561,19 @@ Deno.test("web-jam-tools#1916: agy strict binding supports throwaway fix-pr/<num
       modelName: "gemini-4-hydrogen-high",
     });
     await Deno.writeTextFile(harness.recordPath, `${convARow}\n`);
+    const expectedUid = (await Deno.lstat(harness.root)).uid;
+    const published = await publishAgyIdentity(
+      {
+        conversationId: "conv-a",
+        transcriptPath: harness.convATranscript,
+        modelName: "gemini-4-hydrogen-high",
+      },
+      {
+        recordPath: harness.recordPath,
+        ...(expectedUid !== null ? { expectedUid } : {}),
+      },
+    );
+    assertEquals(published.ok, true);
 
     const siblingHead = await repo.git(["rev-parse", "HEAD"]);
     const remoteBefore = await repo.git(["ls-remote", "origin"]);

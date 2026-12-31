@@ -26,11 +26,13 @@ the transcript named by `CLAUDE_CODE_SESSION_ID` across `~/.claude/projects/` an
 genuine assistant entry. If both IDs are set, the command exits 1 because two tools claim the
 session. An identified session that cannot be read never falls back to another tool.
 
-Only when neither ID is set does it read the newest agy hook record from
-`/tmp/agy-hook-invocations.jsonl` (or `AGY_HOOK_RECORD_PATH`). The record must name a conversation
-and its model. That hook log is shared across agy sessions: concurrent invocations can leave another
-session's record last, so the command cannot distinguish those conversations. It never uses
-model-written prose or the configured default model.
+Only when neither ID is set does it verify the calling agy conversation's private identity record
+(`~/.claude/state/agy-identities/<conversationId>.json`, or
+`<AGY_HOOK_RECORD_PATH>.identities/<conversationId>.json` in isolated runs) via
+`hooks/lib/agy_identity.ts` — see "Signing from agy’s model record" in
+`publications/model-tier-order-1.31.0.md` and "The agy conversation record" in
+`hooks-design-2026-09-15.md`. The shared diagnostic log `/tmp/agy-hook-invocations.jsonl` is never
+consulted for signing, and it never uses model-written prose or the configured default model.
 
 A missing, unreadable, ambiguous, or unrostered result prints `Cannot tell the running model` with
 the reason on stderr and exits 1 without stdout. The command reads local files and the roster's

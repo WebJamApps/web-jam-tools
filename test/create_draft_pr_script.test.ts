@@ -16,8 +16,10 @@ import { LUNA_SIGNATURE, withSigningFixture } from "./support/codex_signing_fixt
 import {
   AGY_IDENTITIES,
   AGY_NEGATIVE_CONTROLS,
+  CLEAN_DIAGNOSTIC_LOG_ROW,
   NEON_XHIGH,
   withAgySigningFixture,
+  writeSigningIdentity,
 } from "./support/agy_signing_fixture.ts";
 
 const SCRIPT_PATH = new URL("../scripts/create-draft-pr.sh", import.meta.url).pathname;
@@ -1683,16 +1685,13 @@ for (const [author, label] of MODEL_LABEL_CASES) {
 }
 
 Deno.test("retired Flash record cannot create a new draft or touch GitHub", () =>
-  withAgySigningFixture(async (_options, signingEnv, recordPath) => {
+  withAgySigningFixture(async (_options, signingEnv, identityPath) => {
     const modelName = "gemini-3.8-flash-high";
-    await Deno.writeTextFile(
-      recordPath,
-      JSON.stringify({
-        conversationId: signingEnv.AGY_CONVERSATION_ID,
-        transcriptPath: signingEnv.AGY_TRANSCRIPT_PATH,
-        modelName,
-      }) + "\n",
-    );
+    await writeSigningIdentity(identityPath, {
+      conversationId: signingEnv.AGY_CONVERSATION_ID,
+      transcriptPath: signingEnv.AGY_TRANSCRIPT_PATH,
+      modelName,
+    });
     await withModelLabelFixture(async ({ repo, env, invocations }) => {
       const result = await runScriptWithoutDryRun(
         repo,
@@ -1708,6 +1707,23 @@ Deno.test("retired Flash record cannot create a new draft or touch GitHub", () =
       assertEquals(await invocations(), []);
     });
   }));
+
+Deno.test("agy Neon XHigh draft still signs cleanly when diagnostic log has a damaged first line", () =>
+  withAgySigningFixture(async (_options, signingEnv) => {
+    await Deno.writeTextFile(
+      signingEnv.AGY_HOOK_RECORD_PATH,
+      `{bad\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n${CLEAN_DIAGNOSTIC_LOG_ROW}\n`,
+    );
+    await withModelLabelFixture(async ({ repo, env }) => {
+      const result = await runScript(
+        repo,
+        baseArgs({ author: "agy — Gemini Flash" }),
+        { ...env, ...signingEnv },
+      );
+      assertEquals(result.code, 0, result.stderr);
+      assertStringIncludes(result.stdout, "🤖 Work by agy — Gemini Neon");
+    });
+  }, NEON_XHIGH));
 
 for (const initialLabels of [["Flash"], []]) {
   Deno.test(`model label: update preserves ${initialLabels.length ? "Flash" : "no labels"}`, () =>
