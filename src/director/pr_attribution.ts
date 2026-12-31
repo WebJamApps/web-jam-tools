@@ -6,6 +6,7 @@ import { join } from "@std/path";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { verifyDraftAuthor } from "./draft_author.ts";
 import { DraftHold, isGithubRemote } from "./draft_publication.ts";
+import { checkReviewForm } from "../../scripts/gh-write/guard.ts";
 import { isoTimestampMs, stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
 import { assessmentProvenance, requireOwnedRun } from "./authority.ts";
 import {
@@ -37,6 +38,9 @@ import { type DirectorOptions, updateRun } from "./run.ts";
 
 const ID_RE = /^[A-Za-z0-9_=-]{1,200}$/;
 const TRUSTED_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
+/** How a review states the commits it read (pull request review design, follow-up step 4). */
+const STATED_RANGE =
+  /`([0-9a-f]{7,40})` \(exclusive\) (?:through|to) `([0-9a-f]{7,40})` \(inclusive\)/g;
 
 /** Why the whole pull request has to be reviewed instead of the changes since an earlier review. */
 const FULL_REVIEW = {
@@ -44,7 +48,8 @@ const FULL_REVIEW = {
   "review-history-unavailable": "The review history is unavailable",
   "review-history-incomplete": "The review history is too long to read completely",
   "review-history-malformed": "The review history is malformed",
-  "prior-review-invalid": "An earlier review lacks a valid ID, time, commit or reviewer signature",
+  "prior-review-invalid":
+    "An earlier review lacks a valid ID, time, commit, form or reviewer signature, or was edited",
   "prior-review-ambiguous": "Earlier reviews share an ID or a submission time",
   "prior-review-not-independent": "Independent reviews do not cover every earlier commit",
   "checked-review-missing": "The review being checked is not in the review history exactly once",
@@ -72,6 +77,8 @@ export interface PrReviewRecord {
   body: string;
   submittedAt: string;
   commit: string;
+  /** Whether GitHub says that the text changed after it was posted. */
+  edited: boolean;
 }
 
 /** What a run recorded about a review that it posted. */
@@ -80,6 +87,7 @@ export interface ReviewReceipt {
   commit: string;
   baseTip?: string;
   baseBranch?: string;
+  headBranch?: string;
   bodyDigest?: string;
 }
 
@@ -95,6 +103,9 @@ export interface ReviewScope {
   fullReview?: { code: FullReviewReason; reason: string };
   head: string;
   baseTip: string;
+  /** The branches that the range belongs to. The same commits on another branch need a new check. */
+  headBranch: string;
+  baseBranch: string;
   /** Commits that still await independent review. Empty never means approved. */
   awaitingCommits: string[];
   /** Commits that earlier independent reviews cover, by their current IDs. */
@@ -134,6 +145,7 @@ export interface AwaitingReview {
 export interface PrAttributionFacts {
   ref: IssueRef;
   head: string;
+  headBranch?: string;
   baseBranch?: string;
   baseTip: string;
   body: string;
@@ -239,7 +251,8 @@ function readReviews(raw: unknown): Pick<PrAttributionFacts, "reviews" | "review
   for (const row of raw) {
     if (
       !row || typeof row !== "object" || typeof row.body !== "string" ||
-      typeof row.state !== "string" || typeof row.authorAssociation !== "string"
+      typeof row.state !== "string" || typeof row.authorAssociation !== "string" ||
+      typeof row.includesCreatedEdit !== "boolean"
     ) return { reviewsProblem: "review-history-malformed" };
     const body = stripFencedCodeBlocks(row.body);
     if (
@@ -253,7 +266,7 @@ function readReviews(raw: unknown): Pick<PrAttributionFacts, "reviews" | "review
       typeof id !== "string" || !ID_RE.test(id) || !isCommitSha(commit) ||
       isoTimestampMs(submittedAt) === undefined
     ) return { reviewsProblem: "prior-review-invalid" };
-    reviews.push({ id, body: row.body, submittedAt, commit });
+    reviews.push({ id, body: row.body, submittedAt, commit, edited: row.includesCreatedEdit });
   }
   if (new Set(reviews.map(({ id }) => id)).size !== reviews.length) {
     return { reviewsProblem: "prior-review-ambiguous" };
@@ -273,7 +286,11 @@ async function runGit(
   args: string[],
   { input, cwd, env = {} }: { input?: string; cwd?: string; env?: Record<string, string> } = {},
 ): Promise<{ code: number; stdout: string }> {
-  const inherited = Object.entries(Deno.env.toObject()).filter(([key]) => !key.startsWith("GIT_"));
+  // The installed command may read only the variables that it names, never the whole environment.
+  const inherited = ["PATH", "HOME"].flatMap((key) => {
+    const value = Deno.env.get(key);
+    return value === undefined ? [] : [[key, value]];
+  });
   const child = new Deno.Command("git", {
     args,
     cwd,
@@ -390,7 +407,7 @@ async function rebasedPrefix(
   reviewedTarget: string,
   facts: PrAttributionFacts,
   options: ReviewScopeOptions,
-): Promise<string[]> {
+): Promise<{ base: string; commits: string[] }> {
   const gitDir = await gitObjects(options.gitDir, facts.ref.repo);
   await requireObjects(gitDir, [reviewed, reviewedTarget, facts.baseTip, ...facts.commits]);
   const before = await readSeries(gitDir, reviewedTarget, reviewed);
@@ -448,7 +465,7 @@ async function rebasedPrefix(
   } finally {
     await Deno.remove(scratch, { recursive: true });
   }
-  return facts.commits.slice(0, steps.length);
+  return { base: before.base, commits: facts.commits.slice(0, steps.length) };
 }
 
 /** Read one GitHub comparison: nothing when the start is not an ancestor of the head. */
@@ -470,45 +487,63 @@ async function commitsAfter(
   }
 }
 
+interface Reviewed {
+  mode: "ancestor" | "rebased";
+  /** Where the reviewed series left its target, when that is known. */
+  base?: string;
+  commits: string[];
+}
+
 /** The current commits that existed when this commit was reviewed. */
 async function existedAt(
   reviewed: string,
   reviewedTarget: string,
   facts: PrAttributionFacts,
   options: ReviewScopeOptions,
-): Promise<{ mode: "ancestor" | "rebased"; commits: string[] }> {
+): Promise<Reviewed> {
   const after = await commitsAfter(reviewed, facts, options, "compare-unavailable");
   if (after) {
     const commits = facts.commits.filter((sha) => !after.includes(sha));
     if (!commits.length) throw new FullReview("no-common-base");
-    return { mode: "ancestor", commits };
+    return { mode: "ancestor", base: facts.mergeBase, commits };
   }
-  const commits = await rebasedPrefix(reviewed, reviewedTarget, facts, options);
+  const { base, commits } = await rebasedPrefix(reviewed, reviewedTarget, facts, options);
   const rest = await commitsAfter(commits.at(-1)!, facts, options, "prefix-compare-unavailable");
   if (rest?.join() !== facts.commits.slice(commits.length).join()) {
     throw new FullReview("prefix-compare-mismatch");
   }
-  return { mode: "rebased", commits };
+  return { mode: "rebased", base, commits };
 }
 
 interface EarlierReview extends PrReviewRecord {
   ms: number;
   bodyDigest: string;
   reviewer?: string;
-  /** Set only when the signature names a model on the roster. */
+  /** Set only when the text is verified and its signature names a model on the roster. */
   model?: string;
 }
 
+/**
+ * Read who signed a review. Only a complete review form counts. An edit can change the signer or
+ * the findings, so an edited review needs a run's own record of exactly the text that it has now.
+ */
 async function readSigned(
   review: PrReviewRecord,
-  label: ReviewScopeOptions["label"],
+  { label, receipts = [] }: ReviewScopeOptions,
 ): Promise<EarlierReview> {
   const reviewer = signedReviewer(review.body);
-  const name = reviewer ? await label(reviewer).catch(() => "") : "";
+  const bodyDigest = await invocationDigest(review.body);
+  const verified = checkReviewForm(review.body, "review").ok &&
+    (!review.edited ||
+      receipts.some((receipt) =>
+        receipt.commit === review.commit && receipt.reviewer === reviewer &&
+        receipt.bodyDigest === bodyDigest
+      ));
+  const name = verified && reviewer ? await label(reviewer).catch(() => "") : "";
   return {
     ...review,
     ms: isoTimestampMs(review.submittedAt)!,
-    bodyDigest: await invocationDigest(review.body),
+    bodyDigest,
     reviewer,
     model: modelIdentity(name),
   };
@@ -530,7 +565,10 @@ function checkReceipts(
       if (checked.some(matches)) continue;
       throw new FullReview("receipt-mismatch");
     }
-    if (receipt.baseBranch !== undefined && receipt.baseBranch !== facts.baseBranch) {
+    if (
+      (receipt.baseBranch !== undefined && receipt.baseBranch !== facts.baseBranch) ||
+      (receipt.headBranch !== undefined && receipt.headBranch !== facts.headBranch)
+    ) {
       throw new FullReview("branch-identity-mismatch");
     }
     if (receipt.baseTip !== undefined && matches(earlier.at(-1)!)) {
@@ -554,35 +592,54 @@ async function targetChange(ref: IssueRef, options: ReviewScopeOptions): Promise
   throw new FullReview("target-history-unavailable");
 }
 
+/** Whether a review says that it read the whole pull request as it stood, and not a part of it. */
+function readWhole({ body, commit }: EarlierReview, base: string | undefined): boolean {
+  const starts = new Set(
+    [...stripFencedCodeBlocks(body).matchAll(STATED_RANGE)]
+      .filter(([, , end]) => commit.startsWith(end)).map(([, start]) => start),
+  );
+  return base !== undefined && starts.size === 1 && [...starts].every((s) => base.startsWith(s));
+}
+
 /**
- * Credit each review with the commits added since the one before it, because a follow-up review
- * reads only those. A review counts for nothing when its reviewer wrote part of its own range, or
- * when the target branch changed later: commits from the old target can join a pull request without
- * anyone having reviewed them.
+ * Require independent reviews of every commit that the newest review saw. Each review gets credit
+ * for the commits added since the one before it, because a follow-up review reads only those. When
+ * the review before it cannot be placed, nobody can say what it read, so it gets no credit. A review
+ * that states a range from the target gets credit for everything still uncovered. A review counts
+ * for nothing when its reviewer wrote part of its own range, or when the target branch changed
+ * later: commits from the old target can join a pull request without anyone having reviewed them.
  */
-async function independentlyCovered(
+async function requireIndependentCover(
   earlier: EarlierReview[],
-  newest: string[],
+  newest: Reviewed,
   targetChangedAt: number,
   facts: PrAttributionFacts,
   options: ReviewScopeOptions,
-): Promise<boolean> {
+): Promise<void> {
   const covered = new Set<string>();
-  let previous: string[] = [];
+  let previous: string[] | undefined = [];
+  let unplaced: FullReview | undefined;
   for (const review of earlier) {
-    let present: string[];
+    let seen: Reviewed;
     try {
-      present = review === earlier.at(-1)
+      seen = review === earlier.at(-1)
         ? newest
-        : (await existedAt(review.commit, facts.baseTip, facts, options)).commits;
+        : await existedAt(review.commit, facts.baseTip, facts, options);
     } catch (error) {
-      // A failed read could hide an earlier range. Any other cause shows that this review was not
-      // part of the reviewed history, so the review after it had to cover the whole pull request.
+      // GitHub may answer the next time, so a failed read is reported as it is.
       if (!(error instanceof FullReview) || /^(prefix-)?compare-/.test(error.code)) throw error;
-      previous = [];
+      unplaced = error;
+      previous = undefined;
       continue;
     }
-    const range = present.filter((sha) => !previous.includes(sha));
+    const before: string[] | undefined = previous;
+    const whole = readWhole(review, seen.base);
+    if (whole) unplaced = undefined;
+    const range = whole
+      ? seen.commits.filter((sha) => !covered.has(sha))
+      : before
+      ? seen.commits.filter((sha) => !before.includes(sha))
+      : [];
     const authors = range.map((sha) => modelIdentity(options.commitAuthors.get(sha) ?? ""));
     if (
       review.model && review.ms > targetChangedAt &&
@@ -590,17 +647,23 @@ async function independentlyCovered(
     ) {
       for (const sha of range) covered.add(sha);
     }
-    previous = present;
+    previous = seen.commits;
   }
-  return newest.every((sha) => covered.has(sha));
+  if (!newest.commits.every((sha) => covered.has(sha))) {
+    throw unplaced ?? new FullReview("prior-review-not-independent");
+  }
 }
 
-function requireCurrentRefs({ ref, head, baseTip, commits }: PrAttributionFacts): void {
+function requireCurrentRefs(
+  { ref, head, headBranch, baseBranch, baseTip, commits }: PrAttributionFacts,
+): Pick<ReviewScope, "head" | "headBranch" | "baseTip" | "baseBranch"> {
   issueKey(ref);
   if (
+    !isBranchName(headBranch) || !isBranchName(baseBranch) ||
     ![head, baseTip, ...commits].every(isCommitSha) || commits.at(-1) !== head ||
     new Set(commits).size !== commits.length
   ) throw new Error("The current pull request refs are unknown or malformed");
+  return { head, headBranch, baseTip, baseBranch };
 }
 
 /**
@@ -612,12 +675,11 @@ export async function reviewScope(
   facts: PrAttributionFacts,
   options: ReviewScopeOptions,
 ): Promise<ReviewScope> {
-  requireCurrentRefs(facts);
-  const refs = { head: facts.head, baseTip: facts.baseTip };
+  const refs = requireCurrentRefs(facts);
   try {
     if (!facts.reviews) throw new FullReview(facts.reviewsProblem ?? "review-history-unavailable");
     const signed = (await Promise.all(
-      facts.reviews.map((review) => readSigned(review, options.label)),
+      facts.reviews.map((review) => readSigned(review, options)),
     )).toSorted((a, b) => a.ms - b.ms);
     let earlier = signed;
     if (options.checking) {
@@ -638,15 +700,14 @@ export async function reviewScope(
     if (last.ms <= changedAt) throw new FullReview("branch-identity-mismatch");
     const checked = signed.filter((item) => !earlier.includes(item));
     const target = checkReceipts(options.receipts ?? [], earlier, checked, facts);
-    const { mode, commits } = await existedAt(
+    const newest = await existedAt(
       last.commit,
       target ?? facts.baseTip,
       facts,
       options,
     );
-    if (!await independentlyCovered(earlier, commits, changedAt, facts, options)) {
-      throw new FullReview("prior-review-not-independent");
-    }
+    await requireIndependentCover(earlier, newest, changedAt, facts, options);
+    const { mode, commits } = newest;
     const { id, reviewer, submittedAt, commit } = last;
     return {
       mode,
@@ -736,12 +797,17 @@ export function githubPrAttributionSource(
         "-f",
         `query=${TARGET_CHANGES}`,
       ], "The history of the target branch is unavailable");
-      // deno-lint-ignore no-explicit-any
-      const nodes = (answer as any).data?.repository?.pullRequest?.timelineItems?.nodes;
-      if (!Array.isArray(nodes) || nodes.some((node) => typeof node?.createdAt !== "string")) {
-        throw new Error("The history of the target branch is malformed");
+      const field = (value: unknown, key: string): unknown =>
+        value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+      const nodes = ["data", "repository", "pullRequest", "timelineItems", "nodes"]
+        .reduce(field, answer as unknown);
+      // The query asks for the last change alone. More than one leaves open which came last.
+      if (Array.isArray(nodes) && nodes.length <= 1) {
+        if (!nodes.length) return undefined;
+        const changedAt = field(nodes[0], "createdAt");
+        if (typeof changedAt === "string") return changedAt;
       }
-      return nodes[0]?.createdAt;
+      throw new Error("The history of the target branch is malformed");
     },
     async read(ref) {
       issueKey(ref);
@@ -851,6 +917,7 @@ export function githubPrAttributionSource(
         return {
           ref,
           head: before.head,
+          headBranch: known.headBranch,
           baseBranch: before.baseBranch,
           baseTip,
           body: details.body,
@@ -1130,7 +1197,11 @@ function savedReceipts(record: RunRecord, ref: IssueRef): ReviewReceipt[] {
   const key = issueKey(ref).toLowerCase();
   const posts = (record.reviewPosts ?? []).filter((post) =>
     post.status === "posted" && post.key.toLowerCase() === `pr:${key}`
-  );
+  ).map((post) => {
+    // The handoff that posted the review names the source branch that it was given.
+    const from = record.assignments.find((item) => item.handoffs.at(-1)?.id === post.handoffId);
+    return { ...post, headBranch: from?.prAction?.headBranch };
+  });
   const receipts = (record.reviewReceipts ?? []).filter((receipt) =>
     issueKey({ repo: receipt.repository, number: receipt.number }).toLowerCase() === key
   );

@@ -262,11 +262,12 @@ type Repo = Awaited<ReturnType<typeof disposableRepo>>;
 type Review = NonNullable<PrAttributionFacts["reviews"]>[number];
 
 /** A review at a commit. The minute orders the reviews. */
-const review = (commit: string, reviewer = ASTRA, minute = 1): Review => ({
+const review = (commit: string, reviewer = ASTRA, minute = 1, start?: string): Review => ({
   id: `PRR_${minute}`,
-  body: signedReview(reviewer),
+  body: signedReview(reviewer, start ? [start.slice(0, 8), commit.slice(0, 8)] : undefined),
   submittedAt: `2026-12-28T09:0${minute}:00Z`,
   commit,
+  edited: false,
 });
 
 /** Compare a pull request made of these commits, each written as [commit, author]. */
@@ -281,6 +282,7 @@ async function compare(
   return await awaitingReview({
     ref: { repo: REPO, number: 7 },
     head: commits.at(-1)![0],
+    headBranch: "feature",
     baseBranch: "dev",
     baseTip,
     body: "Work",
@@ -345,7 +347,9 @@ Deno.test("an exact rebase leaves only the later changes to review", () =>
       scope: {
         mode: "rebased",
         head: C,
+        headBranch: "feature",
         baseTip: T2,
+        baseBranch: "dev",
         awaitingCommits: [C],
         coveredCommits: [A2, B2],
         startAfter: B2,
@@ -386,6 +390,23 @@ Deno.test("an exact rebase leaves only the later changes to review", () =>
     }
     assertEquals(A === A2, false);
   }));
+
+Deno.test({
+  name: "the rebase check needs no more of the environment than the installed command may read",
+  permissions: { env: ["HOME", "PATH"], read: true, run: ["git"], write: true },
+  async fn() {
+    const root = await Deno.makeTempDir();
+    try {
+      const { repo, T2, B, replay } = await rebasedRepo(root);
+      const [A2, B2, C] = await replay("exact");
+      const pr: [string, string][] = [[A2, "Neon"], [B2, "Neon"], [C, "Astra"]];
+      const result = await compare(repo, T2, pr, [review(B)]);
+      assertEquals(result.scope.awaitingCommits, [C]);
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  },
+});
 
 Deno.test("an altered or incomplete rebase requires a review of the whole pull request", () =>
   withDirectorFixture(async ({ root }) => {
@@ -476,6 +497,50 @@ Deno.test("an altered or incomplete rebase requires a review of the whole pull r
       assertFull(result, "missing-git-object", [A2, B2, C], undefined, object);
       await restore();
     }
+  }));
+
+Deno.test("a review after one that cannot be placed counts only when it states the whole range", () =>
+  withDirectorFixture(async ({ root }) => {
+    const { repo, T1, T2, A, B, replay } = await rebasedRepo(root);
+    const [A2, B2, C] = await replay("exact");
+    const pr: [string, string][] = [[A2, "Neon"], [B2, "Terra"], [C, "Astra"]];
+    // GitHub still knows the old commit after this copy loses it.
+    const known = new Map<string, unknown>();
+    for (const start of [A, A2, B2]) known.set(start, await repo.compare(REPO, start, C));
+    const lost = { compare: (_: string, start: string) => Promise.resolve(known.get(start)) };
+    // Neon reviewed its own A. Astra then reviewed at B, after the rebase.
+    const check = (start?: string, facts: Partial<PrAttributionFacts> = { mergeBase: T2 }) =>
+      compare(repo, T2, pr, [review(A, NEON), review(B2, ASTRA, 2, start)], lost, facts);
+    const all = [A2, B2, C], authors = ["Neon", "Terra", "Astra"];
+    assertFull(await check(), "prior-review-not-independent", all, authors);
+    const restore = await repo.removeObject(A);
+    assertFull(await check(), "missing-git-object", all, authors);
+    for (const start of [A2, T1, B]) {
+      assertFull(await check(start), "missing-git-object", all, authors, start);
+    }
+    assertFull(await check(T2, {}), "missing-git-object", all, authors, "an unknown base");
+    // Once a review read everything, only its reviewer can be the reason.
+    const byAuthor = await compare(
+      repo,
+      T2,
+      pr,
+      [review(A, NEON), review(B2, TERRA, 2, T2)],
+      lost,
+      { mergeBase: T2 },
+    );
+    assertFull(byAuthor, "prior-review-not-independent", all, authors);
+    const whole = await check(T2);
+    assertEquals([whole.scope.awaitingCommits, whole.awaiting], [[C], ["Astra"]]);
+    // A quoted range of another review proves nothing about this one.
+    const quoting = review(B2, ASTRA, 2);
+    quoting.body = signedReview(ASTRA, [T2.slice(0, 8), A.slice(0, 8)]);
+    assertFull(
+      await compare(repo, T2, pr, [review(A, NEON), quoting], lost, { mergeBase: T2 }),
+      "missing-git-object",
+      all,
+      authors,
+    );
+    await restore();
   }));
 
 Deno.test("a rebase needs one common base, a copy of this repository and GitHub's agreement", () =>
@@ -618,14 +683,20 @@ Deno.test("only verified review evidence can shorten a review", () =>
 
     for (
       const [name, options] of Object.entries<Partial<ReviewScopeOptions>>({
-        "a matching receipt": { receipts: [receipt] },
+        "a matching receipt": { receipts: [{ ...receipt, headBranch: "feature" }] },
         "a target chosen before the review": {
           targetChangedAt: () => Promise.resolve("2026-12-28T09:00:59Z"),
         },
       })
     ) assertEquals((await compare(repo, T1, pr, [good], options)).awaiting, ["Astra"], name);
 
+    // An edited review counts only when a run recorded exactly the text that it has now.
+    const edited = { ...good, edited: true };
+    const kept = await compare(repo, T1, pr, [edited], { receipts: [receipt] });
+    assertEquals(kept.awaiting, ["Astra"]);
+
     const unsigned = { ...good, body: good.body.replace(/🤖.*$/u, "") };
+    const { bodyDigest: _digest, ...undigested } = receipt;
     for (
       const [code, reviews, options = {}, facts = {}] of [
         ["review-history-unavailable", undefined],
@@ -634,6 +705,9 @@ Deno.test("only verified review evidence can shorten a review", () =>
         }],
         ["prior-review-invalid", [unsigned]],
         ["prior-review-invalid", [review(A, "Codex — GPT-9 Unknown")]],
+        ["prior-review-invalid", [edited]],
+        ["prior-review-invalid", [edited], { receipts: [undigested] }],
+        ["prior-review-not-independent", [edited, review(B, TERRA, 2)]],
         ["prior-review-ambiguous", [good, { ...review(A, TERRA), id: "PRR_tie" }]],
         ["compare-unavailable", [good], { compare: () => Promise.reject(new Error("404")) }],
         ["compare-unavailable", [good], { compare: () => Promise.resolve({ status: "ahead" }) }],
@@ -647,6 +721,7 @@ Deno.test("only verified review evidence can shorten a review", () =>
           targetChangedAt: () => Promise.resolve("2026-12-28T09:01:00Z"),
         }],
         ["branch-identity-mismatch", [good], { receipts: [{ ...receipt, baseBranch: "main" }] }],
+        ["branch-identity-mismatch", [good], { receipts: [{ ...receipt, headBranch: "other" }] }],
         ["receipt-mismatch", [good], { receipts: [{ ...receipt, reviewer: TERRA }] }],
         ["receipt-mismatch", [good], { receipts: [{ ...receipt, commit: B }] }],
         ["receipt-mismatch", [{ ...good, body: `${good.body}\n` }], { receipts: [receipt] }],
@@ -682,11 +757,18 @@ Deno.test("only verified review evidence can shorten a review", () =>
     );
     await repo.branch("rewritten", T1);
     const early = await repo.commit("a.txt", "early\n");
-    const whole = await compare(repo, T1, [[A, "Neon"], [B, "Neon"]], [
-      review(early),
-      review(B, ASTRA, 2),
-    ], changed);
+    const later = (start?: string) =>
+      compare(
+        repo,
+        T1,
+        [[A, "Neon"], [B, "Neon"]],
+        [review(early), review(B, ASTRA, 2, start)],
+        changed,
+        { mergeBase: T1 },
+      );
+    const whole = await later(T1);
     assertEquals([whole.scope.mode, whole.scope.awaitingCommits], ["ancestor", []]);
+    assertFull(await later(), "replay-tree-mismatch", [A, B], ["Neon"]);
 
     // A review never proves its own independence, and neither does one posted after it.
     const second = review(B, NEON, 2), third = { ...review(B, TERRA, 3) };
@@ -709,7 +791,16 @@ Deno.test("only verified review evidence can shorten a review", () =>
 
     // Unknown current refs and unknown authors refuse. A wider review cannot settle either.
     for (
-      const facts of [{ head: "HEAD" }, { baseTip: "dev" }, { commits: [] }, { commits: [B, A] }]
+      const facts of [
+        { head: "HEAD" },
+        { baseTip: "dev" },
+        { commits: [] },
+        { commits: [B, A] },
+        { headBranch: undefined },
+        { headBranch: "feature..bad" },
+        { baseBranch: undefined },
+        { baseBranch: "" },
+      ]
     ) {
       await assertRejects(
         () => compare(repo, T1, pr, [good], {}, facts),
@@ -731,10 +822,11 @@ Deno.test("each surface finds the same remaining changes, and a posted review ke
     const { repo, T1, T2, B, replay } = await rebasedRepo(fixture.root);
     const [A2, B2, C] = await replay("exact");
     const ref = { repo: REPO, number: 7 }, first = review(B);
-    let reviews = [first];
+    let reviews = [first], headBranch = "feature";
     const facts = (): PrAttributionFacts => ({
       ref,
       head: C,
+      headBranch,
       baseBranch: "dev",
       baseTip: T2,
       mergeBase: T2,
@@ -817,10 +909,61 @@ Deno.test("each surface finds the same remaining changes, and a posted review ke
         bodyDigest: await invocationDigest(first.body),
         status: "posted" as const,
       };
-      await saveRecord({ ...saved.record, reviewPosts: [post] }, options);
+      // The handoff that posted it names its source branch, which has to be the current one.
+      const postedFrom = (headBranch: string) =>
+        saveRecord({
+          ...saved.record,
+          reviewPosts: [post],
+          assignments: [{
+            key: post.key,
+            repository: REPO,
+            number: 7,
+            targetKind: "pr",
+            skill: "pr-review",
+            worker: {
+              tool: "codex",
+              model: "gpt-6.3-astra",
+              effort: "high",
+              sessionRef: post.sessionId,
+            },
+            status: "completed",
+            handoffs: [{
+              id: post.handoffId,
+              intendedAt: "2026-12-28T09:00:00Z",
+              outcome: {
+                status: "dispatched",
+                recordedAt: "2026-12-28T09:01:00Z",
+                reason: "Posted",
+                reportedModel: "gpt-6.3-astra",
+                sessionRef: post.sessionId,
+              },
+            }],
+            pullRequest: { number: 7 },
+            prAction: {
+              head: B,
+              headBranch,
+              baseBranch: "dev",
+              baseTip: T1,
+              promptDigest: "f".repeat(64),
+              worktree: "/tmp/pr-review-7",
+              worktreeDigest: "e".repeat(64),
+              action: "review",
+              reviewer: "Astra",
+            },
+          }],
+        }, options);
+      await postedFrom("other");
+      const moved = await read({ commit: C, bodyDigest });
+      assertEquals(moved.scope.fullReview?.code, "branch-identity-mismatch", surface);
+      await postedFrom("feature");
       assertEquals(await read({ commit: C, bodyDigest }), expected, surface);
       reviews = [{ ...first, body: signedReview(TERRA) }, posted];
       assertEquals((await read()).scope.fullReview?.code, "receipt-mismatch", surface);
+
+      // The same commits on another source branch have to be judged again.
+      headBranch = "renamed";
+      await assertRejects(() => read(), Error, "PR attribution evidence changed", surface);
+      headBranch = "feature";
 
       // A source that cannot read GitHub never shortens a review.
       const { compare: _compare, targetChangedAt: _changed, ...limited } = source;

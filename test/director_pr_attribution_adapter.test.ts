@@ -69,6 +69,7 @@ esac
       assertEquals(await source.read(ref), {
         ref,
         head,
+        headBranch: "feature",
         baseBranch: "dev",
         baseTip: base,
         body: "Work",
@@ -289,6 +290,7 @@ Deno.test("the GitHub adapter finds the changes that still await review after a 
         submittedAt: "2026-12-28T09:01:00Z",
         state: "COMMENTED",
         authorAssociation: "MEMBER",
+        includesCreatedEdit: false,
         commit: { oid: B },
       };
       const setReviews = (reviews: unknown) =>
@@ -354,6 +356,13 @@ Deno.test("the GitHub adapter finds the changes that still await review after a 
           ["review-history-malformed", [null]],
           ["review-history-malformed", [{ ...review, body: null }]],
           ["review-history-malformed", [{ ...review, authorAssociation: undefined }]],
+          ["review-history-malformed", [{ ...review, includesCreatedEdit: undefined }]],
+          // No run recorded the original text, so the edit may have changed the signer.
+          ["prior-review-invalid", [{ ...review, includesCreatedEdit: true }]],
+          ["prior-review-invalid", [{
+            ...review,
+            body: `## PR Review Summary\n### Checklist Verification\n🤖 Reviewed by ${astra}`,
+          }]],
           ["review-history-incomplete", Array(100).fill(ignored[0])],
           ["prior-review-invalid", [{ ...review, commit: null }]],
           ["prior-review-invalid", [{ ...review, submittedAt: "yesterday" }]],
@@ -368,8 +377,13 @@ Deno.test("the GitHub adapter finds the changes that still await review after a 
       await setReviews([review]);
       await setTargetChanges([{ createdAt: "2026-12-28T09:30:00Z" }]);
       assertEquals(await check(), "branch-identity-mismatch");
-      await setTargetChanges([{}]);
-      assertEquals(await check(), "target-history-unavailable");
+      const early = { createdAt: "2026-12-28T08:00:00Z" };
+      await setTargetChanges([early]);
+      assertEquals(await check(), "Astra");
+      for (const unclear of [[{}], [null], [early, early]]) {
+        await setTargetChanges(unclear);
+        assertEquals(await check(), "target-history-unavailable", JSON.stringify(unclear));
+      }
       await setTargetChanges(null);
       assertEquals(await check(), "target-history-unavailable");
       await setTargetChanges([]);

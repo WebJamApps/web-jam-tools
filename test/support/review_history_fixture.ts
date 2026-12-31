@@ -1,10 +1,15 @@
-/** A signed content review in the form that the guarded post requires. */
-export const signedReview = (reviewer: string) =>
+/** A signed content review in the form that the guarded post requires. It can state its range. */
+export const signedReview = (reviewer: string, range?: [start: string, end: string]) =>
   [
     "## PR Review Summary",
     "**✅ Approved**",
     "### Must Fix Items\n✅ None",
-    "### Checklist Verification\n- **Mergeability**: ✅ Clean.",
+    "### Checklist Verification\n- **Mergeability**: ✅ Clean." +
+    (range
+      ? `\n- **Scope**: ✅ Reviewed \`${range[0]}\` (exclusive) through \`${
+        range[1]
+      }\` (inclusive).`
+      : ""),
     "### Suggestions\n✅ None",
     "### Nits\n✅ None",
     `🤖 Reviewed by ${reviewer}`,
