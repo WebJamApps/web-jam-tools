@@ -581,6 +581,8 @@ Deno.test({
       );
       assertEquals(resumedRecord.record.runId, runId);
       assertEquals(resumedRecord.record.coordinator.sessionId, session);
+      assertEquals(resumedRecord.record.coordinator.author, "Codex — GPT-6.3 Astra");
+      assert(resumedRecord.record.coordinator.invocation.messageId);
       assertEquals(resumedRecord.record.coordinator.generation, 3);
       assertEquals(resumedRecord.record.assignments, []);
       const resumedPane = resumedInfo.id;
