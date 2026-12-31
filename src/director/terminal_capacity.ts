@@ -12,14 +12,18 @@ import { DirectorRefusal } from "./identity.ts";
 import { isAgySession } from "../shared/codex_running_model.ts";
 import {
   activeAssignment,
+  allowanceForWorker,
   type AllowanceReservation,
   type Assignment,
   assignmentAllowances,
+  assignmentKey,
   attemptReservation,
   isActive,
   priorContinuationReservations,
   reservationReleased,
   reservationRoles,
+  reviewerAllowances,
+  routedReviewer,
   type RunRecord,
   sameCoordinator,
   type TerminalOrigin,
@@ -27,6 +31,7 @@ import {
   type WorkerTool,
 } from "./record.ts";
 import { type Capacity, readAgyBalances } from "./quota.ts";
+import { type PullRequestReading, type SavedQueue, savedReading } from "./review_queue.ts";
 import type { DirectorOptions } from "./run.ts";
 
 /** Maximum simultaneous live background jobs Director may run in one terminal. */
@@ -87,26 +92,48 @@ export interface ExternalLocalJob {
   terminalOrigin?: TerminalOrigin;
 }
 
-/** Read only headless print-mode local agent processes; never return their prompts. */
+/** How an instruction that Director gave a worker begins, up to the end of its handoff. */
+const HANDOFF_MARKER =
+  `^([/$][a-z-]+ [A-Za-z0-9_./-]+#[0-9]+\n\n)?Director (handoff: |run [^ ,]+, assignment [^ ,]+, handoff )([0-9a-f]{8}-[0-9a-f-]{27})([^0-9a-f-]|$)`;
+
+/**
+ * Read only headless local agent processes. Never return their prompts, only the handoff that a
+ * Director instruction begins with. A handoff that a prompt merely quotes is not its own.
+ */
 export async function readExternalLocalJobs(
   origin: TerminalOrigin | undefined,
   options: DirectorOptions = {},
 ): Promise<ExternalLocalJob[]> {
   if (options.readExternalJobs) return await options.readExternalJobs(origin);
-  const script = `for dir in /proc/[0-9]*; do
+  const script = `marker=$1; for dir in /proc/[0-9]*; do
   pid=\${dir##*/}; [ -r "$dir/cmdline" ] || continue
-  tool=; print=0; next=; session=; index=0
+  tool=; print=0; next=; session=; handoff=; last=; index=0
   while IFS= read -r -d '' arg; do
     index=$((index+1))
     if [ "$index" -le 2 ]; then
-      case "\${arg##*/}" in agy) tool=agy;; claude) tool=claude-code;; esac
+      case "\${arg##*/}" in agy) tool=agy;; claude) tool=claude-code;; codex) tool=codex;; esac
     fi
     if [ "$next" = session ]; then
       [[ "$arg" =~ ^[A-Za-z0-9_-]{1,128}$ ]] && session="$arg"
-      next=; continue
+      next=; [ "$tool" = codex ] && next=prompt
+      continue
     fi
-    if [ "$next" = prompt ]; then next=; continue; fi
-    case "$arg" in -p|--print) print=1; next=prompt;; --conversation|--resume) next=session;; esac
+    if [ "$next" = prompt ]; then
+      [[ "$arg" =~ $marker ]] && handoff=\${BASH_REMATCH[3]}
+      next=; [ "$tool" = codex ] && next=done
+      continue
+    fi
+    if [ "$tool" = codex ]; then
+      case "$next:$last:$arg" in
+        :*:exec|:*:e) print=1; next=exec;;
+        exec:exec:resume|exec:e:resume) next=resume;;
+        exec:*:--) next=prompt;;
+        resume:*:--) next=session;;
+      esac
+      last="$arg"
+    else
+      case "$arg" in -p|--print) print=1; next=prompt;; --conversation|--resume) next=session;; esac
+    fi
   done < "$dir/cmdline"
   [ -n "$tool" ] && [ "$print" = 1 ] || continue
   cwd=$(readlink -f "$dir/cwd" 2>/dev/null) || cwd=
@@ -119,18 +146,18 @@ export async function readExternalLocalJobs(
     [[ "$parent" =~ ^[[:space:]]*[0-9]+$ ]] || break
     ancestor=$((parent)); count=$((count+1))
   done
-  printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$pid" "$tool" "$session" "$tty" "$cwd"
+  printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "$pid" "$tool" "$session" "$handoff" "$tty" "$cwd"
 done`;
   const result = await new Deno.Command("/bin/bash", {
-    args: ["-c", script],
+    args: ["-c", script, "external-jobs", HANDOFF_MARKER],
     stdin: "null",
     stdout: "piped",
     stderr: "null",
   }).output();
   if (!result.success) throw new Error("External worker activity cannot be verified");
   return new TextDecoder().decode(result.stdout).split("\n").filter(Boolean).map((line) => {
-    const [pid, tool, sessionRef, tty, worktree] = line.split("\t");
-    if (!/^\d+$/.test(pid) || (tool !== "agy" && tool !== "claude-code")) {
+    const [pid, tool, sessionRef, handoffId, tty, worktree] = line.split("\t");
+    if (!/^\d+$/.test(pid) || (tool !== "agy" && tool !== "claude-code" && tool !== "codex")) {
       throw new Error("External worker activity is malformed");
     }
     const terminalOrigin = tty && TTY_PATH_RE.test(tty)
@@ -140,6 +167,7 @@ done`;
       id: `pid:${pid}`,
       tool,
       ...(sessionRef ? { sessionRef } : {}),
+      ...(handoffId ? { handoffId } : {}),
       ...(terminalOrigin ? { terminalOrigin } : {}),
       ...(worktree?.startsWith("/") ? { worktree } : {}),
     };
@@ -168,6 +196,8 @@ export interface TerminalCapacityReport {
   uncertainJobs: CountedLiveJob[];
   elsewhereCount: number;
   finishedClaimCount: number;
+  /** The assignments that may still spend, wherever they run and however their places are counted. */
+  observed: ReadonlySet<string>;
   waitReason?: string;
 }
 
@@ -215,9 +245,15 @@ const SHARED_TERMINAL_FAILURE_REASONS: Record<string, string> = {
   verification_changed: "interactive Codex client verification changed during check",
 };
 
-async function killProcessTree(rootPid: number): Promise<void> {
+/**
+ * End a command that leads its own session, and everything it started. A member that lost its parent
+ * is still in that session, and one that left the session is found through its parent. Once the
+ * command has `exited`, its number alone names nothing, because another process may have it.
+ */
+async function killSession(rootPid: number, exited: boolean): Promise<void> {
   if (!Number.isSafeInteger(rootPid) || rootPid <= 1) return;
   const script = `root=$1
+exited=$2
 read_start_ticks() {
   local stat_snap rest
   local -a fields
@@ -227,31 +263,30 @@ read_start_ticks() {
   [[ "\${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
   proc_start_ticks=\${fields[19]}
 }
-collect_descendants() {
-  local -A children=()
-  local dir pid snapshot line ppid
+collect_members() {
+  local -A children=() seen=()
+  local dir pid snapshot
+  local -a fields
+  members=()
   for dir in /proc/[0-9]*; do
     pid=\${dir##*/}
-    snapshot=$(<"$dir/status") 2>/dev/null || continue
-    ppid=
-    while IFS= read -r line; do
-      case "$line" in PPid:*) ppid=\${line#PPid:}; break;; esac
-    done <<< "$snapshot"
-    [[ "$ppid" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || continue
-    ppid=$((ppid))
-    children[$ppid]+=" $pid"
+    snapshot=$(<"$dir/stat") 2>/dev/null || continue
+    read -ra fields <<< "\${snapshot##*)}"
+    [[ "\${fields[1]:-}" =~ ^[0-9]+$ ]] || continue
+    children[\${fields[1]}]+=" $pid"
+    if [[ "\${fields[3]:-}" == "$root" || "$pid" == "$root" && -z "$exited" ]]; then
+      members+=("$pid")
+      seen[$pid]=1
+    fi
   done
-  local queue=("$root")
-  local idx=0
-  local cur child
-  descendants=()
-  while (( idx < \${#queue[@]} )); do
-    cur=\${queue[$idx]}
-    (( idx += 1 ))
-    for child in \${children[$cur]:-}; do
-      queue+=("$child")
-      descendants+=("$child")
+  local idx=0 child
+  while (( idx < \${#members[@]} )); do
+    for child in \${children[\${members[$idx]}]:-}; do
+      [[ -z "\${seen[$child]:-}" ]] || continue
+      seen[$child]=1
+      members+=("$child")
     done
+    (( idx += 1 ))
   done
 }
 # A stopped process starts nothing, so stop each one before its children are listed. Otherwise one
@@ -262,12 +297,12 @@ stop_once() {
   recorded_start["$1"]=$proc_start_ticks
   kill -STOP "$1" 2>/dev/null
 }
-stop_once "$root"
+if [[ -z "$exited" ]]; then stop_once "$root" || true; fi
 found=1
 while (( found )); do
   found=0
-  collect_descendants
-  for p in "\${descendants[@]}"; do
+  collect_members
+  for p in "\${members[@]}"; do
     if stop_once "$p"; then found=1; fi
   done
 done
@@ -279,7 +314,7 @@ done
 `;
   try {
     await new Deno.Command("/bin/bash", {
-      args: ["-c", script, "kill-probe-tree", String(rootPid)],
+      args: ["-c", script, "kill-probe-session", String(rootPid), exited ? "1" : ""],
       stdin: "null",
       stdout: "null",
       stderr: "null",
@@ -301,7 +336,11 @@ async function runBoundedCommand(
     stdin: "null",
     stdout: "piped",
     stderr: "null",
+    // Leading its own session keeps everything it starts findable, whatever ends first.
+    detached: true,
   }).spawn();
+  let exited = false;
+  const status = child.status.finally(() => exited = true);
   const reader = child.stdout.getReader();
   const chunks: Uint8Array[] = [];
   let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -328,17 +367,16 @@ async function runBoundedCommand(
 
   try {
     const outcome = await Promise.race([
-      Promise.all([child.status, readAll]).then(([status]) => status),
+      Promise.all([status, readAll]).then(([ended]) => ended),
       timeoutPromise,
     ]);
     if (outcome === "timeout") {
-      // Collect and terminate the entire descendant tree BEFORE the parent exits and orphans them.
-      await killProcessTree(child.pid);
+      await killSession(child.pid, exited);
       try {
         child.kill("SIGKILL");
       } catch { /* already exited */ }
       await reader.cancel().catch(() => {});
-      await child.status.catch(() => {});
+      await status.catch(() => {});
       await readAll.catch(() => {});
       return { success: false, stdout: "", timedOut: true };
     }
@@ -2041,6 +2079,7 @@ async function surveyTerminalJobs(
     if (candidates.length === 1) anonymousMatches.set(i, candidates[0]);
   }
   let elsewhereCount = 0;
+  const observedAssignments = new Set<string>();
   let finishedClaimCount = 0;
 
   for (const run of input.runs) {
@@ -2129,13 +2168,14 @@ async function surveyTerminalJobs(
       const checkout = assignment.worktree ?? handoff.started?.worktree ??
         assignment.prAction?.worktree;
       const seen = new Set<string>(nativeStatus === "running" ? [UNATTRIBUTED] : []);
-      let externalMatchesRunning = false;
+      const matchingIndices: number[] = [];
       let localNativeWorker = nativeStatus === "running" || nativeStatus === "idle";
       let observedHere = false;
       for (let i = 0; i < externalJobs.length; i++) {
         const ext = externalJobs[i];
+        // A sibling listing entry names no tool. It stands for a handoff that has no native path here.
         const matches = (!!ext.handoffId && ext.handoffId === handoff.id &&
-          (!ext.siblingNative || !nativePath)) ||
+          (ext.siblingNative ? !nativePath : ext.tool === assignment.worker.tool)) ||
           (!!ext.continuationId && continuations.has(ext.continuationId)) ||
           (!!ext.nativePath && !!nativePath && ext.nativePath === nativePath) ||
           (!!ext.sessionRef && ext.tool === assignment.worker.tool &&
@@ -2145,8 +2185,7 @@ async function surveyTerminalJobs(
               ).length === 1) ||
           anonymousMatches.get(i) === assignment;
         if (matches) {
-          matchedExternalIndices.add(i);
-          externalMatchesRunning = true;
+          matchingIndices.push(i);
           if (sameTerminalOrigin(ext.terminalOrigin, input.currentTerminal) === true) {
             observedHere = true;
             if (ext.siblingNative) localNativeWorker = true;
@@ -2169,6 +2208,8 @@ async function surveyTerminalJobs(
         }
       }
       if (seen.size) observed.set(activityKey(run, assignment), seen);
+      const externalMatchesRunning = matchingIndices.length > 0;
+      if (matchingIndices.length === 1) matchedExternalIndices.add(matchingIndices[0]);
 
       // Determine whether this assignment's worker turn is verified finished vs still live/uncertain.
       const verifiedTurn = latestVerifiedTurnStatus(assignment);
@@ -2178,9 +2219,13 @@ async function surveyTerminalJobs(
         assignment.status === "identity-mismatch" ||
         assignment.continuation?.outcome?.status === "uncertain";
 
+      // Whichever of several processes is the worker, one of them says that it still spends.
+      if (nativeStatus === "running" || matchingIndices.length) {
+        observedAssignments.add(attemptKey(run, assignment));
+      }
       const contradictedByLiveProcess = nativeStatus === "running" || externalMatchesRunning;
-      const verifiedFinished = !pendingLaunch && !uncertain && verifiedTurn !== undefined &&
-        !contradictedByLiveProcess;
+      const verifiedFinished = !contradictedByLiveProcess && (launchRetired(assignment) ||
+        (!pendingLaunch && !uncertain && verifiedTurn !== undefined));
 
       let holdReason: string | undefined;
       const followup = recover && assignment.skill === "fix-pr" && assignment.continuation &&
@@ -2208,6 +2253,7 @@ async function surveyTerminalJobs(
         continue;
       }
 
+      observedAssignments.add(attemptKey(run, assignment));
       // This job is live, pending launch, or uncertain. Check terminal origin.
       const origin = assignmentOrigin(assignment);
       const relation = sameTerminalOrigin(origin, input.currentTerminal);
@@ -2322,6 +2368,7 @@ async function surveyTerminalJobs(
     uncertainJobs,
     elsewhereCount,
     finishedClaimCount,
+    observed: observedAssignments,
     ...(waitReason ? { waitReason } : {}),
   };
   return { report, observed };
@@ -2368,6 +2415,192 @@ function assignmentAttempts(assignment: Assignment): Attempt[] {
     });
   }
   return attempts;
+}
+
+const lower = (key: string) => key.toLowerCase();
+
+/** Names one run's assignment in the set of those that were observed to be live. */
+const attemptKey = ({ runId }: RunRecord, { key }: Assignment) => `${runId}\0${lower(key)}`;
+
+/** A refused launch no longer occupies a terminal place. */
+const launchRetired = (assignment: Assignment): boolean =>
+  assignment.status === "intended" &&
+  !!(latestReservation(assignment)?.releasedAt ?? assignment.handoffs.at(-1)?.launchRetiredAt);
+
+/** The allowance held by an assignment's latest turn. */
+export const latestReservation = ({ continuation, handoffs }: Assignment) =>
+  continuation?.allowanceReservation ?? handoffs.at(-1)?.allowanceReservation;
+
+/** The `pr:` key of the pull request that an assignment works on, once it has one. */
+function pullRequestKey(item: Assignment): string | undefined {
+  if (item.targetKind === "pr") return lower(item.key);
+  const number = item.pullRequest?.number;
+  return number === undefined ? undefined : lower(assignmentKey(item.repository, number, "pr"));
+}
+
+/** A reading with the moments between which it was made. */
+interface TimedReading extends PullRequestReading {
+  from: number;
+  to: number;
+}
+
+/**
+ * The verified readings of the pull request `pr` that no later one replaced, across all runs, or one
+ * that saw it merged. A read takes time, so only one that began after another ended replaces it.
+ */
+function currentReadings(runs: RunRecord[], pr: string): TimedReading[] {
+  const all: TimedReading[] = [];
+  const add = (run: RunRecord, reading: PullRequestReading | undefined) => {
+    if (!reading) return;
+    // No read can end after its run was saved. An unknown or impossible time makes a closed answer
+    // useless, because it may be older than a reopening, and leaves an open one possible throughout.
+    const saved = Date.parse(run.updatedAt);
+    let [from, to] = [reading.readAt, reading.refreshedAt].map((time) => Date.parse(time ?? ""));
+    if (!(to <= saved)) to = NaN;
+    // Only a complete interval can show that a read came after another one.
+    if (!(from <= to)) from = NaN;
+    if (reading.state === "closed" && Number.isNaN(from + to)) return;
+    all.push({
+      ...reading,
+      from: Number.isNaN(from) ? -Infinity : from,
+      to: Number.isNaN(to) ? saved : to,
+    });
+  };
+  for (const run of runs) {
+    for (const { pullRequest, baseTip } of run.pullRequests ?? []) {
+      const { repository, number, state, head, baseBranch } = pullRequest;
+      if (lower(assignmentKey(repository, number, "pr")) !== pr) continue;
+      const { pullRequestsReadAt: readAt, pullRequestsRefreshedAt: refreshedAt } = run;
+      add(run, { repository, number, state, head, baseBranch, baseTip, readAt, refreshedAt });
+    }
+    const queue = run.reviewQueue as SavedQueue | undefined;
+    for (const item of queue?.readings ?? queue?.items ?? []) {
+      if (lower(assignmentKey(item.repository, item.number, "pr")) === pr) {
+        add(run, savedReading(queue, item));
+      }
+    }
+  }
+  const merged = all.find(({ state }) => state === "merged");
+  if (merged) return [merged];
+  const latest = all.reduce((start, { from }) => Math.max(start, from), -Infinity);
+  return all.filter(({ to }) => !(to < latest));
+}
+
+/** Whether an assignment's worker is running, or about to, and so holds its own reservation. */
+function holdsTurn(assignment: Assignment): boolean {
+  const { continuation } = assignment;
+  return isActive(assignment) && !launchRetired(assignment) &&
+    ((!!continuation && continuation.outcome?.status !== "observed") ||
+      latestVerifiedTurnStatus(assignment) === undefined);
+}
+
+/** Whether saved evidence shows that the finished work needs no further review. */
+function reviewSettled(runs: RunRecord[], assignment: Assignment, since: number): boolean {
+  const { pullRequest, prAction } = assignment, pr = pullRequestKey(assignment);
+  if (pullRequest?.merge === "merged") return true;
+  const readings = pr ? currentReadings(runs, pr) : [];
+  if (readings.some(({ state }) => state === "merged")) return true;
+  // Director may read the worker's own refs after the work ended. That read replaces one that ended
+  // before it began, and is replaced by one that began after it ended.
+  const [began, confirmed] = [pullRequest?.readAt, pullRequest?.refreshedAt].map((time) =>
+    Math.max(since, Date.parse(time ?? "") || since)
+  );
+  const worked: Partial<PullRequestReading> = {
+    head: pullRequest?.verifiedHead,
+    baseBranch: pullRequest?.baseBranch ?? prAction?.baseBranch,
+    baseTip: pullRequest?.baseTip ?? prAction?.baseTip,
+  };
+  // Everything that may still be true of an open pull request needs its review.
+  const targets = [
+    ...readings.filter(({ state, to }) => state === "open" && to >= began),
+    ...(readings.some(({ from }) => from > confirmed) ? [] : [worked]),
+  ];
+  if (!targets.length) return true;
+  const covers = (review: { head: string; baseBranch?: string; baseTip: string }) =>
+    targets.every(({ head, baseBranch, baseTip }) =>
+      !!head && !!baseBranch && !!baseTip && review.head === head &&
+      review.baseBranch === baseBranch && review.baseTip === baseTip
+    );
+  const samePr = (item: { repository: string; number: number }) =>
+    lower(assignmentKey(item.repository, item.number, "pr")) === pr;
+  return runs.some((run) =>
+    run.pullRequests?.some(({ pullRequest: { baseBranch, ...item }, approval }) =>
+      samePr(item) && !!approval && covers({ baseBranch, ...approval })
+    ) ||
+    run.reviewReceipts?.some((receipt) => samePr(receipt) && covers(receipt))
+  );
+}
+
+/**
+ * The later assignments that took over finished work, oldest first. A review that has ended is not
+ * one of them: only its result, which has to cover the current refs, settles anything.
+ */
+function successors(runs: RunRecord[], assignment: Assignment, since: number): Assignment[] {
+  const pr = pullRequestKey(assignment);
+  const intended = (item: Assignment) => Date.parse(item.handoffs.at(-1)?.intendedAt ?? "");
+  return runs.flatMap((run) => run.assignments).filter((item) =>
+    item !== assignment && !["failed", "released"].includes(item.status) &&
+    !launchRetired(item) && (item.skill !== "pr-review" || holdsTurn(item)) &&
+    (lower(item.key) === lower(assignment.key) || (!!pr && pullRequestKey(item) === pr)) &&
+    intended(item) >= since
+  ).sort((a, b) => intended(a) - intended(b));
+}
+
+/** What work holds: allowances, and the estimated amount of each when there is one. */
+type ReviewCommitment = Pick<AllowanceReservation, "allowances" | "minimums">;
+
+/**
+ * The allowance that finished work still holds for its independent review, until saved evidence or
+ * completed later work settles the review or the work leaves its run. A later assignment that is not
+ * completed can still give the share back, so it is named as the `heir` that has to cover it.
+ */
+function pendingReviewShare(
+  runs: RunRecord[],
+  run: RunRecord,
+  assignment: Assignment,
+  reservation = latestReservation(assignment),
+): ReviewCommitment & { heir?: Assignment } | undefined {
+  const { skill, worker, prAction } = assignment;
+  const releasedWorker = reservation?.releases?.filter((item) => item.roles.includes("worker"));
+  const endedAt = reservation?.releasedAt ?? releasedWorker?.at(-1)?.releasedAt;
+  const outcome = assignment.handoffs.at(-1)?.outcome;
+  const finishedCodex = worker.tool === "codex" && assignment.status === "dispatched" &&
+    !!worker.sessionRef && outcome?.sessionRef === worker.sessionRef &&
+    outcome.reportedModel === worker.model && outcome.turnStatus !== undefined &&
+    !!(routedReviewer(run, assignment) ?? prAction?.reviewer ?? assignment.issueReviewer);
+  if (
+    skill === "pr-review" || run.status === "complete" || !endedAt || !reservation ||
+    (!pullRequestKey(assignment) && !finishedCodex) ||
+    ["intended", "failed", "released"].includes(assignment.status)
+  ) return;
+  // Discovery keeps only open, selected issues here, and Director reviews nothing outside them.
+  const issues = skill === "fix-pr" ? prAction?.linkedIssues ?? [] : [assignment.key];
+  const selected = run.selectedIssueRefs?.map(({ repo, number }) =>
+    lower(assignmentKey(repo, number))
+  );
+  if (selected && issues.length && !issues.some((key) => selected.includes(lower(key)))) return;
+  const since = Date.parse(endedAt);
+  if (reviewSettled(runs, assignment, since)) return;
+  const later = successors(runs, assignment, since);
+  if (later.some(({ status }) => status === "completed")) return;
+  const share = { minimums: reservation.minimums, heir: later.at(-1) };
+  const own = assignment.allowance ?? allowanceForWorker(worker);
+  const routed = routedReviewer(run, assignment);
+  const named = routed
+    ? reviewerAllowances(routed)
+    : skill === "fix-pr"
+    ? reviewerAllowances(prAction?.reviewer, prAction?.reviewerTool)
+    : reviewerAllowances(assignment.issueReviewer);
+  // An explicit release of a reviewer share is authoritative. A worker-only release leaves it held.
+  const releasedReviewer = new Set(
+    reservation.releases?.filter((item) => item.roles.includes("reviewer")).map((item) =>
+      item.allowance
+    ),
+  );
+  const others = reservation.allowances.filter((name) => name !== own);
+  const allowances = (named.length ? named : others.length ? others : ["codex" as const])
+    .filter((name) => !releasedReviewer.has(name));
+  return allowances.length ? { ...share, allowances } : undefined;
 }
 
 /**
@@ -2471,6 +2704,14 @@ export async function continuationNeeds(
       false,
     ),
   ]);
+  let heldReview: ReviewCommitment | undefined;
+  for (const { reservation: earlier } of assignmentAttempts(assignment)) {
+    const review = pendingReviewShare(input.runs, run, assignment, earlier);
+    if (review && !review.heir) {
+      ensureReviewShare(next, review);
+      heldReview = review;
+    }
+  }
   return new Map(reservation.allowances.map((allowance) => {
     const amounts = next.filter((item) => item.allowance === allowance).map((item) => item.amount);
     const total = amounts.reduce<number | undefined>(
@@ -2479,7 +2720,11 @@ export async function continuationNeeds(
     );
     return [
       allowance,
-      total ?? (held.some((item) => item.allowance === allowance) ? "unknown" : undefined),
+      total ?? (held.some((item) => item.allowance === allowance) ||
+          (heldReview?.allowances.includes(allowance) &&
+            reservation.minimums?.[allowance] !== undefined)
+        ? "unknown"
+        : undefined),
     ];
   }));
 }
@@ -2502,6 +2747,33 @@ function normalizeObserved(
   return map;
 }
 
+/** A pending review may overlap a successor, but never reduce an earlier live attempt. */
+function ensureReviewShare(items: Commitment[], share: ReviewCommitment): void {
+  for (const allowance of share.allowances) {
+    const existing = items.filter((item) => item.allowance === allowance);
+    const required = share.minimums?.[allowance];
+    if (existing.some((item) => item.amount === undefined)) continue;
+    if (!existing.length) {
+      items.push({
+        allowance,
+        ...(required === undefined ? {} : { amount: required }),
+        reviewerOnly: true,
+      });
+      continue;
+    }
+    const covered = existing.reduce((sum, item) => sum + (item.amount ?? 0), 0);
+    const target = existing.find((item) => item.reviewerOnly) ?? existing[0];
+    if (required === undefined) delete target.amount;
+    else if (required > covered) {
+      const others = existing.filter((item) => item !== target).reduce(
+        (sum, item) => sum + (item.amount ?? 0),
+        0,
+      );
+      target.amount = required - others;
+    }
+  }
+}
+
 /**
  * Sum the outstanding allowance commitments across all runs. `observed` holds the attempts seen
  * running now; {@link readReservedAllowances} supplies it.
@@ -2513,17 +2785,54 @@ export function activeAllowanceReservations(
 ): ReservedAllowances {
   const seenMap = normalizeObserved(observed);
   const counts = allowanceTotals(), minimums = allowanceTotals(), unsized = allowanceTotals();
+  const held = new Map<Assignment, Commitment[]>();
+  const handedOver: [Assignment, Assignment, ReviewCommitment][] = [];
   for (const run of runs) {
-    for (const assignment of run.assignments.filter(isActive)) {
+    for (const assignment of run.assignments) {
       if (excludedReservation(run, assignment, exclude)) continue;
       const seen = seenMap.get(activityKey(run, assignment));
-      for (
-        const { allowance, amount } of withOneReview(attemptsCommitments(run, assignment, seen))
-      ) {
-        counts[allowance]++;
-        if (amount === undefined) unsized[allowance]++;
-        else minimums[allowance] += amount;
+      const commitments = isActive(assignment) && (!launchRetired(assignment) || !!seen?.size)
+        ? withOneReview(attemptsCommitments(run, assignment, seen))
+        : [];
+      if (commitments.length) held.set(assignment, commitments);
+      const continuation = assignment.continuation;
+      const attempted = continuation?.outcome?.status === "observed" &&
+        continuation.outcome.attempted;
+      // A verified later turn replaces the inferred review estimate. An unstarted turn cannot do so.
+      const earlier = continuation && !attempted ? continuation.heldReservation : undefined;
+      const priorReservations = [earlier ?? latestReservation(assignment)].filter(
+        (item): item is AllowanceReservation => item !== undefined,
+      );
+      for (const reservation of priorReservations) {
+        if (exclude && pullRequestKey(assignment) === lower(exclude.key)) continue;
+        const share = pendingReviewShare(runs, run, assignment, reservation);
+        if (!share) continue;
+        if (share.heir) handedOver.push([assignment, share.heir, share]);
+        else {
+          const own = held.get(assignment) ?? [];
+          ensureReviewShare(own, share);
+          held.set(assignment, own);
+        }
       }
+    }
+  }
+  for (const [prior, heir, share] of handedOver) {
+    const own = held.get(heir);
+    if (!own) continue;
+    ensureReviewShare(own, share);
+    const previous = held.get(prior);
+    if (previous) {
+      held.set(
+        prior,
+        previous.filter((item) => !item.reviewerOnly || !share.allowances.includes(item.allowance)),
+      );
+    }
+  }
+  for (const commitments of held.values()) {
+    for (const { allowance, amount } of commitments) {
+      counts[allowance]++;
+      if (amount === undefined) unsized[allowance]++;
+      else minimums[allowance] += amount;
     }
   }
   return { counts, minimums, unsized };

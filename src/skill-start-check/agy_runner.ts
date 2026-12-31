@@ -44,8 +44,9 @@ function captureStream(readable: ReadableStream<Uint8Array>) {
 
 async function signalGroup(child: Deno.ChildProcess, signal: "SIGTERM" | "SIGKILL") {
   // setsid isolates this check's descendants from the caller's process group.
+  // Name the signal as `-SIGTERM`: after `-s`, procps reads a group below 65 as a second signal.
   const result = await new Deno.Command("kill", {
-    args: ["-s", signal, "--", `-${child.pid}`],
+    args: [`-${signal}`, "--", `-${child.pid}`],
     stdout: "null",
     stderr: "null",
   }).output();

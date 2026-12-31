@@ -671,6 +671,13 @@ Deno.test("an invalid record is unreadable, never partly trusted; later fields a
   const withLater = { ...good, waitDeadline: LATER, alerts: [{ id: "a-1" }] };
   assertEquals(parseRunRecord(withLater, RUN_ID).waitDeadline, LATER);
   const assignment = (good.assignments as Record<string, unknown>[])[0];
+  const read = {
+    repository: "WebJamApps/web-jam-tools",
+    number: 71,
+    state: "closed",
+    readAt: NOW,
+    refreshedAt: LATER,
+  };
   const broken: Array<[(record: Record<string, unknown>) => void, string]> = [
     [(r) => (r.schema = 2), "schema"],
     [(r) => (r.runId = "20261218T090000Z-ffffffff"), "runId"],
@@ -730,7 +737,36 @@ Deno.test("an invalid record is unreadable, never partly trusted; later fields a
       "outcome.status",
     ],
     [(r) => (r.dependencies = [{ issue: KEY }]), "dependencies[0].blockedBy"],
+    [(r) => (r.reviewQueue = { readings: "none" }), "reviewQueue.readings"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, state: "unreadable" }] }), "readings.state"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, state: undefined }] }), "readings.state"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, number: 0 }] }), "readings.number"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, repository: "x" }] }), "invalid or duplicate"],
+    [(r) => (r.reviewQueue = { readings: [read, { ...read }] }), "invalid or duplicate"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, head: "abc" }] }), "must be a commit"],
+    [(r) => (r.reviewQueue = { readings: [{ ...read, readAt: "today" }] }), "read interval"],
+    [
+      (r) => (r.reviewQueue = { readings: [{ ...read, readAt: LATER, refreshedAt: NOW }] }),
+      "read interval",
+    ],
+    ...["readAt", "refreshedAt"].map((name): typeof broken[number] => [
+      (r) => (r.reviewQueue = { readings: [{ ...read, [name]: undefined }] }),
+      "read interval",
+    ]),
+    // An open reading with refs needs both times too.
+    ...["head", "baseBranch", "baseTip"].map((ref): typeof broken[number] => {
+      const open = { ...read, state: "open", refreshedAt: undefined, [ref]: "a".repeat(40) };
+      return [(r) => (r.reviewQueue = { readings: [open] }), "read interval"];
+    }),
+    [
+      (r) => (r.assignments = [{ ...assignment, pullRequest: { number: 7, refreshedAt: NOW } }]),
+      "pullRequest: must have a valid read interval",
+    ],
   ];
+  assertEquals(
+    parseRunRecord({ ...good, reviewQueue: { readings: [read] } }, RUN_ID).reviewQueue,
+    { readings: [read] },
+  );
   for (const [damage, field] of broken) {
     const copy = structuredClone(good);
     damage(copy);
@@ -1136,6 +1172,23 @@ Deno.test("recordNativeRead stores only references and fingerprints once and rej
   record = beginContinuation(record, KEY, "cont-1", NOW, {
     allowanceReservation: { allowances: ["codex"], reservedAt: NOW },
   });
+  const evidenceRecord = structuredClone(record);
+  const continuation = evidenceRecord.assignments[0].continuation!;
+  continuation.allowanceClaim = "claim-1";
+  continuation.heldReservation = { allowances: ["codex"], reservedAt: NOW };
+  evidenceRecord.assignments[0].previousContinuations = [structuredClone(continuation)];
+  assertEquals(parseRunRecord(structuredClone(evidenceRecord), RUN_ID), evidenceRecord);
+  for (const field of ["continuation", "previousContinuations"] as const) {
+    const bad = structuredClone(evidenceRecord);
+    const item = field === "continuation"
+      ? bad.assignments[0].continuation!
+      : bad.assignments[0].previousContinuations![0];
+    (item as unknown as Record<string, unknown>).allowanceClaim = 42;
+    assertThrows(() => parseRunRecord(bad, RUN_ID));
+    (item as unknown as Record<string, unknown>).allowanceClaim = "claim-1";
+    (item as unknown as Record<string, unknown>).heldReservation = { allowances: [] };
+    assertThrows(() => parseRunRecord(bad, RUN_ID));
+  }
   const native = {
     path: `/root/director_${"a".repeat(32)}`,
     coordinatorSessionId: SESSION_A,

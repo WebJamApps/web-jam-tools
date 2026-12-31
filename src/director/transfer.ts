@@ -18,15 +18,27 @@ import { listRuns, readRun } from "./store.ts";
 import {
   advanceTransferIntent,
   type DirectorOptions,
+  type LaunchChecks,
+  type LaunchEvidence,
   recordAgyWorkerStart,
   recordTransferIntent,
   recordTransferOutcome,
   requireRecovered,
+  type TransferEdit,
 } from "./run.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
-import { digest, freshRoute, normalized, type PickupSource, validateIssue } from "./routing.ts";
+import {
+  type CapacityReport,
+  digest,
+  freshRoute,
+  normalized,
+  type PickupSource,
+  recheckRoute,
+  validateIssue,
+} from "./routing.ts";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { githubOriginMatches } from "./origin.ts";
+import { agyCheckoutIdle } from "./terminal_capacity.ts";
 
 /** Recover the original version from this chain, never from an unrelated older assignment. */
 export function opusOrigin(record: RunRecord, previous: Assignment): string | undefined {
@@ -348,6 +360,34 @@ export async function transferRecoveryEvidence(
   return true;
 }
 
+/** Give the issue the label of its new worker, unless an interrupted step already did. */
+function labelEdit(intent: TransferIntent, issue: Assignment, pickup: PickupSource): TransferEdit {
+  const { repository, number } = issue, { previousLabel, workerLabel } = intent;
+  /** Whether the issue has the new label. Everything else must be as it was before the transfer. */
+  const edited = async (): Promise<boolean> => {
+    const current = await pickup.readIssue(repository, number);
+    validateIssue(current, repository, number);
+    const [model, ...others] = current.labels.filter((label) => loadModelLabels().has(label));
+    if (others.length || ![previousLabel, workerLabel].includes(model as typeof previousLabel)) {
+      throw new DirectorRefusal("conflict", "The model assignment changed during transfer");
+    }
+    const original = [...current.labels.filter((label) => label !== model), previousLabel];
+    if (await digest(normalized(current, original)) !== intent.metadataDigest) {
+      throw new DirectorRefusal("conflict", "Issue metadata changed during transfer");
+    }
+    return model === workerLabel;
+  };
+  return {
+    prepare: async () =>
+      await edited() ? undefined : async () => {
+        await pickup.editLabels(repository, number, previousLabel, workerLabel);
+        if (!await edited()) {
+          throw new DirectorRefusal("unreadable", "The transfer label readback did not match");
+        }
+      },
+  };
+}
+
 /** Reserve the replacement and verify metadata after the guarded label update; never launch here. */
 export async function prepareOpusTransfer(runId: string, key: string, options: {
   source: TransferSource;
@@ -469,15 +509,26 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
         pullRequest: { number: previous.pullRequest.number },
         prAction: {
           ...previous.prAction,
+          reviewer: snapshot.reviewer,
+          reviewerTool: undefined,
           launchConsumed: undefined,
           worktreeDigest: snapshot.worktreeDigest,
           promptDigest: await digest(transferPrompt(previous, handoffId)),
         },
       }
       : {}),
+    ...(report.minimums
+      ? {
+        allowanceReservation: {
+          allowances: [worker.tool === "codex" ? "codex" : "agy-gemini"],
+          minimums: report.minimums,
+          reservedAt: intent.recordedAt,
+        },
+      }
+      : {}),
     selectionReason: `Opus quota transfer to ${label}; independent reviewer ${route.reviewer}`,
   };
-  await recordTransferIntent(runId, request, intent, options.director);
+  await recordTransferIntent(runId, request, intent, options.director, undefined, report);
   const latest = await options.source.snapshot(previous, "any-order");
   if (
     !validSnapshot(latest, previous) || JSON.stringify(latest) !== JSON.stringify(snapshot) ||
@@ -497,28 +548,210 @@ export async function prepareOpusTransfer(runId: string, key: string, options: {
   ) {
     throw new DirectorRefusal("conflict", "Capacity or reviewer changed during transfer");
   }
-  if (issue) {
-    const current = await options.pickup.readIssue(previous.repository, previous.number);
-    validateIssue(current, previous.repository, previous.number);
-    if (await digest(normalized(current)) !== metadataDigest) {
-      throw new DirectorRefusal("conflict", "Issue metadata changed during transfer");
-    }
-    await options.pickup.editLabels(previous.repository, previous.number, previousLabel, label);
-    const after = await options.pickup.readIssue(previous.repository, previous.number);
-    validateIssue(after, previous.repository, previous.number);
-    if (
-      after.labels.filter((item) => item === label).length !== 1 ||
-      await digest(normalized(after, [
-          ...after.labels.filter((item) => item !== label),
-          previousLabel,
-        ])) !== metadataDigest
-    ) {
-      throw new DirectorRefusal("unreadable", "The complete transfer label readback did not match");
-    }
-  }
-  await advanceTransferIntent(runId, transferId, "intended", "verified", options.director);
+  await advanceTransferIntent(
+    runId,
+    transferId,
+    "intended",
+    "verified",
+    options.director,
+    undefined,
+    fresh.report,
+    issue && labelEdit(intent, previous, options.pickup),
+    transferChecks(intent, previous, await transferFolder(intent, options), options),
+  );
   return { transferId, handoffId, model: label };
 }
+
+/** Stand-ins for the slow reads of a transfer. A fingerprint stands in for its whole folder. */
+export interface TransferCheckoutReaders {
+  director?: DirectorOptions;
+  stopped?: (assignment: Assignment) => Promise<boolean>;
+  fingerprint?: (path: string) => Promise<string>;
+}
+
+/** The real folder of a transfer, unless a stand-in fingerprint replaces the whole folder. */
+const transferFolder = ({ worktree }: TransferIntent, { fingerprint }: TransferCheckoutReaders) =>
+  fingerprint ? Promise.resolve(worktree) : Deno.realPath(worktree);
+
+/** Refuse a transfer whose earlier worker or checkout is no longer as it was verified. */
+const requireUnchanged = async (unchanged: () => Promise<boolean>) => {
+  if (await unchanged().catch(() => false)) return;
+  throw new DirectorRefusal(
+    "conflict",
+    "The transfer's checkout or its earlier worker changed",
+    "checkout-changed",
+  );
+};
+
+/**
+ * The checks of a transfer's earlier worker and folder, which take no lock. The processes are read
+ * first, so whatever an ended worker left there is noticed. `folder` is where the replacement will
+ * really run.
+ */
+export function transferChecks(
+  intent: TransferIntent,
+  previous: Assignment,
+  folder: string,
+  { director, stopped, fingerprint }: TransferCheckoutReaders = {},
+): Required<LaunchChecks> {
+  const cwd = intent.worktree;
+  const git = async (...args: string[]) => {
+    const { success, stdout } = await new Deno.Command("git", {
+      args,
+      cwd,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "null",
+    }).output();
+    if (!success) throw new Error("The transfer checkout cannot be read");
+    return gitLine(gitText(stdout));
+  };
+  return {
+    idle: () =>
+      requireUnchanged(async () =>
+        stopped ? await stopped(previous) : await verifyStoppedWorker(previous, director, true) &&
+          await agyCheckoutIdle(cwd, undefined, director)
+      ),
+    checkout: () =>
+      requireUnchanged(async () =>
+        fingerprint
+          ? await fingerprint(cwd) === intent.worktreeDigest
+          : await Deno.realPath(cwd) === folder &&
+            await git("rev-parse", "HEAD") === intent.branchHead &&
+            await git("branch", "--show-current") === intent.localBranch &&
+            githubOriginMatches(await git("remote", "get-url", "origin"), previous.repository) &&
+            await (await import("./progress.ts")).worktreeFingerprint(cwd) === intent.worktreeDigest
+      ),
+  };
+}
+
+/** The assignment that a transfer took its work and its checkout from. */
+export const transferredFrom = (
+  record: RunRecord,
+  intent: TransferIntent,
+): Assignment | undefined =>
+  record.assignments.find((item) =>
+    item.key.toLowerCase() === intent.assignment.toLowerCase() &&
+    item.handoffs.at(-1)?.id === intent.previousHandoffId
+  );
+
+/** Whether the live base, pull request, findings and checks are still what a transfer was given. */
+export const sameTransferEvidence = (live: TransferSnapshot, intent: TransferIntent): boolean =>
+  live.baseCommit === intent.baseCommit && live.findingsDigest === intent.findingsDigest &&
+  live.checksDigest === intent.checksDigest && live.metadataDigest === intent.pullRequestDigest;
+
+/** Where the live evidence of a transfer is read. */
+export interface TransferTargetSources extends TransferCheckoutReaders {
+  source: TransferSource;
+  pickup: PickupSource;
+  recheckReassignment?: (transferId: string) => Promise<void>;
+}
+
+/** Require that the allowances still lead to the worker and reviewer of a transfer. */
+async function requireTransferRoute(
+  intent: TransferIntent,
+  contributors: readonly string[],
+  options: Pick<TransferTargetSources, "pickup" | "director">,
+): Promise<CapacityReport> {
+  const { route, report } = await freshRoute(options.pickup, options.director);
+  if (
+    route.kind !== "worker" || route.model !== intent.workerLabel ||
+    route.reviewer !== intent.reviewer ||
+    [...report.evidence.contributors ?? []].sort().join("\0") !==
+      [...contributors].sort().join("\0")
+  ) {
+    throw new DirectorRefusal(
+      "conflict",
+      "Capacity or independent reviewer changed before transfer",
+    );
+  }
+  return report;
+}
+
+/**
+ * Require that the live issue or pull request, its base, the earlier worker, the reviewer and the
+ * route are still what a transfer was verified for. This takes no lock.
+ */
+async function requireTransferTarget(
+  intent: TransferIntent,
+  previous: Assignment,
+  current: Assignment,
+  options: TransferTargetSources,
+): Promise<CapacityReport | undefined> {
+  let sizing: CapacityReport | undefined;
+  if (intent.repairReassignment) {
+    if (!options.recheckReassignment) {
+      throw new DirectorRefusal("conflict", "Reassignment verification is required");
+    }
+    await options.recheckReassignment(intent.id);
+  } else {
+    const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
+    const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
+    if (
+      !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
+      snapshot.worktreeDigest !== intent.worktreeDigest ||
+      snapshot.localBranch !== intent.localBranch || !sameTransferEvidence(snapshot, intent) ||
+      snapshot.reviewer !== intent.reviewer ||
+      await fingerprint(intent.worktree) !== intent.worktreeDigest ||
+      !await (options.stopped ??
+        ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous)
+    ) {
+      throw new DirectorRefusal("unreadable", "The previous worker or reconciled evidence changed");
+    }
+    sizing = await requireTransferRoute(intent, snapshot.contributors, options);
+  }
+  if (current.skill === "work-issue") {
+    const issue = await options.pickup.readIssue(current.repository, current.number);
+    validateIssue(issue, current.repository, current.number);
+    if (
+      issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
+      await digest(normalized(issue, [
+          ...issue.labels.filter((label) => label !== intent.workerLabel),
+          intent.previousLabel,
+        ])) !== intent.metadataDigest
+    ) {
+      throw new DirectorRefusal("conflict", "Issue metadata changed before transfer");
+    }
+  }
+  return sizing;
+}
+
+/** The same check for the start of a transfer that was launched, by what is saved for it then. */
+export const transferTarget =
+  (options: TransferTargetSources) =>
+  async (record: RunRecord, key: string): Promise<LaunchEvidence> => {
+    const current = activeAssignment(record, key);
+    const intent = record.transferIntents?.find((item) =>
+      item.nextHandoffId === current?.handoffs.at(-1)?.id
+    );
+    const previous = intent && transferredFrom(record, intent);
+    if (!current || !intent || !previous) {
+      throw new DirectorRefusal("conflict", "The transfer is no longer available");
+    }
+    const report = await requireTransferTarget(intent, previous, current, options);
+    const held = current.handoffs.at(-1)?.allowanceReservation;
+    if (
+      Object.entries(report?.minimums ?? {}).some(([name, amount]) =>
+        held?.allowances.some((allowance) => allowance === name) &&
+        held.minimums?.[name as keyof typeof held.minimums] !== amount
+      )
+    ) {
+      throw new DirectorRefusal(
+        "conflict",
+        "The transfer does not hold what its assessment asks for",
+      );
+    }
+    const relied = (found: CapacityReport): LaunchEvidence => ({
+      validUntil: found.validUntil,
+      ...(found.endUnknown
+        ? {
+          again: async () =>
+            relied(await requireTransferRoute(intent, found.evidence.contributors ?? [], options)),
+        }
+        : {}),
+    });
+    return report ? relied(report) : {};
+  };
 
 /** Reconcile the saved evidence again, then launch exactly the reserved replacement. */
 export async function launchOpusTransfer(runId: string, transferId: string, options: {
@@ -569,83 +802,73 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
   ) {
     throw new DirectorRefusal("conflict", "The reserved transfer worker changed");
   }
-  if (intent.repairReassignment) {
-    if (!options.recheckReassignment) {
-      throw new DirectorRefusal("conflict", "Reassignment verification is required");
-    }
-    await options.recheckReassignment(transferId);
-  } else {
-    const snapshot = await options.source.snapshot(previous, intent.evidenceForm);
-    const fingerprint = options.fingerprint ?? (await import("./progress.ts")).worktreeFingerprint;
-    if (
-      !validSnapshot(snapshot, previous) || snapshot.branchHead !== intent.branchHead ||
-      snapshot.worktreeDigest !== intent.worktreeDigest ||
-      snapshot.localBranch !== intent.localBranch || snapshot.baseCommit !== intent.baseCommit ||
-      snapshot.findingsDigest !== intent.findingsDigest ||
-      snapshot.checksDigest !== intent.checksDigest || snapshot.reviewer !== intent.reviewer ||
-      snapshot.metadataDigest !== intent.pullRequestDigest ||
-      await fingerprint(intent.worktree) !== intent.worktreeDigest ||
-      !await (options.stopped ??
-        ((assignment) => verifyStoppedWorker(assignment, options.director, true)))(previous)
-    ) {
-      throw new DirectorRefusal("unreadable", "The previous worker or reconciled evidence changed");
-    }
-    const { route, report } = await freshRoute(options.pickup, options.director);
-    if (
-      route.kind !== "worker" || route.model !== intent.workerLabel ||
-      route.reviewer !== intent.reviewer ||
-      [...report.evidence.contributors ?? []].sort().join("\0") !==
-        [...snapshot.contributors].sort().join("\0")
-    ) {
-      throw new DirectorRefusal(
-        "conflict",
-        "Capacity or independent reviewer changed before transfer",
-      );
-    }
-  }
-  if (current.skill === "work-issue") {
-    const issue = await options.pickup.readIssue(current.repository, current.number);
-    validateIssue(issue, current.repository, current.number);
-    if (
-      issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
-      await digest(normalized(issue, [
-          ...issue.labels.filter((label) => label !== intent.workerLabel),
-          intent.previousLabel,
-        ])) !== intent.metadataDigest
-    ) {
-      throw new DirectorRefusal("conflict", "Issue metadata changed before transfer");
-    }
-  }
+  const sizing = await requireTransferTarget(intent, previous, current, options);
   const target = current.skill === "fix-pr" ? current.pullRequest?.number : current.number;
   if (!target) throw new DirectorRefusal("unreadable", "The repair target is missing");
   const prompt = transferPrompt(current, intent.nextHandoffId, !!intent.repairReassignment);
   if (current.prAction && await digest(prompt) !== current.prAction.promptDigest) {
     throw new DirectorRefusal("conflict", "The transfer prompt changed");
   }
-  await advanceTransferIntent(
+  // Everything that takes time comes before the last decision, which a native worker follows at once.
+  const taskName = await (await import("./native_handoff.ts")).nativeTaskName(
+    intent.nextHandoffId,
+    current.repository,
+    target,
+    current.skill,
+    expected.model,
+    expected.effort,
+    current.prAction?.promptDigest,
+  );
+  const folder = await transferFolder(intent, options);
+  const launchSizing = sizing
+    ? {
+      ...sizing,
+      ...(sizing.endUnknown
+        ? {
+          recheck: async (saved: RunRecord) => {
+            const { route, report: latest } = await recheckRoute(
+              options.pickup,
+              sizing,
+              saved,
+              options.director,
+            );
+            if (
+              route.kind !== "worker" || route.model !== intent.workerLabel ||
+              route.reviewer !== intent.reviewer ||
+              [...latest.evidence.contributors ?? []].sort().join("\0") !==
+                [...sizing.evidence.contributors ?? []].sort().join("\0")
+            ) {
+              throw new DirectorRefusal(
+                "conflict",
+                "Capacity or independent reviewer changed before transfer",
+              );
+            }
+          },
+        }
+        : {}),
+    }
+    : undefined;
+  const launched = await advanceTransferIntent(
     runId,
     transferId,
     "verified",
     "launching",
     options.director,
     intent.repairReassignment ? () => options.recheckReassignment!(transferId) : undefined,
+    launchSizing,
+    undefined,
+    transferChecks(intent, previous, folder, options),
   );
+  const launchId = activeAssignment(launched, intent.assignment)?.handoffs.at(-1)?.launchId;
   if (intent.workerLabel === "Terra") {
     return {
       kind: "native-handoff",
       key: intent.assignment,
       handoffId: intent.nextHandoffId,
+      launchId,
       model: expected.model,
       effort: expected.effort,
-      taskName: await (await import("./native_handoff.ts")).nativeTaskName(
-        intent.nextHandoffId,
-        current.repository,
-        target,
-        current.skill,
-        expected.model,
-        expected.effort,
-        current.prAction?.promptDigest,
-      ),
+      taskName,
       prompt,
     };
   }
@@ -658,6 +881,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
       runId,
       key: intent.assignment,
       transferId,
+      launchId: launchId!,
       model: expected.model,
       cwd: intent.worktree,
       prompt,
@@ -693,7 +917,7 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     ...reportedTurn(outcome),
   };
   if (outcome.worktree !== intent.worktree) delete evidence.reportedModel;
-  await recordTransferOutcome(
+  const after = await recordTransferOutcome(
     runId,
     transferId,
     intent.assignment,
@@ -701,8 +925,16 @@ export async function launchOpusTransfer(runId: string, transferId: string, opti
     evidence,
     undefined,
     options.director,
+    launchId,
   );
-  return outcome;
+  // A launch that was refused before it started leaves the transfer ready for a new one.
+  return after.transferIntents?.find((item) => item.id === transferId)?.status === "verified"
+    ? {
+      evidence: { notStarted: true },
+      turn: "failed",
+      ...(outcome.refusal ? { refusal: outcome.refusal } : {}),
+    }
+    : outcome;
 }
 
 /** Recover an interrupted transfer by observing the guarded edit before retrying it. */
@@ -759,39 +991,15 @@ export async function reconcileOpusTransfer(runId: string, transferId: string, o
   ) {
     throw new DirectorRefusal("unreadable", "Transfer evidence changed while interrupted");
   }
-  if (current.skill === "work-issue") {
-    let issue = await options.pickup.readIssue(current.repository, current.number);
-    validateIssue(issue, current.repository, current.number);
-    const models = issue.labels.filter((label) => loadModelLabels().has(label));
-    if (
-      models.length !== 1 ||
-      ![intent.previousLabel, intent.workerLabel].includes(models[0] as "Opus" | "Neon" | "Terra")
-    ) throw new DirectorRefusal("conflict", "The model assignment changed while interrupted");
-    const original = models[0] === intent.previousLabel
-      ? issue.labels
-      : [...issue.labels.filter((label) => label !== intent.workerLabel), intent.previousLabel];
-    if (await digest(normalized(issue, original)) !== intent.metadataDigest) {
-      throw new DirectorRefusal("conflict", "Issue metadata changed while interrupted");
-    }
-    if (models[0] === intent.previousLabel) {
-      await options.pickup.editLabels(
-        current.repository,
-        current.number,
-        intent.previousLabel,
-        intent.workerLabel,
-      );
-      issue = await options.pickup.readIssue(current.repository, current.number);
-      validateIssue(issue, current.repository, current.number);
-      if (
-        issue.labels.filter((label) => label === intent.workerLabel).length !== 1 ||
-        await digest(normalized(issue, [
-            ...issue.labels.filter((label) => label !== intent.workerLabel),
-            intent.previousLabel,
-          ])) !== intent.metadataDigest
-      ) {
-        throw new DirectorRefusal("unreadable", "The transfer label readback was ambiguous");
-      }
-    }
-  }
-  await advanceTransferIntent(runId, transferId, "intended", "verified", options.director);
+  await advanceTransferIntent(
+    runId,
+    transferId,
+    "intended",
+    "verified",
+    options.director,
+    undefined,
+    report,
+    current.skill === "work-issue" ? labelEdit(intent, current, options.pickup) : undefined,
+    transferChecks(intent, previous, await transferFolder(intent, options), options),
+  );
 }

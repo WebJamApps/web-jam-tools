@@ -153,10 +153,12 @@ Deno.test("Gemini quota parser requires complete fresh buckets and never treats 
     parseAgyGeminiCapacity(usage([bucket("weekly", 0.006), bucket("5h", 0.5)]), now).status,
     "available",
   );
-  assertEquals(parseAgyBalances(usage([bucket("weekly", 0.006), bucket("5h", 0.5)]), now).gemini, {
+  const sooner = { ...bucket("5h", 0.5), reset_time: "2026-12-18T13:00:00Z" };
+  assertEquals(parseAgyBalances(usage([bucket("weekly", 0.006), sooner]), now).gemini, {
     status: "available",
     weekly: 0.006,
     fiveHour: 0.5,
+    resetAt: "2026-12-18T13:00:00.000Z",
   });
   assertEquals(parseGeminiUsage(usage([bucket("weekly", 0), bucket("5h", 0.5)]), now), {
     status: "exhausted",

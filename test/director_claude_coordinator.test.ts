@@ -41,6 +41,8 @@ import {
 } from "../src/director/record.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { directorCommand } from "../scripts/director.ts";
+import { attestPlan, challengePlan, readAssessedPlan } from "../src/director/plan_assessment.ts";
+import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { confirmAnswer } from "../src/director/question_reply.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
@@ -2339,3 +2341,40 @@ for (const tool of QUESTION_HOSTS) {
       assert(created);
     }));
 }
+
+// Terminal ownership and sibling activity are proven through a shared Codex server only for a Codex
+// caller, so a Claude Code coordinator plans in its own pane without any Codex thread.
+opus("planning from Claude Code in a tmux pane needs no Codex thread", async (claude) => {
+  await claude.start("epic 2352");
+  let sharedServerReads = 0;
+  const director = claude.options({
+    readTmuxPane: () =>
+      Promise.resolve({
+        socketPath: "/tmp/director-fixture.sock",
+        serverPid: 4242,
+        paneId: "%7",
+        paneTty: "/dev/pts/7",
+        panePid: 999,
+      }),
+    readCallerPids: () => Promise.resolve([1234, 999]),
+    verifySharedCodexTerminal: () => {
+      sharedServerReads++;
+      return Promise.reject(new Error("unused"));
+    },
+    readCodexAccount: () => Promise.resolve(undefined),
+  }, { TMUX: "/tmp/director-fixture.sock,4242,0", TMUX_PANE: "%7" });
+  assertEquals(director.env!("CODEX_THREAD_ID"), undefined);
+  const { runId } = await startRun(EPIC_SCOPE, director);
+  // No listing or capacity stands in here, so the installed readers answer.
+  const source = { inspect: () => Promise.resolve("clean" as const) };
+  const { digest } = await challengePlan(runId, discoverFixture, director, source);
+  await attestPlan(
+    runId,
+    { digest, places: 2, minimums: {}, choices: [] },
+    discoverFixture,
+    director,
+    source,
+  );
+  await readAssessedPlan(runId, discoverFixture, director, source);
+  assertEquals(sharedServerReads, 0);
+});
