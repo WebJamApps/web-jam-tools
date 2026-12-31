@@ -578,7 +578,25 @@ export interface PendingQuestion {
   /** When Director saved the question. Josh can answer it only after that. */
   savedAt?: string;
   /** `reply` is the message from Josh that supplied the text. */
-  answer?: { text: string; answeredAt: string; reply?: ReplyRef };
+  answer?: {
+    text: string;
+    answeredAt: string;
+    reply?: ReplyRef;
+    /** What the coordinator read in words that pick none of the choices. */
+    reading?: string;
+    /** The earlier message from Josh that the reading follows. */
+    direction?: { text: string; reply: ReplyRef };
+  };
+  /** The one follow-up after an unclear reply. Show it in place of the question. */
+  followUp?: {
+    text: string;
+    askedAt: string;
+    /** Every question that the unclear reply could have been about. */
+    about: string[];
+    reply?: ReplyRef;
+  };
+  /** What is still unknown after an unclear reply to the follow-up. */
+  missing?: { text: string; reply: ReplyRef };
 }
 
 export function sameRepairPushBinding(
@@ -1277,6 +1295,14 @@ function checkScope(value: unknown): void {
       )
     ) fail("scope.workerRestriction", "must name known model labels");
   }
+}
+
+function checkReply(value: unknown, where: string): void {
+  if (!isObj(value)) fail(where, "must be an object");
+  oneOf(value.tool, COORDINATOR_TOOLS, `${where}.tool`);
+  text(value.sessionId, `${where}.sessionId`);
+  text(value.messageId, `${where}.messageId`);
+  text(value.timestamp, `${where}.timestamp`);
 }
 
 function checkCoordinator(value: unknown, where: string): void {
@@ -2796,14 +2822,34 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (!isObj(item.answer)) fail(`pendingQuestions[${index}].answer`, "must be an object");
       text(item.answer.text, `pendingQuestions[${index}].answer.text`);
       text(item.answer.answeredAt, `pendingQuestions[${index}].answer.answeredAt`);
-      const reply = item.answer.reply, where = `pendingQuestions[${index}].answer.reply`;
-      if (reply !== undefined) {
-        if (!isObj(reply)) fail(where, "must be an object");
-        oneOf(reply.tool, COORDINATOR_TOOLS, `${where}.tool`);
-        text(reply.sessionId, `${where}.sessionId`);
-        text(reply.messageId, `${where}.messageId`);
-        text(reply.timestamp, `${where}.timestamp`);
+      const { reply, reading, direction } = item.answer,
+        where = `pendingQuestions[${index}].answer`;
+      if (reply !== undefined) checkReply(reply, `${where}.reply`);
+      optionalText(reading, `${where}.reading`);
+      if (reading !== undefined && reply === undefined) fail(`${where}.reading`, "needs a reply");
+      if (direction !== undefined) {
+        if (!isObj(direction)) fail(`${where}.direction`, "must be an object");
+        text(direction.text, `${where}.direction.text`);
+        checkReply(direction.reply, `${where}.direction.reply`);
       }
+    }
+    if (item.followUp !== undefined) {
+      const where = `pendingQuestions[${index}].followUp`;
+      if (!isObj(item.followUp)) fail(where, "must be an object");
+      text(item.followUp.text, `${where}.text`);
+      text(item.followUp.askedAt, `${where}.askedAt`);
+      const { about, reply } = item.followUp;
+      if (!Array.isArray(about) || !about.includes(item.id)) {
+        fail(`${where}.about`, "must name this question");
+      }
+      about.forEach((id) => text(id, `${where}.about`));
+      if (reply !== undefined) checkReply(reply, `${where}.reply`);
+    }
+    if (item.missing !== undefined) {
+      const where = `pendingQuestions[${index}].missing`;
+      if (!isObj(item.missing) || item.followUp === undefined) fail(where, "needs a follow-up");
+      text(item.missing.text, `${where}.text`);
+      checkReply(item.missing.reply, `${where}.reply`);
     }
   });
   objects(value.decisions, "decisions").forEach((item, index) => {
@@ -5391,6 +5437,8 @@ export function answerQuestion(
   answer: string,
   now: string,
   reply?: ReplyRef,
+  /** The coordinator's reading of words that pick none of the choices. */
+  read: Pick<NonNullable<PendingQuestion["answer"]>, "reading" | "direction"> = {},
 ): RunRecord {
   const next = copy(record);
   const question = next.pendingQuestions.find((item) => item.id === id);
@@ -5405,7 +5453,7 @@ export function answerQuestion(
       throw new RecordRuleError("That reply already answered another question");
     }
   }
-  question.answer = { text: answer, answeredAt: now, ...(reply ? { reply } : {}) };
+  question.answer = { text: answer, answeredAt: now, ...(reply ? { reply } : {}), ...read };
   return next;
 }
 

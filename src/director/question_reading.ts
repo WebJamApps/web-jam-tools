@@ -1,0 +1,397 @@
+/**
+ * Read a reply that picks none of a question's choices ("When no listed choice fits" in
+ * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ *
+ * The coordinator judges what Josh's words mean. Which messages are his, when he sent them and
+ * which question they can settle are checked here.
+ */
+import {
+  type ConversationMessage,
+  type HumanMessage,
+  type readConversation,
+  skillCallIn,
+} from "./human_messages.ts";
+import { DirectorRefusal } from "./identity.ts";
+import { invocationDigest } from "./invocation.ts";
+import { plainQuestion } from "./question_reply.ts";
+import {
+  type CoordinatorRecord,
+  type PendingQuestion,
+  questionHold,
+  type ReplyRef,
+  type RunRecord,
+} from "./record.ts";
+
+/** One message from Josh, with the questions he was shown just before he sent it. */
+interface JoshMessage {
+  /** Names the session as well, because two sessions can number their messages alike. */
+  ref: string;
+  timestamp: string;
+  text: string;
+  /** The questions shown since his previous message in that session. */
+  asked: string[];
+  /** He started or resumed work with it, so it is never a reply. */
+  command?: true;
+  /** The end of what he was shown last, for a message sent since the question was asked. */
+  shown?: string;
+}
+
+export interface ReplyEvidence {
+  runId: string;
+  question: PendingQuestion;
+  holds: string;
+  /** Every unanswered question in an unfinished run, for judging which one his words fit. */
+  open: { id: string; runId: string; text: string }[];
+  /** Everything Josh sent to this run's coordinators, oldest first. */
+  messages: JoshMessage[];
+  /** Sessions that may hold his reply but cannot be read. */
+  unreadable: string[];
+  digest: string;
+}
+
+/** A question or a choice that asks for a force push. A mention of one in passing is not enough. */
+const ASKS_FORCE_PUSH = /^[\s\d.)*_-]*force(?:\s+|-)push|\bforce(?:\s+|-)push[^.?!\n]*\?/im;
+const FORCE_PUSH_REPLY =
+  /^\s*(?:(?:yes|please|could you|can you|go ahead and)[,:]?\s+)*force(?:\s+|-)push\s/i;
+
+const refOf = ({ tool, sessionId, messageId }: Omit<ReplyRef, "timestamp">) =>
+  `${tool}/${sessionId}/${messageId}`;
+
+/** The choices that a question lists, without their numbers. */
+const choices = (text: string): string[] =>
+  [...text.matchAll(/^\s*\d+[.)]\s+(.+)$/gm)].map(([, choice]) =>
+    plainQuestion(choice).toLowerCase()
+  );
+
+/** Whether two texts ask the same thing or offer the same choices. Any question can offer yes or no. */
+export function repeatsQuestion(one: string, other: string): boolean {
+  if (plainQuestion(one).toLowerCase() === plainQuestion(other).toLowerCase()) return true;
+  const offered = choices(one).sort();
+  return offered.some((choice) => !/^(?:yes|no)\W*$/.test(choice)) &&
+    offered.join("\n") === choices(other).sort().join("\n");
+}
+
+const refuse = (message: string) => new DirectorRefusal("conflict", message);
+
+/** Refuse the questions that only their own exact reply or a verified reading can settle. */
+function requireReadable(question: PendingQuestion): void {
+  if (question.allowance) {
+    throw refuse(
+      `This question is about ${question.allowance} capacity; only a verified reading settles it`,
+    );
+  }
+  if (question.repairPush || ASKS_FORCE_PUSH.test(question.text)) {
+    throw refuse("A force push keeps its own exact reply; use answer");
+  }
+}
+
+const sessionName = (
+  { tool = "codex", sessionId }: Pick<CoordinatorRecord, "tool" | "sessionId">,
+) => `${tool} ${sessionId}`;
+
+/** Collect what Josh sent to every coordinator session recorded for the run. Changes nothing. */
+export async function replyEvidence(
+  record: RunRecord,
+  others: readonly RunRecord[],
+  questionId: string,
+  read: typeof readConversation,
+  env?: (name: string) => string | undefined,
+): Promise<ReplyEvidence> {
+  const matches = record.pendingQuestions.filter(({ id }) => id === questionId);
+  if (matches.length !== 1) throw refuse(`No single question ${questionId} is saved in this run`);
+  const [question] = matches;
+  requireReadable(question);
+  // Saving an older record stamps its questions with a later time, so count from the asking.
+  const asked = Date.parse(question.askedAt);
+  if (!Number.isFinite(asked)) throw refuse("When this question was asked is unknown");
+
+  const owners = [...record.previousCoordinators, record.coordinator];
+  const since = Math.min(
+    ...owners.map(({ invocation, since }) => Date.parse(invocation?.timestamp ?? since)),
+  );
+  const current = sessionName(record.coordinator);
+  const sessions = [...new Map(owners.map((owner) => [sessionName(owner), owner])).values()];
+  const runs = [record, ...others];
+  const questions = runs.flatMap((run) =>
+    run.pendingQuestions.map((item) => ({ ...item, runId: run.runId }))
+  );
+  // Remove a longer wording first, so that a shorter one inside it is not counted as shown.
+  const wordings = questions.flatMap(({ id, text, followUp }) => [
+    { id, words: plainQuestion(text) },
+    ...(followUp?.about.map((about) => ({ id: about, words: plainQuestion(followUp.text) })) ?? []),
+  ]).filter(({ words }) => words);
+  const unique = [...new Set(wordings.map(({ words }) => words))]
+    .sort((a, b) => b.length - a.length);
+  const questionsIn = (texts: string[]): string[] => {
+    let shown = plainQuestion(texts.join("\n"));
+    const found = new Set<string>();
+    for (const words of unique) {
+      if (!shown.includes(words)) continue;
+      shown = shown.replaceAll(words, " ");
+      wordings.filter((item) => item.words === words).forEach(({ id }) => found.add(id));
+    }
+    return [...found];
+  };
+
+  const unreadable: string[] = [];
+  const messages: (JoshMessage & { at: number })[] = [];
+  const conversations = await Promise.all(sessions.map(async (owner) => {
+    const acting = sessionName(owner) === current;
+    const session = { tool: owner.tool ?? "codex" as const, sessionId: owner.sessionId };
+    return { owner, acting, rows: await read(session, { env, acting }).catch(() => undefined) };
+  }));
+  for (const { owner, acting, rows } of conversations) {
+    if (!rows) {
+      if (acting) {
+        throw new DirectorRefusal("unreadable", "The coordinator's own session cannot be read");
+      }
+      // One that ended before the question was asked cannot hold a reply to it.
+      const last = owners.findLast((item) => sessionName(item) === sessionName(owner))!;
+      if (!(Date.parse(last.endedAt ?? "") < asked)) unreadable.push(sessionName(owner));
+      continue;
+    }
+    messages.push(...sentIn(rows, owner, questionsIn, since, asked));
+  }
+  messages.sort((a, b) => a.at - b.at);
+  const evidence = {
+    runId: record.runId,
+    question,
+    holds: questionHold(question),
+    open: questions.filter(({ answer }) => !answer).map(({ id, runId, text }) => ({
+      id,
+      runId,
+      text,
+    })),
+    messages: messages.map(({ at: _, ...message }) => message),
+    unreadable,
+  };
+  return { ...evidence, digest: await invocationDigest(JSON.stringify(evidence)) };
+}
+
+function sentIn(
+  rows: readonly ConversationMessage[],
+  { tool = "codex", sessionId }: CoordinatorRecord,
+  questionsIn: (texts: string[]) => string[],
+  since: number,
+  asked: number,
+): (JoshMessage & { at: number })[] {
+  const sent: (JoshMessage & { at: number })[] = [];
+  let texts: string[] = [];
+  for (const row of rows) {
+    if ("shown" in row) {
+      if (row.shown.trim()) texts.push(row.shown);
+      continue;
+    }
+    const { messageId, timestamp, text }: HumanMessage = row.josh;
+    const at = Date.parse(timestamp);
+    if (at >= since) {
+      const shown = at >= asked ? texts.at(-1)?.slice(-500) : undefined;
+      sent.push({
+        ref: refOf({ tool, sessionId, messageId }),
+        timestamp,
+        text,
+        asked: questionsIn(texts),
+        ...(skillCallIn(row.josh) ? { command: true as const } : {}),
+        ...(shown ? { shown } : {}),
+        at,
+      });
+    }
+    texts = [];
+  }
+  return sent;
+}
+
+/** The coordinator's judgment. It gives exactly one of `reading`, `followUp` and `missing`. */
+interface Judgment {
+  digest: string;
+  /** Josh's reply. Only a follow-up about an unreadable session can leave it out. */
+  reply?: string;
+  /** Every open question that his words could be about. */
+  fits: string[];
+  /** He turned down every choice without naming another. */
+  rejects?: boolean;
+  /** What his words tell Director to do. */
+  reading?: string;
+  /** An earlier message with the direction that the reading follows. */
+  direction?: string;
+  /** One short question about what is still open, in different words. */
+  followUp?: string;
+  /** What is still unknown after an unclear reply to the follow-up. */
+  missing?: string;
+  /** Required when he sent anything after the reply. */
+  noLaterCorrection?: boolean;
+}
+
+const filled = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+
+function judgment(input: unknown): Judgment {
+  const value = (input ?? {}) as Record<string, unknown>;
+  const { digest, reply, fits, rejects, reading, direction, followUp, missing, noLaterCorrection } =
+    value;
+  const known = [
+    ...["digest", "reply", "fits", "rejects", "reading", "direction", "followUp", "missing"],
+    "noLaterCorrection",
+  ];
+  const outcomes = [reading, followUp, missing].filter((item) => item !== undefined);
+  if (
+    typeof input !== "object" || Array.isArray(input) ||
+    Object.keys(value).some((key) => !known.includes(key)) || !filled(digest) ||
+    !Array.isArray(fits) || !fits.length || !fits.every(filled) ||
+    outcomes.length !== 1 || !filled(outcomes[0]) ||
+    [reply, direction].some((item) => item !== undefined && !filled(item)) ||
+    [rejects, noLaterCorrection].some((item) => item !== undefined && typeof item !== "boolean") ||
+    (direction !== undefined && reading === undefined)
+  ) {
+    throw new Error(
+      "Give the digest, Josh's reply, every open question it fits and one of reading, followUp or missing",
+    );
+  }
+  return value as unknown as Judgment;
+}
+
+/** A follow-up asks about the difference. It never shows the question or his rejected choices. */
+function checkFollowUp(text: string, evidence: ReplyEvidence, rejects?: boolean): void {
+  const { question, open } = evidence, plain = plainQuestion(text).toLowerCase();
+  const opening = plainQuestion(question.text.trim().split("\n")[0]).toLowerCase();
+  if (!text.includes("?") || text.length > 300) {
+    throw refuse("Ask one short question about what is still open");
+  }
+  if (/save this answer/i.test(text)) {
+    throw refuse("Never offer to save Josh's words as his answer");
+  }
+  if (ASKS_FORCE_PUSH.test(text)) {
+    throw refuse("A force push keeps its own exact reply; use answer");
+  }
+  if (plain.includes(opening) || open.some((item) => repeatsQuestion(item.text, text))) {
+    throw refuse("Josh has already seen that question; ask about the difference in other words");
+  }
+  const offered = rejects
+    ? choices(question.text).find((choice) =>
+      ` ${plain.replace(/[^\w]+/g, " ")} `.includes(
+        ` ${choice.replace(/[^\w]+/g, " ").trim()} `,
+      )
+    )
+    : undefined;
+  if (offered) throw refuse(`Josh turned down "${offered}"; leave it out of the follow-up`);
+}
+
+/** The reference to save for one message. */
+function saved({ ref, timestamp }: JoshMessage): ReplyRef {
+  const [tool, sessionId, ...messageId] = ref.split("/");
+  return { tool: tool as ReplyRef["tool"], sessionId, messageId: messageId.join("/"), timestamp };
+}
+
+/**
+ * Apply one judgment to the question and return what changes in it, or undefined when the same
+ * judgment is already saved. The caller holds the run lock and has just read the evidence.
+ */
+export function judgeReply(
+  evidence: ReplyEvidence,
+  input: unknown,
+  now: string,
+): Pick<PendingQuestion, "answer" | "followUp" | "missing"> | undefined {
+  const given = judgment(input), { question } = evidence;
+  const { reading, followUp, missing } = given;
+  const find = (ref: string) => {
+    const [message, ...copies] = evidence.messages.filter((item) => item.ref === ref);
+    if (!message || copies.length) {
+      throw refuse("That message is not one of Josh's in this run's coordinator sessions");
+    }
+    return message;
+  };
+  const same = (ref?: ReplyRef) => given.reply === (ref && refOf(ref));
+  if (question.answer) {
+    if (reading !== undefined && same(question.answer.reply)) return undefined;
+    throw refuse("This question is already answered");
+  }
+  if (followUp !== undefined && question.followUp) {
+    if (question.followUp.text === followUp && same(question.followUp.reply)) return undefined;
+    throw refuse("Josh has already had one follow-up; hold this work and save what is missing");
+  }
+  if (missing !== undefined && question.missing?.text === missing && same(question.missing.reply)) {
+    return undefined;
+  }
+  if (evidence.digest !== given.digest) {
+    throw refuse("Josh's messages or the questions changed; read them again");
+  }
+  const { fits } = given;
+  if (
+    !fits.includes(question.id) ||
+    fits.some((id) => !evidence.open.some((item) => item.id === id))
+  ) {
+    throw refuse("Name this question and every other open question that his words fit");
+  }
+  const several = new Set(fits).size > 1;
+  if (reading !== undefined && several) {
+    throw refuse("His words fit more than one question; ask him which one he means");
+  }
+
+  const reply = given.reply === undefined ? undefined : find(given.reply);
+  // A reply to the follow-up counts even when an older session is gone. He was asked again.
+  const answersFollowUp = !!reply && !!question.followUp &&
+    Date.parse(reply.timestamp) > Date.parse(question.followUp.askedAt);
+  if (!reply) {
+    if (followUp === undefined || !evidence.unreadable.length) {
+      throw refuse("Name the message that replies to this question");
+    }
+  } else {
+    if (Date.parse(reply.timestamp) < Date.parse(question.askedAt)) {
+      throw refuse("That message was sent before this question was asked");
+    }
+    if (reply.command) {
+      throw refuse("A command to start or resume work is not a reply to this question");
+    }
+    if (FORCE_PUSH_REPLY.test(reply.text)) {
+      throw refuse("A force push keeps its own exact reply; use answer");
+    }
+    if (reply.asked.length && !fits.some((id) => reply.asked.includes(id))) {
+      throw refuse("That message answered another question");
+    }
+    const later = evidence.messages.slice(evidence.messages.indexOf(reply) + 1);
+    if (later.length && given.noLaterCorrection !== true) {
+      throw refuse("Josh sent more after that reply; read it and use his latest words");
+    }
+  }
+
+  if (missing !== undefined) {
+    if (!answersFollowUp) {
+      throw refuse("Ask Josh one follow-up before holding this work for a clearer reply");
+    }
+    return { missing: { text: missing, reply: saved(reply!) } };
+  }
+  if (followUp !== undefined) {
+    checkFollowUp(followUp, evidence, given.rejects);
+    return {
+      followUp: {
+        text: followUp,
+        askedAt: now,
+        about: [...new Set(fits)],
+        ...(reply ? { reply: saved(reply) } : {}),
+      },
+    };
+  }
+  if (evidence.unreadable.length && !answersFollowUp) {
+    throw new DirectorRefusal(
+      "unreadable",
+      `Josh's reply may be in a session that cannot be read (${
+        evidence.unreadable.join(", ")
+      }); say so and ask him once with a follow-up`,
+    );
+  }
+  const direction = given.direction === undefined ? undefined : find(given.direction);
+  if (direction && Date.parse(direction.timestamp) > Date.parse(reply!.timestamp)) {
+    throw refuse("That direction came after the reply; name it as the reply");
+  }
+  if (given.rejects && !direction) {
+    throw refuse("Josh turned the choices down; name his earlier direction or ask what he wants");
+  }
+  return {
+    answer: {
+      text: reply!.text,
+      answeredAt: now,
+      reply: saved(reply!),
+      reading: reading!,
+      ...(direction ? { direction: { text: direction.text, reply: saved(direction) } } : {}),
+    },
+  };
+}
