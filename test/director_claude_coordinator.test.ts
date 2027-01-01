@@ -2835,6 +2835,16 @@ for (const tool of QUESTION_HOSTS) {
       ["For PR 1 use Terra, not PR 2", 1, "names other work"],
       [`For PR 1 use Terra, not https://github.com/${ORDERED_REPO}/pull/2`, 1, "names other work"],
       [`Use Terra after https://github.com/${ORDERED_REPO}/pull/1`, 2, "answered another question"],
+      [
+        `For PR 1 use Terra, not PR 2 (https://github.com/${ORDERED_REPO}/pull/2)`,
+        1,
+        "names other work",
+      ],
+      [
+        `Use Terra after PR 1 (https://github.com/${ORDERED_REPO}/pull/1)`,
+        2,
+        "answered another question",
+      ],
       ["If possible use Terra for PR 1", 1, "names other work"],
       ["If possible, use Terra for PR 1", 1, "names other work"],
     ] as const
@@ -2871,11 +2881,18 @@ for (const tool of QUESTION_HOSTS) {
         "If possible use Terra for PR 1 and hold this PR",
         "If possible, use Terra for PR 1 and hold this PR",
         "If possible use Terra for PR 1 and hold PR 2",
+        "Use Terra for PR 1 and put PR 2 on hold",
+        "Use Terra for PR 1 and use Luna for PR 2",
+        // The number and the link name different pull requests.
+        `Use Terra for [PR 2](https://github.com/${ORDERED_REPO}/pull/1)`,
       ]
     ) {
       const reply = await run.say(text), reading = "Terra fixes it.";
       await run.refused("names other work", ids[1], reply, { reading });
       await run.refused("answered another question", ids[0], reply, { reading });
+      // Neither attempt used the reply up.
+      const latest = (await run.challenge(ids[1])).messages.at(-1)!;
+      assertEquals([latest.text, "settled" in latest, "unclear" in latest], [text, false, false]);
       assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]], text);
       await run.show("Who fixes PR 2?");
     }

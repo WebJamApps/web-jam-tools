@@ -91,12 +91,23 @@ const targetOf = ({ pullRequest, assignment }: PendingQuestion): string | undefi
  * whole, from any label or scheme in front of it to the page or comment at its end.
  */
 const NAMED =
-  /(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[[^[\]\n]{0,300}\]\()?(?:https?:\/\/)?(?:www\.)?github\.com\/(?<url>[\w.-]+\/[\w.-]+)\/(?<path>pull|issues)\/(?<a>\d+)(?:\/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)\s*(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:\/[\w.-]+)?)#(?<b>\d+)/gi;
+  /(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[(?<label>[^[\]\n]{0,300})\]\()?(?:https?:\/\/)?(?:www\.)?github\.com\/(?<url>[\w.-]+\/[\w.-]+)\/(?<path>pull|issues)\/(?<a>\d+)(?:\/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?(?:\s+"[^"\n]*"(?=\)))?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)\s*(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:\/[\w.-]+)?)#(?<b>\d+)/gi;
 
-interface Mention {
+/** One place where a text names work. A number and the link right after it are one place. */
+interface Span {
+  start: number;
+  end: number;
+  /** Where the words that lead up to it end. */
+  lead: number;
   numbers: number[];
   repo?: string;
   kind?: "pr" | "issue";
+  link: boolean;
+  /** Its number and its link, or the link's own label, name different work. */
+  conflict: boolean;
+}
+
+interface Mention extends Span {
   /** The words rule it out, as in "not PR 1". */
   excluded: boolean;
   /** It only compares or sets a time, as in "same as PR 1" or "once PR 1 is merged". */
@@ -105,8 +116,10 @@ interface Mention {
   direct: boolean;
   /** It is certainly no order of his: a report, or only part of a condition. */
   background: boolean;
-  /** What the words just before it tell Director to do with it, even when the rest is unclear. */
-  order?: "hold" | "work";
+  /** The words just before it tell Director to do something with it. */
+  ordered: boolean;
+  /** The first mention in the same list, as in "PR 1, PR 2 and PR 3". */
+  list: number;
 }
 
 const WORKERS = WORKER_LABELS.join("|");
@@ -139,12 +152,12 @@ const LIST_END = /^\s*(?:(?:merge|close|finish|land|pass)\b|[.,;:!?)]|$)/i;
 /** One of his orders, as in "use Terra for", "hold" or "Terra for", up to the work it is about. */
 const ORDER = new RegExp(
   String
-    .raw`(?<!\b(?:you|we|i|they|he|she|it|to|on)\s+)\b(?:(?<hold>hold|pause|keep|leave|skip|stop)|` +
+    .raw`(?<!\b(?:you|we|i|they|he|she|it|to|on)\s+)\b(?:hold|pause|keep|leave|skip|stop|` +
     String.raw`use|assign|give|send|put|pick|choose|try|go with|(?:have|let)\s+(?:${WORKERS})|` +
     String.raw`(?:${WORKERS})(?=\s+(?:for|on)(?:\s+the)?[\s*_"'(]*$))\b`,
   "gi",
 );
-const ANY_ORDER = `(?:${ORDER.source.replace("?<hold>", "?:")})`;
+const ANY_ORDER = `(?:${ORDER.source})`;
 /** A polite opening that sets no condition, as in "if possible" or "when you can, use Terra". */
 const COURTESY = new RegExp(
   String.raw`\b(?:if (?:(?:it|that)(?:['’]?s| is) )?(?:at all )?possible|` +
@@ -170,22 +183,107 @@ const MORE_THAN_CONDITION = new RegExp(
 /** What follows a condition that ends with the work it is about. */
 const CONDITION_END = new RegExp(String.raw`^[\s*_"')]*(?:$|[.,;:!?]|${ANY_ORDER})`, "i");
 
+type Work = Pick<Span, "numbers" | "repo" | "kind">;
+
+/** Whether two ways to name work can mean the same. A name without its owner fits any owner. */
+const sameRepo = (one?: string, two?: string) =>
+  !one || !two || one === two || one.endsWith(`/${two}`) || two.endsWith(`/${one}`);
+const sameWork = (one: Work, two: Work) =>
+  two.numbers.every((number) => one.numbers.includes(number)) && sameRepo(one.repo, two.repo) &&
+  (!one.kind || !two.kind || one.kind === two.kind);
+
+/** What joins a number to its own link, as in "PR 2 (https://...)" or "PR 2: https://...". */
+const APPOSED = new RegExp(
+  String
+    .raw`^[\s*_\x60]*(?:(?:[(<:=–—-]|(?:at|see|link|url|aka|namely|that is|that['’]?s)\b[:,]?|` +
+    String.raw`i\.e\.,?)[\s*_\x60]*)*$`,
+  "i",
+);
+/** A few words first, as in "PR 2 (see https://...)", or a comma. These can also add other work. */
+const LOOSELY_APPOSED = /^[\s*_`]*(?:,\s*|\([^()\n]{0,40})$/;
+/** A plain number right before a link, unless it picks a choice. */
+const BARE_LABEL =
+  /(?<![\w.#/-])(?<!\b(?:option|choice)\s+(?:number\s+)?)(\d+)\s*(?:[(<:–—-]\s*)*$/i;
+
+/** Every place where a text names work, with a number and its own link read as one. */
+function spans(text: string): Span[] {
+  const found: Span[] = [];
+  for (const match of text.matchAll(NAMED)) {
+    const { url, path, a, label, repo, b, kind, c, more } = match.groups!;
+    const word = (path ?? kind)?.toLowerCase(), name = (url ?? repo)?.toLowerCase();
+    const item: Span = {
+      start: match.index,
+      lead: match.index,
+      end: match.index + match[0].length,
+      numbers: [a ?? b ?? c, ...more?.match(/\d+/g) ?? []].map(Number),
+      ...(name ? { repo: name } : {}),
+      ...(word ? { kind: word.startsWith("issue") ? "issue" as const : "pr" as const } : {}),
+      link: !!url,
+      conflict: false,
+    };
+    const labels: Work[] = label ? spans(label) : [];
+    if (/^\W*\d+\W*$/.test(label ?? "")) labels.push({ numbers: [Number(label!.match(/\d+/))] });
+    item.conflict = labels.some((named) => !sameWork(named, item));
+    const last = found.at(-1), gap = text.slice(last?.end ?? 0, item.start);
+    const bare = item.link && BARE_LABEL.exec(gap);
+    if (bare) {
+      item.start = item.lead = (last?.end ?? 0) + bare.index;
+      item.conflict ||= Number(bare[1]) !== item.numbers[0];
+    }
+    // "(the link)" ends with its own bracket, and "([label](link))" has one more after it.
+    const open = /<|\]\(/.test(match[0]) || match[0].at(-1) !== ")";
+    const closing = open ? /^[\s*_`]*\)/.exec(text.slice(item.end))?.[0] : "";
+    const closes = closing !== undefined;
+    const inside = /^[\s*_`]*\(/.test(gap), same = !!last && sameWork(last, item);
+    const joins = !!last && !bare &&
+      ((item.link || inside && closes) && !(last.link && item.link && !same) && APPOSED.test(gap) ||
+        (item.link || inside) && same && LOOSELY_APPOSED.test(gap));
+    if (!joins) {
+      found.push(item);
+      continue;
+    }
+    // "Issue 5 (the link to its pull request)" names two things, and the same words lead up to both.
+    if (
+      !same && last.kind && item.kind && last.kind !== item.kind &&
+      last.numbers[0] !== item.numbers[0]
+    ) {
+      found.push({ ...item, lead: last.lead });
+      continue;
+    }
+    last.conflict ||= item.conflict || !same;
+    last.end = item.end + (inside ? closing ?? "" : "").length;
+    last.link ||= item.link;
+    last.kind ??= item.kind;
+    if (item.repo?.includes("/")) last.repo = item.repo;
+  }
+  return found;
+}
+
 /** His words with every mention blanked out, so that nothing inside a link is read as a word. */
-const masked = (text: string): string => text.replace(NAMED, (all) => "_".repeat(all.length));
+const masked = (text: string): string =>
+  spans(text).reduce(
+    (words, { start, end }) => words.slice(0, start) + "_".repeat(end - start) + words.slice(end),
+    text,
+  );
+/** The words of the clause that a text ends in. */
+const lastClause = (before: string): string => masked(before).split(/[.,;:!?()\n–—]/).at(-1)!;
 
 /** How his words lead up to a mention, and whether they give an order about it. */
-function leadUp(before: string, after: string): Pick<Mention, "order" | "direct" | "background"> {
-  const clause = masked(before).split(/[.,;:!?()\n–—]/).at(-1)!;
+function leadUp(
+  before: string,
+  after: string,
+): Pick<Mention, "ordered" | "direct" | "background"> {
+  const clause = lastClause(before);
   const condition = [...clause.matchAll(new RegExp(CONDITION, "gi"))].at(-1);
   const since = clause.slice(condition ? condition.index + condition[0].length : 0);
-  const orders = [...since.matchAll(ORDER)], last = orders.at(-1), report = REPORT.test(after);
+  const orders = [...since.matchAll(ORDER)], report = REPORT.test(after);
   // "If Luna is busy use Terra for PR 1" is an order. "If the others use Terra for PR 1" is not.
-  const ordered = !!last && COMPLETE.test(since.slice(0, orders[0].index));
+  const complete = orders.length > 0 && COMPLETE.test(since.slice(0, orders[0].index));
   return {
-    direct: !report && (!condition || ordered),
-    background: !last && (report ||
+    direct: !report && (!condition || complete),
+    background: !orders.length && (report ||
       !!condition && !MORE_THAN_CONDITION.test(since) && CONDITION_END.test(after)),
-    ...(last ? { order: last.groups!.hold ? "hold" as const : "work" as const } : {}),
+    ordered: orders.length > 0,
   };
 }
 
@@ -194,29 +292,61 @@ const SHOWN_WORK = /\bthis (?:PR|pull request|issue|one)\b|(?<=\w )here\b(?!['�
 
 function mentions(text: string): Mention[] {
   const found: Mention[] = [];
-  let end = 0;
-  for (const match of text.matchAll(NAMED)) {
-    const { url, path, a, repo, b, kind, c, more } = match.groups!;
-    const word = (path ?? kind)?.toLowerCase();
-    const before = text.slice(0, match.index), after = text.slice(match.index + match[0].length);
-    const joined = /^,?\s*(?:and|or|nor|&)\s*$/i.test(before.slice(end).trim());
-    const earlier = joined ? found.at(-1) : undefined;
+  for (const span of spans(text)) {
+    const before = text.slice(0, span.lead), after = text.slice(span.end);
+    const gap = text.slice(found.at(-1)?.end ?? 0, span.start).replace(/[*_`]/g, "").trim();
+    const earlier = /^,?\s*(?:and|or|nor|&)$/i.test(gap) ? found.at(-1) : undefined;
     const shared = REPORT.test(after) || LIST_END.test(after) ? earlier : undefined;
     const words = before.replace(COURTESY, " "), lead = leadUp(words, after);
+    // "After this fix (a link)" still sets a time, although the link stands in brackets.
+    const outside = words.replace(span.link ? /[(:–—-]\s*$/ : /\(\s*$/, " ");
     const excluded = EXCLUDED.test(words) || !!shared?.excluded;
     const aside = !excluded && (ASIDE.test(words) || !!shared?.aside);
     found.push({
-      numbers: [a ?? b ?? c, ...more?.match(/\d+/g) ?? []].map(Number),
-      ...(url || repo ? { repo: (url ?? repo).toLowerCase() } : {}),
-      ...(word ? { kind: word.startsWith("issue") ? "issue" as const : "pr" as const } : {}),
+      ...span,
       excluded,
       aside,
       ...lead,
-      direct: lead.direct && !excluded && !aside && !earlier?.aside,
+      direct: lead.direct && leadUp(outside, after).direct && !excluded && !aside &&
+        !earlier?.aside,
+      list: found.length && (earlier || gap === ",") ? found.at(-1)!.list : found.length,
     });
-    end = match.index + match[0].length;
   }
   return found;
+}
+
+const WORKER_NAMED = new RegExp(String.raw`\b(?:${WORKERS})\b`, "gi");
+/** Nothing more about the work just named. */
+const NO_MORE = /^[\s*_"'`)]*(?:$|[.,;!?\n])/;
+/** Words that can open a list whose order comes after it, as in "for PR 1 and PR 2 use Terra". */
+const OPENS_LIST =
+  /^[\s*_"'`]*(?:(?:and|so|then|please|yes|ok|okay|both|i think|as|for|on)\b\s*)*[\s*_"'`]*$/i;
+/** What can follow a list after its order. Anything else can be another order, for the last one. */
+const LIST_STOPS =
+  /^[\s*_"'`)]*(?:$|[.;!?\n]|,?\s*(?:once|until|when|while|if|after|because|since|please|thanks?|thank you|today|now|too|as well|both|instead|not)\b)/i;
+/** "PR 1 can wait" beside an order for other work changes nothing in that order. */
+const CAN_WAIT =
+  /^[\s*_"'`)]*(?:(?:can|could|should|will|must|has to)\s+wait|waits|(?:can |will )?comes? later|later)\s*(?:$|[.,;!?])/i;
+
+/** Whether one order certainly covers the whole list that holds these two mentions. */
+function shareOrder(text: string, all: Mention[], one: Mention, two: Mention): boolean {
+  if (one.list !== two.list) return false;
+  const list = all.filter((item) => item.list === one.list);
+  const before = lastClause(text.slice(0, list[0].start));
+  const after = masked(text.slice(list.at(-1)!.end)).split(/[.;!?\n]/)[0];
+  const workers = new Set(`${before} ${after}`.toLowerCase().match(WORKER_NAMED));
+  if (workers.size > 1 || /\brespectively\b|\bin that order\b/i.test(after)) return false;
+  return OPENS_LIST.test(before) ||
+    LIST_STOPS.test(text.slice(list.at(-1)!.end)) && !new RegExp(ANY_ORDER, "i").test(after);
+}
+
+/** Words that only compare or describe, as in "it's easier than PR 1". */
+const DESCRIBES = /^[\s*_"'`]*$|\b(?:it|its|it['’]s|which|that|that['’]s)\b|\bthan(?:\s+the)?\s*$/i;
+/** Whether his words could say what to do with this work, apart from a list that it is in. */
+function directed(text: string, { start, end, ordered }: Mention): boolean {
+  const clause = lastClause(text.slice(0, start));
+  return ordered || !NO_MORE.test(text.slice(end)) || clause.search(WORKER_NAMED) >= 0 ||
+    !DESCRIBES.test(clause);
 }
 
 /** Whether his words point at the work that he was just shown, such as "this PR". */
@@ -225,8 +355,6 @@ const pointsAtShown = (text: string): boolean =>
     const before = text.slice(0, index);
     return !EXCLUDED.test(before) && !ASIDE.test(before);
   });
-
-type Work = Pick<Mention, "numbers" | "repo" | "kind">;
 
 /** Whether a mention names exactly this target. */
 function names({ numbers, repo, kind }: Work, target: string): boolean {
@@ -244,36 +372,67 @@ const about = ({ numbers, repo }: Work, target: string): boolean =>
 const OPTION =
   /\b(?:option|choice)\s*(?:number\s*)?#?(\d+)\b(?!(?:\s*(?:,|and|or|&|to|through|-))+\s*#?\d)/gi;
 
+/** The numbers of the choices that a question lists. */
+const listedIn = (question: string): number[] =>
+  [...question.matchAll(/^\s*(\d+)[.)]\s/gm)].map(([, number]) => Number(number));
 /** His words without the labeled choices that the question lists, which are no other target. */
-function withoutChoices(text: string, question: string): string {
-  const listed = [...question.matchAll(/^\s*(\d+)[.)]\s/gm)].map(([, number]) => number);
-  return text.replace(OPTION, (label, number) => listed.includes(number) ? "" : label);
+const withoutChoices = (text: string, question: string): string =>
+  text.replace(OPTION, (label, number) => listedIn(question).includes(Number(number)) ? "" : label);
+
+/** A plain number that an order is about, as in "hold 2" or "use Terra for 1". */
+const ORDERED_NUMBER =
+  /\b(?:for|on|hold|pause|keep|leave|skip|stop|put)\s+(\d+)\b(?!\s*(?:[%:/]|\.\d|(?:more|of|hours?|hrs?|h|minutes?|mins?|days?|weeks?|times?|am|pm|commits?|files?|tests?)\b))/gi;
+
+/**
+ * Whether his words also say what to do with other work that an open question is about. One reading
+ * cannot cover two orders, even when both start work or both hold it. Words that leave this unclear
+ * settle neither question.
+ */
+function directsOther(text: string, mine: Mention[], all: Mention[], evidence: ReplyEvidence) {
+  const { question, open } = evidence, choices = listedIn(question.text);
+  const others = open.filter(({ id, target }) => id !== question.id && target)
+    .map(({ target }) => target!);
+  const plain = [...masked(text).matchAll(ORDERED_NUMBER)].map(([, number]) => Number(number));
+  if (
+    plain.some((number) =>
+      !choices.includes(number) && others.some((target) => about({ numbers: [number] }, target))
+    )
+  ) return true;
+  return all.some((item) => {
+    if (item.excluded || item.aside || item.background) return false;
+    if (!others.some((target) => about(item, target))) return false;
+    // "#1" can be one of the choices.
+    if (!item.repo && !item.kind && item.numbers.every((number) => choices.includes(number))) {
+      return false;
+    }
+    if (mine.some((own) => shareOrder(text, all, own, item))) return false;
+    const waits = CAN_WAIT.test(text.slice(item.end)) && !item.ordered &&
+      mine.some(({ ordered }) => ordered);
+    return !waits && directed(text, item);
+  });
 }
 
 /**
  * Whether his words name other work and not this question's own, so that they never settle it, even
  * when it was the last question he was shown. Work that the question itself brings up is no other.
  */
-function namesOtherWork({ text, asked: shown }: JoshMessage, evidence: ReplyEvidence): boolean {
+function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
   const { question, open } = evidence;
+  const text = withoutChoices(reply.text, question.text), all = mentions(text);
+  // A number and a link that disagree leave it open which work he means.
+  if (all.some(({ conflict }) => conflict)) return true;
   const own = [targetOf(question), question.assignment?.toLowerCase()].filter((target) =>
     target !== undefined
   );
   // Beside "this PR", a mention that is only background is no other work. An unclear one still is.
-  const here = shown.includes(question.id) && pointsAtShown(text);
-  const said = mentions(text).filter(({ repo, kind, excluded, aside, background }) =>
+  const here = reply.asked.includes(question.id) && pointsAtShown(text);
+  const said = all.filter(({ repo, kind, excluded, aside, background }) =>
     (repo || kind) && !aside && (excluded || !background || !here)
   );
   const asked = (item: Mention) =>
     open.some(({ id, target }) => id !== question.id && !!target && about(item, target));
   const mine = said.filter((item) => !item.excluded && own.some((target) => about(item, target)));
-  if (mine.length) {
-    // "Use Terra for PR 1 and hold PR 2" has one order for each, so one reading cannot cover it.
-    return said.some((item) =>
-      !item.excluded && !item.background && asked(item) &&
-      mine.some(({ order }) => (order === "hold") !== (item.order === "hold"))
-    );
-  }
+  if (mine.length) return directsOther(text, mine, all, evidence);
   // A question about the whole run has no work of its own. His words can still be for one other.
   if (!own.length) return said.length > 0 && said.every((item) => !item.excluded && asked(item));
   const [owner, name] = own[0].replace(/^pr:|#.*$/g, "").split("/");
@@ -300,10 +459,13 @@ function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvid
   const target = targetOf(question), all = mentions(text);
   const said = all.filter(({ excluded, aside }) => !excluded && !aside);
   if (
-    !target || pointsAtShown(text) ||
+    !target || pointsAtShown(text) || all.some(({ conflict }) => conflict) ||
     !said.some(({ repo, kind, direct }) => direct && (repo || kind)) ||
     !said.every((item) => names(item, target)) ||
-    all.some((item) => item.excluded && about(item, target))
+    all.some((item) => item.excluded && about(item, target)) ||
+    // "Use Terra after PR 1", with its link alone on the next line, still only sets a time.
+    all.some((item) => item.aside && about(item, target)) &&
+      !said.some((item) => directed(text, item))
   ) return false;
   const number = Number(target.split("#")[1]);
   // Numbers on their own, as in "hold 2", can name the other work too.

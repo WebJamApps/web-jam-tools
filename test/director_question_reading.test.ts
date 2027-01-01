@@ -262,3 +262,115 @@ Deno.test("a full link means the same as the pull request's number", () => {
     ]);
   }
 });
+
+Deno.test("separate directions for two pull requests settle neither, whatever they say", () => {
+  const directions = [
+    (work: string) => `use Terra for ${work}`,
+    (work: string) => `use Luna for ${work}`,
+    (work: string) => `hold ${work}`,
+    (work: string) => `put ${work} on hold`,
+    (work: string) => `${work} goes to Luna`,
+    (work: string) => `${work}: Terra`,
+    (work: string) => `Luna takes ${work}`,
+    (work: string) => `for ${work} use Terra`,
+    (work: string) => `close ${work}`,
+    (work: string) => `don't start ${work}`,
+  ];
+  const ways = [
+    (number: number) => `PR ${number}`,
+    URL_OF,
+    (number: number) => `PR ${number} (${URL_OF(number)})`,
+  ];
+  for (const first of directions) {
+    for (const second of directions.filter((item) => item !== first)) {
+      for (const joiner of [" and ", ", ", ". ", "; ", " but ", "\n"]) {
+        check(
+          [],
+          ways.flatMap((way) => [
+            first(way(1)) + joiner + second(way(2)),
+            first(way(2)) + joiner + second(way(1)),
+          ]),
+        );
+      }
+    }
+  }
+  check([], [
+    "Use Terra for PR 1 and PR 2 on hold",
+    "Use Terra for PR 1 and PR 2 goes to Luna",
+    "Use Terra for PR 1 and PR 2 but hold the second",
+    "Use Terra and Luna for PR 1 and PR 2",
+    "PR 1 and PR 2 go to Terra and Luna respectively",
+    "Use Terra for PRs 1 and 2 on hold",
+    "Use Terra for PR 1, and PR 2 can wait",
+    "Use Terra for #1 and put PR 2 on hold",
+    "Use Terra for 1 and put PR 2 on hold",
+  ]);
+});
+
+Deno.test("one direction for both, or a passing mention, still settles the one shown", () => {
+  check([2], [
+    "Use Terra for PR 1 and PR 2",
+    "Use Terra for PR 1, PR 2 and PR 3",
+    "Use Terra for PRs 1 and 2",
+    "Use Terra for PR 1 and PR 2 once PR 3 is merged",
+    "PR 1 and PR 2 go to Terra",
+    "For PR 1 and PR 2 use Terra",
+    "Hold PR 1 and PR 2",
+    "Put PR 2 on hold",
+    "Use Terra for PR 2, it's easier than PR 1",
+    "Use Terra for PR 2 because it builds on PR 1",
+    "Use Terra for PR 2 and hold PR 3",
+    "Use Terra for PR 2 in 1 hour",
+  ]);
+});
+
+Deno.test("a number and its own link are one pull request, and a mismatch settles neither", () => {
+  // The number comes first, so that a link to other work can be put behind it.
+  const pairs = [
+    (number: number, link: string) => `PR ${number} (${link})`,
+    (number: number, link: string) => `**PR ${number}** (${link})`,
+    (number: number, link: string) => `[PR ${number}](${link})`,
+    (number: number, link: string) => `[#${number}](${link})`,
+    (number: number, link: string) => `[${number}](${link})`,
+    (number: number, link: string) => `[PR ${number}](${link} "The fix")`,
+    (number: number, link: string) => `PR ${number} ([link](${link}))`,
+    (number: number, link: string) => `PR ${number} (see ${link})`,
+    (number: number, link: string) => `PR ${number}: ${link}`,
+    (number: number, link: string) => `PR ${number} - ${link}`,
+    (number: number, link: string) => `PR ${number} <${link}>`,
+    (number: number, link: string) => `web-jam-tools#${number} (${link})`,
+    (number: number, link: string) => `${link} (PR ${number})`,
+  ];
+  for (const pair of pairs) {
+    const [one, two] = [pair(1, URL_OF(1)), pair(2, URL_OF(2))];
+    const [clash, other] = [pair(2, URL_OF(1)), pair(1, URL_OF(2))];
+    check([1], [
+      `For PR 1 use Terra, not ${two}`,
+      `For ${one} use Terra, not ${two}`,
+      `Use Terra for ${one}`,
+      `Use Terra for ${one} once ${two} is merged`,
+    ]);
+    check([2], [
+      `Use Terra after ${one}`,
+      `Use Terra once ${one} is merged`,
+      `Terra, same as ${one}`,
+      `Use Terra for ${two}, not ${one}`,
+    ]);
+    check(
+      [],
+      [clash, other].flatMap((work) => [
+        `Use Terra for ${work}`,
+        `Use Terra after ${work}`,
+        `For PR 1 use Terra, not ${work}`,
+        `Hold ${work}`,
+      ]),
+    );
+  }
+  // A link behind other words keeps the words in front of those.
+  check([], [
+    `Use Terra after this fix (${URL_OF(1)})`,
+    `Use Terra after the login fix: ${URL_OF(1)}`,
+    `Use Terra after PR 1. ${URL_OF(1)}`,
+    `For PR 1 use Terra, not the other one (${URL_OF(2)})`,
+  ]);
+});
