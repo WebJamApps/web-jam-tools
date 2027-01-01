@@ -42,7 +42,8 @@ export type RunScope =
   | { kind: "prs"; repository: string; goal: string; order?: "oldest-first" };
 
 /** The tools whose sessions can coordinate a run. */
-export type CoordinatorTool = "codex" | "claude-code";
+export type CoordinatorTool = "codex" | "claude-code" | "agy";
+const COORDINATOR_TOOLS: readonly CoordinatorTool[] = ["codex", "claude-code", "agy"];
 
 export interface CoordinatorRecord {
   /** The tool that holds the session. Records saved before Claude Code could coordinate omit it. */
@@ -1280,7 +1281,7 @@ function checkScope(value: unknown): void {
 
 function checkCoordinator(value: unknown, where: string): void {
   if (!isObj(value)) fail(where, "must be an object");
-  if (value.tool !== undefined) oneOf(value.tool, ["codex", "claude-code"], `${where}.tool`);
+  if (value.tool !== undefined) oneOf(value.tool, COORDINATOR_TOOLS, `${where}.tool`);
   text(value.sessionId, `${where}.sessionId`);
   text(value.author, `${where}.author`);
   text(value.since, `${where}.since`);
@@ -2798,7 +2799,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       const reply = item.answer.reply, where = `pendingQuestions[${index}].answer.reply`;
       if (reply !== undefined) {
         if (!isObj(reply)) fail(where, "must be an object");
-        oneOf(reply.tool, ["codex", "claude-code"], `${where}.tool`);
+        oneOf(reply.tool, COORDINATOR_TOOLS, `${where}.tool`);
         text(reply.sessionId, `${where}.sessionId`);
         text(reply.messageId, `${where}.messageId`);
         text(reply.timestamp, `${where}.timestamp`);
@@ -2816,7 +2817,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
     text(item.target, `approvals[${index}].target`);
     oneOf(item.scope, ["run", "session", "force-push"], `approvals[${index}].scope`);
     if (item.tool !== undefined) {
-      oneOf(item.tool, ["codex", "claude-code"], `approvals[${index}].tool`);
+      oneOf(item.tool, COORDINATOR_TOOLS, `approvals[${index}].tool`);
     }
     text(item.sessionId, `approvals[${index}].sessionId`);
     text(item.recordedAt, `approvals[${index}].recordedAt`);
@@ -5377,6 +5378,12 @@ export function resolveUsageLimit(record: RunRecord, id: string, now: string): R
   return next;
 }
 
+/** Whether two reply references identify the exact same message in the same tool and session. */
+export function sameReplyRef(a: ReplyRef | undefined, b: ReplyRef | undefined): boolean {
+  if (!a || !b) return false;
+  return a.tool === b.tool && a.sessionId === b.sessionId && a.messageId === b.messageId;
+}
+
 /** Record Josh's answer as the coordinator received it. Nothing a worker sends is an answer. */
 export function answerQuestion(
   record: RunRecord,
@@ -5394,7 +5401,7 @@ export function answerQuestion(
     if (!(sent >= Date.parse(question.askedAt))) {
       throw new RecordRuleError(`That reply was sent before question ${id} was asked`);
     }
-    if (next.pendingQuestions.some((item) => item.answer?.reply?.messageId === reply.messageId)) {
+    if (next.pendingQuestions.some((item) => sameReplyRef(item.answer?.reply, reply))) {
       throw new RecordRuleError("That reply already answered another question");
     }
   }

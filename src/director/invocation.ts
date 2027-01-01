@@ -35,6 +35,17 @@ export async function invocationDigest(text: string): Promise<string> {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+function isDirectorCommandFor(
+  tool: CoordinatorIdentity["tool"],
+  call: { name: string; text: string },
+): boolean {
+  if (tool === "agy") {
+    return call.text.trimStart().startsWith("/") &&
+      (call.name === "director" || call.name === "webjam-tasks:director");
+  }
+  return call.name.split(":").at(-1) === "director";
+}
+
 export async function readDirectorInvocation(
   identity: CoordinatorIdentity,
   options: CoordinatorCheckOptions = {},
@@ -44,18 +55,40 @@ export async function readDirectorInvocation(
   if (env("WJT_UNATTENDED") === "1") {
     throw new Error("An unattended session cannot authorize a Director run");
   }
-  const current = env(identity.tool === "codex" ? "CODEX_THREAD_ID" : "CLAUDE_CODE_SESSION_ID");
+  const current = env(
+    identity.tool === "codex"
+      ? "CODEX_THREAD_ID"
+      : identity.tool === "claude-code"
+      ? "CLAUDE_CODE_SESSION_ID"
+      : "AGY_CONVERSATION_ID",
+  );
+  let unmatchedAgyReason: string | undefined;
+  let unmatchedAgyStep = -1;
   const call = latestHumanSkillCall(
-    await readHumanMessages(identity, { env, recordingRefusal: purpose === "record-refusal" }),
+    await readHumanMessages(identity, {
+      env,
+      recordingRefusal: purpose === "record-refusal",
+      onUnmatchedAgyDirector: (step, reason) => {
+        unmatchedAgyStep = step;
+        unmatchedAgyReason = reason;
+      },
+    }),
   );
   if (
+    current === identity.sessionId && identity.tool === "agy" && unmatchedAgyReason &&
+    (!call || !isDirectorCommandFor(identity.tool, call) ||
+      Number(call.messageId) < unmatchedAgyStep)
+  ) {
+    throw new Error(unmatchedAgyReason);
+  }
+  if (
     current !== identity.sessionId || !call ||
-    call.name.split(":").at(-1) !== "director" || call.cancelled
+    !isDirectorCommandFor(identity.tool, call) || call.cancelled
   ) {
     throw new Error("The current human Director invocation is missing, changed or cancelled");
   }
   // A watcher left over from before Josh's latest request does not act for that request.
-  if (identity.tool === "claude-code" && call.beforeCall !== true) {
+  if ((identity.tool === "claude-code" || identity.tool === "agy") && call.beforeCall !== true) {
     throw new Error("This command started before the current Director request");
   }
   const digest = await invocationDigest(call.text);
@@ -359,7 +392,7 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
 
 /** A new session/invocation must expressly resume the selected run; bare resume is unique-only. */
 export function namesResume(
-  invocation: DirectorInvocation,
+  invocation: Pick<DirectorInvocation, "arguments">,
   runId: string,
   unique: boolean,
 ): boolean {
@@ -417,7 +450,7 @@ export async function verifyListRequest(
     const sent = messages.filter((message) => message.messageId === saved.messageId);
     const call = sent.length === 1 ? skillCallIn(sent[0]) : null;
     if (
-      !call || call.name.split(":").at(-1) !== "director" ||
+      !call || !isDirectorCommandFor(owner.tool ?? "codex", call) ||
       sent[0].timestamp !== saved.timestamp || await invocationDigest(call.text) !== saved.digest
     ) throw new Error("A request that controlled this run is missing from its session");
     const invocation = { ...saved, sessionId: owner.sessionId, arguments: call.arguments };
@@ -445,7 +478,7 @@ export async function verifyListRequest(
     const { arguments: _, ...request } = invocation;
     const restriction = laterLimit(
       sessions,
-      saved,
+      { sessionKey: session, messageId: saved.messageId, timestamp: saved.timestamp },
       run.coordinator.invocation!.timestamp,
     );
     return { ...request, generation: owner.generation, ...(restriction ? { restriction } : {}) };
@@ -456,15 +489,18 @@ export async function verifyListRequest(
 /** Refuse work that Josh called off after his latest request, and return every limit on pushing. */
 function laterLimit(
   sessions: Map<string, HumanMessage[]>,
-  request: { messageId: string; timestamp: string },
+  request: { sessionKey: string; messageId: string; timestamp: string },
   controlledAt: string,
 ): string | undefined {
   const limits: { at: number; text: string }[] = [];
-  for (const messages of sessions.values()) {
+  for (const [sessionKey, messages] of sessions.entries()) {
     for (const message of saidToDirector(messages)) {
       const at = Date.parse(message.timestamp);
       // The request itself was read in full when it was matched with the run.
-      if (message.messageId === request.messageId || at < Date.parse(request.timestamp)) continue;
+      if (
+        (sessionKey === request.sessionKey && message.messageId === request.messageId) ||
+        at < Date.parse(request.timestamp)
+      ) continue;
       const text = skillCallIn(message)?.arguments ?? message.text;
       if (at >= Date.parse(controlledAt) && callsOff(text)) {
         throw new Error("Josh called off this pull request run after his latest request");

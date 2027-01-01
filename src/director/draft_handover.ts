@@ -518,7 +518,7 @@ async function readHandoverConversation(
   options: DirectorOptions,
 ) {
   const conversation = await (options.readConversation ?? readConversation)(identity, options);
-  const messages: Array<{ messageId: string; timestamp: string; text: string }> = [];
+  const messages: Array<Pick<HumanMessage, "messageId" | "timestamp" | "typedAt" | "text">> = [];
   const questions: HandoverQuestion[] = [];
   const turnQuestions = new Map<string, TurnQuestions>();
   let previous: HumanMessage | undefined;
@@ -531,12 +531,14 @@ async function readHandoverConversation(
     }
     const msg = item.josh;
     const sentAt = Date.parse(msg.timestamp);
+    // Antigravity may deliver a message well after Josh typed it, so he had not seen what came between.
+    const typedAt = msg.typedAt ?? sentAt;
     const prevAt = previous ? Date.parse(previous.timestamp) : undefined;
     if (msg.beforeCall !== false && Number.isFinite(sentAt) && sentAt >= since) {
       const allCoordinator = shownSincePrevious.length > 0 &&
         shownSincePrevious.every((entry) => entry.coordinator);
       const validTimes = shownSincePrevious.every((entry) =>
-        Number.isFinite(entry.sentAt) && entry.sentAt >= since && entry.sentAt <= sentAt &&
+        Number.isFinite(entry.sentAt) && entry.sentAt >= since && entry.sentAt <= typedAt &&
         (prevAt === undefined || entry.sentAt >= prevAt)
       );
       const turnList: HandoverQuestion[] = [];
@@ -555,7 +557,12 @@ async function readHandoverConversation(
         }
       }
       turnQuestions.set(msg.messageId, { allCoordinator, validTimes, questions: turnList });
-      messages.push({ messageId: msg.messageId, timestamp: msg.timestamp, text: msg.text });
+      messages.push({
+        messageId: msg.messageId,
+        timestamp: msg.timestamp,
+        ...(msg.typedAt === undefined ? {} : { typedAt: msg.typedAt }),
+        text: msg.text,
+      });
     }
     previous = msg;
     shownSincePrevious = [];
@@ -853,7 +860,8 @@ export async function attestDraftHandover(
     }
   }
 
-  const sentAt = Date.parse(message.timestamp);
+  // Antigravity may deliver the message well after Josh typed it.
+  const sentAt = message.typedAt ?? Date.parse(message.timestamp);
 
   const handedOver: Array<{
     repository: string;

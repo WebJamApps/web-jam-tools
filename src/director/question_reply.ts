@@ -96,6 +96,8 @@ export const confirmAnswer = (question: string, reply: string) =>
   `${question}\n\nSave this answer: "${reply}"?`;
 
 const time = (message: HumanMessage) => Date.parse(message.timestamp);
+const typedTime = (message: HumanMessage) =>
+  message.typedAt !== undefined ? message.typedAt : time(message);
 
 /**
  * Return the message from Josh if it answers this question and he has sent nothing about the
@@ -152,9 +154,11 @@ export function replyToQuestion(
     }
     const waiting = unconfirmed;
     unconfirmed = undefined;
+    const typed = typedTime(message);
     const valid = last !== undefined && asked.length === 1 && asked[0].wanted &&
       texts.every((text) => text.coordinator) && last.sentAt >= from &&
-      last.sentAt <= time(message) && !(previous && last.sentAt < time(previous));
+      last.sentAt <= time(message) && typed >= from && last.sentAt <= typed &&
+      !(previous && last.sentAt < time(previous));
     if (valid && last.shown === question.text) {
       const start = previous ? Math.max(since, time(previous)) : since;
       if (isBoundRepair) {

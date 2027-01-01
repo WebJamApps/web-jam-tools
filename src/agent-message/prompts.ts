@@ -19,6 +19,8 @@ export interface HumanMessage {
   text: string;
   messageId: string;
   timestamp: string;
+  /** Verified ms timestamp when the operator typed this message (Antigravity `history.jsonl`). */
+  typedAt?: number;
   /** Claude Code only: whether the tool itself recorded this as a skill command that Josh ran. */
   command?: boolean;
   /** Claude Code only: whether Josh sent this before the current command was called. */

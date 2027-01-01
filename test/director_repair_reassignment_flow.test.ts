@@ -6,6 +6,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { directorCommand } from "../scripts/director.ts";
+import { readHumanMessages } from "../src/director/human_messages.ts";
 import { activeAssignment, type Assignment } from "../src/director/record.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import {
@@ -390,6 +391,25 @@ Deno.test("installed reassignment commands preserve a stopped rebased repair and
       saved.record.pullRequests?.find((item) => item.pullRequest.number === 50)?.baseTip,
       latestBase,
     );
+    const history = await readHumanMessages({ tool: "codex", sessionId: SESSION_A }, director);
+    const reconcileAfter = (text: string) => {
+      const later = { text, messageId: crypto.randomUUID(), timestamp: new Date().toISOString() };
+      return directorCommand(["reconcile-repair-reassignment", run.runId, prepared.transferId], {
+        ...cli,
+        reassignmentSources: { ...sources, messages: () => Promise.resolve([...history, later]) },
+      });
+    };
+    await reconcileAfter("/webjam-tasks:director resume");
+    await reconcileAfter(`/webjam-tasks:director resume ${run.runId}`);
+    for (
+      const text of [
+        "/webjam-tasks:director resume another-run",
+        "/webjam-tasks:director resume and stop the repair",
+        "/other:director resume",
+      ]
+    ) {
+      await assertRejects(() => reconcileAfter(text), Error, "A later operator message");
+    }
     const priorMessages = await Deno.readTextFile(fx.sessionPath(SESSION_A));
     await fx.human(SESSION_A, "Do not reassign that repair");
     await assertRejects(

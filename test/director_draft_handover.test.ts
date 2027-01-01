@@ -7,6 +7,7 @@ import { type PrHistoryEntry } from "../src/director/pr_history.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
 import { type HandoverSource, verifyDraftHandover } from "../src/director/draft_handover.ts";
 import { DraftHold } from "../src/director/draft_publication.ts";
+import { readConversation } from "../src/director/human_messages.ts";
 import { latestFolder } from "../src/director/local_work.ts";
 import type { PullRequest } from "../src/director/pull_requests.ts";
 import { githubQueueFacts, type QueueRead } from "../src/director/queue_github.ts";
@@ -696,6 +697,57 @@ Deno.test("Josh's word is read again before use and covers what GitHub had when 
     );
     await at.handOver();
     assertEquals((await at.inspect()).activeAuthor, false);
+  }));
+
+Deno.test("a delayed Neon handover covers only drafts and commits present when Josh typed", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await handoverFixture(fx);
+    const typedAt = Date.now();
+    const messageId = await fx.human(SESSION_A, WORDS, new Date(typedAt + 30_000));
+    // Supply the verified history time alongside the transcript's delivery time.
+    at.director.readConversation = async (session, options) => {
+      const messages = await readConversation(session, options);
+      for (const item of messages) {
+        if ("josh" in item && item.josh.messageId === messageId) item.josh.typedAt = typedAt;
+      }
+      return messages;
+    };
+    const handOver = async () =>
+      await at.attest({ digest: (await at.challenge()).digest, messageId, fits: [7] });
+    at.received.set(at.pr.head, typedAt + 10_000);
+    await assertRejects(handOver, DraftHold, "its latest commit arrived after Josh's message");
+    at.received.set(at.pr.head, typedAt - 10_000);
+    const { createdAt } = at.pr;
+    at.pr.createdAt = new Date(typedAt + 5_000).toISOString();
+    await assertRejects(handOver, DraftHold, "it was opened after Josh's message");
+    assertEquals((await at.record()).draftHandovers, undefined);
+    at.pr.createdAt = createdAt;
+    await handOver();
+    assertEquals((await at.record()).draftHandovers?.[0].head, at.pr.head);
+  }));
+
+Deno.test("a delayed Neon answer covers only a question shown before Josh typed it", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await handoverFixture(fx);
+    const shownAt = Date.now();
+    const question = "Should I hand over web-jam-tools#7?";
+    await fx.shown(SESSION_A, question, new Date(shownAt));
+    const messageId = await fx.human(SESSION_A, "yes", new Date(shownAt + 30_000));
+    let typedAt = shownAt - 1_000;
+    at.director.readConversation = async (session, options) => {
+      const messages = await readConversation(session, options);
+      for (const item of messages) {
+        if ("josh" in item && item.josh.messageId === messageId) item.josh.typedAt = typedAt;
+      }
+      return messages;
+    };
+    const questions = async () =>
+      (await at.challenge() as unknown as { questions: Array<{ text: string }> })
+        .questions.map(({ text }) => text);
+    // Josh could not have been answering a question that appeared after he typed.
+    assertEquals(await questions(), []);
+    typedAt = shownAt + 1_000;
+    assertEquals(await questions(), [question]);
   }));
 
 Deno.test("a draft whose checkout is gone continues from the commit on GitHub", () =>
