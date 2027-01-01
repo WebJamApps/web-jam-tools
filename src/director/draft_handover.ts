@@ -160,7 +160,7 @@ const bareReply = (reply: string) =>
 
 /** Plain whole-reply refusals that never authorize a handover. */
 const WHOLE_REFUSAL =
-  /^(?:(?:no|nope|nah)(?: |$))*(?:(?:no|nope|nah)(?: way| not now| not yet| not those| not these| not that)?|none(?: of them)?|neither(?: of them)?|not yet|not now|hold(?: off| on)?|wait|cancel|stop|never ?mind|forget (?:it|that)|scratch that|dont|do not|(?:dont|do not) (?:do it|proceed|hand(?: them| it| that| those)? over|take(?: them| it| that| those)? over)|(?:leave|keep) (?:it|them|that|those)(?: alone| with (?:its|their) authors?)?|skip (?:it|them|that|those))(?: for now| yet)?$/;
+  /^(?:(?:no|nope|nah)(?: |$))*(?:(?:no|nope|nah)(?: way| not now| not yet| not those| not these| not that)?|none(?: of them)?|neither(?: of them)?|not yet|not now|hold(?: off| on)?|wait|cancel|stop|never ?mind|forget (?:it|that)|scratch that|dont|do not|(?:dont|do not) (?:do it|proceed|hand(?: them| it| that| those)? over|take(?: them| it| that| those)? over)|(?:leave|keep) (?:it|them|that|those)(?: alone| with (?:its|their) authors?)?|(?:skip|hold) (?:it|them|that|those))(?: for now| yet)?$/;
 
 function isHandoverRefusal(text: string): boolean {
   const answer = bareReply(text);
