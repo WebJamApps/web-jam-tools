@@ -95,11 +95,15 @@ const INFORMAL_RANGE =
   /\b(?:from|after|since)\s+`([0-9a-f]{7,40})`\s+(?:through|up to|to)\s+`([0-9a-f]{7,40})`/iu;
 const INFORMAL_END = /\b(?:through|up to|at)\s+`([0-9a-f]{7,40})`/iu;
 const INFORMAL_AFTER =
-  /^(?:$|[.;:)]|(?:\s+|,\s+)(?:because|following|plus|against|(?:in|on) this|again)\b)/iu;
-
-/** The sentences of a block, without the title that follows an issue's number. */
-const sentencesOf = (block: string) =>
-  block.replace(/(#\d+) "[^"]*"/g, "$1").split(/(?<=[.!?][*_]*)\s+/);
+  /^(?:$|[.;:)]|(?:\s+|,\s+)(?:because|plus|against|(?:in|on) this|again)\b)/iu;
+/** Words that set where the reading started or stopped, whatever they name. */
+const BOUND = String.raw`(?:after|since|from|following|starting|beginning|past|beyond|between|` +
+  String.raw`through|up to|until|till|before|prior to)`;
+/** A bound before the reason for the review, or one anywhere that names something in code. */
+const UNPROVEN_BOUND = new RegExp(
+  String.raw`^(?:(?!\bbecause\b).)*\b${BOUND}\b|\b(?:${BOUND}|to|at)\s+(?:[\w-]+\s+){0,2}\x60`,
+  "iu",
+);
 
 /** The bullets and paragraphs of one section, each on one line. */
 function sectionBlocks(body: string, heading: string): string[] {
@@ -134,6 +138,13 @@ const plain = (text: string) =>
   );
 
 /**
+ * The plain sentences of a block, without the title that follows an issue's number. Emphasis can
+ * span several sentences, so it goes before the block is split.
+ */
+const sentencesOf = (block: string) =>
+  plain(block).replace(/(#\d+) "[^"]*"/g, "$1").split(/(?<=[.!?][*_]*)\s+/).map(plain);
+
+/**
  * Whether a sentence by or about the reviewer, or about a commit, leaves some of the work out.
  * The order of the words never matters.
  */
@@ -144,11 +155,11 @@ const leavesOut = (sentence: string) =>
 
 /** Whether a block about the review leaves some of the work out. */
 const limits = (block: string) =>
-  sentencesOf(block).map(plain).some((item) => LEFT_OUT.test(item) || leavesOut(item));
+  sentencesOf(block).some((item) => LEFT_OUT.test(item) || leavesOut(item));
 
 /** The same for a block about the code, where only words about the review itself count. */
 const limitsAside = (block: string, about: RegExp) =>
-  sentencesOf(block).map(plain).some((item) =>
+  sentencesOf(block).some((item) =>
     about.test(item) && (LEFT_OUT.test(item) || REVIEWER.test(item) && NARROWED.test(item))
   );
 
@@ -156,29 +167,21 @@ const limitsAside = (block: string, about: RegExp) =>
  * Check a sentence without a formal range. Returns "none" when it does not say what was read,
  * "all" when it covers the whole pull request up to `commit` without naming a start, a `whole`
  * `StatedRange` when it names a start commit that `provenRange` must verify, or "part" otherwise.
+ * A start or an end that is not a commit ID cannot be verified, so it always gives "part".
  */
 function readWhole(sentence: string, commit: string): "none" | "all" | "part" | StatedRange {
   if (!READS.test(sentence)) return "none";
   if (!READS_ALL.test(sentence)) return "part";
-  const shas = [...sentence.matchAll(/`([0-9a-f]{7,40})`/g)].map((match) => match[1]);
-  if (shas.length === 0) return "all";
-  if (shas.length === 1) {
-    const end = INFORMAL_END.exec(sentence);
-    return end && commit.startsWith(end[1]) &&
-        INFORMAL_AFTER.test(sentence.slice(end.index + end[0].length))
-      ? "all"
-      : "part";
+  const range = INFORMAL_RANGE.exec(sentence);
+  const stated = range ?? INFORMAL_END.exec(sentence);
+  let rest = sentence;
+  if (stated) {
+    const after = sentence.slice(stated.index + stated[0].length);
+    if (!commit.startsWith(stated.at(-1)!) || !INFORMAL_AFTER.test(after)) return "part";
+    rest = `${sentence.slice(0, stated.index)} ${after}`;
   }
-  if (shas.length === 2) {
-    const range = INFORMAL_RANGE.exec(sentence);
-    if (
-      range && commit.startsWith(range[2]) &&
-      INFORMAL_AFTER.test(sentence.slice(range.index + range[0].length))
-    ) {
-      return { start: range[1], whole: true };
-    }
-  }
-  return "part";
+  if (COMMIT.test(rest) || UNPROVEN_BOUND.test(rest)) return "part";
+  return range ? { start: range[1], whole: true } : "all";
 }
 
 /** Read one sentence with a range, or undefined unless it plainly claims that range. */
@@ -220,13 +223,14 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
   const wholeClaims: StatedRange[] = [];
   // A second Scope row, or a range in another row, leaves it open which claim holds. Another row
   // describes its own check, so its words limit the claim only when they name a commit.
-  let limited = scopes > 1 || rows.some((row) => row.match(RANGE) || limitsAside(row, COMMIT));
+  let limited = scopes > 1 ||
+    rows.some((row) => plain(row).match(RANGE) || limitsAside(row, COMMIT));
   for (const block of [...changes, ...scope]) {
     const sentences = sentencesOf(block);
     const ranged = sentences.filter((sentence) => sentence.match(RANGE));
     if (FIXED.test(block) && !ranged.length) {
       // The first sentence is the fix. A later one can turn to the review without saying "I".
-      limited ||= limitsAside(block, ABOUT_REVIEW) || sentences.slice(1).map(plain).some(leavesOut);
+      limited ||= limitsAside(block, ABOUT_REVIEW) || sentences.slice(1).some(leavesOut);
     } else {
       limited ||= limits(block);
       for (const item of sentences) {
@@ -235,7 +239,7 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
           // Beside a range, "I checked the earlier fixes" in the changes is extra work.
           (!scope.includes(block) && !/\breviewed\b|\breview,? (?:of|covering)\b/i.test(item))
         ) continue;
-        const result = readWhole(plain(item), commit);
+        const result = readWhole(item, commit);
         if (result === "part") limited = true;
         else if (typeof result === "object") wholeClaims.push(result);
       }

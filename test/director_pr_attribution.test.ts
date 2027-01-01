@@ -806,6 +806,11 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           "_Skipped the tests._",
           "_Skipped_ the tests.",
           "__Skipped__ the tests.",
+          // Emphasis can span sentences.
+          "_Skipped the tests. All changes fit the issue._",
+          "**All changes fit the issue. Skipped the tests.**",
+          // A start or an end that is not a commit ID cannot be checked.
+          `Reviewed all commits after \`HEAD~1\` through \`${short(C)}\`.`,
           "Left the tests out.",
           "The tests were skipped.",
           "The code fits; only read the tests.",
@@ -888,6 +893,11 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         `First review of the full change from \`${short(T1)}\` through \`${short(C)}\`.`,
         `Reviewed all commits after \`${short(T1)}\` through \`${short(C)}\`.`,
         "All commits were reviewed.",
+        "_Reviewed all three commits. All changes fit the issue._",
+        "_Only the review_range_guard changed. `_skipped_` stays literal in code._",
+        `Reviewed all commits through \`${
+          short(C)
+        }\` because the branch moved after the last review.`,
         "Only the review_range_guard changed.",
         "Checked against the messaging design.",
         "Limited to the label tool and its tests.",
@@ -910,6 +920,8 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped("_Skipped_ the tests."),
         scoped("__Skipped__ the tests."),
         scoped(`_Skipped \`${short(B)}\`._`),
+        scoped("_Skipped the tests. All changes fit the issue._"),
+        scoped("__All changes fit the issue. Skipped the tests.__"),
         scoped("The tests were reviewed."),
         scoped("First review, covering the tests."),
         scoped("Reviewed the fix."),
@@ -923,6 +935,16 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped(`All commits were reviewed after \`${short(B)}\` through \`${short(C)}\`.`),
         scoped(`Reviewed all commits after \`${short(C)}\`.`),
         scoped(`Reviewed all commits from \`0123456789abcdef\` through \`${short(C)}\`.`),
+        // A start or an end that is not a commit ID cannot be checked, wherever it stands.
+        ...["HEAD~1", "ABCDEF07", short(B).toUpperCase(), "v1.2"].flatMap((start) => [
+          scoped(`Reviewed all commits after \`${start}\` through \`${short(C)}\`.`),
+          scoped(`Reviewed all commits, after \`${start}\`, through \`${short(C)}\`.`),
+          scoped(`Reviewed all commits through \`${short(C)}\`, starting after \`${start}\`.`),
+          scoped(`After \`${start}\`, I reviewed all commits.`),
+          scoped(`All commits were reviewed since \`${start}\`.`),
+        ]),
+        scoped(`Since the last review, I reviewed all commits through \`${short(C)}\`.`),
+        scoped("Reviewed all commits through `HEAD~1`."),
         scoped(fits, "- ✅ Earlier commits retain their prior review."),
       ]
     ) {
