@@ -492,7 +492,8 @@ Deno.test("the same draft number in two linked repositories requires the reposit
     at.handoverSource.open = (repo) =>
       Promise.resolve([{ ...at.pr, repository: repo, headRepository: repo }]);
     await assertRejects(() => at.handOver(), Error, "Several drafts fit");
-    await at.handOver(WORDS, [DRAFT_REPO + "#7"]);
+    await assertRejects(() => at.handOver(WORDS, [DRAFT_REPO + "#7"]), Error, "Several drafts fit");
+    await at.handOver("hand over " + DRAFT_REPO + "#7", [DRAFT_REPO + "#7"]);
     assertEquals((await at.record()).draftHandovers?.map((item) => item.repository), [DRAFT_REPO]);
   }));
 
@@ -1285,6 +1286,63 @@ async function multiHandoverFixture(
 }
 
 for (const hostTool of QUESTION_HOSTS) {
+  Deno.test(
+    hostTool + " rejects overbroad handovers even when the coordinator supplies both drafts",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const at = await multiHandoverFixture(fx, hostTool);
+        const answer = async (prompt: string, reply: string) => {
+          await at.host.show(prompt);
+          const messageId = await at.host.say(reply);
+          const ch = await at.challenge();
+          return at.attest({
+            digest: ch.digest,
+            messageId,
+            question: ch.questions.at(-1)!.digest,
+            several: true,
+            fits: [11, 12],
+          }) as Promise<{ handedOver: { number: number }[]; held: { number: number }[] }>;
+        };
+        const offer = "Hand over drafts 11 and 12?";
+        for (const denial of ["no, don't hand over 11 or 12", "do not hand over #11 and #12"]) {
+          await assertRejects(() => answer(offer, denial), DraftHold, "declined");
+        }
+        assertEquals((await at.record()).draftHandovers, undefined);
+        const subset = await answer(offer, "no, only 11");
+        assertEquals(subset.handedOver.map((d) => d.number), [11]);
+        assertEquals(subset.held.map((d) => d.number), [12]);
+        const progress = await answer("11 tests passed. Hand over draft 12?", "yes");
+        assertEquals(progress.handedOver.map((d) => d.number), [12]);
+        assertEquals(progress.held.map((d) => d.number), [11]);
+      }),
+  );
+
+  Deno.test(
+    hostTool + " checks a singular selection against the full list before saving",
+    () =>
+      withDirectorFixture(async (fx) => {
+        const at = await multiHandoverFixture(fx, hostTool);
+        // Vary the coordinator's selection against one verified message per instruction.
+        const instruction = async (text: string) => {
+          const messageId = await at.host.say(text);
+          const { digest } = await at.challenge();
+          return (fits: number[]) => at.attest({ digest, messageId, fits });
+        };
+        const ambiguous = await instruction("hand over the calendar draft");
+        for (const fits of [[11], [11, 12]]) {
+          await assertRejects(() => ambiguous(fits), Error, "Several drafts fit");
+        }
+        const numbered = await instruction("hand over the calendar draft #12");
+        await assertRejects(() => numbered([11]), DraftHold, "does not match");
+        const exact = await instruction("hand over the calendar colors draft");
+        await assertRejects(() => exact([11]), DraftHold, "does not match");
+        await assertRejects(() => exact([11, 12]), Error, "Several drafts fit");
+        assertEquals((await at.record()).draftHandovers, undefined);
+        await exact([12]);
+        assertEquals((await at.record()).draftHandovers?.map((d) => d.number), [12]);
+      }),
+  );
+
   Deno.test(`${hostTool} hands over three drafts named in one message, and from yes to a question`, async () => {
     // 1. Name three drafts directly in one message.
     await withDirectorFixture(async (fx) => {
@@ -1763,6 +1821,15 @@ Deno.test("common question answers require the question ref, while draft-identif
     }) as { handedOver: { number: number } };
     assertEquals(descRes.handedOver.number, 13);
 
+    const sharedAuthor = await at.host.say("hand over Hydrogen's draft");
+    const before = await at.challenge();
+    await assertRejects(
+      () => at.attest({ digest: before.digest, messageId: sharedAuthor, fits: [14] }),
+      Error,
+      "Several drafts fit",
+    );
+    // Once the other three drafts leave the open list, the author is unique.
+    at.open.splice(0, 3);
     const authorMsg = await at.host.say("hand over Hydrogen's draft");
     const chAuthor = await at.challenge();
     const authorRes = await at.attest({
@@ -1825,11 +1892,11 @@ Deno.test("mixed instructions succeed while whole-reply declines are refused", a
       digest: ch2.digest,
       messageId: partialNo,
       question: q2.digest,
-      fits: [11, 13],
+      fits: [11, 12, 13],
       several: true,
     }) as { handedOver: Array<{ number: number }>; held: Array<{ number?: number }> };
     assertEquals(res2.handedOver.map((d) => d.number), [11, 13]);
-    assertEquals(res2.held, []);
+    assertEquals(res2.held.map((d) => d.number), [12]);
 
     await at.host.show("Hand over #12?");
     const noProb = await at.host.say("no problem");
@@ -1911,6 +1978,18 @@ Deno.test("challenge surfaces problem drafts before and after queue refresh so a
       Error,
       'Several drafts fit; ask Josh which one he means: 11 "Calendar fix", 12 "Calendar colors"',
     );
+    await assertRejects(
+      () => at.attest({ digest: ch.digest, messageId, fits: [11] }),
+      Error,
+      "Several drafts fit",
+    );
+    const exact = await at.host.say("hand over the calendar colors draft");
+    const exactChallenge = await at.challenge();
+    await assertRejects(
+      () => at.attest({ digest: exactChallenge.digest, messageId: exact, fits: [11] }),
+      DraftHold,
+    );
+    assertEquals((await at.record()).draftHandovers, undefined);
     // Naming both drafts together hands over #11 and holds #12 with its real ambiguous-link reason.
     const bothMsg = await at.host.say("hand over #11 and #12");
     const chBoth = await at.challenge();

@@ -129,10 +129,13 @@ interface HandoverCandidate {
   link?: IssuePrLink;
 }
 
-interface DraftProblem {
+interface DraftRef {
   repository: string;
   number: number;
   title?: string;
+}
+
+interface DraftProblem extends DraftRef {
   reason: string;
 }
 
@@ -158,23 +161,28 @@ const WHOLE_REFUSAL =
 const POSITIVE_NO_PHRASE =
   /^(?:no\s+(?:problem|worries|issue|issues|trouble|objection|objections)|not\s+a\s+problem)\b/i;
 
-const LEADING_NEGATIVE =
-  /^(?:(?:ok(?:ay)?|well|actually|sorry|thanks?|thank\s+you|please)[\s,]*)*(?:no|nope|nah|not|don['’]?t|do\s+not)\b/i;
-
 function isHandoverRefusal(text: string): boolean {
   const answer = bareReply(text);
   return answer.length > 0 && (WHOLE_REFUSAL.test(answer) || stopsEverything(answer));
 }
 
-function startsWithNegative(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  const withoutLead = trimmed.replace(
-    /^(?:(?:ok(?:ay)?|well|actually|sorry|thanks?|thank\s+you|please)[\s,]*)+/i,
+// A negative reply replaces the offer. Only an affirmative instruction in a
+// separate clause can select drafts; references inside a refusal grant nothing.
+function affirmativeSelection(text: string): string | undefined {
+  const reply = text.trim().replace(
+    /^(?:(?:ok(?:ay)?|well|actually|sorry|thanks?|thank you|please)[ ,]+)+/i,
     "",
+  ).replace(POSITIVE_NO_PHRASE, "");
+  const exclusion =
+    /\b(?:no|nope|nah|not|never|don['’]?t|skip|leave|wait|except|exclude|keep|hold)\b/i;
+  if (!exclusion.test(reply) && !/\b(?:only|just)\b/i.test(reply)) return undefined;
+  const clauses = reply.split(
+    /(?:[,;.!?\n]|\b(?:but|and|instead)\b)\s*(?=(?:please\s+)?(?:only|just|hand|take|skip|leave|wait|except|exclude|keep|hold|not|no|don['’]?t|do\s+not)\b)/i,
   );
-  if (POSITIVE_NO_PHRASE.test(withoutLead)) return false;
-  return LEADING_NEGATIVE.test(trimmed);
+  return clauses.filter((clause) =>
+    !exclusion.test(clause) &&
+    /^(?:please\s+)?(?:only|just|(?:hand|take)\s+over)\b/i.test(clause.trim())
+  ).join("\n");
 }
 
 const isWordChar = (ch: string | undefined) => !!ch && /[A-Za-z0-9_]/.test(ch);
@@ -355,9 +363,32 @@ const AUTHOR_GENERIC_WORDS = new Set(["code", "gpt", "pro", "high", "low", "medi
 
 const URL_OR_REPO_REF =
   /(?:https?:\/\/|github\.com\/)\S+|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?#\d+/gi;
-const STANDALONE_NUMBER_REF =
-  /(?<![A-Za-z0-9_]|\d\.)(?:(?:pr|draft)[ \t]*#?|#)?(\d+)(?![A-Za-z0-9_]|\.\d)/gi;
-const OPTION_PREFIX = /\b(?:option|choice)[ \t]+$/i;
+// Bare numbers need a draft context or a direct list. Carry that context
+// only across list separators, never across a progress report or a sentence.
+function namesNumber(text: string, num: string): boolean {
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/^\s*\d+[.)]\s+/, "").replace(URL_OR_REPO_REF, " ");
+    let previousEnd: number | undefined;
+    for (const match of line.matchAll(/(?<![\w.])((?:pr|draft)|#)?(\d+)(?!\w|\.\d)/gi)) {
+      const before = line.slice(0, match.index);
+      const end = match.index + match[0].length;
+      const inList = previousEnd !== undefined &&
+        /^(?:[,/&]|(?:,\s*)?(?:and|or|plus|&))$/i.test(before.slice(previousEnd).trim());
+      const introduced =
+        /\b(?:(?:prs?|drafts?)(?:\s+numbers?)?|(?:hand|take)\s+over|only|just|yes,?\s+and)\s*:?\s*$/i
+          .test(before);
+      const direct = !before.trim();
+      const after = line.slice(end);
+      const reference = !!match[1] || ((introduced || inList || direct) &&
+        /^\s*(?:$|[,/&?!;:"']|\.(?:\s|$)|\b(?:and|or|plus|too|please|only|as well)\b)/i.test(
+          after,
+        ));
+      if (reference && match[2] === num) return true;
+      previousEnd = reference ? end : undefined;
+    }
+  }
+  return false;
+}
 
 /** Match a draft title case-insensitively on non-word boundaries without building a RegExp. */
 function containsTitle(haystack: string, title: string): boolean {
@@ -377,9 +408,9 @@ function containsTitle(haystack: string, title: string): boolean {
 }
 
 /** Whether a coordinator question or operator message explicitly names this draft. */
-function textNamesDraft(
+function textNamesNumber(
   text: string,
-  ref: { repository: string; number: number; title?: string },
+  ref: DraftRef,
   crossRepo: boolean,
 ): boolean {
   const repoFull = ref.repository.toLowerCase();
@@ -404,39 +435,15 @@ function textNamesDraft(
     if (match[2] === num && match[1].toLowerCase() === repoFull) return true;
   }
 
-  // 3. Standalone numbers or attached PR/draft numbers (e.g. "11, 12 and 13", "PR11", "11/12/13",
-  //    or bare "12"), skipping line-start list bullets such as "1. " and option choices ("option 1").
-  if (!crossRepo) {
-    for (const rawLine of text.split("\n")) {
-      const cleaned = rawLine
-        .replace(/^\s*\d+[.)]\s+/, "")
-        .replace(URL_OR_REPO_REF, " ");
-      for (const match of cleaned.matchAll(STANDALONE_NUMBER_REF)) {
-        if (match[1] !== num) continue;
-        if (OPTION_PREFIX.test(cleaned.slice(0, match.index ?? 0))) continue;
-        return true;
-      }
-    }
-  }
-
-  // 4. Exact title match (works even when the text cites another issue number or two repos share
-  //    the same PR number).
-  if (ref.title && containsTitle(text, ref.title)) return true;
-
-  return false;
+  // 3. Attached PR numbers and context-bound plain lists.
+  return !crossRepo && namesNumber(text, num);
 }
 
-/**
- * Whether an operator message without a question reference identifies a single draft by its
- * number, title, author, or a distinctive word from its title.
- */
-function messageIdentifiesDraft(
-  text: string,
-  candidate: HandoverCandidate,
-  crossRepo: boolean,
-): boolean {
-  const { pullRequest: pr, author } = candidate;
-  if (textNamesDraft(text, pr, crossRepo)) return true;
+function textNamesDraft(text: string, ref: DraftRef, crossRepo: boolean): boolean {
+  return textNamesNumber(text, ref, crossRepo) || !!ref.title && containsTitle(text, ref.title);
+}
+
+function matchesDescription(text: string, pr: DraftRef, author?: string): boolean {
   const lower = text.toLowerCase();
   const words = new Set(lower.split(/[^a-z0-9]+/).filter(Boolean));
   if (author && author !== UNSIGNED) {
@@ -853,51 +860,56 @@ export async function attestDraftHandover(
     return repos.size > 1;
   };
 
-  const negativeReply = startsWithNegative(message.text);
-
-  // When a reply starts with "no", "nope", "nah", "not", or "don't" (excluding phrases like
-  // "no problem"), only drafts explicitly named in the reply itself may be handed over; if it
-  // names none, refuse as a decline.
-  if (negativeReply) {
-    const anyExplicitlyNamed = resolved.some((item) => {
-      const ref = item.candidate ? item.candidate.pullRequest : {
-        repository: item.problem?.repository ?? item.parsed.repository ?? defaultRepo,
-        number: item.parsed.number,
-        title: item.problem?.title,
-      };
-      return textNamesDraft(message.text, ref, reposForNumber(ref.number));
-    });
-    if (!anyExplicitlyNamed) {
-      throw new DraftHold("Josh's reply declined the handover");
+  const selection = affirmativeSelection(message.text);
+  const reply = selection ?? message.text;
+  const restricted = selection !== undefined;
+  const names = (ref: DraftRef) => textNamesDraft(reply, ref, reposForNumber(ref.number));
+  if (restricted || (!verifiedQuestion && allowSeveral)) {
+    const anyNamed = resolved.some((item) =>
+      names(
+        item.candidate ? item.candidate.pullRequest : item.problem ?? {
+          repository: item.parsed.repository ?? defaultRepo,
+          number: item.parsed.number,
+        },
+      )
+    );
+    if (!anyNamed) {
+      throw new DraftHold(
+        restricted
+          ? "Josh's reply declined the handover"
+          : "Name the question that Josh answered so Director can verify which drafts were shown",
+      );
     }
   }
 
-  // When no question reference is supplied:
-  // - For multi-draft handovers, Josh's own message must identify the drafts.
-  // - For single-draft handovers, Josh's message must identify the draft by its number, title,
-  //   author, or a distinctive word from its title (ignoring common words like "draft"/"director").
-  if (!verifiedQuestion) {
-    if (allowSeveral) {
-      const anyNamed = resolved.some((item) => {
-        const ref = item.candidate ? item.candidate.pullRequest : {
-          repository: item.problem?.repository ?? item.parsed.repository ?? defaultRepo,
-          number: item.parsed.number,
-          title: item.problem?.title,
-        };
-        return textNamesDraft(message.text, ref, reposForNumber(ref.number));
-      });
-      if (!anyNamed) {
-        throw new DraftHold(
-          "Name the question that Josh answered so Director can verify which drafts were shown",
-        );
-      }
-    } else if (
-      !messageIdentifiesDraft(
-        message.text,
-        resolved[0].candidate!,
-        reposForNumber(resolved[0].candidate!.pullRequest.number),
-      )
-    ) {
+  if (!verifiedQuestion && !allowSeveral) {
+    // The coordinator's fits are a claim, not the set of possible matches.
+    // Include held drafts so a missing issue link cannot make a word unique.
+    const all: Array<{ ref: DraftRef; author?: string }> = [
+      ...current.drafts.map(({ pullRequest, author }) => ({ ref: pullRequest, author })),
+      ...current.problems.map((ref) => ({ ref })),
+    ];
+    let matches = all.filter(({ ref }) => textNamesNumber(reply, ref, reposForNumber(ref.number)));
+    if (!matches.length) {
+      matches = all.filter(({ ref }) => ref.title && containsTitle(reply, ref.title));
+    }
+    if (!matches.length) {
+      matches = all.filter(({ ref, author }) => matchesDescription(reply, ref, author));
+    }
+    if (matches.length > 1) {
+      throw new DirectorRefusal(
+        "conflict",
+        "Several drafts fit; ask Josh which one he means: " +
+          formatTargets(matches.map(({ ref }) => ref)).join(", "),
+      );
+    }
+    const selected = resolved[0].candidate!.pullRequest;
+    if (matches.length && !isFor(selected.repository, selected.number)(matches[0].ref)) {
+      throw new DraftHold(
+        "The selected draft does not match Josh's message; ask him which one he means",
+      );
+    }
+    if (!matches.length) {
       throw new DraftHold(
         "Name the question that Josh answered so Director can verify which drafts were shown",
       );
@@ -937,8 +949,8 @@ export async function attestDraftHandover(
       const namedByQuestion = verifiedQuestion
         ? textNamesDraft(verifiedQuestion.text, ref, crossRepo)
         : false;
-      const namedByMessage = textNamesDraft(message.text, ref, crossRepo);
-      if (negativeReply && !namedByMessage) {
+      const namedByMessage = names(ref);
+      if (restricted && !namedByMessage) {
         held.push({
           draft: target.parsed.raw,
           ...(target.parsed.repository ? { repository: target.parsed.repository } : {}),
@@ -988,12 +1000,12 @@ export async function attestDraftHandover(
       const namedByQuestion = verifiedQuestion
         ? textNamesDraft(verifiedQuestion.text, pr, crossRepo)
         : false;
-      const namedByMessage = textNamesDraft(message.text, pr, crossRepo);
+      const namedByMessage = names(pr);
 
       let effectiveQuestion: DraftHandoverQuestionRef | undefined;
       let cutoff = sentAt;
       let what = "Josh's message";
-      if (negativeReply && !namedByMessage) {
+      if (restricted && !namedByMessage) {
         throw new DraftHold("Josh's reply declined the handover");
       }
       if (verifiedQuestion) {
