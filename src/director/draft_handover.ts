@@ -136,6 +136,7 @@ interface DraftRef {
 }
 
 interface DraftProblem extends DraftRef {
+  author: string;
   reason: string;
 }
 
@@ -164,25 +165,6 @@ const POSITIVE_NO_PHRASE =
 function isHandoverRefusal(text: string): boolean {
   const answer = bareReply(text);
   return answer.length > 0 && (WHOLE_REFUSAL.test(answer) || stopsEverything(answer));
-}
-
-// A negative reply replaces the offer. Only an affirmative instruction in a
-// separate clause can select drafts; references inside a refusal grant nothing.
-function affirmativeSelection(text: string): string | undefined {
-  const reply = text.trim().replace(
-    /^(?:(?:ok(?:ay)?|well|actually|sorry|thanks?|thank you|please)[ ,]+)+/i,
-    "",
-  ).replace(POSITIVE_NO_PHRASE, "");
-  const exclusion =
-    /\b(?:no|nope|nah|not|never|don['’]?t|skip|leave|wait|except|exclude|keep|hold)\b/i;
-  if (!exclusion.test(reply) && !/\b(?:only|just)\b/i.test(reply)) return undefined;
-  const clauses = reply.split(
-    /(?:[,;.!?\n]|\b(?:but|and|instead)\b)\s*(?=(?:please\s+)?(?:only|just|hand|take|skip|leave|wait|except|exclude|keep|hold|not|no|don['’]?t|do\s+not)\b)/i,
-  );
-  return clauses.filter((clause) =>
-    !exclusion.test(clause) &&
-    /^(?:please\s+)?(?:only|just|(?:hand|take)\s+over)\b/i.test(clause.trim())
-  ).join("\n");
 }
 
 const isWordChar = (ch: string | undefined) => !!ch && /[A-Za-z0-9_]/.test(ch);
@@ -361,86 +343,129 @@ const COMMON_TITLE_WORDS = new Set([
 
 const AUTHOR_GENERIC_WORDS = new Set(["code", "gpt", "pro", "high", "low", "medium", "xhigh"]);
 
-const URL_OR_REPO_REF =
-  /(?:https?:\/\/|github\.com\/)\S+|[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?#\d+/gi;
-// Bare numbers need a draft context or a direct list. Carry that context
-// only across list separators, never across a progress report or a sentence.
-function namesNumber(text: string, num: string): boolean {
-  for (const raw of text.split("\n")) {
-    const line = raw.replace(/^\s*\d+[.)]\s+/, "").replace(URL_OR_REPO_REF, " ");
-    let previousEnd: number | undefined;
-    for (const match of line.matchAll(/(?<![\w.])((?:pr|draft)|#)?(\d+)(?!\w|\.\d)/gi)) {
-      const before = line.slice(0, match.index);
-      const end = match.index + match[0].length;
-      const inList = previousEnd !== undefined &&
-        /^(?:[,/&]|(?:,\s*)?(?:and|or|plus|&))$/i.test(before.slice(previousEnd).trim());
-      const introduced =
-        /\b(?:(?:prs?|drafts?)(?:\s+numbers?)?|(?:hand|take)\s+over|only|just|yes,?\s+and)\s*:?\s*$/i
-          .test(before);
-      const direct = !before.trim();
-      const after = line.slice(end);
-      const reference = !!match[1] || ((introduced || inList || direct) &&
-        /^\s*(?:$|[,/&?!;:"']|\.(?:\s|$)|\b(?:and|or|plus|too|please|only|as well)\b)/i.test(
-          after,
-        ));
-      if (reference && match[2] === num) return true;
-      previousEnd = reference ? end : undefined;
+const draftKey = (ref: DraftRef) => ref.repository.toLowerCase() + "#" + ref.number;
+
+// Match the longest complete title first. Keep its identity, but never interpret
+// instructions, numbers or exclusions inside a title or quotation as the operator's.
+function protectTitles(message: string, refs: DraftRef[]) {
+  const titles = new Map<string, string[]>();
+  for (const ref of refs) {
+    const title = ref.title?.trim().toLowerCase();
+    if (!title || title.length < 4 || title.includes("\uFFFC")) continue;
+    const keys = titles.get(title) ?? [];
+    keys.push(draftKey(ref));
+    titles.set(title, keys);
+  }
+  const labels: string[][] = [];
+  const token = (keys: string[]) => "\uFFFC" + (labels.push(keys) - 1) + "\uFFFC";
+  let text = message.toLowerCase().replaceAll("\uFFFC", " ").replace(
+    /"([^"\n]*)"|“([^”\n]*)”|(?<!\w)'([^'\n]*)'(?!\w)|‘([^’\n]*)’|\x60([^\x60\n]*)\x60/g,
+    (quote) => {
+      const keys = titles.get(quote.slice(1, -1).trim());
+      return keys ? token(keys) : " ";
+    },
+  );
+  for (const [title, keys] of [...titles].sort(([a], [b]) => b.length - a.length)) {
+    let start = 0;
+    while (start < text.length) {
+      const at = text.indexOf(title, start);
+      if (at < 0) break;
+      const end = at + title.length;
+      if (isWordChar(text[at - 1]) || isWordChar(text[end])) {
+        start = at + 1;
+        continue;
+      }
+      const mark = token(keys);
+      text = text.slice(0, at) + mark + text.slice(end);
+      start = at + mark.length;
     }
   }
-  return false;
+  return { text, labels };
 }
 
-/** Match a draft title case-insensitively on non-word boundaries without building a RegExp. */
-function containsTitle(haystack: string, title: string): boolean {
-  const needle = title.trim().toLowerCase();
-  if (needle.length < 4) return false;
-  const lower = haystack.toLowerCase();
-  let from = 0;
-  while (from <= lower.length - needle.length) {
-    const at = lower.indexOf(needle, from);
-    if (at < 0) return false;
-    const before = at > 0 ? lower[at - 1] : undefined;
-    const after = at + needle.length < lower.length ? lower[at + needle.length] : undefined;
-    if (!isWordChar(before) && !isWordChar(after)) return true;
-    from = at + 1;
-  }
-  return false;
-}
+const LIST_JOIN = /^(?:[,/&]|(?:,\s*)?(?:and|or|plus|&))$/;
+const DRAFT_INTRO =
+  /\b(?:(?:prs?|drafts?)(?:\s+(?:numbers?|on hold))?|hand\s+over|take(?:\s+over)?|only|just|yes,?\s+(?:to|and|also|plus|add))\s*:?\s*$/;
+const EXCLUSION =
+  /\b(?:except(?:\s+for)?|all\s+but|not|skip|exclude|drop|leave(?:\s+out)?|keep|hold|wait\s+on|(?:don['’]?t|do\s+not|never)\s+(?:hand|take)(?:\s+over)?)\s*(?:the\s+)?(?:drafts?|prs?)?\s*$/;
+const NEGATIVE_REPLY = /^(?:no|nope|nah|not|don['’]?t|do not|never)\b/;
+const ADDITION = /^(?:yes|yeah|ok(?:ay)?|all(?: of them)?)\s*,?\s*(?:and|plus|also|add)\b/;
 
-/** Whether a coordinator question or operator message explicitly names this draft. */
-function textNamesNumber(
-  text: string,
-  ref: DraftRef,
-  crossRepo: boolean,
-): boolean {
-  const repoFull = ref.repository.toLowerCase();
-  const repoShort = repoFull.split("/").at(-1) ?? repoFull;
-  const num = String(ref.number);
-
-  // 1. Explicit #N or repo#N references. Never match numbered list bullets like "1.".
-  const hashRefs = /(?:^|[^\w/.-])((?:[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_.-]+)?#(\d+)(?!\d)/g;
-  for (const match of text.matchAll(hashRefs)) {
-    if (match[2] !== num) continue;
-    const prefix = match[1]?.toLowerCase();
-    if (prefix) {
-      if (prefix === repoFull || prefix === repoShort) return true;
-    } else if (!crossRepo) {
-      return true;
+// A number introduced as a draft, or continuing a list, needs no particular
+// following word. Only an unintroduced number needs evidence of a direct answer.
+function draftSelection(message: string, refs: DraftRef[], crossRepo: (n: number) => boolean) {
+  const { text: protectedText, labels } = protectTitles(message, refs);
+  const text = protectedText.replace(/^[ \t]*\d+[.)][ \t]+/gm, "")
+    .trim().replace(/^(?:(?:ok(?:ay)?|well|actually|sorry|thanks?|thank you|please)[ ,]+)+/, "")
+    .replace(POSITIVE_NO_PHRASE, "yes");
+  const negative = NEGATIVE_REPLY.test(text);
+  const included = new Set<string>(), excluded = new Set<string>(), unclear = new Set<string>();
+  const numbers = new Set<string>();
+  const references =
+    /\uFFFC(\d+)\uFFFC|(?:https?:\/\/|github\.com\/)\S+|(?:[\w.-]+\/)?[\w.-]+#\d+\b|(?<![\w.])(?:pr|draft|#)?\d+(?!\w|\.\d)/g;
+  let lastEnd = -1;
+  let group = included;
+  let explicit = false;
+  for (const match of text.matchAll(references)) {
+    const raw = match[0];
+    const before = text.slice(Math.max(0, lastEnd), match.index).trim();
+    const after = text.slice(match.index + raw.length).trimStart();
+    const joined = lastEnd >= 0 && LIST_JOIN.test(before);
+    const excluding = EXCLUSION.test(before);
+    const uncertain = /\b(?:maybe|perhaps|unsure about|what about)\s*(?:draft|pr)?$/.test(before) ||
+      /^(?:is\s+)?(?:unclear|maybe|perhaps|not sure|can wait)\b/.test(after);
+    const retained =
+      /^(?:is |stays? |remains? )?(?:still )?(?:mine|with (?:me|its author)|on hold)\b/.test(after);
+    let keys: string[];
+    if (match[1] !== undefined) {
+      keys = labels[Number(match[1])];
+    } else {
+      const link = /^(?:https?:\/\/)?github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/.exec(raw);
+      if (!link && raw.includes("/") && !raw.includes("#")) continue;
+      const ref = link ?? /^(?:(?:([\w./-]+)?#)|pr|draft)?(\d+)$/.exec(raw);
+      if (!ref) continue;
+      const [, repo, digits] = ref;
+      const direct = (!before || /^yes,?$/.test(before)) &&
+        (!after || /^(?:[,/&.!?;]|\b(?:and|or|plus|too|please|only|as well)\b)/.test(after));
+      if (
+        raw === digits && !joined && !excluding && !retained && !uncertain &&
+        !DRAFT_INTRO.test(before) && !direct
+      ) continue;
+      const number = Number(digits);
+      keys = refs.filter((item) => {
+        const full = item.repository.toLowerCase();
+        return item.number === number &&
+          (repo ? repo === full || repo === full.split("/").at(-1) : !crossRepo(number));
+      }).map(draftKey);
+      for (const key of keys) numbers.add(key);
     }
+    if (!joined && !(lastEnd >= 0 && !before)) {
+      const positive =
+        /(?:^|[,;.!?\n]|\bbut\b)\s*(?:please\s+)?(?:only|just|hand over|take(?: over)?)\b/.test(
+          before,
+        );
+      group = excluding || (negative && !positive) ? excluded : included;
+    }
+    if (retained) group = excluded;
+    else if (uncertain || keys.length > 1) group = unclear;
+    if (group === included) explicit = true;
+    for (const key of keys) group.add(key);
+    lastEnd = match.index + raw.length;
   }
-
-  // 2. GitHub pull request URLs: github.com/owner/repo/pull/N
-  const urlRefs = /github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)(?!\d)/gi;
-  for (const match of text.matchAll(urlRefs)) {
-    if (match[2] === num && match[1].toLowerCase() === repoFull) return true;
-  }
-
-  // 3. Attached PR numbers and context-bound plain lists.
-  return !crossRepo && namesNumber(text, num);
-}
-
-function textNamesDraft(text: string, ref: DraftRef, crossRepo: boolean): boolean {
-  return textNamesNumber(text, ref, crossRepo) || !!ref.title && containsTitle(text, ref.title);
+  const declined = !explicit &&
+    (negative ||
+      !excluded.size &&
+        /\b(?:don't|don’t|do not|never) (?:hand|take) (?:them |it )?over\b/.test(text));
+  return {
+    text,
+    included,
+    excluded,
+    unclear,
+    numbers,
+    declined,
+    explicit,
+    addition: ADDITION.test(text),
+  };
 }
 
 function matchesDescription(text: string, pr: DraftRef, author?: string): boolean {
@@ -500,18 +525,15 @@ async function handoverDrafts(
     for (const pr of open) {
       if (!isOwnDraft(pr) || pr.repository.toLowerCase() !== repo.toLowerCase()) continue;
       const body = bodies.get(pr.number) ?? "";
+      const author = signature(body, "Work") ?? UNSIGNED;
+      const problem = { repository: repo, number: pr.number, title: pr.title, author };
       const link = linked ? linkedDraft(record, pr) : undefined;
       if (history) {
         if (!link) {
           const saved = savedLink(record, repo, pr.number);
           if (saved && saved.draft && stillSelected(record, saved)) {
             if (saved.owners.length) {
-              problems.push({
-                repository: repo,
-                number: pr.number,
-                title: pr.title,
-                reason: "Director is already working on it",
-              });
+              problems.push({ ...problem, reason: "Director is already working on it" });
               continue;
             }
             let reason: string | undefined;
@@ -530,28 +552,19 @@ async function handoverDrafts(
               )?.reason ?? "The issue link is unverified. Refresh the review queue";
             }
             problems.push({
-              repository: repo,
-              number: pr.number,
-              title: pr.title,
+              ...problem,
               reason: reason ?? "The issue link changed or is ambiguous. Refresh the review queue",
             });
           }
           continue;
         }
         if (link.owners.length) {
-          problems.push({
-            repository: repo,
-            number: pr.number,
-            title: pr.title,
-            reason: "Director is already working on it",
-          });
+          problems.push({ ...problem, reason: "Director is already working on it" });
           continue;
         }
         if (!link.issues.every((ref) => referencesIssue(body, repo, ref))) {
           problems.push({
-            repository: repo,
-            number: pr.number,
-            title: pr.title,
+            ...problem,
             reason: "The issue link changed or is ambiguous. Refresh the review queue",
           });
           continue;
@@ -560,9 +573,7 @@ async function handoverDrafts(
           await verifyIssueLink(record, link, history);
         } catch (error) {
           problems.push({
-            repository: repo,
-            number: pr.number,
-            title: pr.title,
+            ...problem,
             reason: error instanceof Error ? error.message : String(error),
           });
           continue;
@@ -570,7 +581,7 @@ async function handoverDrafts(
       }
       drafts.push({
         pullRequest: pr,
-        author: signature(body, "Work") ?? UNSIGNED,
+        author,
         ...(link ? { link } : {}),
       });
     }
@@ -791,8 +802,7 @@ export async function attestDraftHandover(
     }
     if (matchingDrafts.length === 1) {
       const candidate = matchingDrafts[0];
-      const key =
-        `${candidate.pullRequest.repository.toLowerCase()}#${candidate.pullRequest.number}`;
+      const key = draftKey(candidate.pullRequest);
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
         resolved.push({ key, parsed, candidate });
@@ -801,7 +811,7 @@ export async function attestDraftHandover(
     }
     if (matchingProblems.length === 1) {
       const problem = matchingProblems[0];
-      const key = `${problem.repository.toLowerCase()}#${problem.number}`;
+      const key = draftKey(problem);
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
         resolved.push({ key, parsed, problem });
@@ -860,41 +870,41 @@ export async function attestDraftHandover(
     return repos.size > 1;
   };
 
-  const selection = affirmativeSelection(message.text);
-  const reply = selection ?? message.text;
-  const restricted = selection !== undefined;
-  const names = (ref: DraftRef) => textNamesDraft(reply, ref, reposForNumber(ref.number));
-  if (restricted || (!verifiedQuestion && allowSeveral)) {
-    const anyNamed = resolved.some((item) =>
-      names(
-        item.candidate ? item.candidate.pullRequest : item.problem ?? {
-          repository: item.parsed.repository ?? defaultRepo,
-          number: item.parsed.number,
-        },
-      )
-    );
-    if (!anyNamed) {
-      throw new DraftHold(
-        restricted
-          ? "Josh's reply declined the handover"
-          : "Name the question that Josh answered so Director can verify which drafts were shown",
-      );
+  // The coordinator's fits are a claim, not the set of possible matches.
+  const all = [
+    ...current.drafts.map(({ pullRequest: ref, author }) => ({ ref, author })),
+    ...current.problems.map((ref) => ({ ref, author: ref.author })),
+  ];
+  const refs: DraftRef[] = all.map(({ ref }) => ref);
+  for (const target of resolved) {
+    if (!target.candidate && !target.problem) {
+      refs.push({
+        repository: target.parsed.repository ?? defaultRepo,
+        number: target.parsed.number,
+      });
     }
+  }
+  const reply = draftSelection(message.text, refs, reposForNumber);
+  const offered = verifiedQuestion && draftSelection(verifiedQuestion.text, refs, reposForNumber);
+  const acceptsOffer = /^(?:yes|yeah|ok(?:ay)?|all|sure|go ahead)\b/.test(reply.text);
+  if (reply.declined) throw new DraftHold("Josh's reply declined the handover");
+  if (!verifiedQuestion && allowSeveral && !resolved.some((item) => reply.included.has(item.key))) {
+    throw new DraftHold(
+      "Name the question that Josh answered so Director can verify which drafts were shown",
+    );
   }
 
   if (!verifiedQuestion && !allowSeveral) {
-    // The coordinator's fits are a claim, not the set of possible matches.
-    // Include held drafts so a missing issue link cannot make a word unique.
-    const all: Array<{ ref: DraftRef; author?: string }> = [
-      ...current.drafts.map(({ pullRequest, author }) => ({ ref: pullRequest, author })),
-      ...current.problems.map((ref) => ({ ref })),
-    ];
-    let matches = all.filter(({ ref }) => textNamesNumber(reply, ref, reposForNumber(ref.number)));
+    let matches = all.filter(({ ref }) =>
+      reply.numbers.has(draftKey(ref)) && reply.included.has(draftKey(ref))
+    );
     if (!matches.length) {
-      matches = all.filter(({ ref }) => ref.title && containsTitle(reply, ref.title));
+      matches = all.filter(({ ref }) =>
+        reply.included.has(draftKey(ref)) || reply.unclear.has(draftKey(ref))
+      );
     }
-    if (!matches.length) {
-      matches = all.filter(({ ref, author }) => matchesDescription(reply, ref, author));
+    if (!matches.length && !reply.explicit && !reply.excluded.size) {
+      matches = all.filter(({ ref, author }) => matchesDescription(reply.text, ref, author));
     }
     if (matches.length > 1) {
       throw new DirectorRefusal(
@@ -942,88 +952,47 @@ export async function attestDraftHandover(
   }> = [];
 
   for (const target of resolved) {
-    if (!target.candidate) {
-      const repo = target.parsed.repository ?? target.problem?.repository ?? defaultRepo;
-      const crossRepo = reposForNumber(target.parsed.number);
-      const ref = { repository: repo, number: target.parsed.number, title: target.problem?.title };
-      const namedByQuestion = verifiedQuestion
-        ? textNamesDraft(verifiedQuestion.text, ref, crossRepo)
-        : false;
-      const namedByMessage = names(ref);
-      if (restricted && !namedByMessage) {
-        held.push({
-          draft: target.parsed.raw,
-          ...(target.parsed.repository ? { repository: target.parsed.repository } : {}),
-          number: target.parsed.number,
-          ...(target.problem?.title ? { title: target.problem.title } : {}),
-          reason: "Josh's reply did not name it",
-        });
-        continue;
-      }
-      if (verifiedQuestion && !namedByQuestion && !namedByMessage) {
-        held.push({
-          draft: target.parsed.raw,
-          ...(target.parsed.repository ? { repository: target.parsed.repository } : {}),
-          number: target.parsed.number,
-          ...(target.problem?.title ? { title: target.problem.title } : {}),
-          reason: "the question did not name it",
-        });
-        continue;
-      }
-      if (!verifiedQuestion && allowSeveral && !namedByMessage) {
-        held.push({
-          draft: target.parsed.raw,
-          ...(target.parsed.repository ? { repository: target.parsed.repository } : {}),
-          number: target.parsed.number,
-          ...(target.problem?.title ? { title: target.problem.title } : {}),
-          reason: "Josh's message did not name it",
-        });
-        continue;
-      }
+    const { key } = target;
+    const namedByQuestion = offered?.included.has(key) && !offered.excluded.has(key);
+    const namedByMessage = reply.included.has(key);
+    // A subset replaces the offer. An addition extends it. An explicit exclusion
+    // always wins, even if the coordinator supplied the full list.
+    let reason: string | undefined;
+    if (
+      reply.unclear.has(key) || (namedByMessage && reply.excluded.has(key)) ||
+      (!reply.explicit && reply.unclear.size && !acceptsOffer)
+    ) {
+      reason = "The reply is ambiguous for this draft; ask Josh which drafts he means";
+    } else if (reply.excluded.has(key)) {
+      reason = "Josh's reply set this draft aside";
+    } else if (verifiedQuestion && !namedByMessage) {
+      if (!namedByQuestion) reason = "the question did not name it";
+      else if (reply.explicit && !reply.addition) reason = "Josh's reply did not select it";
+    } else if (!verifiedQuestion && allowSeveral && !namedByMessage) {
+      reason = "Josh's message did not name it";
+    }
+    if (!target.candidate || reason) {
+      const ref = target.candidate ? target.candidate.pullRequest : target.problem;
+      const repository = ref?.repository ?? target.parsed.repository;
+      const problem = target.candidate ? undefined : target.problem;
+      const why = reason ?? problem?.reason ?? "it is closed or no longer an eligible open draft";
+      if (!allowSeveral) throw new DraftHold(why);
       held.push({
         draft: target.parsed.raw,
-        ...(target.problem?.repository
-          ? { repository: target.problem.repository }
-          : target.parsed.repository
-          ? { repository: target.parsed.repository }
-          : {}),
+        ...(repository ? { repository } : {}),
         number: target.parsed.number,
-        ...(target.problem?.title ? { title: target.problem.title } : {}),
-        reason: target.problem?.reason ?? "it is closed or no longer an eligible open draft",
+        ...(ref?.title ? { title: ref.title } : {}),
+        reason: why,
       });
       continue;
     }
 
     const { pullRequest: pr, author, link } = target.candidate;
     try {
-      const crossRepo = reposForNumber(pr.number);
-      const namedByQuestion = verifiedQuestion
-        ? textNamesDraft(verifiedQuestion.text, pr, crossRepo)
-        : false;
-      const namedByMessage = names(pr);
-
-      let effectiveQuestion: DraftHandoverQuestionRef | undefined;
-      let cutoff = sentAt;
-      let what = "Josh's message";
-      if (restricted && !namedByMessage) {
-        throw new DraftHold("Josh's reply declined the handover");
-      }
-      if (verifiedQuestion) {
-        if (namedByQuestion) {
-          effectiveQuestion = questionRef;
-          cutoff = Date.parse(verifiedQuestion.timestamp);
-          what = "the question";
-        } else if (namedByMessage) {
-          // Reply explicitly added a draft alongside answering the question (e.g. "yes, and #14 too").
-          effectiveQuestion = undefined;
-          cutoff = sentAt;
-          what = "Josh's message";
-        } else {
-          throw new DraftHold("the question did not name it");
-        }
-      } else if (allowSeveral && !namedByMessage) {
-        throw new DraftHold("Josh's message did not name it");
-      }
+      // The original offer fixes its drafts' cutoff. Only an addition gets the reply time.
+      const effectiveQuestion = namedByQuestion ? questionRef : undefined;
+      const cutoff = effectiveQuestion ? Date.parse(effectiveQuestion.timestamp) : sentAt;
+      const what = effectiveQuestion ? "the question" : "Josh's message";
 
       const latestOwned = await requireOwnedRun(runId, options);
       const existingBefore = handoverFor(latestOwned.record, pr, link?.issues);
