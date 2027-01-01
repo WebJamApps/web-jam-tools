@@ -29,6 +29,7 @@ import {
   type TerminalOriginResolution,
   verifyPendingClaimNotRunning,
   verifyPendingReservation,
+  WRITER_LOCK_CHECK_BASH,
 } from "../src/director/terminal_capacity.ts";
 import {
   claimAssignment,
@@ -1473,6 +1474,65 @@ Deno.test("each refresh saves when it read the pull requests, so a reopened one 
     assertEquals(held(await refresh("open", "2026-12-24T14:00:00.000Z")), 0.1);
   }));
 
+Deno.test("a writer lock counts as free only after three reads of the lock list miss it", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "lock-reads-" });
+  try {
+    const lock = join(dir, "thread.lock");
+    await Deno.writeTextFile(lock, "");
+    const number = await new Deno.Command("stat", { args: ["-c", "%Hd:%Ld:%i", lock] }).output();
+    const [major, minor, inode] = new TextDecoder().decode(number.stdout).trim().split(":");
+    const id = [major, minor].map((n) => Number(n).toString(16).padStart(2, "0")).join(":");
+    const entry = (owner: number) => `1: FLOCK  ADVISORY  WRITE ${owner} ${id}:${inode} 0 EOF\n`;
+    const SERVER = 4242;
+    const lists: Record<string, string> = {
+      held: entry(SERVER),
+      missed: "2: FLOCK  ADVISORY  WRITE 99 00:01:1 0 EOF\n",
+      other: entry(SERVER) + entry(77),
+    };
+    for (const [name, text] of Object.entries(lists)) {
+      await Deno.writeTextFile(join(dir, name), text);
+    }
+    for (
+      const [reads, role, expected] of [
+        ["held", "caller", "held"],
+        ["missed held", "caller", "held"],
+        ["missed missed held", "caller", "held"],
+        ["missed missed missed held", "caller", "FAIL:not_held"],
+        ["missed other", "caller", "FAIL:competing"],
+        ["missed absent", "caller", "FAIL:thread_lock_unreadable"],
+        ["missed held", "sibling", "held"],
+        ["missed missed missed held", "sibling", "unlocked"],
+      ] as const
+    ) {
+      // Each read of the list takes the next of these files.
+      const out = await new Deno.Command("/bin/bash", {
+        args: [
+          "-c",
+          `${WRITER_LOCK_CHECK_BASH}
+role=$1 lock=$2 server_pid=$3
+shift 3
+reads=("$@")
+declare -n locks_file='reads[attempt-1]'
+check_writer_lock not_held competing "$lock" "$role"
+case "$lock_devino_key" in unlocked-*) echo unlocked;; *) echo held;; esac
+`,
+          "lock-reads",
+          role,
+          lock,
+          String(SERVER),
+          ...reads.split(" ").map((name) => join(dir, name)),
+        ],
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+      }).output();
+      assertEquals(new TextDecoder().decode(out.stdout).trim(), expected, `${role}: ${reads}`);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 Deno.test("shared Codex background server verifies live tmux panes on Linux and fails closed on mismatches", async () => {
   const root = await Deno.makeTempDir({ prefix: "c-tm-" });
   const sockDir = await Deno.makeTempDir({ prefix: "codex-sock-" });
@@ -1935,8 +1995,10 @@ exec sleep infinity`,
     for (const n of [1, 2, 3, 4]) {
       await waitForFile(join(root, `ready-${n}`));
     }
-    // Wait briefly so fresh thread snapshots clearly postdate client startup ticks on fast/CI runners.
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    // Snapshots must clearly postdate client startup. The verifier's estimate of that start
+    // widens by however long its own commands take, so leave room for a busy machine.
+    const startupMarginMs = 2_000;
+    await new Promise((resolve) => setTimeout(resolve, startupMarginMs));
 
     const nowNs = () => String(BigInt(Date.now()) * 1_000_000n);
     const writeSnapshot = async (
@@ -2898,7 +2960,7 @@ printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
 
     // Positive control after pane reuse: a genuinely fresh snapshot created after replacement startup
     // cleanly binds thread2 to the new live client in pane 2.
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    await new Promise((resolve) => setTimeout(resolve, startupMarginMs));
     const freshAfterRestartSnap = await writeSnapshot(thread2, p2);
     try {
       // The replacement client stays connected and both locks stay held, so this gets the same

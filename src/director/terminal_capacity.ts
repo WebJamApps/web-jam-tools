@@ -467,6 +467,72 @@ async function defaultReadTmuxPaneDetailed(
 }
 
 /**
+ * Bash check that the shared server owns a thread's writer lock. The caller sets `server_pid` and
+ * `locks_file`. Interpolated into the live Linux verifier and exported for deterministic tests.
+ */
+export const WRITER_LOCK_CHECK_BASH =
+  `# The caller must own a writer lock. For siblings only, record a verified absence
+# separately from an existing unlocked inode. Neither result retires a job.
+# A read of the kernel's lock list can skip an entry while other processes lock and
+# unlock, so a lock counts as free only when three reads in a row do not show it.
+check_writer_lock() {
+  local fail_not_held=$1 fail_competing=$2 thread_lock=$3 role=$4
+  if [[ "$role" == sibling && ! -e "$thread_lock" && ! -L "$thread_lock" ]]; then
+    lock_devino_key=absent
+    return 0
+  fi
+  local lstat lmaj lmin lino locks_snap line _idx ltype _lcls lmode lpid ldevino _start _end
+  local dmaj dmin dino
+  local fail_unreadable=thread_lock_unreadable
+  [[ "$role" == sibling ]] && fail_unreadable=sibling_lock_unreadable
+  if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
+    printf 'FAIL:%s\\n' "$fail_not_held"
+    exit 0
+  fi
+  lstat=$(stat -c '%Hd:%Ld:%i' "$thread_lock" 2>/dev/null || true)
+  IFS=: read -r lmaj lmin lino <<< "$lstat"
+  if [[ ! "$lmaj" =~ ^[0-9]+$ || ! "$lmin" =~ ^[0-9]+$ || ! "$lino" =~ ^[0-9]+$ ]]; then
+    printf 'FAIL:%s\\n' "$fail_unreadable"
+    exit 0
+  fi
+  lock_devino_key="$lmaj-$lmin-$lino"
+  local server_ex=0 competing=0 attempt
+  for attempt in 1 2 3; do
+    locks_snap=$(<"$locks_file") 2>/dev/null || {
+      printf 'FAIL:%s\\n' "$fail_unreadable"
+      exit 0
+    }
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      read -r _idx ltype _lcls lmode lpid ldevino _start _end <<< "$line"
+      [[ "$ltype" == "->" ]] && continue
+      IFS=: read -r dmaj dmin dino <<< "$ldevino"
+      [[ "$dmaj" =~ ^[0-9a-fA-F]+$ && "$dmin" =~ ^[0-9a-fA-F]+$ && "$dino" =~ ^[0-9]+$ ]] || continue
+      if (( 16#$dmaj == lmaj && 16#$dmin == lmin )) && [[ "$dino" == "$lino" ]]; then
+        if [[ "$lpid" == "$server_pid" && "$ltype" == FLOCK && "$lmode" == WRITE ]]; then
+          server_ex=1
+        else
+          competing=1
+        fi
+      fi
+    done <<< "$locks_snap"
+    if (( competing == 1 )); then
+      printf 'FAIL:%s\\n' "$fail_competing"
+      exit 0
+    fi
+    (( server_ex == 0 )) || break
+  done
+  if (( server_ex == 0 )); then
+    if [[ "$role" == sibling ]]; then
+      lock_devino_key="unlocked-$lock_devino_key"
+      return 0
+    fi
+    printf 'FAIL:%s\\n' "$fail_not_held"
+    exit 0
+  fi
+}`;
+
+/**
  * Shared Bash helpers for timestamp normalization and conservative client-start bounds.
  * Interpolated into the live Linux verifier and exported for deterministic clock/tick boundary tests.
  */
@@ -650,61 +716,8 @@ parse_snapshot_tmux() {
   return 0
 }
 
-# The caller must own a writer lock. For siblings only, record a verified absence
-# separately from an existing unlocked inode. Neither result retires a job.
-check_writer_lock() {
-  local fail_not_held=$1 fail_competing=$2 thread_lock=$3 role=$4
-  if [[ "$role" == sibling && ! -e "$thread_lock" && ! -L "$thread_lock" ]]; then
-    lock_devino_key=absent
-    return 0
-  fi
-  local lstat lmaj lmin lino locks_snap line _idx ltype _lcls lmode lpid ldevino _start _end
-  local dmaj dmin dino
-  local fail_unreadable=thread_lock_unreadable
-  [[ "$role" == sibling ]] && fail_unreadable=sibling_lock_unreadable
-  if [[ ! -f "$thread_lock" || -L "$thread_lock" || ! -O "$thread_lock" ]]; then
-    printf 'FAIL:%s\\n' "$fail_not_held"
-    exit 0
-  fi
-  lstat=$(stat -c '%Hd:%Ld:%i' "$thread_lock" 2>/dev/null || true)
-  IFS=: read -r lmaj lmin lino <<< "$lstat"
-  if [[ ! "$lmaj" =~ ^[0-9]+$ || ! "$lmin" =~ ^[0-9]+$ || ! "$lino" =~ ^[0-9]+$ ]]; then
-    printf 'FAIL:%s\\n' "$fail_unreadable"
-    exit 0
-  fi
-  lock_devino_key="$lmaj-$lmin-$lino"
-  locks_snap=$(<"/proc/locks") 2>/dev/null || {
-    printf 'FAIL:%s\\n' "$fail_unreadable"
-    exit 0
-  }
-  local server_ex=0 competing=0
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    read -r _idx ltype _lcls lmode lpid ldevino _start _end <<< "$line"
-    [[ "$ltype" == "->" ]] && continue
-    IFS=: read -r dmaj dmin dino <<< "$ldevino"
-    [[ "$dmaj" =~ ^[0-9a-fA-F]+$ && "$dmin" =~ ^[0-9a-fA-F]+$ && "$dino" =~ ^[0-9]+$ ]] || continue
-    if (( 16#$dmaj == lmaj && 16#$dmin == lmin )) && [[ "$dino" == "$lino" ]]; then
-      if [[ "$lpid" == "$server_pid" && "$ltype" == FLOCK && "$lmode" == WRITE ]]; then
-        server_ex=1
-      else
-        competing=1
-      fi
-    fi
-  done <<< "$locks_snap"
-  if (( competing == 1 )); then
-    printf 'FAIL:%s\\n' "$fail_competing"
-    exit 0
-  fi
-  if (( server_ex == 0 )); then
-    if [[ "$role" == sibling ]]; then
-      lock_devino_key="unlocked-$lock_devino_key"
-      return 0
-    fi
-    printf 'FAIL:%s\\n' "$fail_not_held"
-    exit 0
-  fi
-}
+${WRITER_LOCK_CHECK_BASH}
+locks_file=/proc/locks
 
 pid=$PPID; hops=0; intermediaries=0; server_pid=; server_ppid=
 while (( pid > 1 )); do
