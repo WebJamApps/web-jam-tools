@@ -215,42 +215,76 @@ Deno.test("an unreadable Neon check names itself and its cause, asks for the req
     const broken = join(fx.stateDir, "runs", "20261231T100000Z-00000000");
     const runs = join(fx.stateDir, "runs");
     const nothing = () => Promise.resolve();
+    const record = await Deno.readTextFile(session.transcriptPath);
+    // Damage one of Josh's messages and keep his typed history and Neon's command intact.
+    const damagedMessage = (entry: number, change: Record<string, unknown>, fields: string) => ({
+      check: "Check 3 (typed history) failed",
+      cause: `the user message in entry ${entry} of the Antigravity conversation record has a ` +
+        `missing or invalid ${fields}`,
+      damage: () =>
+        Deno.writeTextFile(
+          session.transcriptPath,
+          record.trimEnd().split("\n").map((line, index) =>
+            index === entry - 1 ? JSON.stringify({ ...JSON.parse(line), ...change }) : line
+          ).join("\n") + "\n",
+        ),
+      repair: () => Deno.writeTextFile(session.transcriptPath, record),
+    });
     const cases: Array<{
       check: string;
       cause: string;
       damage?: () => Promise<void>;
       repair?: () => Promise<void>;
       extra?: Parameters<typeof session.options>[0];
-    }> = [{
-      check: "Check 1 (match the command) failed",
-      cause: "The calling process ancestry cannot be read",
-      extra: { readCallerAncestry: () => Promise.reject(new Error("unreadable")) },
-    }, {
-      check: "Check 2 (model) failed",
-      cause: "roster is unreadable",
-      extra: { readRoster: () => Promise.reject(new Error("roster is unreadable")) },
-    }, {
-      check: "Check 4 (messages from other agents) failed",
-      cause: `Cannot tell who sent the instruction. Cannot read or verify ${ledger}`,
-      damage: () => Deno.rename(ledger, `${ledger}.away`),
-      repair: () => Deno.rename(`${ledger}.away`, ledger),
-    }, {
-      check: "Check 5 (exclude workers and helpers) failed",
-      cause: "Published run 20261231T100000Z-00000000 has no state.json",
-      damage: () => Deno.mkdir(broken),
-      repair: () => Deno.remove(broken),
-    }, {
-      check: "Check 5 (exclude workers and helpers) failed",
-      cause: "Cannot list Director runs in",
-      damage: async () => {
-        await Deno.rename(runs, `${runs}.away`);
-        await Deno.writeTextFile(runs, "");
+    }> = [
+      {
+        check: "Check 1 (match the command) failed",
+        cause: "The calling process ancestry cannot be read",
+        extra: { readCallerAncestry: () => Promise.reject(new Error("unreadable")) },
       },
-      repair: async () => {
-        await Deno.remove(runs);
-        await Deno.rename(`${runs}.away`, runs);
+      {
+        check: "Check 2 (model) failed",
+        cause: "roster is unreadable",
+        extra: { readRoster: () => Promise.reject(new Error("roster is unreadable")) },
       },
-    }];
+      damagedMessage(3, { created_at: undefined }, "created_at"),
+      damagedMessage(3, { step_index: undefined }, "step_index"),
+      damagedMessage(3, { content: undefined }, "content"),
+      damagedMessage(3, { created_at: "soon" }, "created_at"),
+      damagedMessage(3, { step_index: -1 }, "step_index"),
+      damagedMessage(3, { content: "/director" }, "content"),
+      damagedMessage(
+        3,
+        { content: "", step_index: "2", created_at: "" },
+        "content and step_index and created_at",
+      ),
+      // An earlier message counts too, because it can hold a stop.
+      damagedMessage(1, { created_at: undefined }, "created_at"),
+      {
+        check: "Check 4 (messages from other agents) failed",
+        cause: `Cannot tell who sent the instruction. Cannot read or verify ${ledger}`,
+        damage: () => Deno.rename(ledger, `${ledger}.away`),
+        repair: () => Deno.rename(`${ledger}.away`, ledger),
+      },
+      {
+        check: "Check 5 (exclude workers and helpers) failed",
+        cause: "Published run 20261231T100000Z-00000000 has no state.json",
+        damage: () => Deno.mkdir(broken),
+        repair: () => Deno.remove(broken),
+      },
+      {
+        check: "Check 5 (exclude workers and helpers) failed",
+        cause: "Cannot list Director runs in",
+        damage: async () => {
+          await Deno.rename(runs, `${runs}.away`);
+          await Deno.writeTextFile(runs, "");
+        },
+        repair: async () => {
+          await Deno.remove(runs);
+          await Deno.rename(`${runs}.away`, runs);
+        },
+      },
+    ];
     for (const { check, cause, damage = nothing, repair = nothing, extra } of cases) {
       await damage();
       const refused = await assertRejects(
@@ -262,6 +296,29 @@ Deno.test("an unreadable Neon check names itself and its cause, asks for the req
       assert(refused.message.includes(cause), refused.message);
       assert(
         refused.message.endsWith("once it can be read, type the request again as its own message"),
+        refused.message,
+      );
+      assertEquals(await Deno.readTextFile(state), saved);
+      assertEquals((await listRuns({ stateDir: fx.stateDir })).length, 1);
+    }
+
+    // A roster with no Neon entry, or with two, needs a correction first.
+    const withoutNeon = FIXTURE_ROSTER.filter((entry) => entry !== "Gemini Neon");
+    for (
+      const [count, roster] of [
+        [0, withoutNeon],
+        [2, [...withoutNeon, "Gemini Neon", "Gemini Neon"]],
+      ] as const
+    ) {
+      const refused = await assertRejects(
+        () => startRun(scope, session.options({ readRoster: () => Promise.resolve([...roster]) })),
+        DirectorRefusal,
+        `Check 2 (model) failed: ${count} author roster entries stand for`,
+      );
+      assert(
+        refused.message.endsWith(
+          "once the roster is corrected, type the request again as its own message",
+        ),
         refused.message,
       );
       assertEquals(await Deno.readTextFile(state), saved);

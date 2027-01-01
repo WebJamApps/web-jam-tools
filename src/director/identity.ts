@@ -928,7 +928,7 @@ async function verifyAgyCoordinator(
   if (entries.length !== 1) {
     throw new DirectorRefusal(
       entries.length ? "ambiguous" : "ineligible",
-      `Check 2 (model) failed: ${entries.length} author roster entries stand for ${modelName}; exactly one is required`,
+      `Check 2 (model) failed: ${entries.length} author roster entries stand for ${modelName}; exactly one is required; once the roster is corrected, type the request again as its own message`,
     );
   }
   // Check 5: exclude conversations with a parent conversation (helpers/subagents).

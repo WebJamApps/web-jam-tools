@@ -288,7 +288,8 @@ export async function readHumanMessages(
   return sentByJosh(await (options.readConversation ?? readConversation)(session, options));
 }
 
-function parseAgyUserRow(row: ReturnType<typeof parseAgyTranscript>[number]): {
+/** Read one message of Neon's conversation. A damaged one fails Check 3 and names what to repair. */
+function parseAgyUserRow(row: ReturnType<typeof parseAgyTranscript>[number], rowIndex: number): {
   text: string;
   messageId: string;
   timestamp: string;
@@ -299,8 +300,18 @@ function parseAgyUserRow(row: ReturnType<typeof parseAgyTranscript>[number]): {
   const step = row.step_index;
   const timestamp = typeof row.created_at === "string" ? row.created_at : "";
   const sentAt = Date.parse(timestamp);
-  if (!match || !Number.isSafeInteger(step) || Number(step) < 0 || !Number.isFinite(sentAt)) {
-    throw new Error("Invalid Antigravity user input step");
+  const validStep = Number.isSafeInteger(step) && Number(step) >= 0;
+  if (!match || !validStep || !Number.isFinite(sentAt)) {
+    const damaged = [
+      ...(match ? [] : ["content"]),
+      ...(validStep ? [] : ["step_index"]),
+      ...(Number.isFinite(sentAt) ? [] : ["created_at"]),
+    ];
+    throw new Error(agyUnreadableCheck(
+      "3 (typed history)",
+      `the user message in entry ${rowIndex + 1} of the Antigravity conversation record has a ` +
+        `missing or invalid ${damaged.join(" and ")}`,
+    ));
   }
   return { text: match[1], messageId: String(step), timestamp, sentAt };
 }
@@ -348,7 +359,7 @@ function buildAgyConversation(
         typeof row.model === "string" && agyModelLabel(row.model) === "Neon";
       entries.push({ rowIndex, message: { shown: content, sentAt, coordinator } });
     } else if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
-      const { text, messageId, timestamp } = parseAgyUserRow(row);
+      const { text, messageId, timestamp } = parseAgyUserRow(row, rowIndex);
       if (options.agentIds?.has(messageId)) continue;
       const beforeCall = options.call !== undefined ? rowIndex < options.call.rowIndex : undefined;
       const outcome = outcomes?.[userIndex++];
@@ -476,9 +487,9 @@ function collectAgyUserTurns(
 ) {
   const turns: Array<{ text: string; sentAtMs: number; isFirstMessage: boolean }> = [];
   let rawUserIndex = 0;
-  for (const row of rows) {
+  for (const [rowIndex, row] of rows.entries()) {
     if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
-      const { text, messageId, sentAt } = parseAgyUserRow(row);
+      const { text, messageId, sentAt } = parseAgyUserRow(row, rowIndex);
       const isFirstMessage = rawUserIndex++ === 0;
       if (agentIds?.has(messageId)) continue;
       turns.push({ text, sentAtMs: sentAt, isFirstMessage });
