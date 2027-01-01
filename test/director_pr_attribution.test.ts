@@ -741,6 +741,13 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: the parser never read quotes.`),
         scoped(`Reviewed ${whole}.\n- **Test Plan**: ✅ I did not read the old logs.`),
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: empty pages are skipped only once.`),
+        // Words about an earlier review, or Josh's request, do not describe this one.
+        scoped(
+          "The fix covers the items in the last review. Josh explicitly requested this review.",
+          `- ✅ Reviewed ${whole}. Review \`6575547623\` still covers the earlier work.\n` +
+            `- ✅ The branch was rebased after the review of \`${short(A)}\`.`,
+        ),
+        scoped(fits, `- ✅ Reviewed the three commits from ${whole}: a merge and one fix.`),
         // A hyphenated word and an issue's title do not narrow the review.
         scoped(
           `Commit \`${short(C)}\` is a read-only check for o/r#7 "Send only to an idle tab".`,
@@ -806,6 +813,13 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           "_Skipped the tests._",
           "_Skipped_ the tests.",
           "__Skipped__ the tests.",
+          // New wording about this review never passes for silence.
+          `Incremental review: \`${short(B)}\`..\`${short(C)}\`.`,
+          "Incremental review from B through C.",
+          "Review limited to the tests.",
+          // The number of commits has to match.
+          "Reviewed both commits.",
+          "Reviewed all 2 commits.",
           // Emphasis can span sentences.
           "_Skipped the tests. All changes fit the issue._",
           "**All changes fit the issue. Skipped the tests.**",
@@ -825,6 +839,10 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           scoped(limit, `- ✅ Reviewed ${whole}.`),
         ]),
         scoped("Checked the tests.", `- ✅ Reviewed ${whole}.`),
+        scoped(`Commits \`${short(B)}\` through \`${short(C)}\`.`, `- ✅ Reviewed ${whole}.`),
+        scoped(fits, `- ✅ Reviewed the two commits from ${whole}.`),
+        scoped(fits, `- ✅ Reviewed the commit from ${whole}.`),
+        scoped(fits, `- ✅ Reviewed ${whole}, both commits.`),
         scoped("The tests were reviewed.", `- ✅ Reviewed ${whole}.`),
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. Skipped the tests.`),
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. _Skipped the tests._`),
@@ -888,6 +906,9 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       const scope of [
         fits,
         "Only the guard changed.",
+        "Reviewed all three commits.",
+        "Reviewed all 3 commits.",
+        "Josh explicitly authorized this review.",
         `Reviewed all three commits through \`${short(C)}\`.`,
         `Reviewed the full change at \`${short(C)}\`.`,
         `First review of the full change from \`${short(T1)}\` through \`${short(C)}\`.`,
@@ -900,6 +921,7 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         }\` because the branch moved after the last review.`,
         "Only the review_range_guard changed.",
         "Checked against the messaging design.",
+        "Reviewed all three commits against the PR description and the messaging design.",
         "Limited to the label tool and its tests.",
         "A newer, verified request can add the order.",
       ]
@@ -945,6 +967,39 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         ]),
         scoped(`Since the last review, I reviewed all commits through \`${short(C)}\`.`),
         scoped("Reviewed all commits through `HEAD~1`."),
+        // A statement about the review that is not understood is never read as silence.
+        ...[
+          `Incremental review: \`${short(B)}\`..\`${short(C)}\`.`,
+          `Incremental review: \`${short(B)}..${short(C)}\`.`,
+          "Incremental review from B through C.",
+          "Incremental pass from B through C.",
+          "Review limited to the tests.",
+          "This review was limited to the tests.",
+          "Scope of this review: the tests.",
+          `\`${short(B)}\`..\`${short(C)}\`.`,
+          "`HEAD~1..HEAD`.",
+          `Commits \`${short(B)}\` through \`${short(C)}\`.`,
+          `Everything after \`${short(B)}\`.`,
+          "Reviewed both commits.",
+          "Reviewed all 2 commits.",
+          "All four commits were reviewed.",
+          "Coverage: B through C.",
+          "Inspection of the tests.",
+          // What follows a whole claim can take it back.
+          "Reviewed all commits, 2 in total.",
+          "Reviewed all changes: the tests.",
+          "Reviewed everything; that is, the tests.",
+          "Reviewed the full change against `HEAD~1`.",
+          `Reviewed the full change against \`${short(B)}\`.`,
+          "Reviewed all changes against the last reviewed commit.",
+          "For the tests, I reviewed everything.",
+          `Reviewed the two commits from ${whole}.`,
+        ].map((scope) => scoped(scope)),
+        // A longer label is still the Scope row.
+        ...["Skipped the tests.", "Review limited to the tests."].map((scope) => {
+          const item = scoped(scope);
+          return { ...item, body: item.body.replace("**Scope**", "**Scope and criteria**") };
+        }),
         scoped(fits, "- ✅ Earlier commits retain their prior review."),
       ]
     ) {
@@ -955,6 +1010,25 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
     // The target was merged after the first review, so its start is now an older target commit.
     await repo.branch("target", T1);
     const T2 = await repo.commit("target.txt", "target\n");
+
+    // An exact rebase changes none of this.
+    await repo.branch("rebased", T2);
+    const moved: [string, string][] = [];
+    for (const [commit, author] of pr) {
+      await repo.git("cherry-pick", commit);
+      moved.push([await repo.git("rev-parse", "HEAD"), author]);
+    }
+    for (
+      const [scope, covered] of [
+        ["Reviewed all three commits.", true],
+        ["Reviewed both commits.", false],
+        [`Incremental review: \`${short(B)}\`..\`${short(C)}\`.`, false],
+      ] as const
+    ) {
+      const result = await compare(repo, T2, moved, [first(scoped(scope))], {}, { mergeBase: T2 });
+      const ids = moved.map(([id]) => id);
+      assertEquals(result.scope.awaitingCommits, covered ? ids.slice(3) : ids, scope);
+    }
     await repo.branch("merging", B);
     await repo.git("merge", "-q", "--no-ff", "-m", "merge", T2);
     const M = await repo.git("rev-parse", "HEAD");

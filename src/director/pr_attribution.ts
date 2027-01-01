@@ -614,10 +614,12 @@ async function provenRange(
   if (claim === "unproven") return undefined;
   if (claim.whole && !first) return undefined;
   const { start, author } = claim;
-  const starts = [base, ...reviewedIds].flatMap((id, index) => id?.startsWith(start) ? index : []);
+  const starts = start === undefined
+    ? [0]
+    : [base, ...reviewedIds].flatMap((id, index) => id?.startsWith(start) ? index : []);
   if (starts.length > 1) return undefined;
   let range = commits.slice(starts[0]);
-  if (!starts.length) {
+  if (start !== undefined && !starts.length) {
     // The start can be an older target commit, for example when the target was merged in later.
     try {
       const comparison = await options.compare(facts.ref.repo, start, commit);
@@ -631,6 +633,7 @@ async function provenRange(
     }
   }
   if (claim.whole && range.length !== commits.length) return undefined;
+  if (claim.counts.some((count) => count !== range.length)) return undefined;
   // A review of one model's work proves nothing about another model's commits in that range.
   if (author === undefined) return range;
   const claimed = modelIdentity(author);

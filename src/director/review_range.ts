@@ -2,12 +2,14 @@
 import { reviewSection } from "../../scripts/gh-write/guard.ts";
 
 export interface StatedRange {
-  /** The commit, or the start of its ID, that the range starts after. */
-  start: string;
+  /** The commit, or the start of its ID, that the range starts after. Absent for a whole PR. */
+  start?: string;
   /** Set when the review says that it read one model's work in the range. */
   author?: string;
   /** Set when the start came from an informal whole-PR sentence rather than a formal range. */
   whole?: boolean;
+  /** How many commits the review says it read. Every number has to match the range. */
+  counts: number[];
 }
 
 /** How a review states its range (pull request review design, follow-up step 4). */
@@ -94,8 +96,14 @@ const READS_ALL = new RegExp(
 const INFORMAL_RANGE =
   /\b(?:from|after|since)\s+`([0-9a-f]{7,40})`\s+(?:through|up to|to)\s+`([0-9a-f]{7,40})`/iu;
 const INFORMAL_END = /\b(?:through|up to|at)\s+`([0-9a-f]{7,40})`/iu;
-const INFORMAL_AFTER =
-  /^(?:$|[.;:)]|(?:\s+|,\s+)(?:because|plus|against|(?:in|on) this|again)\b)/iu;
+/** What may follow a whole claim. Anything else could pick out a part, or compare with one. */
+const WHOLE_AFTER = new RegExp(
+  String.raw`^\s*(?:[.)]*$|,?\s*(?:because|plus|(?:in|on) this|again)\b|` +
+    String
+      .raw`,?\s*against\b(?!.*(?:\b(?:HEAD|head|base|tip|branch|commits?|last|previous|prior|earlier)\b|` +
+    String.raw`\x60[^\x60]*[~^@])))`,
+  "u",
+);
 /** Words that set where the reading started or stopped, whatever they name. */
 const BOUND = String.raw`(?:after|since|from|following|starting|beginning|past|beyond|between|` +
   String.raw`through|up to|until|till|before|prior to)`;
@@ -104,6 +112,57 @@ const UNPROVEN_BOUND = new RegExp(
   String.raw`^(?:(?!\bbecause\b).)*\b${BOUND}\b|\b(?:${BOUND}|to|at)\s+(?:[\w-]+\s+){0,2}\x60`,
   "iu",
 );
+
+/** The reviewer's word for their own work. The code under review can have a review parser too. */
+const REVIEW_NAMED = new RegExp(
+  String.raw`(?<![\w-])(?:re-?)?review(?:s|ed|ing)?(?![\w-])|` +
+    String.raw`\b(?:this|first|incremental|partial|full) (?:pass|round)\b|` +
+    String.raw`^(?:coverage|incremental|delta|range|inspection|audit)(?:\s*:| (?:from|of|for)\b)`,
+  "iu",
+);
+/** Mentions of a review that say nothing about what this one read. */
+const OTHER_REVIEW =
+  /\b(?:in|to) the (?:last|prior|previous|earlier) review\b|\b(?:authorized|requested) this review\b/giu;
+/** A statement of this review's own extent without a verb, such as "Incremental review: ...". */
+const REVIEW_EXTENT = new RegExp(
+  String
+    .raw`^(?:(?:the|this|my|our|first|initial|full|partial|incremental|quick|final|follow-up|PR) )*` +
+    String.raw`review(?: (?:range|scope))?(?:\s*:|\s+(?:is |was )?(?:limited|restricted|confined|` +
+    String.raw`from|through|since|after|up to|until|between|on|at)\b)`,
+  "iu",
+);
+const ID = String.raw`\x60?[0-9a-f]{7,40}\x60?`;
+/** Two ends in any notation, or a bound on one commit. */
+const RANGE_LIKE = new RegExp(
+  String.raw`${ID}\s*(?:\([^)]*\)\s*)?(?:\.{2,3}|[…–—→-]+>?|through|to|up to|until|till)\s*${ID}|` +
+    String.raw`\x60\s*(?:\.{2,3}|…)\s*\x60|\x60[^\x60\s]*[\w~^](?:\.{2,3}|…)[\w~^][^\x60\s]*\x60|` +
+    String.raw`\b${BOUND}\s+(?:[\w-]+\s+){0,2}\x60[0-9a-f]{7,40}\x60`,
+  "iu",
+);
+const NUMBERS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const COUNTED = new RegExp(
+  String.raw`\b((?:(?:both|single|new|fix|${NUMBERS.join("|")}|\d+)[ -])+)` +
+    String.raw`(?:commits?|changes?|fix(?:es)?|corrections?)\b|\bthe (?:(?:new|fix) )*commit\b`,
+  "giu",
+);
+
+/**
+ * How many commits a claim says it covers, leaving out the reason that it gives. After the range,
+ * which ends at `end`, a fix can be one of several commits, so only a number of commits counts.
+ */
+function countsOf(sentence: string, end = sentence.length): number[] {
+  return [...sentence.split(/\bbecause\b/i)[0].matchAll(COUNTED)].flatMap((match) => {
+    const words = match[1];
+    if (match.index > end && !/commits$/i.test(match[0])) return [];
+    if (words === undefined) return [1];
+    return words.toLowerCase().split(/[ -]/).flatMap((word) => {
+      if (word === "both") return [2];
+      if (word === "single") return [1];
+      if (/^\d+$/.test(word)) return [Number(word)];
+      return NUMBERS.includes(word) ? [NUMBERS.indexOf(word) + 1] : [];
+    });
+  });
+}
 
 /** The bullets and paragraphs of one section, each on one line. */
 function sectionBlocks(body: string, heading: string): string[] {
@@ -133,7 +192,7 @@ function stripEmphasis(text: string): string {
 /** Drop the bullet, the Scope label, the icon and any emphasis around a sentence. */
 const plain = (text: string) =>
   stripEmphasis(
-    text.replace(/^[-*+]\s+/, "").replace(/^(?:\*\*|__)Scope(?:\*\*|__):\s*/i, "")
+    text.replace(/^[-*+]\s+/, "").replace(/^(\*\*|__)\s*Scope\b[^*]*?\1:?\s*/i, "")
       .replace(/^[✅🛑🟡]\s*/u, ""),
   );
 
@@ -164,24 +223,36 @@ const limitsAside = (block: string, about: RegExp) =>
   );
 
 /**
- * Check a sentence without a formal range. Returns "none" when it does not say what was read,
- * "all" when it covers the whole pull request up to `commit` without naming a start, a `whole`
- * `StatedRange` when it names a start commit that `provenRange` must verify, or "part" otherwise.
- * A start or an end that is not a commit ID cannot be verified, so it always gives "part".
+ * Check a sentence without a formal range. Returns "none" when it says nothing about what was read,
+ * a `whole` claim when it covers the whole pull request up to `commit`, or "part" otherwise. Any
+ * other statement about the review gives "part", so new wording can never pass for silence.
+ * `provenRange` must verify a start that the claim names. A start or an end that is not a commit ID
+ * cannot be verified, so it always gives "part".
  */
-function readWhole(sentence: string, commit: string): "none" | "all" | "part" | StatedRange {
-  if (!READS.test(sentence)) return "none";
-  if (!READS_ALL.test(sentence)) return "part";
+function readWhole(
+  sentence: string,
+  commit: string,
+  inScope: boolean,
+): "none" | "part" | StatedRange {
+  if (!READS.test(sentence)) {
+    // The changes also describe earlier reviews, so only this review's own extent counts there.
+    if (!inScope) return REVIEW_EXTENT.test(sentence) ? "part" : "none";
+    const words = sentence.replace(/`[^`]*`/g, "``").replace(OTHER_REVIEW, "");
+    return REVIEW_NAMED.test(words) || RANGE_LIKE.test(sentence) ? "part" : "none";
+  }
+  const claim = READS_ALL.exec(sentence);
+  if (!claim || !/^$|\bso $/i.test(sentence.slice(0, claim.index))) return "part";
   const range = INFORMAL_RANGE.exec(sentence);
   const stated = range ?? INFORMAL_END.exec(sentence);
-  let rest = sentence;
+  // "Checked against the design" has its "against" inside the match.
+  let after = sentence.slice(claim.index + claim[0].replace(/against$/i, "").length);
   if (stated) {
-    const after = sentence.slice(stated.index + stated[0].length);
-    if (!commit.startsWith(stated.at(-1)!) || !INFORMAL_AFTER.test(after)) return "part";
-    rest = `${sentence.slice(0, stated.index)} ${after}`;
+    const between = sentence.slice(claim.index + claim[0].length, stated.index);
+    if (!commit.startsWith(stated.at(-1)!) || between.trim()) return "part";
+    after = sentence.slice(stated.index + stated[0].length);
   }
-  if (COMMIT.test(rest) || UNPROVEN_BOUND.test(rest)) return "part";
-  return range ? { start: range[1], whole: true } : "all";
+  if (!WHOLE_AFTER.test(after) || COMMIT.test(after) || UNPROVEN_BOUND.test(after)) return "part";
+  return { ...(range ? { start: range[1] } : {}), whole: true, counts: countsOf(sentence) };
 }
 
 /** Read one sentence with a range, or undefined unless it plainly claims that range. */
@@ -198,7 +269,7 @@ function readClaim(sentence: string, commit: string): StatedRange | undefined {
     return undefined;
   }
   const author = claim.groups?.author;
-  return { start, ...(author ? { author } : {}) };
+  return { start, ...(author ? { author } : {}), counts: countsOf(sentence, index) };
 }
 
 /**
@@ -237,9 +308,10 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
         if (
           ranged.includes(item) ||
           // Beside a range, "I checked the earlier fixes" in the changes is extra work.
-          (!scope.includes(block) && !/\breviewed\b|\breview,? (?:of|covering)\b/i.test(item))
+          (!scope.includes(block) && !REVIEW_EXTENT.test(item) &&
+            !/\breviewed\b|\breview,? (?:of|covering)\b/i.test(item))
         ) continue;
-        const result = readWhole(item, commit);
+        const result = readWhole(item, commit, scope.includes(block));
         if (result === "part") limited = true;
         else if (typeof result === "object") wholeClaims.push(result);
       }
@@ -251,15 +323,15 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
     }
   }
   const [first, ...others] = claims;
+  const counts = [...claims, ...wholeClaims].flatMap((claim) => claim.counts);
+  const started = wholeClaims.filter(({ start }) => start !== undefined);
   // Claims that name different authors, or only sometimes name one, leave the coverage in doubt.
   const differs = ({ start, author }: StatedRange) =>
     start !== first.start || author?.toLowerCase() !== first.author?.toLowerCase();
-  if (limited || (first && [...others, ...wholeClaims].some(differs))) return "unproven";
-  if (first) return first;
+  if (limited || (first && [...others, ...started].some(differs))) return "unproven";
+  if (first) return { ...first, counts };
   if (body.match(RANGE) || changes.length) return "unproven";
-  if (wholeClaims.length) {
-    const [head, ...rest] = wholeClaims;
-    return rest.some(({ start }) => start !== head.start) ? "unproven" : head;
-  }
-  return undefined;
+  if (!wholeClaims.length) return undefined;
+  const [head = wholeClaims[0], ...rest] = started;
+  return rest.some(({ start }) => start !== head.start) ? "unproven" : { ...head, counts };
 }
