@@ -307,6 +307,154 @@ Deno.test("separate directions for two pull requests settle neither, whatever th
   ]);
 });
 
+Deno.test("a list settles neither unless the whole reply is one direction for all of it", () => {
+  const lists = [
+    "PR 1 and PR 2",
+    "PR 2 and PR 1",
+    "PR 1, PR 2",
+    "PRs 1 and 2",
+    `${URL_OF(1)} and ${URL_OF(2)}`,
+    `PR 1 (${URL_OF(1)}) and PR 2 (${URL_OF(2)})`,
+  ];
+  const separate = [
+    "use Terra for the first and hold the second",
+    "hold the first and use Terra for the second",
+    "use Terra for one and hold the other",
+    "use Terra for the former, the latter can wait",
+    "use Terra on the smaller and park the bigger",
+    "use Terra, then park the bigger",
+    "use Terra for the login fix and run Luna on the rest",
+    "use Terra for either",
+    "use Terra for one of them",
+    "use Terra for whichever is smaller",
+    "use Terra or hold",
+    "Terra and Luna",
+    "use Terra and then hold",
+    "use Terra. Hold the second",
+    "use Terra. Park the bigger",
+    "use Terra\nthe second can wait",
+    "use Terra if it's the first",
+    "use Terra once the second is merged",
+    "use Terra unless one is small",
+    "use Terra (hold the second)",
+    "use Terra - not the second",
+    "use Terra in that order",
+    "start with the second",
+  ];
+  check(
+    [],
+    lists.flatMap((list) => [
+      ...separate.flatMap((words) => [`For ${list}, ${words}`, `For ${list} ${words}`]),
+      ...separate.map((words) => `${list}: ${words}`),
+      `Use Terra for ${list}, hold the second`,
+      `Use Terra for ${list}. Hold the second`,
+      `Use Terra for ${list}. Park the bigger`,
+      `Use Terra for ${list} but park the bigger`,
+      `Use Terra for ${list} once the second is merged`,
+      `Use Terra for ${list}, the first only`,
+      `Use Terra for one of ${list}`,
+      `Use Terra for either ${list}`,
+      `If the first is small, use Terra for ${list}`,
+      `Use Terra for ${list} once PR 3 is merged park the bigger`,
+      `Use Terra for ${list} once PR 3 merges park the bigger`,
+      `Don't use Terra for ${list}`,
+      `Use Terra instead of ${list} once PR 3 is merged`,
+      `Do it for ${list} in that order`,
+    ]),
+  );
+  // He names both without choosing between them.
+  check(
+    [],
+    [
+      "PR 1 or PR 2",
+      "PR 2 or PR 1",
+      "PR 1, or PR 2",
+      "PRs 1 or 2",
+      "PRs 2 or 1",
+      "#2 or #1",
+      "either PR 2 or PR 1",
+      `${URL_OF(2)} or ${URL_OF(1)}`,
+      `PR 2 (${URL_OF(2)}) or PR 1 (${URL_OF(1)})`,
+    ].flatMap((list) => [
+      `Use Terra for ${list}`,
+      `Use Terra for ${list}, please`,
+      `For ${list} use Terra`,
+      `Hold ${list}`,
+      `${list}: Terra`,
+      `Do it for ${list}`,
+    ]),
+  );
+  check([], ["Use Terra for 2 or 1", "Use Terra for 2 and 1", "Hold 2 or 1"]);
+  // A list in a condition, or one that he rules out, can hide an order for a part of it.
+  check([], [
+    "Once PR 1 and PR 2 are ready, use Terra for the first and hold the second",
+    "Once PRs 1 and 2 are ready, use Terra for the login fix and park the bigger",
+    "When PR 1 and PR 2 are green, hold the second",
+    "After PR 1 and PR 2, use Terra for the first",
+    "Once PR 1 and PR 3 are merged, use Terra for the first",
+    "PR 1 and PR 2 are ready, use Terra for the first and hold the second",
+    "Use Terra, not PR 1, PR 2",
+    "Use Terra instead of PR 1, PR 2",
+  ]);
+  check([2], [
+    "If PR 1 and PR 2 are ready, use Terra",
+    "Use Terra once PR 1 and PR 2 are ready",
+    "Use Terra for this PR once PR 1 and PR 2 are ready",
+    "Hold until PR 1 and PR 2 are merged",
+    "Use Terra once PR 1 and PR 3 are merged",
+    "Not PR 1, PR 2 goes to Terra",
+  ]);
+  // A number with no "PR" in front still names work that a question is open about.
+  check([], [
+    "Hold #1",
+    "Hold 1",
+    "Use Terra for #1",
+    "#1: Terra",
+    "Use Terra for #2 and hold #1",
+    "Use Terra for #1 and hold #2",
+    "Use Terra for #2 and Luna for #1",
+    "For #1 and #2, use Terra for the first and hold the second",
+  ]);
+  check([2], [
+    "Use Terra for #2",
+    "Use Terra for #2 and #1",
+    "Use Terra for #2, not #1",
+    "Use Terra after #1",
+    "Use Terra once #1 is merged",
+    "Use Terra for #7",
+  ]);
+  check([2], [
+    ...lists.flatMap((list) => [
+      `For ${list} use Terra`,
+      `For ${list}, use Terra`,
+      `For ${list}, please use Terra xhigh`,
+      `For ${list} use Terra for both.`,
+      `For ${list}, have Terra fix them`,
+      `As for ${list}, go with Terra, thanks`,
+      `${list}: Terra`,
+      `${list} go to Terra`,
+      `${list} should both wait`,
+      `Use Terra for ${list}`,
+      `Use Terra for ${list}, please. Thanks!`,
+      `Use Terra for both ${list}`,
+      `Yes, use Terra to fix ${list}`,
+      `Terra for ${list}`,
+      `Terra takes ${list}`,
+      `Give ${list} to Terra`,
+      `Put ${list} on hold`,
+      `Hold ${list} for now`,
+      `If possible, use Terra for ${list}`,
+      `Use Terra for ${list} once PR 3 and PR 4 are merged`,
+      `Once PR 3 is merged, use Terra for ${list}`,
+      `Use Terra for ${list}, not PR 3`,
+      `Use Terra for ${list} because they are small`,
+      `Use Terra for ${list} once CI is green`,
+      `Hold ${list} until tomorrow`,
+    ]),
+    "Use Terra for 2 or 3 days",
+  ]);
+});
+
 Deno.test("one direction for both, or a passing mention, still settles the one shown", () => {
   check([2], [
     "Use Terra for PR 1 and PR 2",

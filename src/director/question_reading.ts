@@ -318,26 +318,84 @@ function mentions(text: string): Mention[] {
 const WORKER_NAMED = new RegExp(String.raw`\b(?:${WORKERS})\b`, "gi");
 /** Nothing more about the work just named. */
 const NO_MORE = /^[\s*_"'`)]*(?:$|[.,;!?\n])/;
-/** Words that can open a list whose order comes after it, as in "for PR 1 and PR 2 use Terra". */
-const OPENS_LIST =
-  /^[\s*_"'`]*(?:(?:and|so|then|please|yes|ok|okay|both|i think|as|for|on)\b\s*)*[\s*_"'`]*$/i;
-/** What can follow a list after its order. Anything else can be another order, for the last one. */
-const LIST_STOPS =
-  /^[\s*_"'`)]*(?:$|[.;!?\n]|,?\s*(?:once|until|when|while|if|after|because|since|please|thanks?|thank you|today|now|too|as well|both|instead|not)\b)/i;
 /** "PR 1 can wait" beside an order for other work changes nothing in that order. */
 const CAN_WAIT =
   /^[\s*_"'`)]*(?:(?:can|could|should|will|must|has to)\s+wait|waits|(?:can |will )?comes? later|later)\s*(?:$|[.,;!?])/i;
 
-/** Whether one order certainly covers the whole list that holds these two mentions. */
-function shareOrder(text: string, all: Mention[], one: Mention, two: Mention): boolean {
-  if (one.list !== two.list) return false;
-  const list = all.filter((item) => item.list === one.list);
-  const before = lastClause(text.slice(0, list[0].start));
-  const after = masked(text.slice(list.at(-1)!.end)).split(/[.;!?\n]/)[0];
-  const workers = new Set(`${before} ${after}`.toLowerCase().match(WORKER_NAMED));
-  if (workers.size > 1 || /\brespectively\b|\bin that order\b/i.test(after)) return false;
-  return OPENS_LIST.test(before) ||
-    LIST_STOPS.test(text.slice(list.at(-1)!.end)) && !new RegExp(ANY_ORDER, "i").test(after);
+/** Words for one part of a list, as in "use Terra for the first". */
+const PART_OF_LIST =
+  /\bthe (?:first|second|third|last|former|latter|others?|rest|(?:small|bigg|larg|easi|hard)er)\b/i;
+/** Two ways to name work with a choice between them, as in "PR 1 or PR 2" or "PRs 1 or 2". */
+const ALTERNATIVE = /^\s*,?\s*n?or\b|\d\s*,?\s*n?or\s*#?\d/i;
+/** The few whole replies that give one direction for everything in a list, here written as "=". */
+const ONE_DIRECTION = (() => {
+  const worker = `(?:${WORKERS})(?: (?:at )?(?:low|medium|high|xhigh|max)(?: effort)?)?`;
+  const all = "(?:both|them|these|those|both of them|all of them)";
+  const task = `(?: (?:to )?(?:fix|handle|do|take|finish|repair|work on)(?: ${all})?)?`;
+  const pick = `(?:use|choose|pick|try|go with|assign|have|let) ${worker}${task}`;
+  const may = "(?:(?:can|could|should|must|will) )?(?:both )?";
+  const before = [
+    `${pick}(?: (?:for|on|to))?(?: both)? =`,
+    `${worker}(?: (?:for|on|takes?|fix(?:es)?|handles?|does|gets?))(?: both)? =`,
+    `(?:give|assign|send) (?:both )?= to ${worker}`,
+    "(?:put|keep|leave) (?:both )?= on hold",
+    "(?:hold|pause|stop|skip)(?: off)?(?: on)?(?: both)? =",
+  ];
+  const after = [
+    `${pick}(?: (?:for|on) ${all})?`,
+    `${worker}(?: for ${all})?`,
+    `${may}go to ${worker}`,
+    `${may}(?:wait|(?:stay|go|be) on hold)`,
+    `(?:hold|pause|stop|skip)(?: off)?(?: on)?(?: ${all})?`,
+  ];
+  // A short condition, as in "once PR 3 is merged", with no room for a part of the list or an order.
+  const part =
+    "first|second|third|last|former|latter|others?|one|ones|either|each|whichever|rest|" +
+    `only|order|and|but|or|then|not|=|${WORKERS}`;
+  const word = `(?!(?:${part})\\b|${ANY_ORDER})[\\w'’]+`;
+  const condition = "(?:once|until|when|while|if|after|before|because|since|as soon as) " +
+    `(?:merging )?${word}(?: (?!(?:is|are)\\b)${word})?(?: (?:is|are|has|have|gets?)` +
+    `(?: (?:still|already|too|all|both|finally|been|now))*(?: ${word})?)?`;
+  const polite = "(?:please|thanks?|thank you|yes|yeah|yep|ok|okay|sure|i think|so|then|and|just)";
+  const end = "(?:please|thanks?|thank you|now|for now|today|too|as well|instead|both)";
+  return new RegExp(
+    `^(?:${polite},? )*(?:${condition}, )?(?:${polite},? )*` +
+      `(?:${before.join("|")}|(?:(?:(?:for|on|as for) )?(?:both )?=(?:[,:]| -)? )?(?:please )?(?:${
+        after.join("|")
+      }))` +
+      `(?:,? (?:but )?not _)?(?:,? ${condition})?(?:[,.!]? ${end})*[.!]?$`,
+    "i",
+  );
+})();
+
+/**
+ * Whether the whole reply is one direction that certainly covers the list with this mention. For a
+ * list in a condition, it is one direction for the work he was shown.
+ */
+function sharedOrder(text: string, all: Mention[], { list, aside }: Mention): boolean {
+  const lists = all.reduce<Mention[][]>((found, item) => {
+    if (found.at(-1)?.[0].list === item.list) found.at(-1)!.push(item);
+    else found.push([item]);
+    return found;
+  }, []);
+  let words = "", from = 0;
+  for (const items of lists) {
+    const [{ start }] = items, { end } = items.at(-1)!, own = !aside && items[0].list === list;
+    if (
+      own &&
+      items.some((item, index) =>
+        ALTERNATIVE.test(text.slice(items[index - 1]?.end ?? item.start, item.start)) ||
+        !item.link && ALTERNATIVE.test(text.slice(item.start, item.end))
+      )
+    ) return false;
+    words += text.slice(from, start).replace(/[=_]/g, " ") + (own ? "=" : "_");
+    from = end;
+  }
+  words += text.slice(from).replace(/[=_]/g, " ");
+  const plain = words.replace(COURTESY, " ").replace(/[*`"]/g, "").replace(/\s*\n\s*/g, ". ")
+    .replace(/\s+/g, " ").replace(/ (?=[,.!])/g, "").replace(/^[\s,.]+|\s+$/g, "");
+  const shown = / (?:for|on) this(?: (?:PR|pull request|one))?\b/i;
+  return ONE_DIRECTION.test(aside ? plain.replace(shown, "") : plain);
 }
 
 /** Words that only compare or describe, as in "it's easier than PR 1". */
@@ -379,9 +437,23 @@ const listedIn = (question: string): number[] =>
 const withoutChoices = (text: string, question: string): string =>
   text.replace(OPTION, (label, number) => listedIn(question).includes(Number(number)) ? "" : label);
 
-/** A plain number that an order is about, as in "hold 2" or "use Terra for 1". */
+/** Plain numbers that an order is about, as in "hold 2" or "use Terra for 1 or 2". */
 const ORDERED_NUMBER =
-  /\b(?:for|on|hold|pause|keep|leave|skip|stop|put)\s+(\d+)\b(?!\s*(?:[%:/]|\.\d|(?:more|of|hours?|hrs?|h|minutes?|mins?|days?|weeks?|times?|am|pm|commits?|files?|tests?)\b))/gi;
+  /\b(?:for|on|hold|pause|keep|leave|skip|stop|put)\s+(\d+(?:(?:\s*(?:,|and|or|&))+\s*\d+)*)\b(?!(?:\s*(?:,|and|or|&))+\s*\d|\s*(?:[%:/]|\.\d|(?:more|of|hours?|hrs?|h|minutes?|mins?|days?|weeks?|times?|am|pm|commits?|files?|tests?)\b))/gi;
+
+/** The pull requests and issues that the other open questions are about. */
+const otherTargets = ({ question, open }: ReplyEvidence): string[] =>
+  open.flatMap(({ id, target }) => id !== question.id && target ? [target] : []);
+
+/** Whether an order is about a plain number that is no choice here but is another question's work. */
+function ordersPlainOther(text: string, evidence: ReplyEvidence): boolean {
+  const choices = listedIn(evidence.question.text), others = otherTargets(evidence);
+  return [...masked(text).matchAll(ORDERED_NUMBER)]
+    .flatMap(([, numbers]) => numbers.match(/\d+/g)!.map(Number))
+    .some((number) =>
+      !choices.includes(number) && others.some((target) => about({ numbers: [number] }, target))
+    );
+}
 
 /**
  * Whether his words also say what to do with other work that an open question is about. One reading
@@ -389,26 +461,27 @@ const ORDERED_NUMBER =
  * settle neither question.
  */
 function directsOther(text: string, mine: Mention[], all: Mention[], evidence: ReplyEvidence) {
-  const { question, open } = evidence, choices = listedIn(question.text);
-  const others = open.filter(({ id, target }) => id !== question.id && target)
-    .map(({ target }) => target!);
-  const plain = [...masked(text).matchAll(ORDERED_NUMBER)].map(([, number]) => Number(number));
-  if (
-    plain.some((number) =>
-      !choices.includes(number) && others.some((target) => about({ numbers: [number] }, target))
-    )
-  ) return true;
+  const choices = listedIn(evidence.question.text), others = otherTargets(evidence);
   return all.some((item) => {
-    if (item.excluded || item.aside || item.background) return false;
-    if (!others.some((target) => about(item, target))) return false;
+    if (item.background || !others.some((target) => about(item, target))) return false;
     // "#1" can be one of the choices.
     if (!item.repo && !item.kind && item.numbers.every((number) => choices.includes(number))) {
       return false;
     }
-    if (mine.some((own) => shareOrder(text, all, own, item))) return false;
     const waits = CAN_WAIT.test(text.slice(item.end)) && !item.ordered &&
       mine.some(({ ordered }) => ordered);
-    return !waits && directed(text, item);
+    if (waits) return false;
+    // "Not PR 1 and PR 2" leaves it open whether he rules out both, and so does "use Terra, not
+    // PR 1, PR 2". "Not PR 2, PR 1 goes to Terra" does not.
+    const apart = item.excluded || item.aside, words = masked(text);
+    const opens = !new RegExp(ANY_ORDER, "i").test(
+      words.slice(0, item.start).split(/[.;!?\n]/).at(-1)!,
+    );
+    const listed = mine.some((own) =>
+      own.list === item.list &&
+      (!apart || !opens || /\b(?:and|n?or)\b|&/i.test(words.slice(item.end, own.start)))
+    );
+    return listed ? !sharedOrder(text, all, item) : !apart && directed(text, item);
   });
 }
 
@@ -417,20 +490,35 @@ function directsOther(text: string, mine: Mention[], all: Mention[], evidence: R
  * when it was the last question he was shown. Work that the question itself brings up is no other.
  */
 function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
-  const { question, open } = evidence;
+  const { question } = evidence;
   const text = withoutChoices(reply.text, question.text), all = mentions(text);
   // A number and a link that disagree leave it open which work he means.
-  if (all.some(({ conflict }) => conflict)) return true;
+  if (all.some(({ conflict }) => conflict) || ordersPlainOther(text, evidence)) return true;
   const own = [targetOf(question), question.assignment?.toLowerCase()].filter((target) =>
     target !== undefined
   );
   // Beside "this PR", a mention that is only background is no other work. An unclear one still is.
   const here = reply.asked.includes(question.id) && pointsAtShown(text);
-  const said = all.filter(({ repo, kind, excluded, aside, background }) =>
-    (repo || kind) && !aside && (excluded || !background || !here)
+  const others = otherTargets(evidence), choices = listedIn(question.text);
+  const asked = (item: Mention) => others.some((target) => about(item, target));
+  // "#1" alone names work only when it is no choice here and a question is open about it.
+  const named = (item: Mention) =>
+    item.repo || item.kind ||
+    !item.numbers.every((number) => choices.includes(number)) &&
+      (asked(item) || own.some((target) => about(item, target)));
+  const said = all.filter((item) =>
+    named(item) && !item.aside && (item.excluded || !item.background || !here)
   );
-  const asked = (item: Mention) =>
-    open.some(({ id, target }) => id !== question.id && !!target && about(item, target));
+  // "Once PR 1 and PR 2 are ready, use Terra for the first" gives an order for a part of that list.
+  const inCondition = all.filter(({ aside }) => aside);
+  const unclear = inCondition.some((item) => {
+    if (!asked(item)) return false;
+    const list = inCondition.filter((other) => other.list === item.list);
+    return list.some((other) => own.some((target) => about(other, target)))
+      ? !sharedOrder(text, all, item)
+      : list.flatMap(({ numbers }) => numbers).length > 1 && PART_OF_LIST.test(masked(text));
+  });
+  if (unclear) return true;
   const mine = said.filter((item) => !item.excluded && own.some((target) => about(item, target)));
   if (mine.length) return directsOther(text, mine, all, evidence);
   // A question about the whole run has no work of its own. His words can still be for one other.
