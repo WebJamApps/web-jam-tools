@@ -513,6 +513,24 @@ for (const [tool, newAuthor] of Object.entries(REPAIR_AUTHORS)) {
         new Set([`repos/${pr.repository}/compare/${tip}...${pr.head}`]),
       );
       assertEquals(await held(compare(tip, pr.head, "", 1)), "target-branch unreadable");
+      // Two reads in a row have to report one base. A single refresh is read again and settles.
+      for (
+        const [bases, expected] of [
+          [[opened, tip], "verified"],
+          [[tip, opened], "verified"],
+          [[opened, tip, opened, tip], "github changed"],
+          [[tip, opened, tip, opened], "github changed"],
+        ] as Array<[string[], string]>
+      ) {
+        let reads = 0;
+        const reported = () =>
+          github.respond = (path) => {
+            if (path === "pr view") pr.base = bases[Math.min(reads++, bases.length - 1)];
+            return undefined;
+          };
+        assertEquals(await held(reported), expected, JSON.stringify(bases));
+        assertEquals(reads, 3);
+      }
       pr.base = opened;
       assertEquals(
         await held(() =>

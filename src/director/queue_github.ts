@@ -578,6 +578,7 @@ export function githubRepairSource(run: QueueRead = runRead): RepairSource {
         head,
         headBranch,
         baseBranch,
+        reportedBase: base,
         baseTip: tip.sha,
         branch,
         mergeBase,

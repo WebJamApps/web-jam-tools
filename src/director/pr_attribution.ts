@@ -18,6 +18,7 @@ import {
   agyCommands,
   codexCommands,
   codexPending,
+  directorPushes,
   DraftHold,
   isGithubRemote,
   mayHaveWritten,
@@ -1408,6 +1409,8 @@ export interface RepairFacts {
   head: string;
   headBranch: string;
   baseBranch: string;
+  /** The base that GitHub reports for the pull request. It can be older than the live tip. */
+  reportedBase: string;
   /** The live tip of the target branch, which the reported base has to lead to. */
   baseTip: string;
   /** How the head stands to that tip. A branch that is behind can still be verified. */
@@ -2271,7 +2274,7 @@ async function delegatedPublisher(
     };
     return (await guardedRepair(pr, update, signed, written, own, options)).publisher;
   }
-  const { snapshot, status } = receipt;
+  const { snapshot, status, commentDigest } = receipt;
   const coordinator = [run.coordinator, ...run.previousCoordinators].find((item) =>
     item.sessionId === snapshot.coordinatorSession &&
     item.generation === snapshot.coordinatorGeneration
@@ -2294,6 +2297,13 @@ async function delegatedPublisher(
   if (status === "pending") {
     throw new Gap("repair-result", "conflict", "Director's push of this update is not settled");
   }
+  if (commentDigest !== await invocationDigest(signed.comment.body)) {
+    throw new Gap(
+      "repair-result",
+      "conflict",
+      "Director's record of its push is for another fix comment",
+    );
+  }
   const pushedAt = await recordedPush(guarded.gitDir, pr.headBranch!, update);
   const surface = TOOL_SURFACE[coordinator.tool ?? "codex"];
   const session = (await guarded.sessions(surface).catch(() => []))
@@ -2305,12 +2315,20 @@ async function delegatedPublisher(
       "the record of the coordinator that pushed cannot be found or read",
     );
   }
-  // A session can change its model, so the last command that began by then decides.
-  const model = session.commands.filter(({ start }) => Math.floor(start / 1000) <= pushedAt)
-    .reduce<SessionCommand | undefined>(
-      (last, item) => last && last.start > item.start ? last : item,
-      undefined,
-    )?.model;
+  // A session can change its model, so only the command that pushed says which one it was.
+  const pushes = directorPushes(session.commands, pushedAt, readEnv(options)("HOME") ?? "", {
+    runId: run.runId,
+    handoffId: snapshot.handoffId,
+    repository: pr.repository,
+    branch: pr.headBranch!,
+    number: pr.number,
+    before: update.before,
+    head: update.after,
+  });
+  if (new Set(pushes.map(({ command }) => command.model)).size > 1) {
+    throw new Gap("session", "conflict", "two models could both have pushed this commit");
+  }
+  const model = pushes.find(({ shown }) => shown)?.command.model;
   const publisher = model && await commandAuthor(surface, model, options);
   if (!publisher) {
     throw new Gap(

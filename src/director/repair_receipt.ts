@@ -20,6 +20,7 @@ const STATUSES = ["pending", "posting", "complete"] as const;
 
 export interface PushReceipt {
   request: string;
+  /** The digest of the exact fix comment that this push was given to post. */
   commentDigest: string;
   snapshot: Pick<
     RepairPushSnapshot,
@@ -43,7 +44,7 @@ export async function pushReceipts(
     const receipt = JSON.parse(await Deno.readTextFile(join(dir, name)));
     const snapshot = receipt?.snapshot;
     if (
-      !STATUSES.includes(receipt?.status) ||
+      !STATUSES.includes(receipt?.status) || typeof receipt.commentDigest !== "string" ||
       !TEXT.every((field) => typeof snapshot?.[field] === "string" && snapshot[field]) ||
       !["coordinatorGeneration", "pullRequest"].every((field) =>
         Number.isSafeInteger(snapshot[field])

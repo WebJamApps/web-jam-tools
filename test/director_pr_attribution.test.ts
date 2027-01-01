@@ -2815,6 +2815,7 @@ for (const tool of ["Codex", "Claude Code"]) {
       // The helper's commands are placed around the second in which Git wrote the commit.
       const start = Number(await fixture.git("log", "-1", "--format=%ct")) * 1000 - 300;
       const commit = `cd ${REPAIR_FOLDER} && git commit -q -a -m "Fix the findings"`;
+      const loud = commit.replace(" -q", "");
       const helper = async (
         {
           parent = SESSION_B,
@@ -2997,6 +2998,18 @@ for (const tool of ["Codex", "Claude Code"]) {
           command: `${commit} | tail -1`,
           output: "[fix-pr/7 0000000] Fix the findings",
         }],
+        ["a whole output that names the commit before the update", {
+          command: loud,
+          output: `[fix-pr/7 ${update.before.slice(0, 8)}] Fix the findings\n 1 file changed`,
+        }],
+        ["two commits that Git both named otherwise", {
+          command: `${loud} && git commit -a -m Two`,
+          output: "[fix-pr/7 0000000] Fix the findings\n[detached HEAD 1111111] Two",
+        }],
+        ["a quiet commit beside one that is not in the update", {
+          command: `${commit} && git commit -a -m Two`,
+          output: "[fix-pr/7 0000000] Two",
+        }],
         ["a helper on another model", {
           ran: author.signature.includes("Codex") ? "gpt-6.2-sol" : OPUS_MODEL,
         }],
@@ -3011,6 +3024,13 @@ for (const tool of ["Codex", "Claude Code"]) {
       // A command can write the commit and still fail afterwards, or hide its own status.
       const named = `[fix-pr/7 ${update.after.slice(0, 8)}] Fix the findings`;
       const shown: Array<[string, Parameters<typeof helper>[0]]> = [
+        ["a commit that Git named", { command: loud, output: `${named}\n 1 file changed` }],
+        ["a commit without any output", { command: loud }],
+        ["a commit that a rebase then moved", {
+          command: `${loud} && git rebase dev`,
+          output: "[fix-pr/7 0000000] Fix the findings\n" +
+            "Successfully rebased and updated refs/heads/fix-pr/7.",
+        }],
         ["a commit before tests that failed", {
           command: `${commit} && deno test`,
           failed: true,
@@ -3103,9 +3123,14 @@ for (const tool of ["Codex", "Claude Code"]) {
       await fx.session(SESSION_C, { model: TERRA_WORKER.own });
       const given = await fixture.publish("delegated", addsLine("second.txt"), { signature });
       const at = given.after.slice(0, 8), pushed = given.at * 1000;
-      const command = `deno task push --director-run ${RUN} --handoff handoff-1 ` +
-        `--target ${pr.repository}#${pr.number} --expected-local ${given.after}`;
-      await author.ran(command, { start: pushed - 4_000, end: pushed + 6_000 });
+      const command = `deno task push --repo-dir ${REPAIR_FOLDER} --director-run ${RUN} ` +
+        `--assignment ${pr.repository}#${pr.number} --handoff handoff-1 ` +
+        `--target ${pr.repository}#${pr.number} --expected-local ${given.after} ` +
+        `--expected-remote ${given.before} --expected-base ${pr.base} ` +
+        "--checks-file /tmp/checks.json --fix-comment /tmp/fix-7.md";
+      const quiet = await Deno.readTextFile(author.path);
+      const during = { start: pushed - 4_000, end: pushed + 6_000 };
+      await author.ran(command, during);
       const assignments = [savedRepair(fixture, fixture.from, given.after)];
       const coordinator = {
         tool: tool === "Codex" ? "codex" : "claude-code",
@@ -3127,7 +3152,8 @@ for (const tool of ["Codex", "Claude Code"]) {
         remoteCommit: given.before,
         baseCommit: pr.base,
       };
-      const receipt = { request: "{}", commentDigest: "0", snapshot, status: "complete" };
+      const commentDigest = await invocationDigest(given.comment.body);
+      const receipt = { request: "{}", commentDigest, snapshot, status: "complete" };
       const path = receiptPath(RUN, "1", fixture.options);
       await Deno.mkdir(runPaths(RUN, fixture.options).dir, { recursive: true });
       const save = (value: unknown, file = path) =>
@@ -3150,9 +3176,27 @@ for (const tool of ["Codex", "Claude Code"]) {
           ["Unknown", `comment conflict at ${at}: ${OTHER_PUBLISHER}`],
         ] as Array<[string, string | string[]]>
       ) {
-        const trial = fixture.trial(() => statePublisher(fixture, 0, name), check);
+        const trial = fixture.trial(async () => {
+          statePublisher(fixture, 0, name);
+          const body = fixture.github.comments[0].body;
+          await save({ ...receipt, commentDigest: await invocationDigest(body) });
+        }, check);
         assertEquals(await trial, expected, name);
       }
+
+      // The record holds the comment that this push was given, so no other comment matches it.
+      for (
+        const body of [`Another repair.\n${given.comment.body}`, given.comment.body.trim() + " "]
+      ) {
+        await save({ ...receipt, commentDigest: await invocationDigest(body) });
+        assertEquals(
+          await check(),
+          `repair-result conflict at ${at}: ` +
+            "Director's record of its push is for another fix comment",
+        );
+      }
+      await save(receipt);
+      assertEquals(await check(), [publisher]);
 
       // The run can have changed hands since this push.
       assertEquals(
@@ -3188,6 +3232,7 @@ for (const tool of ["Codex", "Claude Code"]) {
         "{",
         "null",
         { ...receipt, status: "done" },
+        { ...receipt, commentDigest: undefined },
         { ...receipt, snapshot: { ...snapshot, handoffId: undefined } },
         { ...receipt, snapshot: { ...snapshot, pullRequest: "7" } },
       ];
@@ -3224,9 +3269,63 @@ for (const tool of ["Codex", "Claude Code"]) {
       const model = tool === "Codex" ? "gpt-6.1-terra" : "claude-sonnet-5-6";
       const switched = tool === "Codex" ? signature : "Claude Code — Claude Sonnet 5.6";
       fixture.options.readRoster = () => Promise.resolve([...FIXTURE_ROSTER, "Claude Sonnet 5.6"]);
-      await author.ran(command, { start: pushed - 1_000, end: pushed + 1_000, model });
-      await author.ran("git status", { start: pushed + 60_000 });
-      assertEquals(await check(), [switched]);
+      const printed = (from: string, to: string) =>
+        `To https://github.com/${pr.repository}.git\n` +
+        `   ${from.slice(0, 8)}..${to.slice(0, 8)}  HEAD -> ${pr.headBranch}`;
+      const unseen = `session missing at ${at}: ` +
+        "the coordinator's session does not show which model pushed this commit";
+      const other = command.replace("handoff-1", "handoff-2");
+      const status = { start: pushed - 1_000, end: pushed - 500, model };
+      type Ran = Parameters<typeof author.ran>;
+      const sessions: Array<[string, Ran[], string | string[]]> = [
+        ["a status read on another model during the push", [
+          [command, during],
+          ["git status", status],
+        ], [publisher]],
+        ["the same read in the second of the push", [
+          [command, during],
+          ["git status", { ...status, start: pushed, end: pushed + 500 }],
+        ], [publisher]],
+        ["a push of another handoff on another model", [
+          [command, during],
+          [other, { ...status, end: pushed + 500 }],
+        ], [publisher]],
+        ["another model before and after the push", [
+          ["git status", { start: pushed - 60_000 }],
+          [command, { ...during, model }],
+          ["git status", { start: pushed + 60_000 }],
+        ], [switched]],
+        ["a push whose comment failed", [
+          [command, { ...during, failed: true, output: printed(given.before, given.after) }],
+        ], [publisher]],
+        ["two models that both ran this push", [
+          [command, during],
+          [command, { ...status, end: pushed + 500 }],
+        ], `session conflict at ${at}: two models could both have pushed this commit`],
+        ["another model that ran this push and hid its result", [
+          [command, during],
+          [`${command} || true`, { ...status, end: pushed + 500 }],
+        ], `session conflict at ${at}: two models could both have pushed this commit`],
+        ["a status read alone", [["git status", { ...during, cwd: REPAIR_FOLDER }]], unseen],
+        ["a push of another handoff alone", [[other, during]], unseen],
+        ["a push of another commit", [
+          [command.replace(given.after, given.before), during],
+        ], unseen],
+        ["a push that shows another commit", [
+          [command, { ...during, output: printed(given.before, pr.base) }],
+        ], unseen],
+        ["a push that failed without a result", [[command, { ...during, failed: true }]], unseen],
+        ["a push whose failure was hidden", [[`${command} || true`, during]], unseen],
+        ["an earlier push", [[command, { start: pushed - 60_000 }]], unseen],
+        ["a command that only names the push", [[`echo "${command}"`, during]], unseen],
+      ];
+      for (const [name, ran, expected] of sessions) {
+        const trial = fixture.trial(async () => {
+          await Deno.writeTextFile(author.path, quiet);
+          for (const [text, how] of ran) await author.ran(text, how);
+        }, check);
+        assertEquals(await trial, expected, name);
+      }
     }, tool));
 }
 

@@ -893,6 +893,42 @@ export function repairPushedBy(
   return { command, posts };
 }
 
+/** The saved Director result that one guarded push published. */
+export interface DirectorPush extends RepairPush {
+  runId: string;
+  handoffId: string;
+}
+
+/**
+ * The commands that could have run Director's guarded push of this exact result at the time of the
+ * push. Each one names the run, the handoff and both commits, and shows no other result. `shown`
+ * says whether its own result proves that the push ran. Any other command at that time says nothing
+ * about who pushed.
+ */
+export function directorPushes(
+  commands: readonly SessionCommand[],
+  pushedAt: number,
+  home: string,
+  repair: DirectorPush,
+): Array<{ command: SessionCommand; shown: boolean }> {
+  const names = {
+    "--director-run": repair.runId,
+    "--handoff": repair.handoffId,
+    "--expected-local": repair.head,
+    "--expected-remote": repair.before,
+  };
+  return runningAt(commands, pushedAt).flatMap((command) => {
+    const pushes = programs(command.text, command.folder, home).some(({ argv }) => {
+      const task = denoTask(argv);
+      return task?.task === "push" && task.runs &&
+        Object.entries(names).every(([name, value]) => option(task.rest, name) === value);
+    });
+    const printed = printedResult(command.output, repair, false);
+    if (!pushes || printed === false) return [];
+    return [{ command, shown: printed ?? (command.succeeded && runsEverything(command.text)) }];
+  });
+}
+
 /** Whether a command works on this repair, in its folder or on its branch. */
 function worksOn(text: string, folder: string | null, repair: RepairTarget): boolean {
   const own = repairFolder(repair.number);
@@ -953,20 +989,25 @@ function writingSteps(
   });
 }
 
-/** Whether a command's own result shows that one of its steps wrote this commit. */
+/** Whether a command's own result shows that one of its steps wrote this commit of an update. */
 function showsCommit(
   command: SessionCommand,
   steps: ReturnType<typeof writingSteps>,
   sha: string,
+  written: readonly WrittenCommit[],
 ): boolean {
   if (!steps.length) return false;
   const { output } = command;
   // Git names each commit that it makes by hand: "[fix-pr/7 1234567] The message".
-  const named = output.split(/[\r\n]+/).some((line) => {
-    const [, id] = /^\[[^\]]* ([0-9a-f]{4,40})\] /.exec(line) ?? [];
-    return id !== undefined && sha.startsWith(id);
-  });
-  if (named || (command.succeeded && runsEverything(command.text))) return true;
+  const named = output.split(/[\r\n]+/).flatMap((line) =>
+    /^\[[^\]]* ([0-9a-f]{4,40})\] /.exec(line)?.[1] ?? []
+  );
+  if (named.some((id) => sha.startsWith(id))) return true;
+  // A quiet step names nothing. Success alone counts for one only when every commit that Git did
+  // name is part of this update, and another step is left that can have written this one.
+  const quiet = named.length < steps.length &&
+    named.every((id) => written.some((other) => other.sha.startsWith(id)));
+  if (quiet && command.succeeded && runsEverything(command.text)) return true;
   // The others count their steps, and stop at the first one that failed.
   const passed = (step: RegExp) =>
     Number([...output.matchAll(step)].at(-1)?.[1] ?? 0) > 1 &&
@@ -998,7 +1039,8 @@ export function wroteCommits(
   return written.length > 0 &&
     written.every(({ sha, at }) =>
       commands.some((command) =>
-        ranDuring(command, at) && showsCommit(command, writingSteps(command, home, repair), sha)
+        ranDuring(command, at) &&
+        showsCommit(command, writingSteps(command, home, repair), sha, written)
       )
     );
 }
@@ -1014,7 +1056,7 @@ export function mayHaveWritten(
     commands.some((command) => {
       if (!ranDuring(command, at)) return false;
       const steps = writingSteps(command, home, repair);
-      return showsCommit(command, steps, sha) ||
+      return showsCommit(command, steps, sha, written) ||
         steps.some(({ name }) => command.succeeded || name !== "commit");
     })
   );
