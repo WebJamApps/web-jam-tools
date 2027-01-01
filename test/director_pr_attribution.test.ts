@@ -4,6 +4,7 @@ import { directorCommand } from "../scripts/director.ts";
 import { checkReviewForm } from "../scripts/gh-write/guard.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
+import { statedRange } from "../src/director/review_range.ts";
 import {
   assessedAwaitingReview,
   assessedPrContributors,
@@ -781,6 +782,10 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           ", `3 small fix commits` by Terra.",
           ", 3 commits, all reviewed.",
           ", 100% of the commits.",
+          ", 3/3 of the commits reviewed.",
+          ", 3 commits, 100% reviewed.",
+          ", tests: 12/14.",
+          ": the `50%` width rule.",
           ". 12 of 14 tests passed.",
           ". Opus fixed 2 of 3 findings.",
           // Code and a tilde that crosses nothing out.
@@ -881,6 +886,11 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           ", 3 commits (1 of them reviewed).",
           ", 33% of the commits.",
           ", ⅓ of the commits.",
+          ", ⅓ of the commits reviewed.",
+          ", 1/3 of the commits reviewed.",
+          ", 3 commits, 33% reviewed.",
+          ", 3 commits, 2/2 reviewed.",
+          ".\n- ✅ 33% reviewed.",
           ", a third of the commits.",
           ". 1 of 3 commits reviewed.",
           ".\n- ✅ Commits reviewed: 1 of 3.",
@@ -893,6 +903,8 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           ", `33% of the commits`.",
         ].map((tail) => scoped(fits, `- ✅ Reviewed ${whole}${tail}`)),
         scoped("1 commit total.", `- ✅ Reviewed ${whole}.`),
+        scoped("1/3 of the commits reviewed.", `- ✅ Reviewed ${whole}.`),
+        scoped(`Reviewed ${whole}.\n- **Architecture**: ✅ 1/3 of the commits reviewed.`),
         // A reviewer who crosses out a claim takes it back.
         ...crossedOut(`Reviewed ${whole}.`).flatMap((claim) => [
           scoped(fits, `- ✅ ${claim}`),
@@ -1115,6 +1127,8 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           "1  commit total.",
           "1 of 3 commits reviewed.",
           "Reviewed 1/3 commits.",
+          "1/3 of the commits reviewed.",
+          "33% of the diff.",
           "`1 small fix commit` by Terra.",
           ...crossedOut("Reviewed all three commits."),
           "Coverage: B through C.",
@@ -1165,6 +1179,10 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         [`Reviewed ${whole}, 3 of 3 commits reviewed.`, true],
         [`Reviewed ${whole}, 1 of 3 commits reviewed.`, false],
         [`Reviewed ${whole}, 1/3 commits.`, false],
+        [`Reviewed ${whole}, 1/3 of the commits reviewed.`, false],
+        [`Reviewed ${whole}, 3/3 of the commits reviewed.`, true],
+        [`Reviewed ${whole}, 3 commits, 33% reviewed.`, false],
+        [`Reviewed ${whole}, 3 commits, 100% reviewed.`, true],
         [`Reviewed ${whole}, \`1 small fix commit\` by Terra.`, false],
         [`~~Reviewed ${whole}.~~`, false],
         [`Incremental review: \`${short(B)}\`..\`${short(C)}\`.`, false],
@@ -1189,6 +1207,65 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       assertEquals(result.scope.awaitingCommits, covered ? [M] : [A, B, M], start);
     }
   }));
+
+Deno.test("a share of the work is read the same way however it is written", () => {
+  const [start, end] = ["b136bc66", "7817130e"];
+  /** Whether a claim to have read three commits still stands with this text after it. */
+  const credited = (tail: string) => {
+    const body = signedReview(ASTRA).replace(
+      "### Checklist Verification",
+      (text) =>
+        "### Changes Since Last Review\n\n" +
+        `- ✅ Reviewed \`${start}\` (exclusive) through \`${end}\` (inclusive)${tail}\n\n${text}`,
+    );
+    const range = statedRange(body, end.padEnd(40, "0"));
+    return typeof range === "object" && range.counts.every((count) => count === 3);
+  };
+  const parts = [
+    ..."1/3|1 / 3|`1/3`|**1/3**|⅓|1⁄3|¹⁄₃|&frac13;|<sup>1</sup>/<sub>3</sub>|1/3rd".split("|"),
+    ..."1 of 3|1 out of 3|1-of-3|one of three|one third|one-third|two-thirds|a third".split("|"),
+    ..."33%|33.3%|33 %|33％|~33%|`33%`|33 percent|33 per cent|thirty-three percent".split("|"),
+  ];
+  const wholes = "3/3|³⁄₃|`3/3`|3 of 3|three of three|100%|100 percent".split("|");
+  const places = [
+    ", # of the commits.",
+    ", # of the commits reviewed.",
+    ", # of the commits were read.",
+    ", 3 commits, # reviewed.",
+    ", # of the new commits.",
+    ", # of the range.",
+    ", #.",
+    ", 3 commits (#).",
+    ".\n- ✅ # of the commits reviewed.",
+    ".\n- ✅ # reviewed.",
+    ".\n- ✅ Commits reviewed: #.",
+  ];
+  for (const place of places) {
+    for (const part of parts) assertEquals(credited(place.replace("#", part)), false, part + place);
+    for (const all of wholes) assertEquals(credited(place.replace("#", all)), true, all + place);
+  }
+  // The work can stand under other names, and a number of tests or findings is not a share of it.
+  for (
+    const [tail, covered] of [
+      [", 1/3 of this pull request.", false],
+      [", 1/3 of the test commits.", false],
+      [", 1 of 3 small, tested commits.", false],
+      [", 1/3 so far.", false],
+      [", 33% review.", false],
+      [". Tests ran on 1/3 of the commits.", false],
+      [", 1/3 of the tests reviewed.", false],
+      [", 2/2 of the commits.", false],
+      [", 1 in 3 commits reviewed.", false],
+      [", a few reviewed.", false],
+      [". 12/14 tests passed.", true],
+      [", 2/3 of the findings fixed.", true],
+      [", with test coverage at 95%.", true],
+      [": the 80% threshold holds.", true],
+      [", one third-party fix among them.", true],
+      [".\n- ✅ The bar fills 33% of the page.", true],
+    ] as const
+  ) assertEquals(credited(tail), covered, tail);
+});
 
 Deno.test("only verified review evidence can shorten a review", () =>
   withDirectorFixture(async ({ root }) => {

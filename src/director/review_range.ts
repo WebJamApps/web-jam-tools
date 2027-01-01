@@ -181,7 +181,7 @@ const TOTALED = new RegExp(
     String
       .raw`\b(?:total|commits?(?: (?:count|total|reviewed|read|covered))?)(?: of|:| is| was| =)+ ?` +
     String
-      .raw`(?:(?:only|just) )?(?:${SOME_COMMITS}|(${NUMBER}(?:[ -]${NUMBER})*)\b(?! (?!${COMMITS})[a-z]))`,
+      .raw`(?:(?:only|just) )?(?:${SOME_COMMITS}|(${NUMBER}(?:[ -]${NUMBER})*)\b(?! ?%| (?!${COMMITS})[a-z]))`,
   "giu",
 );
 /** A sentence that only gives the size of what was read, such as "That is one commit." */
@@ -206,28 +206,81 @@ const READ_COUNT = new RegExp(
     String.raw`${WAS_COVERED}|\b${WAS_COVERED} (${NUMBER})(?= ?(?:$|[.,;:)]| of\b))`,
   "giu",
 );
+/** Words about commits that were read, even in a row about another check. */
+const COMMITS_READ = new RegExp(
+  String.raw`\b${COMMITS}.*\b${WAS_COVERED}|\b${WAS_COVERED}.*\b${COMMITS}`,
+  "iu",
+);
 const ORDINAL = "(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|final)";
-/** One number out of another, as in "1 of 3 commits", "1/3 commits" or "commits reviewed: 1 of 3". */
-const SHARE = new RegExp(
+/** One number out of another, as in "1 of 3", "1/3" or "1 commit out of 3". */
+const RATIO = new RegExp(
   String
     .raw`(?<![\w./#])(?:(${NUMBER}(?:[ -]${NUMBER})*)(?: (?!(?:and|or|reviews?)\b)[\w-]+){0,4}?|` +
     String.raw`${ORDINAL}(?:[ -]${NUMBER})?(?: commits?)?)` +
-    String.raw` ?(?:/|\b(?:out )?of\b) ?(?:(?:a|all|the|these|those|total|of) )*` +
-    String.raw`(${NUMBER}(?:[ -]${NUMBER})*)(?![\w/]|\.\d)` +
-    String
-      .raw`(?:(?:[ -]${DESCRIBES}){0,3}[ -](?:${COMMITS}|(?:changes?|fix(?:es)?|corrections?|files?)\b)|` +
-    String.raw`(?= ?(?:$|[.,;:)]|(?:(?:is|are|was|were) )?${WAS_COVERED})))`,
+    String.raw`[ -]?(?:/|\b(?:out[ -])?of\b)[ -]?(?:(?:a|all|the|these|those|total|of) )*` +
+    String.raw`(${NUMBER}(?:[ -]${NUMBER})*)(?:rds?|ths?)?(?![\w/]|\.\d)`,
   "giu",
 );
-/** A share without both numbers, as in "a third of the commits". */
-const FRACTION = new RegExp(
-  String.raw`(?:(?:(?<![\d.])(?!100\b)\d+(?:\.\d+)? ?(?:%|percent)|[¼-¾⅐-⅞]|` +
+const PARTS = "(?:hal(?:f|ves)|(?:third|quarter|fifth|sixth|seventh|eighth|ninth|tenth)s?)";
+/** A share that gives one number or none, as in "33%", "0.3 of", "two thirds" or "a few". */
+const PORTION = new RegExp(
+  String.raw`(?<![\w.])(\d+(?:\.\d+)?|\.\d+) ?(?:%|(?:percent|per cent|pct)\b)|` +
+    String.raw`\b(?:${NUMBER}|[a-z]+ty(?:-[a-z]+)?) per ?cent\b|(?<![\w.])0?\.\d+(?= of\b)|` +
+    String.raw`\b(?:${NUMBER})[ -]${PARTS}(?![\w-])|\b(?:an? )?${PARTS}(?= of\b)|` +
+    String.raw`\ban? ${PARTS}(?= ?(?:$|[.,;:)]|(?:(?:is|was) )?${WAS_COVERED}))|` +
+    String.raw`\b(?:part|portion|fraction|subset|majority|minority|bulk|few|handful|sample|` +
+    String.raw`selection)(?= (?:of (?:(?:all|the|these|those|${NUMBER}) )*${COMMITS}|` +
+    String.raw`(?:(?:is|are|was|were) )?${WAS_COVERED}))|` +
     String
-      .raw`\b(?:half|thirds?|quarters?|fifths?|part|portion|fraction|subset|majority|minority|` +
-    String.raw`bulk|few|handful|sample|selection)) of|\bhalf) ` +
-    String.raw`(?:(?:all|the|these|those|${NUMBER}) )*${COMMITS}`,
+      .raw`\b${NUMBER} in (?:every )?${NUMBER}(?= ${COMMITS} (?:(?:is|are|was|were) )?${WAS_COVERED})`,
+  "giu",
+);
+/** Things that a review counts besides the work that it read. */
+const OTHER_THING = String
+  .raw`(?:(?:test|line|branch|code|statement|function)s? coverage|(?:tests?|cases?|suites?|checks?|` +
+  String.raw`findings?|items?|issues?|bugs?|defects?|blockers?|suggestions?|nits?|examples?|` +
+  String.raw`criteri(?:a|on)|steps?|jobs?|builds?|runs?|assertions?|scenarios?|reviews|rounds|` +
+  String.raw`reviewers?|models?|comments?|questions?|attempts?|times|minutes?|seconds?|hours?))\b`;
+const SHARED = String.raw`(?:${COMMITS}|(?:changes?|fix(?:es)?|corrections?|work|files?|lines?|` +
+  String.raw`range|diff|PR|pull request|branch|update|review)\b)`;
+const OF_WORDS = String.raw`(?:[ -](?:of|all|the|these|those|this|them|${DESCRIBES})){0,5}?`;
+/**
+ * What a share was taken of stands after it, or close before it as in "tests: 12/14". The last noun
+ * decides, so "test commits" are commits.
+ */
+const OTHER_AFTER = new RegExp(
+  String
+    .raw`^(?:[ -](?:of|all|the|these|those|(?!(?:commits|changes|fixes|files|range|diff|PR)\b)` +
+    String.raw`${DESCRIBES})){0,5}?[ -]${OTHER_THING}(?!(?:[ -]${DESCRIBES}){0,2}[ -]${SHARED})`,
   "iu",
 );
+const OTHER_BEFORE = new RegExp(String.raw`\b${OTHER_THING}:?(?: [\w-]+){0,3} ?$`, "iu");
+const COVERED_AFTER = new RegExp(
+  String
+    .raw`^${OF_WORDS}(?:[ -](?:is|are|was|were|has|have|been|\w+ly))*[ -](?:${WAS_COVERED}|${WAS_READ})`,
+  "iu",
+);
+/** Words that describe the work can have a comma, as in "1 of 3 small, tested commits". */
+const WORK_WORDS = OF_WORDS.replace("[ -]", ",?[ -]");
+const WORK_AFTER = new RegExp(String.raw`^${WORK_WORDS}[ -]${SHARED}`, "iu");
+/**
+ * A share of the work, or one whose sentence does not say what it was taken of. A noun that is
+ * neither, as in "the 80% threshold", makes the number a detail of the code.
+ */
+const SHARE_AFTER = new RegExp(
+  String
+    .raw`^ ?(?:$|[^\w ]|(?:of|in|by|is|are|was|were|has|have|so|only|and|but|as|at|for|from|to|` +
+    String.raw`on|through|with|here|now|then|done|complete|completed|finished|coverage)\b)|` +
+    WORK_AFTER.source,
+  "iu",
+);
+/** A share that names the commits or the range needs no other word about the review. */
+const OF_RANGE = new RegExp(
+  String.raw`^${WORK_WORDS}[ -](?:${COMMITS}|(?:range|diff|PR|pull request)\b)`,
+  "iu",
+);
+/** Words that can stand beside a share that is a sentence of its own, as in "1/3 done." */
+const BESIDE_SHARE = /\b(?:done|completed?|finished|progress|coverage|total|so far)\b|[\s().,:]/giu;
 
 const numbersIn = (words: string): number[] =>
   words.toLowerCase().split(/[ -]/).flatMap((word) => {
@@ -256,18 +309,54 @@ const numbersOf = (text: string, pattern: RegExp): number[] =>
     return words === undefined ? [1] : numbersIn(words);
   });
 
-/** Whether a sentence about the work that was read says that it was only a share of the commits. */
+/** No code is a share by accident, so any code except a commit ID can be read as words here. */
+const shareReadings = (sentence: string) => [
+  ...readings(sentence),
+  sentence.replace(/`([^`]*)`/g, (code, words) => /^[0-9a-f]{7,40}$/.test(words) ? code : words),
+];
+
+/**
+ * Every share of the reviewed work that a text gives: whether it is less than all of it, and the
+ * total when that is a number of commits. The notation is read first, whatever words stand around
+ * it. Those only settle what the share was taken of.
+ */
+function sharesIn(text: string): { partial: boolean; commits?: number }[] {
+  const about = [/\bcommits?\b/i, READS, REVIEW_NAMED].some((words) => words.test(text)) ||
+    text.match(RANGE) ||
+    !text.replace(RATIO, "").replace(PORTION, "").replace(BESIDE_SHARE, "");
+  const found = (pattern: RegExp) =>
+    [...text.matchAll(pattern)].map((match) => ({
+      match,
+      before: text.slice(0, match.index),
+      after: text.slice(match.index + match[0].length),
+    })).filter(({ before, after }) =>
+      (about || OF_RANGE.test(after)) &&
+      (COVERED_AFTER.test(after) ||
+        SHARE_AFTER.test(after) && !OTHER_AFTER.test(after) &&
+          (WORK_AFTER.test(after) || !OTHER_BEFORE.test(before)))
+    );
+  return [
+    ...found(RATIO).map(({ match: [, share, total], after }) => {
+      const [parts, [size]] = [numbersIn(share ?? ""), numbersIn(total)];
+      const counted = new RegExp(
+        String.raw`^(?: of)?(?: the)? ?(?:${COMMITS}|${WAS_COVERED})`,
+        "iu",
+      );
+      return {
+        partial: !parts.length || parts.some((part) => part !== size),
+        ...(counted.test(after) ? { commits: size } : {}),
+      };
+    }),
+    ...found(PORTION).map(({ match: [, percent] }) => ({ partial: Number(percent) !== 100 })),
+  ];
+}
+
+/** Whether a sentence about the work that was read says that it was only a share of it. */
 const isPartial = (sentence: string) =>
-  // No code is a share by accident, so any code here can be read as words.
-  [...readings(sentence), sentence.replace(/`(?![0-9a-f]{7,40}`)([^`]*)`/g, "$1")].some((text) =>
-    FRACTION.test(text) ||
-    (/\bcommits?\b/i.test(text) || sentence.match(RANGE) || READS.test(text) ||
-        !text.replace(SHARE, "").replace(/[\s().]/g, "")) &&
-      [...text.matchAll(SHARE)].some(([, share, total]) => {
-        const [parts, [size]] = [numbersIn(share ?? ""), numbersIn(total)];
-        return !parts.length || parts.some((part) => part !== size);
-      })
-  );
+  shareReadings(sentence).some((text) => sharesIn(text).some(({ partial }) => partial));
+/** The totals of the shares that cover everything, as in "3/3 reviewed". */
+const shareTotals = (sentence: string) =>
+  shareReadings(sentence).flatMap(sharesIn).flatMap(({ commits }) => commits ?? []);
 
 /**
  * How many commits a claim says it covers, leaving out the reason that it gives unless that holds a
@@ -282,6 +371,7 @@ function countsOf(sentence: string, end = sentence.length): number[] {
     ...numbersOf(sentence.slice(end), TOTALED),
     ...numbersOf(sentence.slice(reason), TOTALED),
     ...numbersOf(sentence.slice(end), READ_COUNT),
+    ...shareTotals(sentence),
   ];
 }
 
@@ -290,6 +380,7 @@ const sizeOf = (sentence: string): number[] => [
   ...readings(sentence).flatMap((text) => numbersOf(SIZE.exec(text)?.[0] ?? "", COMMITS_COUNTED)),
   ...numbersOf(sentence, TOTALED),
   ...(/\bcommits?\b/i.test(sentence) ? numbersOf(sentence, READ_COUNT) : []),
+  ...shareTotals(sentence),
 ];
 
 /** A word that can be part of a count. Seven digits or more can be a commit ID. */
@@ -306,6 +397,16 @@ const COMMIT_AS_CODE = new RegExp(
   "giu",
 );
 
+/** Write every fraction and percent sign with plain characters, so that "⅓" reads as "1/3". */
+const plainShares = (text: string) =>
+  text.replace(/&frac(\d)(\d);/g, " $1/$2").replace(/&percnt;/g, "%").replace(
+    /&(?:sol|frasl);/g,
+    "/",
+  )
+    .replace(/[¼-¾⅐-⅞]/g, (sign) => ` ${sign.normalize("NFKC")}`)
+    .replace(/[\d⁰¹²³⁴-⁹]+ ?[/⁄∕／] ?[\d₀-₉]+/g, (ratio) => ratio.normalize("NFKC"))
+    .replace(/[⁄∕／]/g, "/").replace(/[％﹪]/g, "%").replace(/\\([/%])/g, "$1");
+
 /** Write every code mark the same way. */
 const codeMarks = (text: string) =>
   text.replace(/<\/?code>/gi, "`").replace(/(?<!`)(`{2,})(?!`)([^`]+)\1(?!`)/g, "`$2`");
@@ -316,15 +417,16 @@ const codeMarks = (text: string) =>
  * the marks on a count.
  */
 const shown = (text: string) =>
-  codeMarks(text)
-    .replace(/\[([^\]]*)\]\([^()\s]*(?:\s+"[^"]*")?\)/g, "$1")
-    .replace(
-      /(`[^`]*`)|<!--.*?-->|<\/?[a-z][^<>]*>|~~|[\u00ad\u200b-\u200d\u2060\ufeff]/giu,
-      (_match, code) => code ?? "",
-    )
-    .replace(/&(?:nbsp|ensp|emsp|thinsp|#160|#xa0);/gi, " ")
-    .replace(/[\u2010\u2011]/g, "-")
-    .replace(/\s+/g, " ");
+  plainShares(
+    codeMarks(text)
+      .replace(/\[([^\]]*)\]\([^()\s]*(?:\s+"[^"]*")?\)/g, "$1")
+      .replace(
+        /(`[^`]*`)|<!--.*?-->|<\/?[a-z][^<>]*>|~~|[\u00ad\u200b-\u200d\u2060\ufeff]/giu,
+        (_match, code) => code ?? "",
+      )
+      .replace(/&(?:nbsp|ensp|emsp|thinsp|#160|#xa0);/gi, " ")
+      .replace(/[\u2010\u2011]/g, "-"),
+  ).replace(/\s+/g, " ");
 
 /** Whether GitHub crosses out part of a text, between one or two tildes or in a tag. */
 function hasCrossedOut(text: string): boolean {
@@ -487,7 +589,10 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
   // A second Scope row, or a range in another row, leaves it open which claim holds. Another row
   // describes its own check, so its words limit the claim only when they name a commit.
   let limited = scopes > 1 ||
-    rows.some((row) => plain(row).match(RANGE) || limitsAside(row, COMMIT));
+    rows.some((row) =>
+      plain(row).match(RANGE) || limitsAside(row, COMMIT) ||
+      sentencesOf(row).some((item) => COMMITS_READ.test(item) && isPartial(item))
+    );
   for (const block of [...changes, ...scope]) {
     const sentences = sentencesOf(block);
     const ranged = sentences.filter((sentence) => sentence.match(RANGE));
