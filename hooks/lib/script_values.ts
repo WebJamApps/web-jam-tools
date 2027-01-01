@@ -20,6 +20,8 @@ export interface SavedValue {
   sure: boolean;
   /** Whether a variable that it uses can have changed since it was declared. */
   changed: boolean;
+  /** Whether it is an object that shows the name of every option in it. */
+  shown: boolean;
 }
 
 interface Declaration {
@@ -81,6 +83,32 @@ function mayChange(
     });
 }
 
+/** One option of an object, up to where its value starts. Anything else hides the option's name. */
+const OPTION =
+  /^(?:\s|\/\/[^\n]*\n|\/\*[^]*?\*\/)*(?!["'`[]*__proto__\b)(?:[\w$]+|(["'])[\w$-]+\1|\[(["'`])[\w$-]+\2\])\s*(?::|$)/;
+/** Options copied from elsewhere, which the caller judges by where they come from. */
+const COPY = /^\s*\.\.\.\s*[\w$({[]/;
+
+/**
+ * Whether the text from `from` to `to` is one object that shows the name of every option in it. A
+ * name that is worked out, escaped or given by a function could be the folder.
+ */
+function showsNames(script: string, masked: string, from: number, to: number): boolean {
+  const open = from + masked.slice(from, to).search(/\S/);
+  if (script[open] !== "{") return false;
+  for (let at = open + 1;;) {
+    const end = at + expressionAt(masked, at, ",}").length, option = script.slice(at, end);
+    const last = masked[end] === "}";
+    if (end >= to) return false;
+    // A comma can also stand after the last option.
+    if (!OPTION.test(option) && !COPY.test(option) && !(last && !masked.slice(at, end).trim())) {
+      return false;
+    }
+    if (last) return !masked.slice(end + 1, to).trim();
+    at = end + 1;
+  }
+}
+
 /** What each `store` in a script saves. */
 export function savedValues(script: string): SavedValue[] {
   const masked = code(script), declared = declarations(masked);
@@ -91,12 +119,17 @@ export function savedValues(script: string): SavedValue[] {
   const reads = stores.map(({ span }): [number, number] => [...span]);
   return stores.map(({ key, at, value: own, span }) => {
     let value = own, changed = false;
+    const held = declared.find(({ name }) => name === own.trim());
+    const [from, to] = held
+      ? [held.from, held.from + expressionAt(script, held.from, ";\n").length]
+      : span;
+    const shown = showsNames(script, masked, from, to);
     for (const item of declared) {
       if (!new RegExp(`\\b${item.name}\\b`).test(value)) continue;
       value += `\n${expressionAt(script, item.from, ";\n")}`;
       changed ||= mayChange(script, masked, item, span[1], reads);
     }
-    return { key, value, sure: writeOrder(script, at, "/") === "before", changed };
+    return { key, value, sure: writeOrder(script, at, "/") === "before", changed, shown };
   });
 }
 
@@ -121,25 +154,16 @@ export function mayReplace(script: string, command: RegExp): boolean {
   });
 }
 
-/** A key that is worked out, as in `["work" + "dir"]`. */
-function computesKey(script: string, masked: string, from: number, to: number): boolean {
-  return [...masked.slice(from, to).matchAll(/[{,]\s*\[/g)].some(({ index, 0: { length } }) =>
-    !/^\s*(["'`])\w+\1\s*\]/.test(script.slice(from + index + length))
-  );
-}
-
 /**
  * Whether a script shows the options of every command that it runs: written out in the call, held
- * by a variable that nothing changed, or loaded from a value that `known` can read.
+ * by a variable that nothing changed, or loaded from a value that `known` says is shown.
  */
 export function showsOptions(script: string, known: (key: string) => boolean): boolean {
   const masked = code(script), declared = declarations(masked);
   const shown = (from: number, to: number): boolean => {
     const text = script.slice(from, to).trim();
     const loaded = /^load\(\s*(["'`])(.+?)\1\s*\)$/.exec(text)?.[2];
-    return loaded !== undefined
-      ? known(loaded)
-      : text.startsWith("{") && !computesKey(script, masked, from, to);
+    return loaded !== undefined ? known(loaded) : showsNames(script, masked, from, to);
   };
   return optionSpans(script, masked).every(([from, to]) => {
     const name = script.slice(from, to).trim();

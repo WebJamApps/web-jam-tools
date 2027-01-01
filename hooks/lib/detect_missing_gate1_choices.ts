@@ -367,6 +367,8 @@ interface Runnable {
   script: boolean;
   /** It may hold something else, so it approves nothing and names no folder. */
   doubted?: boolean;
+  /** It is an object that shows the name of every option in it. */
+  shown?: boolean;
 }
 
 /** A change to a file, and where the text that makes it stands. */
@@ -495,7 +497,7 @@ class CommandTrace {
     this.#readsLeft = MOST_READS;
     const stored = script ? savedValues(own) : [], logs = new Map(this.#logs);
     const values = new Map(stored.map(({ key }) => [key, this.#saved.get(key)]));
-    for (const { key, value, sure, changed } of stored) {
+    for (const { key, value, sure, changed, shown } of stored) {
       // A script that perhaps skips this leaves the older value, if there is one.
       const before = sure ? undefined : this.#saved.get(key);
       this.#saved.set(key, {
@@ -507,6 +509,7 @@ class CommandTrace {
         unknown: !!before || (changed && NAMES_PRESENT.test(own)),
         script: true,
         doubted: changed,
+        shown,
       });
       this.#reads.clear();
     }
@@ -634,8 +637,8 @@ class CommandTrace {
   }
 
   /**
-   * The folder that a call or a saved value names. Options copied from a value that Codex saved are
-   * read with it, unless this same script saves that value again.
+   * The folder that a call or a saved value names. Options loaded from a value that Codex saved are
+   * read with it when it shows all of them, unless this same script saves that value again.
    */
   #folder(input: string, script: boolean, from: Folder, again = new Set<string>()): Folder {
     if (!script) return callFolder(input, from);
@@ -647,13 +650,12 @@ class CommandTrace {
         if (!saved || saved.unknown || saved.doubted || again.has(key)) return all;
         const value = saved.parts.map((one) => one.text).join("\n");
         loaded.push(value);
-        // Only an object written out in full shows every option that it holds.
-        return copied && /^\s*(?:\w+\s*\n\s*)?(?![^]*[{,]\s*\[)\{/.test(value) ? "" : all;
+        return copied && saved.shown ? "" : all;
       },
     );
     const known = (key: string) => {
       const saved = this.#saved.get(key);
-      return !!saved && !saved.unknown && !saved.doubted && !again.has(key);
+      return !!saved?.shown && !saved.unknown && !saved.doubted && !again.has(key);
     };
     if (!showsOptions(input, known)) return undefined;
     return callFolder([text, ...loaded].join("\n"), from, true);

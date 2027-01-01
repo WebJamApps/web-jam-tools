@@ -1712,7 +1712,62 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
     ] as [string[], string][]
   ) assertEquals([atRoot(stores, call), inSub(stores, call)], [false, false], `${stores} ${call}`);
 
+  // Written in the call, held by a variable, loaded or copied: the same options say the same thing.
+  const START = 'cmd:"bash inner.sh"', loadAll = 'await tools.exec_command(load("opts"))';
+  const ways = (options: string): [string[], string][] => [
+    [[], `await tools.exec_command(${options})`],
+    [[], `const o = ${options};\nawait tools.exec_command(o)`],
+    [[`store("opts", ${options})`], loadAll],
+    [[`const o = ${options};\nstore("opts", o)`], loadAll],
+    [[`store("opts", ${options})`], 'const o = load("opts");\nawait tools.exec_command(o)'],
+    [[`store("opts", ${options})`], 'await tools.exec_command({...load("opts")})'],
+  ];
+  const results = (options: string[], outputs: [string, string]) =>
+    options.flatMap((one) =>
+      ways(one).map(([stores, call]) => [
+        [...stores, call].join(" | "),
+        atRoot(stores, call, outputs[0]),
+        inSub(stores, call, outputs[1]),
+      ])
+    );
+  const expected = (found: unknown[][], root: boolean, inside: boolean) =>
+    found.filter(([, one, other]) => one !== root || other !== inside);
+  const hidden = [
+    `{${START}, ["work"+"dir"]:${folder}}`,
+    `{["work"+"dir"]:${folder}, ${START}}`,
+    `{${START}, [name]:${folder}}`,
+    `{${START}, [\`work${"${end}"}\`]:${folder}}`,
+    `{${START}, /* where */ ["work"+"dir"]:${folder}}`,
+    `{${START}, ["workdir" ]:${folder}}`,
+    `{${START}, "work\\u0064ir":${folder}}`,
+    `{${START}, work\\u0064ir:${folder}}`,
+    `{${START}, workdir /* where */ :${folder}}`,
+    `{${START}, get workdir() { return ${folder}; }}`,
+    `{${START}, /* more */ ...more}`,
+    `{${START}, ...more}`,
+    `{${START}, "__proto__":{["work"+"dir"]:${folder}}}`,
+    `{${START}} && more`,
+    "options()",
+    "more",
+    "JSON.parse(more)",
+  ];
+  assertEquals(expected(results(hidden, [SHOWN, APPROVED]), false, false), []);
+  const visible = [
+    `{${START}, workdir:${folder}}`,
+    `{${START}, "workdir":${folder}}`,
+    `{${START}, ["workdir"]:${folder}}`,
+    `{\n  ${START},\n  // where\n  workdir: ${folder},\n}`,
+  ];
+  assertEquals(expected(results(visible, [SHOWN, APPROVED]), false, true), []);
+  const plain = [`{${START}}`, `{${START}, yield_time_ms:1000, env:{[name]:[1]}}`];
+  assertEquals(expected(results(plain, [APPROVED, SHOWN]), true, false), []);
+
   const reply = { last_assistant_message: "The design is open in Chrome." };
+  const stored = [`store("opts", ${hidden[0]})`];
+  assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stored, loadAll, SHOWN))).code, 2);
+  const shown = [`store("opts", ${visible[0]})`];
+  assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, shown, loadAll, SHOWN))).code, 2);
+  assertEquals((await run(CLEAR, reply, entries(SUB, ROOT, shown, loadAll, APPROVED))).code, 0);
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [sub], copied, SHOWN))).code, 2);
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [quiet], copied, APPROVED))).code, 0);
   for (const [stores, call] of [mutated[0], mutated[12]]) {
