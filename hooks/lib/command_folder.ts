@@ -133,7 +133,7 @@ export function writeOrder(text: string, write: number, path: string, run?: numb
 }
 
 /** Options copied into a call, which can name a folder that the call itself does not show. */
-const COPIED = /[{,]\s*\.\.\.\s*[\w({[]|\bObject\.assign\(/;
+const COPIED = /[{,]\s*\.\.\.\s*[\w$({[]|\bObject\.assign\(/;
 
 /**
  * The folder that a tool call names for its commands, or `from` when it names none. A Codex script

@@ -644,13 +644,13 @@ class CommandTrace {
     if (!script) return callFolder(input, from);
     const loaded: string[] = [];
     const text = input.replace(
-      /(\.\.\.\s*)?\bload\(\s*(["'`])(.+?)\2\s*\)/g,
-      (all, copied, _, key) => {
+      /(\.\.\.\s*)?\bload\(\s*(["'`])(.+?)\2\s*\)(?=(\s*[,}])?)/g,
+      (all, copied, _, key, whole) => {
         const saved = this.#saved.get(key);
         if (!saved || saved.unknown || saved.doubted || again.has(key)) return all;
         const value = saved.parts.map((one) => one.text).join("\n");
         loaded.push(value);
-        return copied && saved.shown ? "" : all;
+        return copied && whole && saved.shown ? "" : all;
       },
     );
     const known = (key: string) => {

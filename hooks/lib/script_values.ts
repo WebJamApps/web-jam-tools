@@ -36,11 +36,15 @@ const TOKEN = /\/\/[^\n]*|\/\*[^]*?\*\/|`(?:\\[^]|[^\\`])*`|(["'])(?:\\[^]|(?!\1
 const code = (script: string): string =>
   script.replace(TOKEN, (text) => text.startsWith("`") ? text : " ".repeat(text.length));
 
+/** Matches every use of the variable `name`, which can hold a `$`. */
+const usesOf = (name: string, flags = ""): RegExp =>
+  new RegExp(`(?<![\\w$.])${name.replaceAll("$", "\\$&")}(?![\\w$])`, flags);
+
 /** Every variable that a script declares with a value, the last one first. */
 const declarations = (masked: string): Declaration[] =>
-  [...masked.matchAll(/\b(?:const|let|var)\s+(\w+)\s*=/g)].map((match) => ({
+  [...masked.matchAll(/\b(?:const|let|var)\s+([\w$]+)\s*=/g)].map((match) => ({
     name: match[1],
-    at: match.index + match[0].search(/\w+\s*=$/),
+    at: match.index + match[0].search(/[\w$]+\s*=$/),
     from: match.index + match[0].length,
   })).reverse();
 
@@ -65,7 +69,7 @@ function mayChange(
   const plain = PLAIN.test(expressionAt(script, from, ";\n"));
   // A function can change it from further down.
   const last = anyOrder(script) ? masked.length : end;
-  return [...masked.slice(0, last).matchAll(new RegExp(`(?<![\\w$.])${name}(?![\\w$])`, "g"))]
+  return [...masked.slice(0, last).matchAll(usesOf(name, "g"))]
     .some(({ index }) => {
       if (index === at) return false;
       const before = masked.slice(0, index), after = masked.slice(index + name.length);
@@ -86,24 +90,34 @@ function mayChange(
 /** One option of an object, up to where its value starts. Anything else hides the option's name. */
 const OPTION =
   /^(?:\s|\/\/[^\n]*\n|\/\*[^]*?\*\/)*(?!["'`[]*__proto__\b)(?:[\w$]+|(["'])[\w$-]+\1|\[(["'`])[\w$-]+\2\])\s*(?::|$)/;
-/** Options copied from elsewhere, which the caller judges by where they come from. */
-const COPY = /^\s*\.\.\.\s*[\w$({[]/;
+/** The name of a saved value, when the text loads all of it and does nothing else with it. */
+const loadedKey = (text: string): string | undefined =>
+  /^\s*load\(\s*(["'`])([^"'`\\\n]+)\1\s*\)\s*$/.exec(text)?.[2];
 
 /**
  * Whether the text from `from` to `to` is one object that shows the name of every option in it. A
- * name that is worked out, escaped or given by a function could be the folder.
+ * name that is worked out, escaped or given by a function could be the folder. So could any option
+ * that is copied, unless the copy is one whole saved value that `known` says is shown.
  */
-function showsNames(script: string, masked: string, from: number, to: number): boolean {
+function showsNames(
+  script: string,
+  masked: string,
+  from: number,
+  to: number,
+  known: (key: string) => boolean = () => false,
+): boolean {
   const open = from + masked.slice(from, to).search(/\S/);
   if (script[open] !== "{") return false;
   for (let at = open + 1;;) {
     const end = at + expressionAt(masked, at, ",}").length, option = script.slice(at, end);
     const last = masked[end] === "}";
     if (end >= to) return false;
+    const copied = loadedKey(option.replace(/^\s*\.\.\./, ""));
     // A comma can also stand after the last option.
-    if (!OPTION.test(option) && !COPY.test(option) && !(last && !masked.slice(at, end).trim())) {
-      return false;
-    }
+    if (
+      !OPTION.test(option) && !(copied !== undefined && known(copied)) &&
+      !(last && !masked.slice(at, end).trim())
+    ) return false;
     if (last) return !masked.slice(end + 1, to).trim();
     at = end + 1;
   }
@@ -125,7 +139,8 @@ export function savedValues(script: string): SavedValue[] {
       : span;
     const shown = showsNames(script, masked, from, to);
     for (const item of declared) {
-      if (!new RegExp(`\\b${item.name}\\b`).test(value)) continue;
+      // A copy, as in `...name`, uses it too.
+      if (!usesOf(item.name).test(value.replace(/\.+/g, " "))) continue;
       value += `\n${expressionAt(script, item.from, ";\n")}`;
       changed ||= mayChange(script, masked, item, span[1], reads);
     }
@@ -142,15 +157,17 @@ const optionSpans = (script: string, masked: string): [number, number][] =>
 
 /**
  * Whether a variable that holds a command matching `command` is never used or may hold another one
- * by the time it runs.
+ * by the time it runs. Options copied from it can name another command beside the copy.
  */
 export function mayReplace(script: string, command: RegExp): boolean {
   const masked = code(script), spans = optionSpans(script, masked);
   return declarations(masked).some((item) => {
     const value = expressionAt(script, item.from, ";\n");
     if (!command.test(value) || !(PLAIN.test(value) || /^\s*[[{]/.test(value))) return false;
-    const uses = masked.match(new RegExp(`(?<![\\w$.])${item.name}(?![\\w$])`, "g"))!;
-    return uses.length < 2 || mayChange(script, masked, item, masked.length, spans);
+    const uses = masked.match(usesOf(item.name, "g"))!;
+    const copied = masked.split("...").slice(1)
+      .some((after) => usesOf(item.name).exec(after.trimStart())?.index === 0);
+    return uses.length < 2 || copied || mayChange(script, masked, item, masked.length, spans);
   });
 }
 
@@ -161,13 +178,12 @@ export function mayReplace(script: string, command: RegExp): boolean {
 export function showsOptions(script: string, known: (key: string) => boolean): boolean {
   const masked = code(script), declared = declarations(masked);
   const shown = (from: number, to: number): boolean => {
-    const text = script.slice(from, to).trim();
-    const loaded = /^load\(\s*(["'`])(.+?)\1\s*\)$/.exec(text)?.[2];
-    return loaded !== undefined ? known(loaded) : showsNames(script, masked, from, to);
+    const loaded = loadedKey(script.slice(from, to));
+    return loaded !== undefined ? known(loaded) : showsNames(script, masked, from, to, known);
   };
   return optionSpans(script, masked).every(([from, to]) => {
     const name = script.slice(from, to).trim();
-    if (!/^\w+$/.test(name)) return shown(from, to);
+    if (!/^[\w$]+$/.test(name)) return shown(from, to);
     const item = declared.find((one) => one.name === name);
     return !!item && shown(item.from, item.from + expressionAt(script, item.from, ";\n").length) &&
       !mayChange(script, masked, item, to, [[from, to]]);

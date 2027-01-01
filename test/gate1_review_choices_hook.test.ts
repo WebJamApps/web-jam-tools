@@ -1762,6 +1762,89 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
   const plain = [`{${START}}`, `{${START}, yield_time_ms:1000, env:{[name]:[1]}}`];
   assertEquals(expected(results(plain, [APPROVED, SHOWN]), true, false), []);
 
+  // A copy is judged only when it is one whole saved value. Part of one can hold anything.
+  const nested = `store("opts", {inner:{["work"+"dir"]:${folder}}})`;
+  const parts = [
+    '...load("opts").inner',
+    '...load("opts")["inner"]',
+    '...load("opts")?.inner',
+    '...load("opts")\n  .inner',
+    '...load("opts") /* part */ .inner',
+    '... /* part */ load("opts").inner',
+    '...(load("opts").inner)',
+    '...(load("opts"), load("opts").inner)',
+    '...load("opts") && load("opts").inner',
+    '...pick(load("opts"))',
+    '...{...load("opts").inner}',
+  ].flatMap((part): [string[], string][] => [
+    [[nested], `await tools.exec_command({${START}, ${part}})`],
+    [[nested], `await tools.exec_command({${part}, ${START}})`],
+    [[nested], `const o = {${START}, ${part}};\nawait tools.exec_command(o)`],
+    [[nested, `store("more", {${START}, ${part}})`], 'await tools.exec_command(load("more"))'],
+  ]);
+  // A name with a dollar sign is a variable like any other.
+  const dollar: [string[], string][] = [
+    [[`const $opts = {workdir:${folder}};\nstore("opts", {${START}, ...$opts})`], loadAll],
+    [[`const $opts = {workdir:${folder}};\nstore("opts", {/* more */ ...$opts})`], copied],
+    [[`const $o = {${START}};\n$o["work"+"dir"] = ${folder};\nstore("opts", $o)`], loadAll],
+    [[], `const $o = {${START}};\n$o["work"+"dir"] = ${folder};\nawait tools.exec_command($o)`],
+    [[], `const $o = {workdir:${folder}};\nawait tools.exec_command({${START}, ...$o})`],
+    [[], `let $c = ${approve};\n$c = ${demo};\nawait tools.exec_command({cmd:$c})`],
+    [[], `const $o = {cmd:${approve}};\n$o.cmd = ${demo};\nawait tools.exec_command($o)`],
+  ];
+  // Another command can stand beside the copy of an approval.
+  const replaced = ["o", "$o"].flatMap((name) =>
+    [`...${name}`, `... ${name}`].flatMap((copy): [string[], string][] => [
+      [[], `const ${name} = {cmd:${approve}};\nawait tools.exec_command({${copy}, cmd:${demo}})`],
+      [
+        [],
+        `const ${name} = {cmd:${approve}};\ntext(${name});\nawait tools.exec_command({${copy}, cmd:${demo}})`,
+      ],
+    ])
+  );
+  assertEquals(
+    [...parts, ...dollar, ...replaced].filter(([stores, call]) =>
+      atRoot(stores, call) || inSub(stores, call)
+    ),
+    [],
+  );
+  for (
+    const call of [
+      `await tools.exec_command({${START}, ...load("opts"),})`,
+      `await tools.exec_command({\n  ...load("opts"),\n  ${START},\n})`,
+      `await tools.exec_command({\n  ${START},\n  ... load( 'opts' )\n})`,
+    ]
+  ) {
+    assertEquals([atRoot([sub], call), inSub([sub], call)], [false, true], call);
+    assertEquals([atRoot([quiet], call, APPROVED), inSub([quiet], call)], [true, false], call);
+  }
+  for (
+    const call of [
+      `const $o = {${START}};\nawait tools.exec_command($o)`,
+      `const $c = ${approve};\nawait tools.exec_command({cmd:$c})`,
+    ]
+  ) assertEquals(atRoot([], call, APPROVED), true, call);
+  // A presentation counts through a copy or a dollar sign as well.
+  const present = JSON.stringify(PRESENT);
+  for (
+    const store of [
+      `const o = {cmd:${present}}; store("show", {...o})`,
+      `const $o = {cmd:${present}}; store("show", {...$o})`,
+      `const $c = ${present}; store("show", {cmd:$c})`,
+    ]
+  ) {
+    assertEquals(
+      presentedSincePrompt([
+        turn("gpt-6.3-astra"),
+        codexUser("go"),
+        ...codexRan("a", store, ""),
+        ...codexRan("b", 'await tools.exec_command(load("show"))', OPENED),
+      ]),
+      true,
+      store,
+    );
+  }
+
   const reply = { last_assistant_message: "The design is open in Chrome." };
   const stored = [`store("opts", ${hidden[0]})`];
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stored, loadAll, SHOWN))).code, 2);
@@ -1770,7 +1853,7 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
   assertEquals((await run(CLEAR, reply, entries(SUB, ROOT, shown, loadAll, APPROVED))).code, 0);
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [sub], copied, SHOWN))).code, 2);
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [quiet], copied, APPROVED))).code, 0);
-  for (const [stores, call] of [mutated[0], mutated[12]]) {
+  for (const [stores, call] of [mutated[0], mutated[12], parts[0], dollar[0]]) {
     assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stores, call, SHOWN))).code, 2);
   }
 });
