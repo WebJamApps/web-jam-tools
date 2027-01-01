@@ -42,6 +42,7 @@ for (
     "UNRESOLVED",
     "UNSET",
     "UNSET_VAR",
+    "VDropboxDropbox",
   ]
 ) Deno.env.delete(name);
 
@@ -2379,6 +2380,43 @@ Deno.test("the private-folder guard looks up exactly the name bash opens", () =>
           dir,
         );
         assertEquals(said, folder === "hit" ? "financial" : null, `${folder}: ${command}`);
+      }
+    }
+  } finally {
+    removeFixture(dir, { recursive: true });
+  }
+});
+
+Deno.test("the private-folder guard opens the script that a file address names", () => {
+  const dir = createFixtureDir({ prefix: "pfr-130-urls-" });
+  try {
+    // The second half of each character is the marker for one of `$`, a backtick, `*`, `?`, `[`, `]`.
+    for (const code of [0x1f400, 0x1f401, 0x1f402, 0x1f403, 0x1f404, 0x1f405]) {
+      const script = path.join(dir, `${String.fromCodePoint(code)}-demo.ts`);
+      const address = `file://${script}`;
+      const commands = [
+        `deno run -A ${script}`,
+        `deno run -A ${encodeURI(address)}`,
+        `deno run -A ${address}`,
+        // A real query still ends the filename, in either kind of quotes.
+        `deno run -A "${address}?v=1#top"`,
+        `deno run -A '${address}?v=1'`,
+        `deno run -A --preload='${address}?v=1' npm:jscpd /tmp/scratch`,
+      ];
+      for (
+        const [source, expected] of [
+          ["console.log(1);\n", null],
+          ["Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n", "financial"],
+        ] as const
+      ) {
+        writeFixture(script, source);
+        for (const command of commands) {
+          assertEquals(
+            checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS, dir, dir),
+            expected,
+            command,
+          );
+        }
       }
     }
   } finally {

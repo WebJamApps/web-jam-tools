@@ -322,7 +322,10 @@ const URL_STAND_IN = crypto.randomUUID();
 // in shell arguments, so it is read as the `?` that starts the query. A character the address
 // carries percent-encoded is a literal one in the filename, never a shell expansion.
 function localFileAddress(address: string): string {
-  const url = address.replaceAll(protectLiteral("?"), "?").replace(
+  const url = address.replace(
+    PLACEHOLDER,
+    (found) => found === protectLiteral("?") ? "?" : found,
+  ).replace(
     /%(24|60|2A|3F|5B|5D)/gi,
     (_, hex: string) => protectLiteral(String.fromCharCode(parseInt(hex, 16))),
   );
