@@ -14,6 +14,7 @@ import {
   agyWorkerRunningState,
   allowanceFitsWithReservations,
   CODEX_CLIENT_START_BOUNDS_BASH,
+  continuationNeeds,
   countTerminalLiveJobs,
   evaluateAllowanceFit,
   type ExternalLocalJob,
@@ -1248,14 +1249,14 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }), 0.3);
   }));
 
-Deno.test("two refused follow-ups keep the last delivered turn's shared PR review allowance", () => {
+Deno.test("two refused follow-ups keep the last delivered turn's shared PR review allowance", async () => {
   for (const delivered of [false, true]) {
     let run = endOriginal(heldRun(reservation({ codex: 0.2 }), TERRA));
     run.assignments[0].issueReviewer = "Astra";
     run.assignments[0].pullRequest = { number: 71 };
     if (delivered) {
       run = observeContinuation(
-        proceed(run, "finished", reservation({ codex: 0.3 })),
+        proceed(run, "finished", reservation({ codex: 0.1 })),
         OTHER_KEY,
         "finished",
         { sessionRef: "conversation-1", reportedModel: TERRA.model, turnStatus: "finished" },
@@ -1266,7 +1267,7 @@ Deno.test("two refused follow-ups keep the last delivered turn's shared PR revie
     }
     for (const id of ["refused-1", "refused-2"]) {
       run = observeContinuation(
-        proceed(run, id, reservation({ codex: 0.05 }), AFTER),
+        proceed(run, id, reservation({ codex: 0.3 }), AFTER),
         OTHER_KEY,
         id,
         { notStarted: true },
@@ -1275,7 +1276,14 @@ Deno.test("two refused follow-ups keep the last delivered turn's shared PR revie
         AFTER,
       );
       const { counts, minimums } = activeAllowanceReservations([run]);
-      assertEquals([counts.codex, minimums.codex], [1, delivered ? 0.3 : 0.2], id);
+      const needs = await continuationNeeds(
+        { coordinatorSessionId: SESSION_B, runs: [run], nativeListing: {}, externalJobs: [] },
+        run,
+        run.assignments[0],
+        reservation({ codex: 0.05 }),
+      );
+      const expected = delivered ? 0.1 : 0.2;
+      assertEquals([counts.codex, minimums.codex, needs.get("codex")], [1, expected, expected], id);
     }
   }
 });
@@ -1840,6 +1848,8 @@ await Deno.rename(reqDir + "/server-stopped.tmp", reqDir + "/server-stopped");
         join(root, "reconnected-1"),
       ]),
     );
+    // The negative controls must outlive every probe, even on slow hosts.
+    // The fixture's finally block closes these panes with its private tmux server.
     const p2 = parsePane(
       await runTmux([
         "new-window",
@@ -1858,7 +1868,7 @@ while [ ! -f "${join(root, "start-2b")}" ] && [ ! -f "${
 if [ -f "${join(root, "start-2b")}" ]; then
   "$1" run -A "$4" connect "$6" "${join(root, "ready-2b")}" "${join(root, "stop-2b")}"
 fi
-sleep 120`,
+exec sleep infinity`,
         "pane2-shell",
         clientBin,
         "run",
@@ -1918,7 +1928,7 @@ sleep 120`,
         "-t",
         "shared",
         "sleep",
-        "120",
+        "infinity",
       ]),
     );
 

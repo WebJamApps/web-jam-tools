@@ -621,11 +621,14 @@ Deno.test(
       request: NEON,
     });
     const { worker } = await at.assignment();
-    // Its own share has no estimate.
+    // Model an unsized worker share in both the reservation and its release evidence.
     const saved = await readRun(runId, director);
     assert("record" in saved);
     const held = activeAssignment(saved.record, KEY)!.handoffs[0].allowanceReservation!;
     held.minimums = { "agy-gemini": 0.1 };
+    const released = held.releases?.find((item) => item.allowance === "codex");
+    assert(released);
+    delete released.amount;
     await saveRecord(saved.record, director);
     const next = { ...director, allowanceMinimums: limits.allowanceMinimums };
     const prepared = await prepare({ number: 2358, ...NEON } as typeof NEON, next);
@@ -733,7 +736,10 @@ Deno.test(
       await assertRejects(() => resume({ fingerprint }), Error);
       const { outcome: end, allowanceReservation } = (await at.assignment()).continuation!;
       assertEquals([end?.status, end?.attempted], ["observed", false]);
-      assertEquals(typeof allowanceReservation?.releasedAt, "string");
+      // The worker never started. Its shared Codex allowance still covers one review.
+      assert(allowanceReservation);
+      assertEquals(allowanceReservation.releasedAt, undefined);
+      assertEquals(await held(runId, director), [0.1, 0]);
       await resumeRun(runId, director);
       const saved = await readRun(runId, director);
       assert("record" in saved);
@@ -1948,6 +1954,8 @@ Deno.test(
       await busy.status;
     }
     assertEquals((await cli.calls()).length, calls);
+    // Repeated refusals still leave exactly one shared review estimate.
+    assertEquals(await held(at.runId, at.options), [0.1, 0]);
     // So does another turn that ends while the finished work is being read.
     const kept = (await assignment()).worktreeDigest;
     let prints = 0;

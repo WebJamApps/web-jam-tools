@@ -2594,6 +2594,11 @@ function reviewTurnEnd(assignment: Assignment, attemptId: string): string | unde
     : undefined;
 }
 
+function hasNamedReviewer(run: RunRecord, assignment: Assignment): boolean {
+  return !!(routedReviewer(run, assignment) ?? assignment.prAction?.reviewer ??
+    assignment.issueReviewer);
+}
+
 /**
  * The allowance that finished work still holds for its independent review, until saved evidence or
  * completed later work settles the review or the work leaves its run. A later assignment that is not
@@ -2603,12 +2608,31 @@ function pendingReviewShare(
   runs: RunRecord[],
   run: RunRecord,
   assignment: Assignment,
-  reservation: AllowanceReservation,
-  attemptId: string,
 ): ReviewCommitment & { heir?: Assignment } | undefined {
   const { skill, worker, prAction } = assignment;
-  const releasedWorker = reservation.releases?.findLast((item) => item.roles.includes("worker"));
   const pr = pullRequestKey(assignment);
+  // An unstarted continuation cannot replace the previous turn's review estimate or end time.
+  const { continuation } = assignment;
+  const turn = latestAttemptedContinuation(assignment);
+  const attempted = !!turn && turn === continuation;
+  // After consecutive refusals the last snapshot belongs to a refused launch.
+  // Use the estimate from the same turn as the verified end.
+  const previous = assignment.previousContinuations?.at(-1);
+  let saved = latestReservation(assignment);
+  if (continuation && !attempted) {
+    const delivered = previous && previous !== turn
+      ? (turn ?? assignment.handoffs.at(-1))?.allowanceReservation
+      : undefined;
+    saved = delivered ?? continuation.heldReservation ?? saved;
+  }
+  // Older records can have a verified turn but only an inferred reservation.
+  const reservation = saved ??
+    (pr && latestVerifiedTurnStatus(assignment)
+      ? attemptReservation(assignment, attempted ? "continuation" : "original")
+      : undefined);
+  if (!reservation) return;
+  const attemptId = turn?.id ?? ORIGINAL_ATTEMPT;
+  const releasedWorker = reservation.releases?.findLast((item) => item.roles.includes("worker"));
   // Only active assignments still count the whole attempt when activity is unknown.
   const heldInFull = reservation.activityUnverified && isActive(assignment);
   const endedAt = reservation.releasedAt ?? releasedWorker?.releasedAt ??
@@ -2617,7 +2641,7 @@ function pendingReviewShare(
   const finishedCodex = worker.tool === "codex" && assignment.status === "dispatched" &&
     !!worker.sessionRef && outcome?.sessionRef === worker.sessionRef &&
     outcome.reportedModel === worker.model && outcome.turnStatus !== undefined &&
-    !!(routedReviewer(run, assignment) ?? prAction?.reviewer ?? assignment.issueReviewer);
+    hasNamedReviewer(run, assignment);
   if (
     skill === "pr-review" || run.status === "complete" || !endedAt ||
     (!pr && !finishedCodex) ||
@@ -2667,6 +2691,7 @@ function attemptCommitments(
 ): Commitment[] {
   const handoffId = assignment.handoffs.at(-1)!.id;
   const { reservation, ended, unresolvedAt } = attempt;
+  const stopped = ended && !running && !reservation.activityUnverified;
   const contradicts = (releasedAt: string) =>
     running ||
     (unresolvedAt !== undefined && Date.parse(unresolvedAt) > Date.parse(releasedAt));
@@ -2679,7 +2704,7 @@ function attemptCommitments(
     let outstanding: boolean;
     if (reservation.releasedAt !== undefined) outstanding = contradicts(reservation.releasedAt);
     else if (release) outstanding = roles.includes("worker") && contradicts(release.releasedAt);
-    else if (ended && !running && !reservation.activityUnverified) {
+    else if (stopped) {
       outstanding = !pullRequestKey(assignment) && roles.includes("reviewer");
     } else outstanding = true;
     if (!outstanding) continue;
@@ -2687,7 +2712,7 @@ function attemptCommitments(
     result.push({
       allowance,
       ...(typeof amount === "number" && Number.isFinite(amount) && amount > 0 ? { amount } : {}),
-      reviewerOnly: !roles.includes("worker"),
+      reviewerOnly: stopped || !roles.includes("worker"),
     });
   }
   return result;
@@ -2713,9 +2738,22 @@ function attemptsCommitments(
   observed: ReadonlySet<string> = new Set(),
 ): Commitment[] {
   const attempts = assignmentAttempts(assignment);
-  const all = attempts.flatMap((attempt) =>
-    attemptCommitments(run, assignment, attempt, observed.has(attempt.id))
-  );
+  // A delivered turn replaces a named review estimate. Without a named reviewer,
+  // keep the largest prior estimate. Refusals after delivery never resize it.
+  const reviewId = latestAttemptedContinuation(assignment)?.id ?? ORIGINAL_ATTEMPT;
+  const reviewIndex = attempts.findIndex((attempt) => attempt.id === reviewId);
+  const review = attempts[reviewIndex];
+  const named = hasNamedReviewer(run, assignment);
+  const all = attempts.flatMap((attempt, index) => {
+    const running = observed.has(attempt.id);
+    // A legacy whole-reservation release can leave the follow-up as the only evidence.
+    if (
+      review?.ended && !review.reservation.releasedAt &&
+      (index > reviewIndex || (named && index < reviewIndex)) &&
+      attempt.ended && !running && !attempt.reservation.activityUnverified
+    ) return [];
+    return attemptCommitments(run, assignment, attempt, running);
+  });
   // Activity that names no attempt belongs to one that still holds its worker's amount. When none
   // does, it keeps the largest amount it could be spending.
   if (observed.has(UNATTRIBUTED) && all.every((item) => item.reviewerOnly)) {
@@ -2754,14 +2792,9 @@ export async function continuationNeeds(
       false,
     ),
   ]);
-  let heldReview: ReviewCommitment | undefined;
-  for (const { id, reservation: earlier } of assignmentAttempts(assignment)) {
-    const review = pendingReviewShare(input.runs, run, assignment, earlier, id);
-    if (review && !review.heir) {
-      ensureReviewShare(next, review);
-      heldReview = review;
-    }
-  }
+  const review = pendingReviewShare(input.runs, run, assignment);
+  const heldReview = review?.heir ? undefined : review;
+  if (heldReview) ensureReviewShare(next, heldReview);
   return new Map(reservation.allowances.map((allowance) => {
     const commitments = next.filter((item) => item.allowance === allowance);
     // A continuation with the very same unsized review adds no second demand on that
@@ -2857,33 +2890,7 @@ export function activeAllowanceReservations(
       if (commitments.length) held.set(assignment, commitments);
       const pr = pullRequestKey(assignment);
       if (exclude && pr === lower(exclude.key)) continue;
-      // An unstarted continuation cannot replace the previous turn's review estimate or end time.
-      const { continuation } = assignment;
-      const turn = latestAttemptedContinuation(assignment);
-      const attempted = !!turn && turn === continuation;
-      // After consecutive refusals the last snapshot belongs to a refused launch.
-      // Use the estimate from the same turn as the verified end.
-      const previous = assignment.previousContinuations?.at(-1);
-      let saved = latestReservation(assignment);
-      if (continuation && !attempted) {
-        const delivered = previous && previous !== turn
-          ? (turn ?? assignment.handoffs.at(-1))?.allowanceReservation
-          : undefined;
-        saved = delivered ?? continuation.heldReservation ?? saved;
-      }
-      // Older records can have a verified turn but only an inferred reservation.
-      const reservation = saved ??
-        (pr && latestVerifiedTurnStatus(assignment)
-          ? attemptReservation(assignment, attempted ? "continuation" : "original")
-          : undefined);
-      if (!reservation) continue;
-      const share = pendingReviewShare(
-        runs,
-        run,
-        assignment,
-        reservation,
-        turn?.id ?? ORIGINAL_ATTEMPT,
-      );
+      const share = pendingReviewShare(runs, run, assignment);
       if (!share) continue;
       if (share.heir) handedOver.push([assignment, share.heir, share]);
       else {
