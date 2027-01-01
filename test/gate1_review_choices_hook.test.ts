@@ -392,9 +392,41 @@ Deno.test("a Codex result counts only when its command ran, however it was start
       ...codexRan("w", cmd(`printf '#!/bin/sh\n${present}\n' > /tmp/p.sh`), ""),
       ...codexRan("a", cmd("sh /tmp/p.sh"), OPENED),
     ],
+    "a script written with formatted printf and run": [
+      ...codexRan("w", cmd(`printf '%s\\n' '${present}' > /tmp/p.sh`), ""),
+      ...codexRan("a", cmd("bash /tmp/p.sh"), OPENED),
+    ],
+    "a script written with double-quoted formatted printf and run": [
+      ...codexRan("w", cmd(`printf "%s\\n" "${present}" > /tmp/p.sh`), ""),
+      ...codexRan("a", cmd("bash /tmp/p.sh"), OPENED),
+    ],
+    "a script written with an uncertain printf format and run": [
+      ...codexRan("w", cmd(`printf '%s\\n' "$CMD" > /tmp/u.sh`), ""),
+      ...codexRan("a", cmd("bash /tmp/u.sh"), OPENED),
+    ],
+    "an uncertain printf script that seems to approve": [
+      ...opened,
+      ...codexRan("w", cmd(`printf '%s\\n' "$CMD" > /tmp/u.sh`), ""),
+      ...codexRan("a", cmd("bash /tmp/u.sh"), approved),
+    ],
     "commands given to a shell as its input": codexRan(
       "a",
       cmd(`bash <<'END'\n${present}\nEND`),
+      OPENED,
+    ),
+    "commands piped from cat heredoc to sh": codexRan(
+      "a",
+      cmd(`cat <<'END' | sh\n${present}\nEND`),
+      OPENED,
+    ),
+    "commands piped from unspaced cat heredoc to /bin/bash": codexRan(
+      "a",
+      cmd(`cat<<'END' | /bin/bash\n${present}\nEND`),
+      OPENED,
+    ),
+    "commands piped from formatted printf to sh": codexRan(
+      "a",
+      cmd(`printf '%s\\n' '${present}' | sh`),
       OPENED,
     ),
     "output sent to a file and read back": [
@@ -412,12 +444,20 @@ Deno.test("a Codex result counts only when its command ran, however it was start
       ...codexRan("w", cmd("cat > /tmp/read.sh <<'END'\ncat saved.log\nEND"), ""),
       ...codexRan("r", cmd("bash /tmp/read.sh"), OPENED),
     ],
+    "a formatted printf script that only reads the log": [
+      ...codexRan("w", cmd("printf '%s\\n' 'cat saved.log' > /tmp/read.sh"), ""),
+      ...codexRan("r", cmd("bash /tmp/read.sh"), OPENED),
+    ],
     "a log written before Josh's last message": [
       ...codexRan("a", cmd(`${present} > /tmp/old.log 2>&1`), ""),
       codexUser("what does the log say?"),
       ...codexRan("r", cmd("cat /tmp/old.log"), OPENED),
     ],
     "a genuine approval": [...opened, ...codexRan("y", cmd(`${approve} --reply 1`), approved)],
+    "an approval piped from cat heredoc to sh": [
+      ...opened,
+      ...codexRan("y", cmd(`cat <<'END' | sh\n${approve} --reply 1\nEND`), approved),
+    ],
     "an approval from a script written here": [
       ...opened,
       ...codexRan("w", cmd(`cat > /tmp/ok.sh <<'END'\n${approve} --reply 1\nEND`), ""),
@@ -445,13 +485,17 @@ Deno.test("writing or searching for an approval never approves the waiting desig
   // Each command is followed by what it prints. The note itself is read in a second call.
   const commands: [string, string][] = [
     [`cat > /tmp/notes.md <<'END'\n${body}\nEND`, ""],
+    [`cat>/tmp/notes.sh<<'END'\n${body}\nEND`, ""],
     [`cat <<'END' > /tmp/notes.md\n${body}\nEND`, ""],
     [`cat >> /tmp/notes.md <<'END'\n${body}\nEND`, ""],
     [`cat > /tmp/notes.md <<'END'\n${body}\nEND\n${read}`, body],
     [`tee /tmp/notes.md <<'END'\n${body}\nEND`, body],
     [`cat <<'END' | tee /tmp/notes.md\n${body}\nEND`, body],
+    [`cat <<'END' | tee /tmp/notes.sh\n${body}\nEND`, body],
     [`cat <<'END'\n${body}\nEND`, body],
+    [`cat<<'END'\n${body}\nEND`, body],
     [`printf '${body}\n' > /tmp/notes.md`, ""],
+    [`printf '%s\\n' '${approve}' '${approved}' > /tmp/notes.md`, ""],
     [`echo '${body}' | tee /tmp/notes.md`, body],
   ];
   const tool = (name: string, input: Entry, output: string): Entry[] => [
@@ -485,6 +529,17 @@ Deno.test("writing or searching for an approval never approves the waiting desig
         ...codexRan("r", `await tools.exec_command({cmd:"${read}"})`, body),
       ]],
     ] as [string, Entry[]][]
+  );
+  cases.push(
+    ["Claude Code: formatted printf presentation script", [
+      user("go"),
+      ...ran("w", `printf '%s\\n' '${present}' > /tmp/p.sh`, ""),
+      ...ran("a", "bash /tmp/p.sh", OPENED),
+    ]],
+    ["Claude Code: cat heredoc piped to sh", [
+      user("go"),
+      ...ran("a", `cat <<'END' | sh\n${present}\nEND`, OPENED),
+    ]],
   );
   const edit = { file_path: "/tmp/notes.md", old_string: "x", new_string: approve };
   cases.push(
