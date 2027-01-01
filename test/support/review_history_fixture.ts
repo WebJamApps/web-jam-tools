@@ -64,7 +64,9 @@ export async function disposableRepo(dir: string) {
       await Deno.rename(path, `${path}.lost`);
       return () => Deno.rename(`${path}.lost`, path);
     },
-    async compare(_repo: string, base: string, head: string) {
+    async compare(_repo: string, start: string, head: string) {
+      // GitHub accepts a shortened start and answers with the full commit.
+      const base = await git("rev-parse", "--verify", `${start}^{commit}`);
       const commits = await list("--reverse", `${base}..${head}`);
       const behind = await list(`${head}..${base}`);
       return {

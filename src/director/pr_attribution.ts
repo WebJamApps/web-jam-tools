@@ -34,13 +34,11 @@ import {
 import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
 import type { RunRecord } from "./record.ts";
 import { signedReviewer } from "./review_decision.ts";
+import { statedRange } from "./review_range.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
 
 const ID_RE = /^[A-Za-z0-9_=-]{1,200}$/;
 const TRUSTED_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"];
-/** How a review states the commits it read (pull request review design, follow-up step 4). */
-const STATED_RANGE =
-  /`([0-9a-f]{7,40})` \(exclusive\) (?:through|to) `([0-9a-f]{7,40})` \(inclusive\)/g;
 
 /** Why the whole pull request has to be reviewed instead of the changes since an earlier review. */
 const FULL_REVIEW = {
@@ -52,6 +50,7 @@ const FULL_REVIEW = {
     "An earlier review lacks a valid ID, time, commit, form or reviewer signature, or was edited",
   "prior-review-ambiguous": "Earlier reviews share an ID or a submission time",
   "prior-review-not-independent": "Independent reviews do not cover every earlier commit",
+  "review-range-unproven": "An earlier review does not clearly state which commits it covered",
   "checked-review-missing": "The review being checked is not in the review history exactly once",
   "receipt-mismatch": "A recorded review disagrees with GitHub",
   "branch-identity-mismatch": "The target or source branch changed after an earlier review",
@@ -407,7 +406,7 @@ async function rebasedPrefix(
   reviewedTarget: string,
   facts: PrAttributionFacts,
   options: ReviewScopeOptions,
-): Promise<{ base: string; commits: string[] }> {
+): Promise<Omit<Reviewed, "mode">> {
   const gitDir = await gitObjects(options.gitDir, facts.ref.repo);
   await requireObjects(gitDir, [reviewed, reviewedTarget, facts.baseTip, ...facts.commits]);
   const before = await readSeries(gitDir, reviewedTarget, reviewed);
@@ -465,7 +464,11 @@ async function rebasedPrefix(
   } finally {
     await Deno.remove(scratch, { recursive: true });
   }
-  return { base: before.base, commits: facts.commits.slice(0, steps.length) };
+  return {
+    base: before.base,
+    commits: facts.commits.slice(0, steps.length),
+    reviewedIds: before.commits.map(({ sha }) => sha),
+  };
 }
 
 /** Read one GitHub comparison: nothing when the start is not an ancestor of the head. */
@@ -492,6 +495,8 @@ interface Reviewed {
   /** Where the reviewed series left its target, when that is known. */
   base?: string;
   commits: string[];
+  /** The ID that each of these commits had when it was reviewed. */
+  reviewedIds: string[];
 }
 
 /** The current commits that existed when this commit was reviewed. */
@@ -505,14 +510,15 @@ async function existedAt(
   if (after) {
     const commits = facts.commits.filter((sha) => !after.includes(sha));
     if (!commits.length) throw new FullReview("no-common-base");
-    return { mode: "ancestor", base: facts.mergeBase, commits };
+    return { mode: "ancestor", base: facts.mergeBase, commits, reviewedIds: commits };
   }
-  const { base, commits } = await rebasedPrefix(reviewed, reviewedTarget, facts, options);
+  const prefix = await rebasedPrefix(reviewed, reviewedTarget, facts, options);
+  const { commits } = prefix;
   const rest = await commitsAfter(commits.at(-1)!, facts, options, "prefix-compare-unavailable");
   if (rest?.join() !== facts.commits.slice(commits.length).join()) {
     throw new FullReview("prefix-compare-mismatch");
   }
-  return { mode: "rebased", base, commits };
+  return { mode: "rebased", ...prefix };
 }
 
 interface EarlierReview extends PrReviewRecord {
@@ -592,22 +598,49 @@ async function targetChange(ref: IssueRef, options: ReviewScopeOptions): Promise
   throw new FullReview("target-history-unavailable");
 }
 
-/** Whether a review says that it read the whole pull request as it stood, and not a part of it. */
-function readWhole({ body, commit }: EarlierReview, base: string | undefined): boolean {
-  const starts = new Set(
-    [...stripFencedCodeBlocks(body).matchAll(STATED_RANGE)]
-      .filter(([, , end]) => commit.startsWith(end)).map(([, start]) => start),
-  );
-  return base !== undefined && starts.size === 1 && [...starts].every((s) => base.startsWith(s));
+/**
+ * The current commits that a review says it read, or undefined when it does not prove any. Only the
+ * first review can leave its range out, because a first review covers the whole pull request.
+ */
+async function provenRange(
+  { body, commit }: EarlierReview,
+  first: boolean,
+  { base, commits, reviewedIds }: Reviewed,
+  facts: PrAttributionFacts,
+  options: ReviewScopeOptions,
+): Promise<string[] | undefined> {
+  const claim = statedRange(body, commit);
+  if (claim === undefined) return first ? commits : undefined;
+  if (claim === "unproven") return undefined;
+  const { start, author } = claim;
+  const starts = [base, ...reviewedIds].flatMap((id, index) => id?.startsWith(start) ? index : []);
+  if (starts.length > 1) return undefined;
+  let range = commits.slice(starts[0]);
+  if (!starts.length) {
+    // The start can be an older target commit, for example when the target was merged in later.
+    try {
+      const comparison = await options.compare(facts.ref.repo, start, commit);
+      const from = (comparison as { base_commit: { sha: string } }).base_commit.sha;
+      if (!from.startsWith(start)) return undefined;
+      if (compareTipToHead(comparison, from, commit).state !== "current") return undefined;
+      const after = new Set(extractCompareCommits(comparison, commit));
+      range = commits.filter((_, index) => after.has(reviewedIds[index]));
+    } catch {
+      return undefined;
+    }
+  }
+  // A review of one model's work proves nothing about another model's commits in that range.
+  const byAuthor = (sha: string) =>
+    modelIdentity(options.commitAuthors.get(sha) ?? "") === modelIdentity(author!);
+  return author === undefined || range.every(byAuthor) ? range : undefined;
 }
 
 /**
  * Require independent reviews of every commit that the newest review saw. Each review gets credit
- * for the commits added since the one before it, because a follow-up review reads only those. When
- * the review before it cannot be placed, nobody can say what it read, so it gets no credit. A review
- * that states a range from the target gets credit for everything still uncovered. A review counts
- * for nothing when its reviewer wrote part of its own range, or when the target branch changed
- * later: commits from the old target can join a pull request without anyone having reviewed them.
+ * only for the range that it states, so commits that no stated range reaches stay uncovered. A
+ * review counts for nothing when its reviewer wrote part of what it newly covers, or when the target
+ * branch changed later: commits from the old target can join a pull request without anyone having
+ * reviewed them.
  */
 async function requireIndependentCover(
   earlier: EarlierReview[],
@@ -617,8 +650,7 @@ async function requireIndependentCover(
   options: ReviewScopeOptions,
 ): Promise<void> {
   const covered = new Set<string>();
-  let previous: string[] | undefined = [];
-  let unplaced: FullReview | undefined;
+  let unproven: FullReview | undefined;
   for (const review of earlier) {
     let seen: Reviewed;
     try {
@@ -628,18 +660,16 @@ async function requireIndependentCover(
     } catch (error) {
       // GitHub may answer the next time, so a failed read is reported as it is.
       if (!(error instanceof FullReview) || /^(prefix-)?compare-/.test(error.code)) throw error;
-      unplaced = error;
-      previous = undefined;
+      unproven = error;
       continue;
     }
-    const before: string[] | undefined = previous;
-    const whole = readWhole(review, seen.base);
-    if (whole) unplaced = undefined;
-    const range = whole
-      ? seen.commits.filter((sha) => !covered.has(sha))
-      : before
-      ? seen.commits.filter((sha) => !before.includes(sha))
-      : [];
+    const stated = await provenRange(review, review === earlier[0], seen, facts, options);
+    if (!stated) {
+      unproven ??= new FullReview("review-range-unproven");
+      continue;
+    }
+    if (stated.length === seen.commits.length) unproven = undefined;
+    const range = stated.filter((sha) => !covered.has(sha));
     const authors = range.map((sha) => modelIdentity(options.commitAuthors.get(sha) ?? ""));
     if (
       review.model && review.ms > targetChangedAt &&
@@ -647,10 +677,9 @@ async function requireIndependentCover(
     ) {
       for (const sha of range) covered.add(sha);
     }
-    previous = seen.commits;
   }
   if (!newest.commits.every((sha) => covered.has(sha))) {
-    throw unplaced ?? new FullReview("prior-review-not-independent");
+    throw unproven ?? new FullReview("prior-review-not-independent");
   }
 }
 

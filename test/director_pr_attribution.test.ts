@@ -1,6 +1,7 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
+import { checkReviewForm } from "../scripts/gh-write/guard.ts";
 import { DirectorRefusal } from "../src/director/identity.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
 import {
@@ -384,7 +385,7 @@ Deno.test("an exact rebase leaves only the later changes to review", () =>
         repo,
         T2,
         [[A2, "Neon"], [B2, "Neon"], [C, author], [D, "Terra"]],
-        [review(B), review(oldC, NEON, 2)],
+        [review(B), review(oldC, NEON, 2, B)],
       );
       assertEquals(rounds.scope.awaitingCommits, [...awaiting], author);
     }
@@ -499,7 +500,7 @@ Deno.test("an altered or incomplete rebase requires a review of the whole pull r
     }
   }));
 
-Deno.test("a review after one that cannot be placed counts only when it states the whole range", () =>
+Deno.test("a review after one that cannot be placed counts only for the range that it states", () =>
   withDirectorFixture(async ({ root }) => {
     const { repo, T1, T2, A, B, replay } = await rebasedRepo(root);
     const [A2, B2, C] = await replay("exact");
@@ -512,9 +513,11 @@ Deno.test("a review after one that cannot be placed counts only when it states t
     const check = (start?: string, facts: Partial<PrAttributionFacts> = { mergeBase: T2 }) =>
       compare(repo, T2, pr, [review(A, NEON), review(B2, ASTRA, 2, start)], lost, facts);
     const all = [A2, B2, C], authors = ["Neon", "Terra", "Astra"];
-    assertFull(await check(), "prior-review-not-independent", all, authors);
+    assertFull(await check(), "review-range-unproven", all, authors);
+    assertFull(await check(A2), "prior-review-not-independent", all, authors);
     const restore = await repo.removeObject(A);
     assertFull(await check(), "missing-git-object", all, authors);
+    // GitHub cannot compare T1 here, so nobody can say what a range from it holds.
     for (const start of [A2, T1, B]) {
       assertFull(await check(start), "missing-git-object", all, authors, start);
     }
@@ -619,7 +622,7 @@ Deno.test("a follow-up review covers what no earlier independent review has cove
       [
         "each reviewer covered the other's work",
         [[A, "Neon"], [B, "Neon"], [C, "Astra"], [D, "Terra"]],
-        [review(B), review(C, NEON, 2)],
+        [review(B), review(C, NEON, 2, B)],
         [D],
         ["Terra"],
       ],
@@ -633,14 +636,14 @@ Deno.test("a follow-up review covers what no earlier independent review has cove
       [
         "a later independent review covers only its own round",
         [[A, "Neon"], [B, "Astra"], [C, "Terra"]],
-        [review(A, NEON), review(B, TERRA, 2)],
+        [review(A, NEON), review(B, TERRA, 2, A)],
         [A, B, C],
         ["Neon", "Astra", "Terra"],
       ],
       [
         "the second review was by an author of its round",
         [[A, "Neon"], [B, "Astra"], [C, "Neon"], [D, "Terra"]],
-        [review(A), review(C, NEON, 2)],
+        [review(A), review(C, NEON, 2, A)],
         [A, B, C, D],
         ["Neon", "Astra", "Terra"],
       ],
@@ -669,6 +672,133 @@ Deno.test("a follow-up review covers what no earlier independent review has cove
       "no-common-base",
       [A, B],
     );
+  }));
+
+Deno.test("a review gets credit only for the commits that it clearly says it read", () =>
+  withDirectorFixture(async ({ root }) => {
+    const repo = await disposableRepo(join(root, "repo"));
+    const T1 = await repo.commit("base.txt", "base\n");
+    await repo.branch("work", T1);
+    const commits = [
+      await repo.commit("a.txt", "a\n"),
+      await repo.commit("b.txt", "b\n"),
+      await repo.commit("c.txt", "c\n"),
+      await repo.commit("d.txt", "d\n"),
+    ];
+    const [A, B, C, D] = commits;
+    const pr: [string, string][] = [[A, "Neon"], [B, "Opus"], [C, "Terra"], [D, "Neon"]];
+    const authors = ["Neon", "Opus", "Terra"];
+    const short = (commit: string) => commit.slice(0, 8);
+    const check = (reviews: Review[], facts: Partial<PrAttributionFacts> = { mergeBase: T1 }) =>
+      compare(repo, T1, pr, reviews, {}, facts);
+
+    // The second review starts after B, so nobody has read B.
+    const gap = review(C, ASTRA, 2, B);
+    const gaps: [string, Review[]][] = [["with A covered", [review(A), gap]], ["alone", [gap]]];
+    for (const [name, reviews] of gaps) {
+      assertFull(await check(reviews), "prior-review-not-independent", commits, authors, name);
+    }
+    const contiguous = await check([review(A), review(C, ASTRA, 2, A)]);
+    assertEquals([contiguous.scope.awaitingCommits, contiguous.awaiting], [[D], ["Neon"]]);
+    // A later review can fill the gap.
+    const filled = await check([review(A), gap, review(D, ASTRA, 3, A)]);
+    assertEquals(filled.scope.awaitingCommits, []);
+
+    // Neon reviewed its own A. Only Astra's claim to have read everything can cover it.
+    const range = (start: string, end = C) =>
+      `\`${short(start)}\` (exclusive) through \`${short(end)}\` (inclusive)`;
+    const scoped = (scope: string, since = "") => {
+      const item = review(C, ASTRA, 2);
+      item.body = signedReview(ASTRA).replace(
+        "- **Mergeability**: ✅ Clean.",
+        (text) => `${text}\n- **Scope**: ✅ ${scope}`,
+      ).replace(
+        "### Checklist Verification",
+        (text) => since ? `### Changes Since Last Review\n\n${since}\n\n${text}` : text,
+      );
+      assertEquals(checkReviewForm(item.body, "review"), { ok: true });
+      return item;
+    };
+    const whole = range(T1), fits = "The files match the issue.";
+    for (
+      const item of [
+        scoped(`Reviewed ${whole}.`),
+        scoped(`First review of ${whole}. All files serve the issue.`),
+        scoped(fits, `- ✅ Range: this review covers the whole pull request, ${whole}.`),
+        scoped(fits, `- ✅ I reviewed all three commits from ${whole} because the branch moved.`),
+        scoped(fits, `The branch was rebased, so I checked the full PR from ${whole}.`),
+        scoped(fits, `Incremental review of ${whole}; earlier commits retain their prior review.`),
+        scoped(fits, `- I reviewed the full PR from\n  ${whole}.\n- ✅ Fixed: nothing is skipped.`),
+        scoped(fits, `The old trees match; this review covers ${whole} plus integration.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n\n> Reviewed ${range(A, B)}.`),
+      ]
+    ) {
+      const result = await check([review(A, NEON), item]);
+      assertEquals([result.scope.awaitingCommits, result.awaiting], [[D], ["Neon"]], item.body);
+    }
+    for (
+      const item of [
+        scoped(fits),
+        scoped(`I did not review ${whole}.`),
+        scoped(`It is wrong that I reviewed ${whole}.`),
+        scoped(`I reviewed only the tests from ${whole}.`),
+        scoped(`Reviewed ${whole}, except the tests.`),
+        scoped(`Reviewed ${whole} was the plan.`),
+        scoped(`I did not read the tests; I reviewed ${whole}.`),
+        scoped(`Still to do. ${whole}.`),
+        scoped(`Reviewed ${whole}. I did not read \`${short(B)}\`.`),
+        scoped(`Only \`${short(C)}\` was reviewed.`, `- ✅ Reviewed ${whole}.`),
+        scoped(`Only \`${short(C)}\` was reviewed.`, `> Reviewed ${whole}.`),
+        scoped(fits, `\`\`\`text\nReviewed ${whole}.\n\`\`\``),
+        scoped(fits, `<!-- Reviewed ${whole}. -->`),
+        scoped(fits, `- The form says "Reviewed ${whole}."`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Reviewed ${range(B)}.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- I did not review ${range(A)}.`),
+        scoped(fits, `- ✅ Reviewed ${range(T1, B)}.`),
+        scoped(fits, `- ✅ Reviewed Terra’s changes from ${whole}.`),
+        scoped(fits, `- ✅ Reviewed ${range("0123456789abcdef")}.`),
+        scoped(`Reviewed ${whole}.`.replaceAll("`", "")),
+      ]
+    ) {
+      const result = await check([review(A, NEON), item]);
+      assertFull(result, "review-range-unproven", commits, authors, item.body);
+    }
+    const named = await check([
+      review(A),
+      scoped(fits, `- ✅ Reviewed Opus’s fix from ${range(A)}.`),
+    ]);
+    assertFull(named, "review-range-unproven", commits, authors, "two authors in the range");
+
+    // The first review read everything up to its commit, unless its own text says otherwise.
+    const first = (item: Review) => ({ ...item, submittedAt: "2026-12-28T09:01:00Z" });
+    assertEquals((await check([first(scoped(fits))])).scope.awaitingCommits, [D]);
+    for (
+      const item of [
+        scoped(`I did not review \`${short(A)}\`.`),
+        scoped(fits, "- ✅ Earlier commits retain their prior review."),
+      ]
+    ) {
+      const result = await check([first(item)]);
+      assertFull(result, "review-range-unproven", commits, authors, item.body);
+    }
+
+    // The target was merged after the first review, so its start is now an older target commit.
+    await repo.branch("target", T1);
+    const T2 = await repo.commit("target.txt", "target\n");
+    await repo.branch("merging", B);
+    await repo.git("merge", "-q", "--no-ff", "-m", "merge", T2);
+    const M = await repo.git("rev-parse", "HEAD");
+    for (const [start, covered] of [[T1, true], [A, false]] as const) {
+      const result = await compare(
+        repo,
+        T2,
+        [[A, "Neon"], [B, "Neon"], [M, "Terra"]],
+        [review(B, ASTRA, 1, start)],
+        {},
+        { mergeBase: T2 },
+      );
+      assertEquals(result.scope.awaitingCommits, covered ? [M] : [A, B, M], start);
+    }
   }));
 
 Deno.test("only verified review evidence can shorten a review", () =>
@@ -707,7 +837,7 @@ Deno.test("only verified review evidence can shorten a review", () =>
         ["prior-review-invalid", [review(A, "Codex — GPT-9 Unknown")]],
         ["prior-review-invalid", [edited]],
         ["prior-review-invalid", [edited], { receipts: [undigested] }],
-        ["prior-review-not-independent", [edited, review(B, TERRA, 2)]],
+        ["prior-review-not-independent", [edited, review(B, TERRA, 2, A)]],
         ["prior-review-ambiguous", [good, { ...review(A, TERRA), id: "PRR_tie" }]],
         ["compare-unavailable", [good], { compare: () => Promise.reject(new Error("404")) }],
         ["compare-unavailable", [good], { compare: () => Promise.resolve({ status: "ahead" }) }],
@@ -749,7 +879,7 @@ Deno.test("only verified review evidence can shorten a review", () =>
 
     // A review from before the target changed earns no credit. A later whole review still counts.
     const changed = { targetChangedAt: () => Promise.resolve("2026-12-28T09:01:30Z") };
-    const rounds = [review(A), review(B, NEON, 2)];
+    const rounds = [review(A), review(B, NEON, 2, A)];
     assertFull(
       await compare(repo, T1, pr, rounds, changed),
       "prior-review-not-independent",
@@ -887,7 +1017,7 @@ Deno.test("each surface finds the same remaining changes, and a posted review ke
       assertEquals(await read(), expected, surface);
 
       // Neon posts the next review. The judgment stands, and Neon's post cannot set its own range.
-      const posted = review(C, NEON, 2), bodyDigest = await invocationDigest(posted.body);
+      const posted = review(C, NEON, 2, B2), bodyDigest = await invocationDigest(posted.body);
       reviews = [first, posted];
       assertEquals((await read()).scope.awaitingCommits, [], surface);
       assertEquals(await read({ commit: C, bodyDigest }), expected, surface);
