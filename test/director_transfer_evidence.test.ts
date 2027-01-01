@@ -1,4 +1,5 @@
 /** What a transfer relies on has to hold until its issue is edited and its replacement starts. */
+import { chooseOpusRoute } from "../src/director/quota.ts";
 import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import {
   type AgyTransferLaunch,
@@ -41,6 +42,7 @@ import {
   assessedTransferCapacity,
   attestTransfer,
   challengeTransfer,
+  currentTransferCapacity,
 } from "../src/director/transfer_capacity.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { CodexCli } from "./support/codex_exec_fixture.ts";
@@ -1187,4 +1189,87 @@ await Deno.rename(ended + ".new", ended);
     assertEquals(first, "0 ");
     assertStringIncludes(second, "could not be verified (launch-stale).");
     assertEquals(await starts(), 1);
+  }));
+
+Deno.test("a verified Gemini exclusion permits one stopped Opus handoff to Terra with Astra review", () =>
+  withDirectorFixture(async (fx) => {
+    const { runId, issue, settings, director, saved } = await stoppedOpus(fx, {
+      minutes: 1,
+      evidence: { contributors: ["opus"] },
+    });
+    await fx.human(SESSION_A, "Exclude Gemini for this run.");
+    let budget = 0.9, geminiReads = 0;
+    const sources = {
+      snapshot: settings.source,
+      stopped: settings.stopped,
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [budget, 0.9] },
+          "claude-code": {
+            status: "exhausted" as const,
+            remaining: [0],
+            exhaustedUntil: "2100-01-01T00:00:00.000Z",
+          },
+          get "agy-gemini"() {
+            ++geminiReads;
+            return { status: "available" as const, remaining: [1] };
+          },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+      ranks: () => Promise.resolve({ opus: 1, neon: 2, terra: 2, astra: 3 }),
+    };
+    const pickup: PickupSource = {
+      ...settings.pickup,
+      capacity: () => assessedTransferCapacity(runId, KEY, pickup, director, sources),
+    };
+    const challenge = await challengeTransfer(runId, KEY, pickup, director, sources);
+    assert(challenge.neonExclusion);
+    assertEquals(challenge.capacities["agy-gemini"], { status: "unknown", remaining: [] });
+    const attest = (fitsReview: boolean) =>
+      attestTransfer(
+        runId,
+        KEY,
+        {
+          neon: false,
+          fitsNeon: false,
+          terra: true,
+          fitsTerra: true,
+          fitsReview,
+          minimums: { codex: 0.1 },
+          digest: challenge.digest,
+        },
+        pickup,
+        director,
+        sources,
+      );
+    await attest(false);
+    const prepare = () => prepareOpusTransfer(runId, KEY, { ...settings, pickup });
+    await assertRejects(prepare, Error, "independent reviewer");
+    await attest(true);
+    budget = 0.09;
+    await assertRejects(prepare, Error, "independent reviewer");
+    assertEquals(issue.labels, ["Opus", "Urgent"]);
+    budget = 0.5;
+    const prepared = await prepare();
+    assertEquals(prepared.model, "Terra");
+    const { record } = await saved();
+    const report = await pickup.capacity();
+    assert(report.endUnknown);
+    const refresh = () =>
+      currentTransferCapacity(report, record, (name) => {
+        assert(name !== "agy-gemini");
+        return Promise.resolve({
+          status: name === "codex" ? "available" as const : "exhausted" as const,
+        });
+      }, director);
+    assertEquals(chooseOpusRoute((await refresh()).evidence), {
+      kind: "worker",
+      model: "Terra",
+      effort: "xhigh",
+      reviewer: "Astra",
+    });
+    assertEquals(geminiReads, 0);
+    await fx.human(SESSION_A, "Allow Gemini again");
+    await assertRejects(refresh, Error, "restriction changed");
+    await assertRejects(() => pickup.capacity(), Error, "Transfer evidence changed");
   }));

@@ -2,6 +2,7 @@
 import { requireOwnedRun } from "./authority.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
+import { neonExclusion } from "./neon_exclusion.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { pairAvailable, type PlanEvidence } from "./plan.ts";
 import { type Allowance, type CapacityReading, earliest } from "./operator_capacity.ts";
@@ -17,7 +18,7 @@ const planRef = async (sessionId: string, judgments: unknown): Promise<string> =
   `plan:${sessionId}:${await invocationDigest(JSON.stringify(judgments ?? null))}`;
 
 /** Let a report last no longer than the exhaustions of the workers that its route passes over. */
-export function limitReport<T extends { validUntil: string }>(
+export function limitReport<T extends Pick<CapacityReport, "validUntil" | "evidence">>(
   report: T,
   passedOver: readonly CapacityReading[],
 ): T & Pick<CapacityReport, "endUnknown"> {
@@ -26,8 +27,22 @@ export function limitReport<T extends { validUntil: string }>(
   return {
     ...report,
     validUntil: earliest([report.validUntil, ...ends])!,
-    ...(ends.length < spent.length ? { endUnknown: true as const } : {}),
+    // An operator can lift an exclusion before any quota window resets. Recheck on delivery.
+    ...(ends.length < spent.length || report.evidence.neonExclusion
+      ? { endUnknown: true as const }
+      : {}),
   };
+}
+
+function liveAllowances(
+  read: (allowance: Allowance) => Promise<CapacityReading>,
+  exclusion?: string,
+) {
+  return Promise.all([
+    read("claude-code"),
+    exclusion ? { status: "unknown" as const } : read("agy-gemini"),
+    read("codex"),
+  ]);
 }
 
 export async function routingCapacity(
@@ -42,7 +57,8 @@ export async function routingCapacity(
   const evidence = await readPlan(pending);
   const choices = evidence.choices[key.toLowerCase()] ?? [];
   const contributors = evidence.contributors[key.toLowerCase()];
-  const readings = await Promise.all([read("claude-code"), read("agy-gemini"), read("codex")]);
+  const exclusion = (await neonExclusion(record, options))?.digest;
+  const readings = await liveAllowances(read, exclusion);
   const [opus, gemini, codex] = readings.map(({ status }) => status);
   const has = (model: string) =>
     choices.some((choice) => modelIdentity(choice.worker) === model.toLowerCase());
@@ -54,7 +70,7 @@ export async function routingCapacity(
       modelIdentity(choice.reviewer) === "astra" && hasReviewerSlot(choice.reviewer)
     );
   const allowedModels = ["Opus", ...["Neon", "Terra"].filter(has)].filter((model) =>
-    restrictionAllows(record.scope, model)
+    !(exclusion && model === "Neon") && restrictionAllows(record.scope, model)
   );
   const reviewer =
     choices.some((choice) =>
@@ -65,6 +81,7 @@ export async function routingCapacity(
       ? { model: "Astra", capacity: "available" as const, eligible: true }
       : undefined;
   const diag = evidence.allowanceDiagnostics;
+  const terraNext = !!exclusion || gemini === "exhausted";
   let holdReason: string | undefined;
   if (!reviewer) {
     const codexDetail = diag?.codex && !diag.codex.fits ? diag.codex.detail : undefined;
@@ -80,14 +97,14 @@ export async function routingCapacity(
           ? `Reviewer Astra is unavailable: ${diag.codex.detail}`
           : undefined);
   } else if (
-    opus === "exhausted" && gemini === "exhausted" && codex === "available" && !usable("Terra")
+    opus === "exhausted" && terraNext && codex === "available" && !usable("Terra")
   ) {
     holdReason = diag?.codex && !diag.codex.fits ? diag.codex.detail : undefined;
-  } else if (opus === "exhausted" && gemini === "unknown") {
+  } else if (opus === "exhausted" && !exclusion && gemini === "unknown") {
     holdReason = diag?.["agy-gemini"] && !diag["agy-gemini"].fits
       ? diag["agy-gemini"].detail
       : undefined;
-  } else if (opus === "exhausted" && gemini === "exhausted" && codex !== "available") {
+  } else if (opus === "exhausted" && terraNext && codex !== "available") {
     holdReason = diag?.codex && !diag.codex.fits ? diag.codex.detail : undefined;
   }
   const now = options.now?.() ?? new Date();
@@ -104,6 +121,7 @@ export async function routingCapacity(
       reviewer,
       contributors,
       allowedModels,
+      ...(exclusion ? { neonExclusion: exclusion } : {}),
     },
     sourceRef: await planRef(identity.sessionId, saved),
     observedAt: now.toISOString(),
@@ -116,8 +134,16 @@ export async function routingCapacity(
 export async function refreshReportAllowances(
   { endUnknown: _, ...report }: CapacityReport,
   read: (allowance: Allowance) => Promise<CapacityReading>,
+  record: RunRecord,
+  options?: DirectorOptions,
 ): Promise<CapacityReport> {
-  const readings = await Promise.all([read("claude-code"), read("agy-gemini"), read("codex")]);
+  const exclusion = options || report.evidence.neonExclusion
+    ? (await neonExclusion(record, options ?? {}))?.digest
+    : undefined;
+  if (exclusion !== report.evidence.neonExclusion) {
+    throw new DirectorRefusal("conflict", "The operator's Gemini restriction changed");
+  }
+  const readings = await liveAllowances(read, exclusion);
   const [opus, gemini, codex] = readings.map(({ status }) => status);
   const usable = (now: Capacity, before: Capacity): Capacity =>
     now === "available" && before === "unknown" ? "unknown" : now;
@@ -139,11 +165,13 @@ export async function refreshReportAllowances(
  */
 export async function currentRoutingCapacity(
   report: CapacityReport,
-  { coordinator, planJudgments }: RunRecord,
+  record: RunRecord,
   read: (allowance: Allowance) => Promise<CapacityReading>,
+  options?: DirectorOptions,
 ): Promise<CapacityReport> {
+  const { coordinator, planJudgments } = record;
   if (report.sourceRef !== await planRef(coordinator.sessionId, planJudgments)) {
     throw new DirectorRefusal("conflict", "The plan behind the fallback route changed");
   }
-  return await refreshReportAllowances(report, read);
+  return await refreshReportAllowances(report, read, record, options);
 }

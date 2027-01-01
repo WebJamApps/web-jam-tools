@@ -3,9 +3,10 @@ import { requireOwnedRun } from "./authority.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { verifyStoppedWorker } from "./dispatch.ts";
 import { invocationDigest } from "./invocation.ts";
+import { neonExclusion } from "./neon_exclusion.ts";
 import { modelIdentity } from "./model_identity.ts";
 import type { Allowance, CapacityReading } from "./operator_capacity.ts";
-import { type PlanningCapacities, planningCapacities } from "./plan_assessment.ts";
+import { type PlanningCapacities, planningCapacities, withoutGemini } from "./plan_assessment.ts";
 import { assessedPrContributors, type PrAttributionSource } from "./pr_attribution.ts";
 import { activeAssignment, type Assignment, type RunRecord } from "./record.ts";
 import { readReviewRanks, reviewerEligible, type ReviewRanks } from "./reviewer_eligibility.ts";
@@ -101,12 +102,14 @@ export async function challengeTransfer(
       undefined,
       () => Promise.resolve({ contributors: names, reviewer: "Astra" }),
     );
-  const [snapshot, capacities, ranks] = await Promise.all([
+  const exclusion = (await neonExclusion(record, options))?.digest;
+  const [snapshot, raw, ranks] = await Promise.all([
     // A new assessment uses the form that its transfer will save; a saved transfer keeps its own.
     source.snapshot(previous, intent ? intent.evidenceForm : "any-order"),
-    (sources.capacities ?? (() => planningCapacities(runId, options)))(),
+    (sources.capacities ?? (() => planningCapacities(runId, options, !!exclusion)))(),
     (sources.ranks ?? (() => readReviewRanks(options.env)))(),
   ]);
+  const capacities = exclusion ? withoutGemini(raw) : raw;
   const allowances = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"] as const;
   if (
     allowances.some((name) =>
@@ -143,7 +146,7 @@ export async function challengeTransfer(
       throw new Error("Transfer issue changed");
     }
   }
-  const eligibleNeon = reviewerEligible("Neon", "Astra", names, ranks);
+  const eligibleNeon = !exclusion && reviewerEligible("Neon", "Astra", names, ranks);
   const eligibleTerra = reviewerEligible("Terra", "Astra", names, ranks);
   const status = Object.fromEntries(
     Object.entries(capacities).map(([name, value]) => [name, value.status]),
@@ -157,6 +160,7 @@ export async function challengeTransfer(
     snapshot,
     issueMetadata,
     eligibleNeon,
+    ...(exclusion ? { neonExclusion: exclusion } : {}),
     eligibleTerra,
     status,
   };
@@ -166,6 +170,7 @@ export async function challengeTransfer(
     contributors: names,
     capacities,
     eligibleNeon,
+    ...(exclusion ? { neonExclusion: exclusion } : {}),
     eligibleTerra,
     digest: await invocationDigest(JSON.stringify({ runId, identity })),
   };
@@ -253,6 +258,7 @@ export async function assessedTransferCapacity(
   return limitReport({
     evidence: {
       opus: current.capacities["claude-code"].status,
+      ...(current.neonExclusion ? { neonExclusion: current.neonExclusion } : {}),
       neon: neon === "available" &&
           !(receipt.neon && receipt.fitsNeon && current.eligibleNeon && fits("agy-gemini"))
         ? "unknown" as const
@@ -269,7 +275,7 @@ export async function assessedTransferCapacity(
       contributors: current.contributors,
       allowedModels: [
         "Opus",
-        ...(receipt.neon ? ["Neon"] : []),
+        ...(receipt.neon && !current.neonExclusion ? ["Neon"] : []),
         ...(receipt.terra ? ["Terra"] : []),
       ].filter((model) => restrictionAllows(record.scope, model)),
     },
@@ -289,6 +295,7 @@ export async function currentTransferCapacity(
   report: CapacityReport,
   record: RunRecord,
   read: (allowance: Allowance) => Promise<CapacityReading>,
+  options?: DirectorOptions,
 ): Promise<CapacityReport> {
   const receipt = record.transferAssessment as Receipt | undefined;
   if (
@@ -296,5 +303,5 @@ export async function currentTransferCapacity(
   ) {
     throw new DirectorRefusal("conflict", "The assessment behind the transfer changed");
   }
-  return await refreshReportAllowances(report, read);
+  return await refreshReportAllowances(report, read, record, options);
 }
