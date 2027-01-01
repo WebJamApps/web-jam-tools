@@ -11,6 +11,7 @@ import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { type QueueItemEvidence, reviewQueue } from "../src/director/review_queue.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
+import type { ConversationMessage } from "../src/director/human_messages.ts";
 import {
   assert,
   assertEquals,
@@ -33,6 +34,8 @@ import {
   type RunScope,
 } from "../src/director/record.ts";
 import {
+  attestReply,
+  challengeReply,
   claimAssignment,
   completeIssueRun,
   finishAssignment,
@@ -1920,4 +1923,70 @@ Deno.test("recordAnswer compares (tool, sessionId, messageId) on takeover and re
     assertEquals(after.pendingQuestions[0].answer?.reply?.sessionId, SESSION_A);
     assertEquals(after.pendingQuestions[1].answer?.reply?.sessionId, SESSION_B);
     assertEquals(after.pendingQuestions[1].answer?.reply?.messageId, "2");
+  }));
+
+Deno.test("a reply typed before a question was shown never settles it, however late it arrives", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const t0 = Date.now(), at = (seconds: number) => t0 + seconds * 1_000;
+    const iso = (seconds: number) => new Date(at(seconds)).toISOString();
+    const conversation: ConversationMessage[] = [];
+    const say = (messageId: string, text: string, typed: number, delivered: number) =>
+      conversation.push({
+        josh: { text, messageId, timestamp: iso(delivered), typedAt: at(typed) },
+      });
+    const options = (seconds: number) =>
+      fx.options(SESSION_A, {
+        now: () => new Date(at(seconds)),
+        readInvocation: () =>
+          Promise.resolve({
+            sessionId: SESSION_A,
+            messageId: "0",
+            timestamp: iso(0),
+            digest: "a".repeat(64),
+            arguments: "work on the Director epic",
+          }),
+        readConversation: () => Promise.resolve(conversation),
+      });
+    const { runId } = await startRun(EPIC_SCOPE, options(0));
+    const text = "Who fixes the failing test?";
+    await recordQuestion(runId, {
+      id: "q-1",
+      text,
+      holds: "run",
+      pullRequest: null,
+      from: "coordinator",
+      askedAt: iso(2),
+    }, options(2));
+    const attest = async (messageId: string, seconds: number, extra = {}) => {
+      const { digest, messages } = await challengeReply(runId, "q-1", options(seconds));
+      const reply = messages.find(({ ref }) => ref.endsWith(`/${messageId}`))!;
+      const judgment = { digest, reply: reply.ref, fits: ["q-1"], ...extra };
+      return { reply, saved: attestReply(runId, "q-1", judgment, options(seconds)) };
+    };
+    const reading = { reading: "Terra fixes it." };
+
+    // He types while Director works. The question appears before his message is delivered.
+    conversation.push({ shown: text, sentAt: at(3), coordinator: true });
+    say("1", "let Terra take it", 1, 4);
+    const early = await attest("1", 5, reading);
+    assertEquals(early.reply.asked, []);
+    await assertRejects(() => early.saved, Error, "before this question was asked");
+
+    // A reply typed before the follow-up was saved cannot clear it up either.
+    const unclear = "Which of the two did you mean?";
+    say("2", "the usual one", 6, 7);
+    const second = await attest("2", 8, { followUp: unclear });
+    // The question still counts as shown to him before the message that he typed after seeing it.
+    assertEquals(second.reply.asked, ["q-1"]);
+    await second.saved;
+    conversation.push({ shown: unclear, sentAt: at(9), coordinator: true });
+    say("3", "Terra", 7, 10);
+    const late = await attest("3", 11, reading);
+    await assertRejects(() => late.saved, Error, "wait for what he sends after that");
+
+    say("4", "Terra for this one", 12, 13);
+    const clear = await attest("4", 14, reading);
+    assertEquals(clear.reply.asked, ["q-1"]);
+    assertEquals((await clear.saved).answer?.text, "Terra for this one");
   }));

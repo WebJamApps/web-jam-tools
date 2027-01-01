@@ -95,9 +95,10 @@ function amountAt(before: string, text: string): number {
     gives = GIVES.test(before),
     allows = ALLOWS.test(before),
     does = /\bdo\s+$/i.test(before);
-  // "1 of them" and "1 more" count something that is not named.
+  // "1 of them" and "1 more" count something that is not named, which can be a pull request in
+  // "PR 2 and 1 more".
   const open = /^\d+\s+(?:of\b|more\b(?=\s*(?:$|[^\s\w]|(?:and|or|but|then)\b)))/i.exec(text)?.[0];
-  if (open) return lets || gives || does ? 0 : open.length;
+  if (open) return lets || gives || does || STARTS_CLAUSE.test(before) ? 0 : open.length;
 
   const match = COUNTED.exec(text);
   if (!match) return 0;

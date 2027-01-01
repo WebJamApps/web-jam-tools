@@ -9,11 +9,12 @@ import {
   type ConversationMessage,
   type HumanMessage,
   type readConversation,
+  type ShownText,
   skillCallIn,
 } from "./human_messages.ts";
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
-import { plainQuestion } from "./question_reply.ts";
+import { plainQuestion, typedTime } from "./question_reply.ts";
 import { choices, repeatsQuestion, showsNames } from "./question_wording.ts";
 import { withoutAmounts } from "./reply_amounts.ts";
 import { WORKER_LABELS } from "./urgent_selection.ts";
@@ -33,6 +34,8 @@ interface JoshMessage {
   /** Names the session as well, because two sessions can number their messages alike. */
   ref: string;
   timestamp: string;
+  /** When he typed it, if the tool delivered it later. Nothing shown after this can prompt it. */
+  typedAt?: number;
   text: string;
   /** The questions shown since his previous message in that session. */
   asked: string[];
@@ -789,27 +792,31 @@ function sentIn(
   asked: number,
 ): (JoshMessage & { at: number })[] {
   const sent: (JoshMessage & { at: number })[] = [];
-  let texts: string[] = [];
+  let texts: ShownText[] = [];
   for (const row of rows) {
     if ("shown" in row) {
-      if (row.shown.trim()) texts.push(row.shown);
+      if (row.shown.trim()) texts.push(row);
       continue;
     }
-    const { messageId, timestamp, text }: HumanMessage = row.josh;
-    const at = Date.parse(timestamp);
-    if (coordinated(held, at)) {
-      const shown = at >= asked ? texts.at(-1)?.slice(-500) : undefined;
+    const { messageId, timestamp, typedAt, text }: HumanMessage = row.josh;
+    const at = typedTime(row.josh);
+    // He had not seen what was shown while his message waited. His next message can be about it.
+    const waited = typedAt === undefined ? [] : texts.filter(({ sentAt }) => sentAt > typedAt);
+    const seen = texts.filter((item) => !waited.includes(item)).map(({ shown }) => shown);
+    if (coordinated(held, Date.parse(timestamp))) {
+      const shown = at >= asked ? seen.at(-1)?.slice(-500) : undefined;
       sent.push({
         ref: refOf({ tool, sessionId, messageId }),
         timestamp,
+        ...(typedAt === undefined ? {} : { typedAt }),
         text,
-        asked: questionsIn(texts),
+        asked: questionsIn(seen),
         ...(skillCallIn(row.josh) ? { command: true as const } : {}),
         ...(shown ? { shown } : {}),
         at,
       });
     }
-    texts = [];
+    texts = waited;
   }
   return sent;
 }
@@ -956,7 +963,7 @@ export function judgeReply(
 
   const reply = given.reply === undefined ? undefined : find(given.reply);
   const unclear = evidence.unclearUntil;
-  if (unclear && !(Date.parse(reply?.timestamp ?? "") > Date.parse(unclear))) {
+  if (unclear && !(reply && typedTime(reply) > Date.parse(unclear))) {
     throw refuse("Josh was asked to clear this up; wait for what he sends after that");
   }
   if (!reply) {
@@ -964,7 +971,7 @@ export function judgeReply(
       throw refuse("Name the message that replies to this question");
     }
   } else {
-    if (Date.parse(reply.timestamp) < Date.parse(question.askedAt)) {
+    if (typedTime(reply) < Date.parse(question.askedAt)) {
       throw refuse("That message was sent before this question was asked");
     }
     if (reply.command) {
@@ -1023,7 +1030,7 @@ export function judgeReply(
         `Josh's reply may be in a session that cannot be read (${lost}); say so and ask him once with a follow-up`,
       );
     }
-    if (!(Date.parse(reply!.timestamp) > Date.parse(evidence.unreadableUntil ?? ""))) {
+    if (!(typedTime(reply!) > Date.parse(evidence.unreadableUntil ?? ""))) {
       throw new DirectorRefusal(
         "unreadable",
         `A session that cannot be read (${lost}) may hold a later correction; say so and hold this work`,

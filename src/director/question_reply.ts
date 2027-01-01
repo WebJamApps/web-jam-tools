@@ -91,8 +91,9 @@ function decidesRepairPush(
 }
 
 const time = (message: HumanMessage) => Date.parse(message.timestamp);
-const typedTime = (message: HumanMessage) =>
-  message.typedAt !== undefined ? message.typedAt : time(message);
+/** When Josh typed a message. Antigravity can deliver one later than that. */
+export const typedTime = (message: Pick<HumanMessage, "timestamp" | "typedAt">): number =>
+  message.typedAt ?? Date.parse(message.timestamp);
 
 /**
  * Return the message from Josh if it answers this question and he has sent nothing about the

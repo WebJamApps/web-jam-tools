@@ -190,7 +190,7 @@ import { githubPullRequests } from "./pull_requests.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
 import { judgeReply, type ReplyEvidence, replyEvidence } from "./question_reading.ts";
-import { replyToQuestion } from "./question_reply.ts";
+import { replyToQuestion, typedTime } from "./question_reply.ts";
 import { repeatsQuestion, sameDecision, sameWording } from "./question_wording.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "./repair_args.ts";
 import {
@@ -2736,13 +2736,13 @@ export function recordAnswer(
       }
       if (
         !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since) ||
-        !((reply.typedAt ?? Date.parse(reply.timestamp)) >= since)
+        !(typedTime(reply) >= since)
       ) throw unverified();
       const ref = { tool, sessionId, messageId, timestamp: reply.timestamp };
       const questions = [record, ...others].flatMap((run) => run.pendingQuestions);
       // His words before a follow-up left this unclear, even when they now look like a choice.
       const asked = unclearUntil(questions, id);
-      if (asked && !(Date.parse(ref.timestamp) > Date.parse(asked))) {
+      if (asked && !(typedTime(reply) > Date.parse(asked))) {
         throw new DirectorRefusal(
           "conflict",
           "Josh was asked to clear this up; wait for what he sends after that",

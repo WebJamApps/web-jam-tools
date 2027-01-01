@@ -617,16 +617,25 @@ export const unclearUntil = (
     ) => [followUp!.askedAt, ...missing ? [missing.reply.timestamp] : []])
     .sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
 
+/**
+ * Whether two reply references identify the exact same message in the same tool and session. Two
+ * sessions or tools can number their messages alike.
+ */
+function sameReplyRef(
+  a: Omit<ReplyRef, "timestamp"> | undefined,
+  b: Omit<ReplyRef, "timestamp"> | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return a.tool === b.tool && a.sessionId === b.sessionId && a.messageId === b.messageId;
+}
+
 /** The other questions that one message from Josh already replied to, in any run. */
 export function repliedElsewhere<Q extends PendingQuestion>(
   questions: readonly Q[],
   id: string,
   reply: Omit<ReplyRef, "timestamp">,
 ): { settled: Q[]; unclear: Q[] } {
-  // Two sessions or tools can number their messages alike.
-  const same = (ref?: ReplyRef) =>
-    ref?.messageId === reply.messageId && ref.sessionId === reply.sessionId &&
-    ref.tool === reply.tool;
+  const same = (ref?: ReplyRef) => sameReplyRef(ref, reply);
   const others = questions.filter((question) => question.id !== id);
   return {
     settled: others.filter(({ answer }) => same(answer?.reply)),
@@ -5460,12 +5469,6 @@ export function resolveUsageLimit(record: RunRecord, id: string, now: string): R
   }
   limit.resolvedAt = now;
   return next;
-}
-
-/** Whether two reply references identify the exact same message in the same tool and session. */
-export function sameReplyRef(a: ReplyRef | undefined, b: ReplyRef | undefined): boolean {
-  if (!a || !b) return false;
-  return a.tool === b.tool && a.sessionId === b.sessionId && a.messageId === b.messageId;
 }
 
 /** Record Josh's answer as the coordinator received it. Nothing a worker sends is an answer. */

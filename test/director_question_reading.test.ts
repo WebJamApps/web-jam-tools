@@ -709,6 +709,8 @@ Deno.test("an amount, a time or a numbered thing is no other pull request", () =
     "Use Terra for PR 2 and have 1 review it",
     "Use Terra for PR 2 and give 1 more review",
     "Use Terra for PR 2 and do 1 more time",
+    "Use Terra for PR 2 and 1 more",
+    "Use Terra for PR 2, 1 of them goes to Luna",
     "Use Terra for PR 2 and do 1 more carefully",
     "Hold 1 and use Terra for PR 2 in 2 hours",
   ]);
