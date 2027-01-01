@@ -16,6 +16,7 @@ project directories that live alongside it on the same machine.
 ## What's in here
 
 - [Designing and filing issues](publications/design-issue-2.56.0.md) — the December 2026 public edition of the shared design for `/design-issue` and `/file-issue`
+- [Backlog groom](skills/backlog-groom/design.md) — how to identify stale issues, review proposed changes and apply approved fixes
 - [Fix PR](skills/fix-pr/design.md) — target verification, repairs and signed publication
 - [Director](skills/director/design.md) — issue and pull request coordination, recovery and review handoffs
 - [Model tier order](publications/model-tier-order-1.32.0.md) — how the team assigns issues, selects independent reviewers and handles handoffs

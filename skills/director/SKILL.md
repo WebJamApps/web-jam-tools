@@ -70,7 +70,9 @@ For an Epic design assessment, read the current issue and its linked local desig
 `challenge-epic <run-id> <repo> <issue> <absolute-design-path>`, verify that they agree, and pass
 `{"digest":"<challenge digest>","agrees":true}` on stdin to `attest-epic` with the same four
 arguments. If they disagree or cannot be read, stop and report the discrepancy. A changed issue,
-design or session invalidates the assessment. Check [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy) before expanding the selection or resuming work.
+design or session invalidates the assessment. Before expanding the selection or resuming work,
+check [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy)
+in `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`.
 
 For a closed child, inspect its acceptance criteria and supporting work. Use
 `challenge-closed
