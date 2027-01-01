@@ -1586,7 +1586,10 @@ function shellSyntax(text: string): { text: string; patterns: string[]; redirect
         else if (/[\s;&|()<>]/.test(c)) break;
       }
       if (targetQuote || start === i) throw new Error("unreadable redirection target");
-      const target = shellWords(text.slice(start, i))[0];
+      // Protected while its quotes and backslashes are still there, exactly as an argument is.
+      const target = shellWords(
+        normalizeVariables(protectSingleQuotedMetachars(text.slice(start, i))),
+      )[0];
       // Here-strings are data; >&file still opens a path, whereas >&1 copies a descriptor.
       if (redirect[0] === "<<<") result += keepPattern(text.slice(start, i));
       else if (
@@ -1733,9 +1736,7 @@ function inspectShell(
     for (const token of rawTokens) {
       const redirect = /^__WJT_REDIRECT_(\d+)__$/.exec(token);
       if (!redirect) continue;
-      const target = replaceSubstitutions(
-        protectSingleQuotedMetachars(syntax.redirects[Number(redirect[1])]),
-      );
+      const target = replaceSubstitutions(syntax.redirects[Number(redirect[1])]);
       const denied = privatePath(target, context);
       if (denied) return denied;
     }

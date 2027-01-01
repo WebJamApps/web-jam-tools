@@ -2050,6 +2050,13 @@ const REVISION_130_CASES: Revision110Case[] = [
     "sed -i s/\\`old\\`/\\`new\\`/ /tmp/x.md",
     "sed -i s/\\$UNSET_VAR/x/ /tmp/x.md",
     'ls "\\$UNSET_VAR/a"',
+    // A redirect's target is read the way an argument is.
+    ...[
+      '"\\$UNSET_VAR/a"',
+      "\\$UNSET_VAR/a",
+      '"\\`UNSET_VAR\\`/a"',
+      "\\`UNSET_VAR\\`/a",
+    ].flatMap((target) => [`cat ${target}`, `cat < ${target}`]),
     'sed -i "s/`echo hi`/x/" /tmp/x.md',
     'sed -i "s/\\\\`echo hi`/x/" /tmp/x.md',
   ].map((command): Revision110Case => ({
@@ -2076,6 +2083,22 @@ const REVISION_130_CASES: Revision110Case[] = [
     // The outer text is checked first, and names the literal characters under Dropbox.
     expectedText: "'$V'",
   },
+  ...['cat "$UNSET_VAR/a"', 'cat < "$UNSET_VAR/a"', "cat < $UNSET_VAR/a"].map((
+    command,
+  ): Revision110Case => ({
+    name: command,
+    buildCommand: () => command,
+    outcome: "cannot-tell",
+    expectedText: "unresolved path variable",
+  })),
+  ...['cat "/home/joshua/$D/$V/a.txt"', 'cat < "/home/joshua/$D/$V/a.txt"'].map((
+    command,
+  ): Revision110Case => ({
+    name: `D=Dropbox; V=financial; ${command}`,
+    buildCommand: () => `D=Dropbox; V=financial; ${command}`,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  })),
   {
     name: "a real substitution in a sed pattern runs a script that does not exist",
     buildCommand: (dir) => 'sed -i "s/`' + dir + '/zz-missing-cmd.sh`/x/" /tmp/x.md',
@@ -2311,6 +2334,18 @@ Deno.test("the private-folder guard looks up exactly the name bash opens", () =>
       ["ls @/$'\\U0000dc001'", null, "$1"],
       ["V=$'\\udc00y'; ls \"@/$V\"", null, "$y"],
       ["cat < @/$'\\udc00y'", null, "$y"],
+      // A redirect opens the same name an argument does.
+      ['cat < "@/pr-\\${sample}.txt"', "pr-${sample}.txt", "pr-$sample.txt"],
+      ["cat < @/\\$y", "$y", "y"],
+      ['cat < "@/\\`y\\`"', "`y`", "y"],
+      ["cat < '@/*y'", "*y", "ay"],
+      ['V=a; cat < "@/$V"b', "ab", "a"],
+      // An escaped backslash escapes nothing after it.
+      ['V=a; cat "@/b\\\\$V"', "b\\a", "b$V"],
+      ['V=a; cat < "@/b\\\\$V"', "b\\a", "b$V"],
+      // A quote mark that is part of the name quotes nothing after it.
+      ['V=a; cat "@/it\'s$V"', "it'sa", "it's$V"],
+      ['V=a; cat < "@/it\'s$V"', "it'sa", "it's$V"],
       ["for f in @/$'\\udc00y'; do cat \"$f\"; done", null, "$y"],
       ["ls @/$'\\ud83d\\udc00y'", null, "\u{1f400}y"],
       ["ls @/$'\\ud83d'\\$y", null, "\u{1f400}y"],
