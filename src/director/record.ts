@@ -1173,6 +1173,20 @@ function checkHandover(value: unknown, where: string): string {
   if (value.linkedIssues !== undefined) {
     for (const key of list(value.linkedIssues, where)) text(key, where);
   }
+  if (value.question !== undefined) {
+    if (!isObj(value.question)) fail(`${where}.question`, "must be an object");
+    if (Object.keys(value.question).some((key) => key !== "digest" && key !== "timestamp")) {
+      fail(`${where}.question`, "has unknown fields");
+    }
+    if (!/^[0-9a-f]{64}$/.test(text(value.question.digest, `${where}.question.digest`))) {
+      fail(`${where}.question.digest`, "must be a SHA-256 digest");
+    }
+    if (
+      !Number.isFinite(Date.parse(text(value.question.timestamp, `${where}.question.timestamp`)))
+    ) {
+      fail(`${where}.question.timestamp`, "has no time");
+    }
+  }
   for (const field of ["headBranch", "author", "sessionId", "messageId"]) {
     text(value[field], `${where}.${field}`);
   }
