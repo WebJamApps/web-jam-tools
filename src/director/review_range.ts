@@ -41,7 +41,8 @@ const NARROWED = new RegExp(
   String.raw`(?<![\w-])(?:only|just|solely|merely|exclusively|alone|but|except\w*|without|apart|` +
     String.raw`aside|other than|outside|rest|remain\w*|left|leav\w*|skip\w*|exclud\w*|omit\w*|` +
     String.raw`miss\w*|defer\w*|ignor\w*|stop\w*|pending|await\w*|later|next|needs?|partly|` +
-    String.raw`partial(?:ly)?)(?![\w-])`,
+    String.raw`partial(?:ly)?|mostly|mainly|primarily|largely|chiefly|nearly|almost|briefly|` +
+    String.raw`quickly|some|several|most|half|so far|for now)(?![\w-])`,
   "iu",
 );
 
@@ -50,12 +51,42 @@ const REVIEWER = /\b(?:I|[Ww]e|[Mm]y|[Oo]ur|[Tt]his review)\b/u;
 const ABOUT_REVIEW = new RegExp(`${REVIEWER.source}|${COMMIT.source}`, "u");
 /** A fixed finding describes the code. Only words about the review itself can limit it. */
 const FIXED = /^[-*+]\s+(?:✅\s*)?(?:\*\*)?(?:Fixed|Resolved|Addressed)\b/iu;
-const WAS_READ = new RegExp(String.raw`\b(?:was|were|been) ${READ}`, "iu");
-/** A sentence that says what was read. Without a range it must be about all of the work. */
-const READS = /^(?:(?:(?:I|we) )?(?:have )?(?:reviewed|checked|read)|this review covers) /iu;
+/**
+ * Reviewers often leave out the "I", so a verb that opens a clause is their own act as well. A
+ * sentence with any other subject ("Only the guard changed") describes the code.
+ */
+const ADVERBS = String.raw`(?:(?:have|just|also|then|\w+ly) )*`;
+const ACT = String
+  .raw`(?:^|\b(?:I|we) |[;:(—–] ?(?:(?:and|but|so|then) )?|, (?:and|but|so|then|only|just) )` +
+  ADVERBS;
+const DONE = String.raw`\b(?:was|were|been) ` + ADVERBS;
+const WAS_READ = String.raw`(?:reviewed|checked|read|inspected|examined|audited|covered|` +
+  String.raw`opened|looked (?:at|over|through|into)|went (?:over|through)|skimmed|sampled|` +
+  String.raw`spot-checked|focused on|concentrated on)(?![\w-])`;
+const THIS_REVIEW = String.raw`(?:^(?:(?:first|initial|full|partial|incremental|quick|final) )*` +
+  String.raw`review,? (?:of|covering)|\bthis review cover(?:s|ed))\b`;
+/** The reviewer says what they read. */
+const READS = new RegExp(`(?:${ACT}|${DONE})${WAS_READ}|${THIS_REVIEW}`, "iu");
+/** The reviewer says what else they did, which can also be narrowed. */
+const DID = new RegExp(
+  `${ACT}(?:verified|tested|traced|compared|ran|confirmed|validated|assessed|analy[sz]ed)\\b`,
+  "iu",
+);
+/** The reviewer says what they passed over. "Skipped pages now count" is about the code. */
+const PASSED_OVER = new RegExp(
+  `(?:${ACT}|${DONE})(?:skipped|left|omitted|excluded|ignored|missed|deferred)\\b` +
+    String.raw`(?! \w+ (?:now|no longer|is|are|was|were|can|still|stay|keep|get|remain)\b)`,
+  "iu",
+);
+/** All of the work, with nothing after it that could pick out a part. */
+const ALL_WORK = String.raw`(?:(?:all|every|both) ${COUNT}(?:commits?|changes?|work)|` +
+  String
+    .raw`the (?:${WHOLE}|(?:(?:full|whole|entire) )?(?:change|diff)|commits|changes)|everything)\b`;
 const READS_ALL = new RegExp(
-  String.raw`${READS.source}(?:(?:all|every|both|the) ${COUNT}${WORK}\b|` +
-    String.raw`the (?:${WHOLE}|(?:full|whole|entire) change)\b|everything\b)`,
+  String.raw`(?:${ACT}${WAS_READ}|${THIS_REVIEW}) (?:against\b|${ALL_WORK}(?=$|[.,;:)]|` +
+    String
+      .raw` (?:(?:through|up to|at|from|after|since) \x60|against\b|(?:in|on) this\b|again\b)))|` +
+    String.raw`^${ALL_WORK} (?:was|were|has been|have been) ${ADVERBS}${WAS_READ}`,
   "iu",
 );
 
@@ -73,20 +104,23 @@ function sectionBlocks(body: string, heading: string): string[] {
   return blocks;
 }
 
-/** Drop the bullet, the Scope label and the icon that can stand before a sentence. */
+/** Drop the bullet, the Scope label, the icon and any emphasis around a sentence. */
 const plain = (text: string) =>
-  text.replace(/^[-*+]\s+/, "").replace(/^\*\*Scope\*\*:\s*/, "").replace(/^[✅🛑🟡]\s*/u, "");
+  text.replace(/^[-*+]\s+/, "").replace(/^\*\*Scope\*\*:\s*/, "").replace(/^[✅🛑🟡]\s*/u, "")
+    .replaceAll("*", "");
 
 /**
- * Whether a block about the review leaves some of the work out. The order of the words never
- * matters: a sentence about the review or a commit that narrows anything ends the claim.
+ * Whether a sentence by or about the reviewer, or about a commit, leaves some of the work out.
+ * The order of the words never matters.
  */
+const leavesOut = (sentence: string) =>
+  PASSED_OVER.test(sentence) ||
+  NARROWED.test(sentence) &&
+    [REVIEWER, COMMIT, READS, DID].some((about) => about.test(sentence));
+
+/** Whether a block about the review leaves some of the work out. */
 const limits = (block: string) =>
-  sentencesOf(block).some((item) =>
-    LEFT_OUT.test(item) ||
-    NARROWED.test(item) &&
-      (ABOUT_REVIEW.test(item) || WAS_READ.test(item) || READS.test(plain(item)))
-  );
+  sentencesOf(block).map(plain).some((item) => LEFT_OUT.test(item) || leavesOut(item));
 
 /** The same for a block about the code, where only words about the review itself count. */
 const limitsAside = (block: string, about: RegExp) =>
@@ -95,10 +129,11 @@ const limitsAside = (block: string, about: RegExp) =>
   );
 
 /** Whether a sentence without a range says that just a part, or an earlier state, was read. */
-const readsPart = (sentence: string, commit: string) =>
-  READS.test(sentence) &&
-  (!READS_ALL.test(sentence) ||
-    [...sentence.matchAll(/`([0-9a-f]{7,40})`/g)].some(([, id]) => !commit.startsWith(id)));
+function readsPart(sentence: string, commit: string): boolean {
+  if (!READS.test(sentence)) return false;
+  const last = [...sentence.matchAll(/`([0-9a-f]{7,40})`/g)].at(-1)?.[1];
+  return !READS_ALL.test(sentence) || last !== undefined && !commit.startsWith(last);
+}
 
 /** Read one sentence with a range, or undefined unless it plainly claims that range. */
 function readClaim(sentence: string, commit: string): StatedRange | undefined {
@@ -140,18 +175,24 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
   // describes its own check, so its words limit the claim only when they name a commit.
   let limited = scopes > 1 || rows.some((row) => row.match(RANGE) || limitsAside(row, COMMIT));
   for (const block of [...changes, ...scope]) {
-    const ranged = sentencesOf(block).filter((sentence) => sentence.match(RANGE));
+    const sentences = sentencesOf(block);
+    const ranged = sentences.filter((sentence) => sentence.match(RANGE));
     limited ||= FIXED.test(block) && !ranged.length
-      ? limitsAside(block, ABOUT_REVIEW)
-      : limits(block);
+      // The first sentence is the fix. A later one can turn to the review without saying "I".
+      ? limitsAside(block, ABOUT_REVIEW) || sentences.slice(1).map(plain).some(leavesOut)
+      : limits(block) ||
+        sentences.some((item) =>
+          // Beside a range, "I checked the earlier fixes" in the changes is extra work.
+          !ranged.includes(item) &&
+          (scope.includes(block) || /\breviewed\b|\breview,? (?:of|covering)\b/i.test(item)) &&
+          readsPart(plain(item), commit)
+        );
     for (const sentence of ranged) {
       const claim = readClaim(sentence, commit);
       if (!claim) return "unproven";
       claims.push(claim);
     }
   }
-  limited ||= !claims.length &&
-    scope.flatMap(sentencesOf).some((sentence) => readsPart(plain(sentence), commit));
   const [first, ...others] = claims;
   // Claims that name different authors, or only sometimes name one, leave the coverage in doubt.
   const differs = ({ start, author }: StatedRange) =>

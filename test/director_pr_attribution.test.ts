@@ -746,6 +746,17 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           `Commit \`${short(C)}\` is a read-only check for o/r#7 "Send only to an idle tab".`,
           `- ✅ Reviewed ${whole}.`,
         ),
+        // Beside the range, extra checks and sentences about the code take nothing away.
+        ...[
+          "I rechecked the earlier fixes.",
+          "Rechecked all five findings.",
+          "Only the guard changed.",
+          "Fixed: quotes. Skipped pages now count.",
+          "Fixed: left the index untouched.",
+        ].map((extra) => scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ ${extra}`)),
+        ...["Only the guard changed.", "Reviewed all three commits."].map((scope) =>
+          scoped(scope, `- ✅ Reviewed ${whole}.`)
+        ),
       ]
     ) {
       const result = await check([review(A, NEON), item]);
@@ -780,10 +791,29 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           `\`${short(B)}\` awaits the next reviewer.`,
           "This review covers just the tests.",
           "Everything was reviewed except the tests.",
+          // Reviewers often leave out the "I".
+          "Only reviewed the tests.",
+          "**Only reviewed the tests.**",
+          "Reviewed the tests only.",
+          "Mostly reviewed the tests.",
+          "Only verified the tests.",
+          "Skipped the tests.",
+          "Left the tests out.",
+          "The tests were skipped.",
+          "The code fits; only read the tests.",
+          // A plain claim to have read one part is no better.
+          "Reviewed the tests.",
+          "In this round I reviewed the tests.",
+          "First review of the tests.",
+          "Reviewed the changes to the tests.",
+          "Reviewed all commits by Terra.",
         ].flatMap((limit) => [
           scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ ${limit}`),
           scoped(limit, `- ✅ Reviewed ${whole}.`),
         ]),
+        scoped("Checked the tests.", `- ✅ Reviewed ${whole}.`),
+        scoped("The tests were reviewed.", `- ✅ Reviewed ${whole}.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. Skipped the tests.`),
         // A second Scope row is never ignored, whichever comes first.
         scoped(`Reviewed ${whole}.\n- **Scope**: ✅ Reviewed Terra's fix from ${whole}.`),
         scoped(`Reviewed Terra's fix from ${whole}.\n- **Scope**: ✅ Reviewed ${whole}.`),
@@ -839,6 +869,11 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         "Only the guard changed.",
         `Reviewed all three commits through \`${short(C)}\`.`,
         `Reviewed the full change at \`${short(C)}\`.`,
+        `First review of the full change from \`${short(T1)}\` through \`${short(C)}\`.`,
+        "All commits were reviewed.",
+        "Checked against the messaging design.",
+        "Limited to the label tool and its tests.",
+        "A newer, verified request can add the order.",
       ]
     ) {
       const result = await check([first(scoped(scope))]);
@@ -851,6 +886,12 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped("I reviewed the tests only."),
         scoped("Reviewed the tests."),
         scoped("Reviewed everything except the tests."),
+        scoped("Only reviewed the tests."),
+        scoped("Skipped the tests."),
+        scoped("The tests were reviewed."),
+        scoped("First review, covering the tests."),
+        scoped("Reviewed the fix."),
+        scoped("Focused on the tests."),
         scoped(`${fits}\n  - I only reviewed the tests.`),
         scoped(`Reviewed all commits through \`${short(B)}\`.`),
         scoped(fits, "- ✅ Earlier commits retain their prior review."),
