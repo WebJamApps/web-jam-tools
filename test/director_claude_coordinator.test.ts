@@ -2833,6 +2833,10 @@ for (const tool of QUESTION_HOSTS) {
     const [text, number, refusal] of [
       ["Use Terra for this PR once PR 1 is merged.", 2, "answered another question"],
       ["For PR 1 use Terra, not PR 2", 1, "names other work"],
+      [`For PR 1 use Terra, not https://github.com/${ORDERED_REPO}/pull/2`, 1, "names other work"],
+      [`Use Terra after https://github.com/${ORDERED_REPO}/pull/1`, 2, "answered another question"],
+      ["If possible use Terra for PR 1", 1, "names other work"],
+      ["If possible, use Terra for PR 1", 1, "names other work"],
     ] as const
   ) {
     reads(`"${text}" settles only pull request ${number}`, async (run) => {
@@ -2852,6 +2856,30 @@ for (const tool of QUESTION_HOSTS) {
       assertEquals(await run.actions(), [[1, state(1)], [2, state(2)], [3, "review"]]);
     });
   }
+
+  reads("one reply that directs both pull requests releases neither", async (run) => {
+    const ids: string[] = [];
+    for (const item of [1, 2]) {
+      const asked = `Who fixes PR ${item}?`;
+      const { question } = await run.ask("--pr", `${ORDERED_REPO}#${item}`, asked);
+      ids.push(question.id);
+      await run.show(question.text);
+      if (item === 1) await run.say("I need a moment");
+    }
+    for (
+      const text of [
+        "If possible use Terra for PR 1 and hold this PR",
+        "If possible, use Terra for PR 1 and hold this PR",
+        "If possible use Terra for PR 1 and hold PR 2",
+      ]
+    ) {
+      const reply = await run.say(text), reading = "Terra fixes it.";
+      await run.refused("names other work", ids[1], reply, { reading });
+      await run.refused("answered another question", ids[0], reply, { reading });
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]], text);
+      await run.show("Who fixes PR 2?");
+    }
+  });
 
   reads("a reply that names the question's own work, or none, settles it", async (run) => {
     for (

@@ -132,3 +132,133 @@ Deno.test("words that could be about either pull request settle neither", () => 
     "Same as PR 3 and PR 1 goes to Terra",
   ]);
 });
+
+const URL_OF = (number: number) => `https://github.com/${REPO}/pull/${number}`;
+
+Deno.test("an opening qualifier without a comma leaves the named pull request in charge", () => {
+  for (const comma of [",", ""]) {
+    check([1], [
+      `If possible${comma} use Terra for PR 1`,
+      `If at all possible${comma} use Terra for PR 1`,
+      `If you can${comma} use Terra for PR 1`,
+      `When you can${comma} please use Terra for PR 1`,
+      `Yes, when you get a chance${comma} use Terra for PR 1`,
+      `If you don't mind${comma} Terra for PR 1`,
+      `If that's ok${comma} use Terra for PR 1`,
+      `While you're at it${comma} use Terra for PR 1`,
+      `Like I said${comma} use Terra for PR 1`,
+      `If Luna is busy${comma} use Terra for PR 1`,
+      `If Luna is out of tokens${comma} use Terra for PR 1`,
+      `If you could${comma} use Terra for PR 1`,
+      `If needed${comma} use Terra for PR 1`,
+      `As I said before${comma} PR 1 goes to Terra`,
+      `Once PR 3 merges${comma} use Terra for PR 1`,
+      `Once PR 3 is merged${comma} use Terra for PR 1`,
+      `If possible${comma} use Terra for ${URL_OF(1)}`,
+    ]);
+  }
+  check([1], ["Use Terra for PR 1 if possible", "Use Terra if possible for PR 1"]);
+});
+
+Deno.test("directions for both pull requests settle neither question", () => {
+  for (const comma of [",", ""]) {
+    check([], [
+      `If possible${comma} use Terra for PR 1 and hold this PR`,
+      `If possible${comma} use Terra for PR 1 and hold PR 2`,
+      `If possible${comma} use Terra for ${URL_OF(1)} and hold this PR`,
+      `If possible${comma} use Terra for PR 1 but hold this one`,
+      `If you can${comma} use Terra for PR 1 and hold this PR`,
+      `If you can${comma} hold PR 1 and use Terra for this PR`,
+      `When you get a chance${comma} use Terra for PR 1 and hold this PR`,
+      `Since Luna is busy${comma} use Terra for PR 1 and hold this PR`,
+      `Since Luna is busy${comma} Terra for PR 1 and hold this PR`,
+      `Since Luna quit${comma} use Terra for PR 1 and hold this PR`,
+      `If PR 3 is merged${comma} use Terra for PR 1 and hold this PR`,
+      `Use Terra for this PR if possible${comma} and hold PR 1`,
+      `Use Terra for this PR when you can${comma} and hold PR 1`,
+      `Use Terra here if Luna is busy${comma} and hold PR 1`,
+      `Hold this PR and if possible${comma} use Terra for PR 1`,
+    ]);
+  }
+  check([], [
+    "Use Terra for PR 1 and hold this PR",
+    "Use Terra for PR 1 and hold PR 2",
+    "Use Terra for PR 2 and hold PR 1",
+    "PR 1 goes to Terra and hold PR 2",
+    "Since Luna quit PR 1 goes to Terra and hold PR 2",
+    "Once PR 3 and PR 1 go to Terra hold this PR",
+    "Since Luna quit fix PR 1 with Terra and hold this PR",
+    "Since Luna quit run Terra on PR 1, hold this PR",
+    "If Luna is out of tokens move PR 1 to Terra and hold this PR",
+    "Because Luna is busy Terra should do PR 1 and hold this PR",
+    "As soon as you can PR 1 goes to Terra and hold this PR",
+    "Hold PR 1, and use Terra for PR 2",
+  ]);
+});
+
+Deno.test("a condition on an earlier pull request stays one without a comma", () => {
+  check([2], [
+    "Once PR 1 is merged use Terra",
+    "If PR 1 is merged use Terra for this PR",
+    "If the fix for PR 1 lands use Terra here",
+    "While Luna works on PR 1 use Terra here",
+    "Use Terra for this PR while Luna works on PR 1",
+    "Use Terra for this PR if Luna is busy with PR 1",
+    "Use Terra for this PR once the latest fix for PR 1 lands",
+    "If possible use Terra for this PR once PR 1 is merged",
+    "If possible use Terra once PR 1 is merged",
+    "If possible use Terra for PR 2",
+    "While Luna works on PR 1, use Terra here",
+    "Terra for PR 2, and PR 1 can wait",
+  ]);
+  check([], [
+    "Use Terra when you can merge PR 1",
+    "When you can merge PR 1 use Terra",
+    "Use Terra once Luna and Haiku have PR 1",
+    "Use Terra while Luna's helpers use PR 1",
+    "Use Terra if the others use Luna for PR 1",
+    "Use Terra once the approved fix for PR 1 lands",
+    "Use Luna if needed for PR 1",
+  ]);
+});
+
+Deno.test("a full link means the same as the pull request's number", () => {
+  // Every way to write the link, in the words that set a time, rule work out or name it.
+  for (
+    const link of [
+      URL_OF,
+      (number: number) => `<${URL_OF(number)}>`,
+      (number: number) => `[PR ${number}](${URL_OF(number)})`,
+      (number: number) => `[this fix](${URL_OF(number)})`,
+      (number: number) => `PR ${URL_OF(number)}`,
+      (number: number) => `${URL_OF(number)}/files`,
+      (number: number) => `${URL_OF(number)}#issuecomment-31`,
+      (number: number) => URL_OF(number).replace("https", "http"),
+      (number: number) => URL_OF(number).replace("https://", "https://www."),
+      (number: number) => URL_OF(number).replace("https://", ""),
+    ]
+  ) {
+    const [one, two, three] = [link(1), link(2), link(3)];
+    check([2], [
+      `Use Terra after ${one}`,
+      `Use Terra once ${one} is merged`,
+      `Use Terra for this PR once ${one} is merged.`,
+      `Use Terra once ${one} and ${three} are merged`,
+      `Terra, same as ${one}`,
+      `For ${two} use Terra, not ${one}`,
+    ]);
+    check([1], [
+      `For PR 1 use Terra, not ${two}`,
+      `For ${one} use Terra, not ${two}`,
+      `For ${one} use Terra, not PR 2`,
+      `Use Terra for ${one} instead of ${two}`,
+      `For PR 1 use Terra once ${two} is merged`,
+      `${one} goes to Terra`,
+    ]);
+    check([], [
+      `Use Terra once ${three} and the fix for PR 1 land`,
+      `not ${two}`,
+      `For ${one} use Terra and hold this PR`,
+    ]);
+  }
+});

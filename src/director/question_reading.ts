@@ -15,6 +15,7 @@ import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { plainQuestion } from "./question_reply.ts";
 import { choices, repeatsQuestion, showsNames } from "./question_wording.ts";
+import { WORKER_LABELS } from "./urgent_selection.ts";
 import {
   clarifying,
   type CoordinatorRecord,
@@ -85,9 +86,12 @@ const targetOf = ({ pullRequest, assignment }: PendingQuestion): string | undefi
     ? `pr:${pullRequest.repository}#${pullRequest.number}`.toLowerCase()
     : assignment?.toLowerCase();
 
-/** Pull requests and issues that a text names, with any more numbers listed after one. */
+/**
+ * Pull requests and issues that a text names, with any more numbers listed after one. A link counts
+ * whole, from any label or scheme in front of it to the page or comment at its end.
+ */
 const NAMED =
-  /github\.com\/(?<url>[\w.-]+\/[\w.-]+)\/(?<path>pull|issues)\/(?<a>\d+)|(?:\b(?<kind>PRs?|pull requests?|issues?)\s*(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:\/[\w.-]+)?)#(?<b>\d+)/gi;
+  /(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[[^[\]\n]{0,300}\]\()?(?:https?:\/\/)?(?:www\.)?github\.com\/(?<url>[\w.-]+\/[\w.-]+)\/(?<path>pull|issues)\/(?<a>\d+)(?:\/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)\s*(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:\/[\w.-]+)?)#(?<b>\d+)/gi;
 
 interface Mention {
   numbers: number[];
@@ -99,7 +103,13 @@ interface Mention {
   aside: boolean;
   /** Neither of those, and not part of a condition or a report such as "PR 1 is merged". */
   direct: boolean;
+  /** It is certainly no order of his: a report, or only part of a condition. */
+  background: boolean;
+  /** What the words just before it tell Director to do with it, even when the rest is unclear. */
+  order?: "hold" | "work";
 }
+
+const WORKERS = WORKER_LABELS.join("|");
 
 /** What can stand between one of the words below and the work that it is about. */
 const LINK = String.raw`(?:\s+(?:for|on|about|in))?(?:\s+the)?[\s*_"'` + "`(]*$";
@@ -117,7 +127,6 @@ const CONDITION = `\\b(?:${
     String.raw`(?<!\blook(?:s|ing)? )after|(?<!(?:\bwould|\bi|\bwe|['’]d) )like`,
   ].join("|")
 })\\b`;
-const CONDITIONAL = new RegExp(CONDITION, "i");
 /** As in "after merging PR 1" or "once you have closed PR 1". */
 const COMPLETING = String.raw`(?:\s+(?:(?:you|we|i|they)(?:['’]ve|['’]re| have| are)?\s+)?` +
   String.raw`(?:done with|(?:merg|clos)(?:e|ed|ing)|(?:finish|land)(?:ed|ing)?))?`;
@@ -127,6 +136,59 @@ const REPORT =
   /^[\s*_"'`(]*(?:(?:is|was|are|were|has|have|had|gets?|got)\s+(?:(?:been|be|already|now|just|finally|almost|still|not|all)\s+)*)?(?:merge[ds]|close[ds]|done|finishe[ds]|land(?:s|ed)|approved|ready|green|pass(?:es|ed|ing)|(?:goes |comes )?first)\b(?!\s+by\b)/i;
 /** What ends a list that shares one of the words above, as in "once PR 1 and PR 3 merge". */
 const LIST_END = /^\s*(?:(?:merge|close|finish|land|pass)\b|[.,;:!?)]|$)/i;
+/** One of his orders, as in "use Terra for", "hold" or "Terra for", up to the work it is about. */
+const ORDER = new RegExp(
+  String
+    .raw`(?<!\b(?:you|we|i|they|he|she|it|to|on)\s+)\b(?:(?<hold>hold|pause|keep|leave|skip|stop)|` +
+    String.raw`use|assign|give|send|put|pick|choose|try|go with|(?:have|let)\s+(?:${WORKERS})|` +
+    String.raw`(?:${WORKERS})(?=\s+(?:for|on)(?:\s+the)?[\s*_"'(]*$))\b`,
+  "gi",
+);
+const ANY_ORDER = `(?:${ORDER.source.replace("?<hold>", "?:")})`;
+/** A polite opening that sets no condition, as in "if possible" or "when you can, use Terra". */
+const COURTESY = new RegExp(
+  String.raw`\b(?:if (?:(?:it|that)(?:['’]?s| is) )?(?:at all )?possible|` +
+    String
+      .raw`(?:(?:if|when|whenever|once|as soon as) you (?:can|could)|if so|when ready|if (?:needed|necessary))` +
+    String.raw`(?=\s*(?:$|and\b|but\b|(?:then |please )*${ANY_ORDER}))|` +
+    String
+      .raw`(?:if|when|whenever|once|as soon as) you (?:(?:get|have) (?:a|the) (?:chance|moment|minute|second)|have time)|` +
+    String
+      .raw`if you (?:don['’]?t|do not) mind|if (?:that|it)(?:['’]?s| is) (?:ok|okay|fine|all right)|` +
+    String
+      .raw`while you(?:['’]?re| are) at it|(?:like|as) i (?:said|asked)(?: before| earlier)?)(?!\w)`,
+  "gi",
+);
+/** A condition that is complete before the order after it, as in "if Luna is busy". */
+const COMPLETE =
+  /(?:\b(?:is|are|was|were)\s+(?:(?:not|still|too|already|now|all|finally|been)\s+)*\w+(?:\s+of\s+\w+)?|_\s+(?:merges|closes|lands|passes))\s+(?:(?:then|please)\s+)*$/i;
+/** Another order or model after a condition, as in "since Luna quit run Terra on PR 1". */
+const MORE_THAN_CONDITION = new RegExp(
+  String.raw`\b(?:and|but|then)\b|\w\W.*\b(?:${WORKERS})\b`,
+  "i",
+);
+/** What follows a condition that ends with the work it is about. */
+const CONDITION_END = new RegExp(String.raw`^[\s*_"')]*(?:$|[.,;:!?]|${ANY_ORDER})`, "i");
+
+/** His words with every mention blanked out, so that nothing inside a link is read as a word. */
+const masked = (text: string): string => text.replace(NAMED, (all) => "_".repeat(all.length));
+
+/** How his words lead up to a mention, and whether they give an order about it. */
+function leadUp(before: string, after: string): Pick<Mention, "order" | "direct" | "background"> {
+  const clause = masked(before).split(/[.,;:!?()\n–—]/).at(-1)!;
+  const condition = [...clause.matchAll(new RegExp(CONDITION, "gi"))].at(-1);
+  const since = clause.slice(condition ? condition.index + condition[0].length : 0);
+  const orders = [...since.matchAll(ORDER)], last = orders.at(-1), report = REPORT.test(after);
+  // "If Luna is busy use Terra for PR 1" is an order. "If the others use Terra for PR 1" is not.
+  const ordered = !!last && COMPLETE.test(since.slice(0, orders[0].index));
+  return {
+    direct: !report && (!condition || ordered),
+    background: !last && (report ||
+      !!condition && !MORE_THAN_CONDITION.test(since) && CONDITION_END.test(after)),
+    ...(last ? { order: last.groups!.hold ? "hold" as const : "work" as const } : {}),
+  };
+}
+
 /** The work that he was just shown, without its number. */
 const SHOWN_WORK = /\bthis (?:PR|pull request|issue|one)\b|(?<=\w )here\b(?!['’])/gi;
 
@@ -140,16 +202,17 @@ function mentions(text: string): Mention[] {
     const joined = /^,?\s*(?:and|or|nor|&)\s*$/i.test(before.slice(end).trim());
     const earlier = joined ? found.at(-1) : undefined;
     const shared = REPORT.test(after) || LIST_END.test(after) ? earlier : undefined;
-    const excluded = EXCLUDED.test(before) || !!shared?.excluded;
-    const aside = !excluded && (ASIDE.test(before) || !!shared?.aside);
+    const words = before.replace(COURTESY, " "), lead = leadUp(words, after);
+    const excluded = EXCLUDED.test(words) || !!shared?.excluded;
+    const aside = !excluded && (ASIDE.test(words) || !!shared?.aside);
     found.push({
       numbers: [a ?? b ?? c, ...more?.match(/\d+/g) ?? []].map(Number),
       ...(url || repo ? { repo: (url ?? repo).toLowerCase() } : {}),
       ...(word ? { kind: word.startsWith("issue") ? "issue" as const : "pr" as const } : {}),
       excluded,
       aside,
-      direct: !excluded && !aside && !earlier?.aside && !REPORT.test(after) &&
-        !CONDITIONAL.test(before.split(/[.,;:!?()\n–—]/).at(-1)!),
+      ...lead,
+      direct: lead.direct && !excluded && !aside && !earlier?.aside,
     });
     end = match.index + match[0].length;
   }
@@ -158,7 +221,7 @@ function mentions(text: string): Mention[] {
 
 /** Whether his words point at the work that he was just shown, such as "this PR". */
 const pointsAtShown = (text: string): boolean =>
-  [...text.matchAll(SHOWN_WORK)].some(({ index }) => {
+  [...masked(text).matchAll(SHOWN_WORK)].some(({ index }) => {
     const before = text.slice(0, index);
     return !EXCLUDED.test(before) && !ASIDE.test(before);
   });
@@ -196,16 +259,21 @@ function namesOtherWork({ text, asked: shown }: JoshMessage, evidence: ReplyEvid
   const own = [targetOf(question), question.assignment?.toLowerCase()].filter((target) =>
     target !== undefined
   );
-  // "This PR" settles what an unclear mention is: something else that he brings up.
+  // Beside "this PR", a mention that is only background is no other work. An unclear one still is.
   const here = shown.includes(question.id) && pointsAtShown(text);
-  const said = mentions(text).filter(({ repo, kind, excluded, aside, direct }) =>
-    (repo || kind) && !aside && (excluded || direct || !here)
+  const said = mentions(text).filter(({ repo, kind, excluded, aside, background }) =>
+    (repo || kind) && !aside && (excluded || !background || !here)
   );
-  if (said.some((item) => !item.excluded && own.some((target) => about(item, target)))) {
-    return false;
-  }
   const asked = (item: Mention) =>
     open.some(({ id, target }) => id !== question.id && !!target && about(item, target));
+  const mine = said.filter((item) => !item.excluded && own.some((target) => about(item, target)));
+  if (mine.length) {
+    // "Use Terra for PR 1 and hold PR 2" has one order for each, so one reading cannot cover it.
+    return said.some((item) =>
+      !item.excluded && !item.background && asked(item) &&
+      mine.some(({ order }) => (order === "hold") !== (item.order === "hold"))
+    );
+  }
   // A question about the whole run has no work of its own. His words can still be for one other.
   if (!own.length) return said.length > 0 && said.every((item) => !item.excluded && asked(item));
   const [owner, name] = own[0].replace(/^pr:|#.*$/g, "").split("/");
@@ -239,7 +307,7 @@ function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvid
   ) return false;
   const number = Number(target.split("#")[1]);
   // Numbers on their own, as in "hold 2", can name the other work too.
-  const mentioned = [...text.replace(NAMED, (all) => "_".repeat(all.length)).matchAll(/\b\d+\b/g)]
+  const mentioned = [...masked(text).matchAll(/\b\d+\b/g)]
     .filter(({ index }) => {
       const before = text.slice(0, index);
       return !EXCLUDED.test(before) && !ASIDE.test(before);
