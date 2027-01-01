@@ -1248,6 +1248,38 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }), 0.3);
   }));
 
+Deno.test("two refused follow-ups keep the last delivered turn's shared PR review allowance", () => {
+  for (const delivered of [false, true]) {
+    let run = endOriginal(heldRun(reservation({ codex: 0.2 }), TERRA));
+    run.assignments[0].issueReviewer = "Astra";
+    run.assignments[0].pullRequest = { number: 71 };
+    if (delivered) {
+      run = observeContinuation(
+        proceed(run, "finished", reservation({ codex: 0.3 })),
+        OTHER_KEY,
+        "finished",
+        { sessionRef: "conversation-1", reportedModel: TERRA.model, turnStatus: "finished" },
+        true,
+        true,
+        RELEASED,
+      );
+    }
+    for (const id of ["refused-1", "refused-2"]) {
+      run = observeContinuation(
+        proceed(run, id, reservation({ codex: 0.05 }), AFTER),
+        OTHER_KEY,
+        id,
+        { notStarted: true },
+        true,
+        undefined,
+        AFTER,
+      );
+      const { counts, minimums } = activeAllowanceReservations([run]);
+      assertEquals([counts.codex, minimums.codex], [1, delivered ? 0.3 : 0.2], id);
+    }
+  }
+});
+
 for (const worker of [NEON, TERRA]) {
   Deno.test(worker.model + " leaves one claimable review after finishing a PR", async () => {
     const shared = worker.tool === "codex";
@@ -1311,6 +1343,9 @@ for (const worker of [NEON, TERRA]) {
     const unknown = structuredClone(finished);
     unknown.assignments[0].handoffs[0].allowanceReservation!.activityUnverified = true;
     assertEquals(activeAllowanceReservations([unknown], claim).minimums.codex, 0.2);
+    unknown.assignments[0].status = "completed";
+    assertEquals(total(unknown), 0.2);
+    assertEquals(activeAllowanceReservations([unknown], claim).minimums.codex, 0);
   });
 }
 

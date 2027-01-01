@@ -19,6 +19,7 @@ import {
   assignmentKey,
   attemptReservation,
   isActive,
+  latestAttemptedContinuation,
   priorContinuationReservations,
   reservationReleased,
   reservationRoles,
@@ -2608,8 +2609,10 @@ function pendingReviewShare(
   const { skill, worker, prAction } = assignment;
   const releasedWorker = reservation.releases?.findLast((item) => item.roles.includes("worker"));
   const pr = pullRequestKey(assignment);
+  // Only active assignments still count the whole attempt when activity is unknown.
+  const heldInFull = reservation.activityUnverified && isActive(assignment);
   const endedAt = reservation.releasedAt ?? releasedWorker?.releasedAt ??
-    (pr && !reservation.activityUnverified ? reviewTurnEnd(assignment, attemptId) : undefined);
+    (pr && !heldInFull ? reviewTurnEnd(assignment, attemptId) : undefined);
   const outcome = assignment.handoffs.at(-1)?.outcome;
   const finishedCodex = worker.tool === "codex" && assignment.status === "dispatched" &&
     !!worker.sessionRef && outcome?.sessionRef === worker.sessionRef &&
@@ -2856,11 +2859,18 @@ export function activeAllowanceReservations(
       if (exclude && pr === lower(exclude.key)) continue;
       // An unstarted continuation cannot replace the previous turn's review estimate or end time.
       const { continuation } = assignment;
-      const attempted = continuation?.outcome?.status === "observed" &&
-        continuation.outcome.attempted;
-      const turn = attempted ? continuation : assignment.previousContinuations?.at(-1);
-      const earlier = continuation && !attempted ? continuation.heldReservation : undefined;
-      const saved = earlier ?? latestReservation(assignment);
+      const turn = latestAttemptedContinuation(assignment);
+      const attempted = !!turn && turn === continuation;
+      // After consecutive refusals the last snapshot belongs to a refused launch.
+      // Use the estimate from the same turn as the verified end.
+      const previous = assignment.previousContinuations?.at(-1);
+      let saved = latestReservation(assignment);
+      if (continuation && !attempted) {
+        const delivered = previous && previous !== turn
+          ? (turn ?? assignment.handoffs.at(-1))?.allowanceReservation
+          : undefined;
+        saved = delivered ?? continuation.heldReservation ?? saved;
+      }
       // Older records can have a verified turn but only an inferred reservation.
       const reservation = saved ??
         (pr && latestVerifiedTurnStatus(assignment)

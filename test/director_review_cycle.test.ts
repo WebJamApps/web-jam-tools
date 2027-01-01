@@ -9,6 +9,7 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { readRun } from "../src/director/store.ts";
+import { activeAllowanceReservations } from "../src/director/terminal_capacity.ts";
 import { observeCodexHandoff } from "../src/director/dispatch.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import type { WorkerRef } from "../src/director/record.ts";
@@ -228,6 +229,10 @@ Deno.test("review findings lead to repair, verification and independent repeat r
       source,
       options,
     );
+    // The handoff can prove completion even if the separate allowance probe cannot see the worker.
+    const inspect = options.inspectAllowanceWorker;
+    options.inspectAllowanceWorker = () =>
+      Promise.resolve({ worker: "unknown", worktree: "unknown" } as const);
     await launchPrHandoff(run.runId, retry.key, retry.handoffId, retry.prompt, source, {
       director: options,
       launchClaude: launch,
@@ -255,11 +260,22 @@ Deno.test("review findings lead to repair, verification and independent repeat r
         `repair ${answers}`,
       );
     }
+    const reviewCount = async () => {
+      const saved = await readRun(run.runId, options);
+      if (!("record" in saved)) throw new Error("missing run");
+      const handoff = saved.record.assignments.flatMap((item) => item.handoffs)
+        .find((item) => item.id === retry.handoffId);
+      assertEquals(handoff?.allowanceReservation?.activityUnverified, true);
+      return activeAllowanceReservations([saved.record]).counts.codex;
+    };
+    assertEquals(await reviewCount(), 1);
     // One answer without the name is read again.
     named = [undefined, "feature", "feature..bad", "feature"];
     assertEquals(await finishPrHandoff(run.runId, retry.key, retry.handoffId, source, options), {
       status: "completed",
     });
+    assertEquals(await reviewCount(), 1);
+    options.inspectAllowanceWorker = inspect;
     const again = await preparePrHandoff(
       run.runId,
       { ...target, worker: { tool: "codex", model: "gpt-6.3-astra", effort: "high" } },
