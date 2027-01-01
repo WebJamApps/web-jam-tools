@@ -1,7 +1,7 @@
 /**
  * src/director/draft_handover.ts — a standalone draft that Josh hands to Director himself, for
  * example when its author's session is gone ("Handing over a standalone draft" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * The coordinator judges which draft Josh's words name. Everything else is checked here.
  */

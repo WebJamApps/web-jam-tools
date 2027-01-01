@@ -1,7 +1,7 @@
 /**
  * Requests to work a repository's pull requests ("Working a repository's pull requests" and
  * "Starting with the oldest pull request" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * Josh names the repository or its pull request list in his own words. Every part of the request is
  * read, and each has to be a known form as a whole: a plain request to work, an order, or a remark

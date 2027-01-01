@@ -15,7 +15,7 @@ import { UncertainAuthorship } from "../hooks/lib/agent_messages.ts";
  *   pull request must belong to; without it the command's working directory is used.
  *
  * Prints `{ repo, number, branch, build }` as JSON on success; exits 1 with the refusal on stderr.
- * Design: ~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md, "Accepting CircleCI build
+ * Design: ~/WebJamApps/web-jam-tools/skills/fix-pr/design.md, "Accepting CircleCI build
  * and job links" (Permissions and CLI).
  */
 

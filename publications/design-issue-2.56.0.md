@@ -1,6 +1,6 @@
 # Designing and filing issues
 
-**WebJamApps · Public edition · 2.55.0 · December 24, 2026**
+**WebJamApps · Public edition · 2.56.0 · December 31, 2026**
 
 Use `/design-issue` to turn a problem into an approved design and a plan for GitHub issues.
 Use `/file-issue` to file one issue. Both paths apply the same checks before writing to GitHub.
@@ -448,7 +448,7 @@ design document that needs it names the master and the section, and never restat
 body, not in its tool-by-tool table, not in its premises. Guard and hook behaviour on every tool is
 owned by `~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md`; how the filing tools apply
 the model-label policy, and everything the two skills themselves do, by this document; the
-model-label policy itself by [Model tier order](model-tier-order-1.31.0.md).
+model-label policy itself by [Model tier order](model-tier-order-1.32.0.md).
 Before a run writes a rule into a document, it searches the other design documents for the same
 rule; where one already states it, the run revises it there and points at it, and where two
 documents already state it, the run keeps one as the master, turns the other into a pointer, and
@@ -495,7 +495,7 @@ runs git's hooks.
 **A skill names its master design, and carries no revision number.** A skill opens with one
 `Requirements:` line naming its master design in backticks, followed by the sentence
 `If this skill and that design ever disagree, stop and tell Josh; never pick one.`:
-``Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.``
+``Requirements: `~/WebJamApps/web-jam-tools/skills/fix-pr/design.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.``
 A skill Josh rules has no design reads `Requirements: none.` and holds its own rules. An agent that
 finds a skill and its design saying different things stops, tells Josh both passages, and acts on
 neither. A skill's header holds no version, and no line of it names a design's revision: nothing
@@ -1003,7 +1003,7 @@ GitHub-write guards design (`~/Dropbox/web-jam-llms/AI_Misbehaves/github-write-g
 "Filing from an Antigravity helper") owns parent approval-token binding on agy.
 
 A session already running on an everyday-lane or shared-lane coding model (see
-[How the order is used](model-tier-order-1.31.0.md#how-the-order-is-used)) files directly with no
+[How the order is used](model-tier-order-1.32.0.md#how-the-order-is-used)) files directly with no
 self-delegation. The filing agent receives the approved plan and its
 design paths. It files and reports.
 
@@ -1016,7 +1016,7 @@ design paths. It files and reports.
     written into one changes file and applied after the new issues are filed, so a link can name a
     new issue's number, with one run of `deno task backlog-groom:apply` that takes Josh's approving
     Gate 2 reply as its reply file. That command, its file and its checks are designed once, in
-    `~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md`, "The apply command", and are not
+    `~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md`, "The apply command", and are not
     restated here. Every child, in any
     repository, is attached natively, per "Epics, repositories and sub-issues".
 15. **Each body follows "Issues filed from a design point at it".**
@@ -1413,6 +1413,8 @@ no bypass, and there shouldn't be one.
 
 ### Epic or Flat
 
+Apply [Epic hierarchy](#epic-hierarchy) when choosing parents for a new or existing plan.
+
 Propose an epic with children when the work spans more than one repository, needs more than three
 issues, or has halves proved by different kinds of evidence. Otherwise propose a flat set, or a
 single issue.
@@ -1427,7 +1429,7 @@ the plan table is the gate, so a wrong call is caught there.
 
 ### Sizing
 
-A non-epic issue takes its model label from the [triage table](model-tier-order-1.31.0.md#triage-which-label-an-issue-gets), which names the label
+A non-epic issue takes its model label from the [triage table](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets), which names the label
 for each kind and size of work; this document does not restate that table. Sizing is governed by the
 reviewer's burden in one sitting rather than raw file count. An issue is sized correctly when all
 of these hold: one repository; one layer, frontend or backend, not both; roughly 600 changed lines
@@ -1457,7 +1459,7 @@ Three checks hold the size:
   a line naming the limit when N is over the size line's limit. It never refuses on size: the work is built
   by then, and the count is how the estimates are checked against what was built.
 - **On open issues.** `backlog-groom`'s model label check, designed in
-  `~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md`, "What it checks".
+  `~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md`, "What it checks".
 
 The case list is in "Case Lists", under "An everyday issue's size".
 
@@ -1468,7 +1470,7 @@ acceptance criteria enumerate every adversarial input case the fix has to handle
 "handle edge cases," the actual list. Where that list splits along tested behaviors, file one issue
 per behavior, each with its own closed case list. Where the fix is a single, non-decomposable
 change whose case list cannot be pinned down at design time, file it under the row for coding whose
-case list cannot be closed in [the triage table](model-tier-order-1.31.0.md#triage-which-label-an-issue-gets)
+case list cannot be closed in [the triage table](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets)
 instead, and say why it could not be split.
 
 **A case list counts as closed only when it enumerates input strings, never categories.** The rule
@@ -1924,7 +1926,7 @@ cannot be read, it **refuses** and changes nothing.
 **When the wait ends.** `deno task edit-issue --remove-label Blocked` deletes the issue's reminder
 after the label is removed, and reports both. What becomes of the reminder of an issue
 closed with its label still on is designed in
-`~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md`, "What it checks". The case list is in "Case Lists".
+`~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md`, "What it checks". The case list is in "Case Lists".
 
 ### Priority Levels
 
@@ -1940,8 +1942,8 @@ starts with the first matching level, reading from the top, then applies the lim
 
 **Limits on an open issue’s Priority.** Apply these together to the proposed result. A ceiling never raises a lower issue.
 
-- Count open native Epics separately in each repository. At most one can be Urgent after excluding Epics labelled `Needs Design` from the count. The exception affects only that count.
-- A child can rank no higher than its parent Epic. Follow native parent links through nested Epics and across repositories.
+- Count open native Epics separately in each repository. Use the locally configured per-repository limit from `WJT_MAX_URGENT_EPICS` after excluding Epics labelled `Needs Design` from the count. The exception affects only that count.
+- A child can rank no higher than its parent Epic. Verify the direct parent under [Epic hierarchy](#epic-hierarchy), including across repositories.
 - An issue waiting on an open GitHub prerequisite or carrying the external `Blocked` label can rank no higher than High. A closed prerequisite by itself imposes no limit.
 
 **A level passes down the whole chain.** Use each waiting issue’s final level after applying
@@ -2094,7 +2096,7 @@ Chrome presentation. The case list is in "Case Lists" under "Chrome launch detac
 
 ### The model-label rule
 
-[How the order is used](model-tier-order-1.31.0.md#how-the-order-is-used) defines the permitted
+[How the order is used](model-tier-order-1.32.0.md#how-the-order-is-used) defines the permitted
 model-label sets and what work each single label permits. This
 document designs how the filing tools apply that policy, not a second policy list. The shared
 module `src/shared/model_label_rule.ts` provides two readers:
@@ -2120,7 +2122,7 @@ its widening is sequenced with the shared policy before a plan depends on newly 
 - **The high-consequence floor check.** `src/shared/model_label_rule.ts` exports a deterministic
   floor check (`highConsequenceFloorViolation`) called by `design:lint-plan`, `design:file-plan`,
   and `create-issue` to enforce the top-lane path, size, lower-lane refusal, and required-lane rules
-  defined in [Triage](model-tier-order-1.31.0.md#triage-which-label-an-issue-gets).
+  defined in [Triage](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets).
   - The check inspects a non-Epic coding row or issue's `Size` estimate, title prefix, and
     `## Files changed` section against the high-consequence criteria in the tier-order design,
     refusing any lower-lane label set and naming the triggering path or size. Human-only manual
@@ -2129,7 +2131,7 @@ its widening is sequenced with the shared policy before a plan depends on newly 
     entirely, the check fails closed and refuses until the target files are declared.
   - The literal enforcement cases live under "High-consequence Sol / Opus floor" in "Case Lists".
 
-The integration cases in “Case Lists”, under “The model-label rule”, cover plan lint, file-plan dry-run and stubbed filing. They use the literal inputs and expected decisions from Model-label cases. Backlog drift is specified in `backlog-groom-design.md`, “What it checks”. For model assignment during setup, see “Issue labels follow the working model”. The filing-tool maintainer owns parity between the shared reader and the guard copy across all three surfaces.
+The integration cases in “Case Lists”, under “The model-label rule”, cover plan lint, file-plan dry-run and stubbed filing. They use the literal inputs and expected decisions from Model-label cases. Backlog drift is specified in [What it checks](../skills/backlog-groom/design.md#what-it-checks). For model assignment during setup, see “Issue labels follow the working model”. The filing-tool maintainer owns parity between the shared reader and the guard copy across all three surfaces.
 
 ### Issues filed from a design point at it
 
@@ -2451,9 +2453,19 @@ for the owning design, it lets the push through and says which design it could n
 
 The case list is in "Case Lists".
 
+### Epic hierarchy
+
+An Epic is always a top-level issue. It cannot have a parent. Only a non-Epic issue may be attached directly to an Epic. This applies across repositories, at every priority and regardless of labels or issue state. Separate Epics can share a design. A dependency between them belongs in the blocker list only when one actually blocks the other.
+
+Check native types and parent links for the proposed result at planning, dry run, creation, linking, reparenting, type conversion and reopening. Resolve row references and GitHub citations before the first write. Recheck live links immediately before changing them. Reject any operation that creates nesting, including promoting an attached child to Epic or attaching an Epic through an intermediate issue. A missing type, parent read or incomplete child list leaves the affected operation pending.
+
+On discovery or resume report an existing conflict with both issue links. Do not expand the invalid relationship, inherit priority through it, dispatch its work or count it as complete. Continue independent work. Permit an explicitly approved correction that removes the invalid parent link. Preserve the issue, its own children, assignments and independent dependencies. Verify both ends after removal and refresh before using the corrected selection. Never silently change types or invent a blocker.
+
+**Checks.** In disposable fixtures try a planned Epic under another row, a cross-repository link, a parent added during validation, a type conversion and an existing violation on a later page. Verify no writes on refusal. Verify direct non-Epic children, independent Epics with a real prerequisite, and an approved detachment that keeps all direct work intact.
+
 ### Epics, repositories and sub-issues
 
-Every non-epic plan row names its epic. Work whose children sit in more than one repository, and the
+Use [Epic hierarchy](#epic-hierarchy) for all parent and child checks. Every non-epic plan row names its epic. Work whose children sit in more than one repository, and the
 epic that holds it, live in web-jam-tools. `deno task design:lint-plan` fails a non-epic row whose
 `Epic / child of` cell is empty or `none`, and fails an epic row whose children span repositories
 when its `Repo` cell is not `web-jam-tools`. A row is an epic by its `Epic / child of` cell or its
@@ -2796,7 +2808,7 @@ the day its check last ran.
 | A Gate 1 record is found by the document's absolute path, so a renamed document has no record until the record moves | Read `hashDocPath` in `src/design-issue/gate1_record.ts`, lines 74 to 77: the record's file name is the SHA-256 of the absolute path | 2026-10-10 |
 | The tooling already recognises a design document whose name has no date | Read `src/design-issue/gate1.ts`, line 486: a name counts as a design document when it contains `-design-` or ends with `-design.md` | 2026-10-10 |
 | The renderer writes a version and date line under the title of every rendered design document today | Read `scripts/render_design_doc.ts`, lines 352 to 374, and searched the five documents rendered on 2026-10-10: the script writes a `Version:` span and a `Revised:` span from the newest row of the revision table, and all five rendered pages carry both | 2026-10-10 |
-| The tier-order design labels guard, hook and matcher work, and code that writes outside the repository, `Sol` or `Sonnet`, and keeps one Flash level | Read `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`: the table under "Triage: which label an issue gets" gives "Logic- and safety-heavy coding" the label `Sol` or `Sonnet`; the definition beside it lists a change to "a guard, hook, matcher, filter, regular expression or permission rule" and code that "sends, writes or deletes something outside the repo"; and "One Flash level" says the medium level is retired | 2026-10-10 |
+| The tier-order design labels guard, hook and matcher work, and code that writes outside the repository, `Sol` or `Sonnet`, and keeps one Flash level | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`: the table under "Triage: which label an issue gets" gives "Logic- and safety-heavy coding" the label `Sol` or `Sonnet`; the definition beside it lists a change to "a guard, hook, matcher, filter, regular expression or permission rule" and code that "sends, writes or deletes something outside the repo"; and "One Flash level" says the medium level is retired | 2026-10-10 |
 | The rendered page pages every table today, at 5 rows with sizes 5, 10, 25 and All, shows rows in the order the file holds them, and prints every row | Read `scripts/render_design_doc.ts` on `dev` at `fd7f6d5`: the table script sets `DEFAULT_PAGE_SIZE = 5` and `sizeOptions = ["5", "10", "25", "All"]` and skips a table with 5 rows or fewer; the table builder at lines 425 to 453 writes body rows in file order; and the `@media print` block hides the pager and shows every hidden row | 2026-10-10 |
 | The document checker fails a revision table written newest first in the file | Read the order check in `src/design-issue/lint_doc.ts` on `dev` at `fd7f6d5`, lines 1027 to 1059: it compares each row's version and date with the next row's and reports "rows must run oldest to newest" | 2026-10-10 |
 | Twelve design documents carry a revision table, and the Gate 1 records of nine of them still match the file as it stands | Searched every `*-design*.md` under `~/Dropbox/web-jam-llms/` for the revision table's heading and ran `deno task design:gate1-status` on each match: twelve files; nine records match their file, this document's record does not, and two files have no record | 2026-10-10 |
@@ -2810,7 +2822,7 @@ the day its check last ran.
 | The search's matching needs no network, so the plan check can run it on titles that are not filed yet | Read `findSimilarOpenIssues` in `hooks/lib/detect_duplicate_issue.ts`: it takes one title and a list of open titles and returns the look-alikes. Ran it from a scratch script over the eleven new titles of the plan this run filed on 2026-10-11, against the repository's 207 open issues and against each other | 2026-10-11 |
 | A plan's new titles trip the search against each other as well as against open issues | That run: one title matched an open issue at 0.33, two new titles matched each other at 0.31, and eight matched nothing. Filing stopped at the first and needed an override at the second | 2026-10-11 |
 | A title that trips the search on different work passes once reworded | Ran the same function on a reworded form of each of the two tripping titles, with the same open issues: both came back with no look-alike | 2026-10-11 |
-| The shares, the ranking and the focus are designed in the backlog-groom design, and nowhere in this document | Read "The Priority check" in `~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md`: the share table, the five ranking facts, the moves and the focus are there. Searched this document for "percent" and "focus milestone": this row is the only match | 2026-10-11 |
+| The shares, the ranking and the focus are designed in the backlog-groom design, and nowhere in this document | Read "The Priority check" in `~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md`: the share table, the five ranking facts, the moves and the focus are there. Searched this document for "percent" and "focus milestone": this row is the only match | 2026-10-11 |
 | The design skill's model guidance names Flash and Opus for design, and its tests pin the wording that Opus keeps every complex design | Read `skills/design-issue/SKILL.md`, its Phase 1 and Phase 2 headings and its Design Tiers section, and `test/skills_validation.test.ts` at the Design Tiers assertions. The guidance gives no design-session rule for Sol or Astra. These passages and assertions are the content to reconcile with the current-session authorization rule. | 2026-10-15 |
 | The plan checker refuses a `Sonnet / Sol` tier cell | Read `checkMissingAndTier` in `src/design-issue/lint_plan.ts` on `dev` at `8f04d17`: a cell that is not one name on the model-tier list fails with `tier-unknown`, and no code splits a cell on `/` | 2026-10-15 |
 | The plan filer passes a row's tier to GitHub as one label and checks no model label, in a real run or a dry run | Read `resolveLabels` and the pre-validation pass of `filePlan` in `src/design-issue/file_plan.ts` on `dev` at `8f04d17`: the tier string is added whole as one label, and the pre-validation and `--dry-run` paths check titles, approval tokens and identifiers only | 2026-10-15 |
@@ -2931,7 +2943,7 @@ the day its check last ran.
 | The outcome word list would refuse 51 of 600 criterion lines in 30 of the 253 open issues that name a design | A scratch Deno script read every open issue of the eight active repositories with `gh issue list --json`, kept the bodies naming a design path and not labeled `Josh`, removed double-quoted and backtick spans from each `- [ ]` line under `## Acceptance criteria`, and matched the list; most hits write the design's outcomes out, some point at a case list and add an explaining word | 2026-11-12 |
 | One filing run's turns that only create an issue, set a level or add a link cost about 19% of its weighted tokens | A scratch Deno script read the 2026-11-11 filing agent's transcript under `~/.claude/projects/`: Sonnet, 44 turns, 4.20M cache reads, 126k cache writes, 34.5k output; 12 turns held only `create-issue`, `edit-issue --priority` or `block-issue` calls; weighting cache reads 0.1, cache writes 1.25 and output 5, dropping them and adding two turns at the median context gives 750k against 610k | 2026-11-12 |
 | `design:file-plan` files one design's new issues and changes nothing on an existing issue | `grep -n -E "designDoc\|existing"` over `src/design-issue/file_plan.ts` on `dev` at `89e4e04`: one top-level `designDoc` (lines 551 to 570) and no Priority, body or link write on an issue it did not create | 2026-11-12 |
-| The backlog-groom apply command already applies every kind of change a plan makes to existing issues, from one file, with a check that each issue is unchanged, read-backs and a receipt | Read "The apply command" in `~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md`: its change table lists milestone, labels, native type, Priority, parent, blocked-by link added and removed, reminder added and removed, and body by the SHA-256 of the current body; it refuses a findings file outside `/tmp/backlog-groom`; its decision B-11 rejects "a loop of `deno task edit-issue` calls". `gh issue view` of its issue and of the file-plan existing-links issue: both open; `grep -n backlog-groom deno.json` on `dev` at `89e4e04` lists `collect`, `rank` and `filter-labels` and no `apply` | 2026-11-12 |
+| The backlog-groom apply command already applies every kind of change a plan makes to existing issues, from one file, with a check that each issue is unchanged, read-backs and a receipt | Read "The apply command" in `~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md`: its change table lists milestone, labels, native type, Priority, parent, blocked-by link added and removed, reminder added and removed, and body by the SHA-256 of the current body; it refuses a findings file outside `/tmp/backlog-groom`; its decision B-11 rejects "a loop of `deno task edit-issue` calls". `gh issue view` of its issue and of the file-plan existing-links issue: both open; `grep -n backlog-groom deno.json` on `dev` at `89e4e04` lists `collect`, `rank` and `filter-labels` and no `apply` | 2026-11-12 |
 | Batching a filing run's level changes alone saves about 3% | The same transcript: the 9 `edit-issue --priority` calls ran in 3 turns at 110,937, 111,488 and 112,454 tokens of context; two fewer turns save 22,243 of 750,037 weighted tokens | 2026-11-12 |
 | A `Fable` label beside `Opus`, and a `Fable` label alone without a reason, are read today by the label readers as follows | `git grep -l` for `Opus` over `src`, `hooks`, `scripts`, `skills` and `docs` on `dev` at `89e4e04`, then reading each match that applies a label set: `src/shared/model_label_rule.ts` refuses any pair but `Sol` with `Sonnet` and asks a reason of `Sonnet` and `Opus` only; `hooks/lib/check_model_label_on_issue_create.ts` holds its own copy, `ESCALATION_LABELS` = `Sonnet`, `Opus`, and the same one pair; `src/design-issue/lint_plan.ts`, `src/design-issue/file_plan.ts` and `scripts/create-issue.ts` read the shared module; `hooks/lib/opus_gate.ts` already counts `fable` in the Opus lane and detects an Opus session with `/opus/i` only; `scripts/create-draft-pr.sh` holds the roster entry `Claude Fable 5` and maps a `claude/` branch to `opus` or `fable`; `skills/pr-review/SKILL.md` and `skills/delegate/SKILL.md` write the order ending at Opus; `skills/file-issue/SKILL.md` line 19, `skills/fix-labels/SKILL.md` lines 70 to 71 and 293, `skills/fix-labels/labels.yaml` and `docs/ai-team-playbook.md` lines 11 and 18 call Fable retired, dormant or not yet available | 2026-11-12 |
 | No earlier ruling covers refusing outcome wording in a criterion | `grep -c '"design:search-rulings"' deno.json` gives 0, so ran `grep -rn -i -E "three outcomes\|outcomes written\|restat"` over the design documents in `~/Dropbox/web-jam-llms/Token_Savings` and `AI_Misbehaves`, decision rows only: this document's decisions 9, 24, 29 and 56 and two plan rows; decision 29 rules out a check that demands outcome sentences, not one that refuses them | 2026-11-12 |
@@ -2997,7 +3009,7 @@ the day its check last ran.
 | A lock file lists the commands each top-level package installs under its `bin` entry | Read web-jam-back's `package-lock.json` on `dev`: `lockfileVersion` 3; `packages["node_modules/vitest"].bin` is `{"vitest": "vitest.mjs"}`, `packages["node_modules/typescript"].bin` is `{"tsc": "bin/tsc"}`, and it holds no `node_modules/mocha` record | 2026-11-27 |
 | `npm t` runs the `test` script, `npm run-script` is `npm run`, and `deno task` takes `--config`, `-c` and `--cwd` with a value before the task name | `npm help test` lists aliases `tst, t`; `npm help run-script` lists `run-script, rum, urn`; `deno task --help` on deno 2.9.8 lists `--cwd <VALUE>` and `-c, --config <VALUE>` | 2026-11-27 |
 | `deno task edit-issue` already reads an issue's current body before it replaces it, and refuses when it cannot | Read `scripts/edit-issue.ts` on `dev` at `ebad70de`, lines 505 to 522: it runs `gh issue view <issue> --json body`, throws "could not read the current issue body" on a failure, and passes the current body to `checkDesignBody(bodyText, parsed.body)` | 2026-11-27 |
-| The setup-argument bug found beside this one is already designed in the tier-order design | Read `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, revision 1.18.0, "Issue labels follow the working model": its "Setup command arguments" bullet has the setup script read its flags in any order, refuse an unknown flag, an empty value or a stray argument, show `--author` in its usage line, and the work-issue skill show the full Claude Code setup call, with a ten-row literal table | 2026-11-27 |
+| The setup-argument bug found beside this one is already designed in the tier-order design | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, revision 1.18.0, "Issue labels follow the working model": its "Setup command arguments" bullet has the setup script read its flags in any order, refuse an unknown flag, an empty value or a stray argument, show `--author` in its usage line, and the work-issue skill show the full Claude Code setup call, with a ten-row literal table | 2026-11-27 |
 | No earlier ruling covers checking an issue's test commands against its repository | `deno task design:search-rulings "test runner"` printed `Task not found: design:search-rulings` on `dev` at `ebad70de`, so ran `grep -rn --include='*.md' -i -E '^\|.*(test runner\|how to test locally\|npm script\|package\.json\|vitest\|mocha).*\|'` over every theme folder of `~/Dropbox/web-jam-llms` except `claude-backup`, `resume-records`, `financial` and `songwriting`: the hits are premises that name a `package.json`, version-check cases in the draft-pr design and plan rows, none a ruling on this; the personal-numbers guard refused to read `songwriting` | 2026-11-27 |
 | No design claims `src/shared/test_commands.ts`, `src/shared/` or `scripts/edit-issue.ts` | Ran `grep -n 'Implemented in'` over the Markdown files of every readable theme folder of `~/Dropbox/web-jam-llms`: only the draft-pr and CircleCI pull-request checks designs name files under `scripts/`, and neither names these | 2026-11-27 |
 | The required skill opener trips the shared checker with different design paths | Ran the whole-file CLI against the live design library in an isolated repository for fix-pr and a second skill named example. Both exited 1 and reported the same 16 words in this design. The shared extractor processes both the indexed design and the checked file. | 2026-11-29 |
@@ -3045,6 +3057,7 @@ the day its check last ran.
 | The label maintenance instructions cover every active repository. | `skills/fix-labels/SKILL.md` lists Josh and Blocked across all eight. The shared schema determines which labels appear in each repository. | 2026-12-18 |
 | GitHub exposes the facts needed for the check through the existing authenticated readers. | On December 19, paginated open issue reads across eight repositories returned native priorities for all 767 issues. All 645 parent references resolved. GraphQL blockedBy totals and open states matched REST dependency counts across 477 open links, 77 across repositories. Four issues carried the external label. Two Urgent issues had an open prerequisite. | 2026-12-19 |
 | Plan validation and writes need a shared projection. | Ran parsePlanTable and validatePlanTable with two Urgent Epics, a High child under Medium and an Urgent dependent. All passed while an invalid level failed. Read the creation, plan filing, edit and dependency mutation paths in web-jam-tools at 64cf3c23. Priority can be written before attaching a parent or prerequisite, and edits use separate mutations. | 2026-12-19 |
+| Priority and discovery previously accepted a parented Epic. | At `eb5d308f`, read the cross-repository acceptance case in `test/priority_chain.test.ts` and the recursive scope case in `test/director_discovery.test.ts`. Checked the separate local capacity setting in `src/shared/priority_settings.ts` at `aa56fa2f`. The count cannot validate parentage. | 2026-12-31 |
 | The architect pointer needs a section target. | Compared the two former architect references with the tier design’s headings. Both linked only to the document. Checked Architects for design-issue and the direct invocation rule in `skills/design-issue/SKILL.md`. | 2026-12-21 |
 | Neither issue-link command matches a Codex rule on this laptop. | Checked `deno task block-issue` and `deno task unblock-issue` as data with `codex execpolicy check` against both installed rules files. Both returned an empty list. The worktree prefix starts with Git and cannot match either command. | 2026-12-24 |
 | Astra can review a file in a one-off background run that changes nothing and leaves its findings in a file. | Ran `codex exec` on Astra with `-s read-only` and `-o` on a small design with one planted contradiction: it exited 0 in 17 seconds, the findings file named the contradiction, its attempt to create a file was rejected, and the design's fingerprint was unchanged. | 2026-12-24 |
@@ -3081,7 +3094,7 @@ the day its check last ran.
 - The merge workflow that sets `Workflow Status`: `.github/workflows/issue-status-on-merge.yml` in each active repository.
 - The `Workflow Status` and `Priority` issue fields: the WebJamApps organization's issue fields, listed by `gh api orgs/WebJamApps/issue-fields`.
 - The personnel names and repository selection live in `skills/fix-labels/labels.yaml`. The label comparison and model list generation use `src/fix-labels/diff.ts`. The generated personnel list is `skills/fix-labels/personnel-labels.json`. The active inventory is `src/shared/repos.ts`.
-- The model-label rule's shared check and plan-cell reader: `src/shared/model_label_rule.ts`, reading the model-tier list from `skills/fix-labels/model-labels.json`; the rule itself is set by the tier-order design at `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`.
+- The model-label rule's shared check and plan-cell reader: `src/shared/model_label_rule.ts`, reading the model-tier list from `skills/fix-labels/model-labels.json`; the rule itself is set by the tier-order design at `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`.
 - The rendered Gate 2 plan: an HTML file beside the plan file, `~/Dropbox/web-jam-llms/<Theme>/<plan>.html`.
 - Codex's links to the skills: `~/.codex/skills`, and Codex session transcripts read for Gate 1 and removal verification: `~/.codex/sessions`.
 - Claude Code session transcripts read for Gate 1 and removal verification: `~/.claude/projects/`.
@@ -3220,6 +3233,7 @@ disappears.
 | 2.53.0 | 2026-12-21 | [opus 5.6 and sonnet 5.6](https://github.com/WebJamApps/web-jam-tools/issues/2469) | An outdated architect list could send a handoff to the wrong session. | Modified: [Files changed on every ordinary issue](#files-changed-on-every-ordinary-issue), [The model conducting the design](#the-model-conducting-the-design), [Phase 3 — Filing](#phase-3-filing), [Phase 4 — End-of-Run Memory Consume/Delete](#phase-4-end-of-run-memory-consumedelete), [Both Surfaces](#both-surfaces), [High-consequence Sol / Opus floor](#high-consequence-sol-and-opus-floor), [Load-bearing Premises](#load-bearing-premises) |
 | 2.54.0 | 2026-12-24 | Josh’s Director request | The issue links need no special Codex permission. Keep the explanation of command rules in one place. | Modified: [Blocked-by links on existing issues](#blocked-by-links-on-existing-issues), [Both Surfaces](#both-surfaces), [Load-bearing Premises](#load-bearing-premises) |
 | 2.55.0 | 2026-12-24 | [design issue gate 1 optional review by AI](https://github.com/WebJamApps/web-jam-tools/issues/2531) | Josh wants the choice of a second model's opinion on a design before he approves it. Other work also kept pulling a run away from its design, and another agent's message could pass as his approval. Josh wants the skill and its design to change together when he approves the plan. | Added: [Skill designs at Gate 2](#skill-designs-at-gate-2), [A second model's review at Gate 1](#a-second-models-review-at-gate-1), [Work that arrives during a run](#work-that-arrives-during-a-run), Modified: [Phase 2 — The Issue Plan](#phase-2-the-issue-plan), [The Gate 1 record](#the-gate-1-record), [Helper Scripts](#helper-scripts), [Both Surfaces](#both-surfaces), [Load-bearing Premises](#load-bearing-premises), [Where Things Live](#where-things-live) |
+| 2.56.0 | 2026-12-31 | Epic hierarchy | Keep independent work separate and prevent an Epic from becoming another issue’s child. | Added: [Epic hierarchy](#epic-hierarchy), Modified: [Epic or Flat](#epic-or-flat), [Priority Levels](#priority-levels), [Epics, repositories and sub-issues](#epics-repositories-and-sub-issues), [Priority eligibility cases](#priority-eligibility-cases), [Load-bearing Premises](#load-bearing-premises) |
 
 ## Verified Facts
 
@@ -3430,13 +3444,13 @@ body of a design document in the temporary root, and a branch that left `dev` at
 For the whole-file check use a skill containing this exact line:
 
 ~~~text
-Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.
+Requirements: `~/WebJamApps/web-jam-tools/skills/fix-pr/design.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.
 ~~~
 
 Each numbered input below is the complete body paragraph in a separate design fixture. Inputs 1, 2 and 3 pass. Inputs 4, 5 and 6 refuse because they expose at least twelve consecutive words from the skill in prose. Repeat input 1 with the checked skill pointing to `~/Dropbox/web-jam-llms/Token_Savings/example-design.md` to cover a second skill. Run the same extraction cases with the example on the checked side. For a wrapped example, assert the reported line number of a subsequent prose copy.
 
 ~~~text
-1. ``Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.``
+1. ``Requirements: `~/WebJamApps/web-jam-tools/skills/fix-pr/design.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.``
 2. Before ``sample ``` If this skill and that design ever disagree, stop and tell Josh; never pick one.`` after.
 3. Before ``sample `path`. If this skill and that design ever
    disagree, stop and tell Josh; never pick one.`` after.
@@ -3500,7 +3514,7 @@ Run every row of Model-label cases against the shared module and the issue-creat
 
 Missing or malformed model vocabulary refuses in the shared filing tools, naming the path. For an unreadable vocabulary the hook uses its workflow default and reports the read failure.
 
-| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from [Model-label cases](model-tier-order-1.31.0.md#model-label-cases)) |
+| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from [Model-label cases](model-tier-order-1.32.0.md#model-label-cases)) |
 |---|---|
 | `Helium` | Helium (single known model label from `model-labels.json`) |
 | `Terra / Sonnet` | Terra, Sonnet (slash-separated pair) |
@@ -4097,11 +4111,12 @@ Exercise the shared check in isolation, at plan lint, in dry runs and at applica
 
 | Proposed state or transition | Expected result |
 |---|---|
-| Two ordinary open Urgent Epics in one repository, one already live on page two | Refuse and identify both. Separate repositories pass. A closed Epic or pull request consumes no position. |
-| One counted Epic and two Urgent Epics awaiting design | Pass. Removing the design label from either extra Epic or converting another Urgent issue into a counted Epic conflicts. |
-| An exempt Epic has an open prerequisite or sits under a High Epic | Refuse Urgent in either case. |
+| With the limit set to one, two ordinary open Urgent Epics in one repository, one already live on page two | Refuse and identify both. Separate repositories pass. A closed Epic or pull request consumes no position. |
+| With the limit set to one, one counted Epic and two Urgent Epics awaiting design | Pass. Removing the design label from either extra Epic or converting another Urgent issue into a counted Epic conflicts. |
+| An exempt Epic has an open prerequisite | Refuse Urgent. |
 | A High child under a Medium Epic through a new link, an existing link or a move across repositories | Refuse. A Medium child passes. A parent reduction must include necessary descendant reductions. |
-| Urgent child under two nested counted Epics of one repository | No valid Urgent path. Across separate repositories the path passes when both positions are available and both ancestors are Urgent. |
+| A proposed parent link fails [Epic hierarchy](#epic-hierarchy) | Refuse before priority changes even with spare capacity. Repeat across repositories. |
+| Three independent qualifying Epics under a configured limit of three | Accept all three. Reject a fourth counted Epic in that repository. |
 | External waiting metadata on create or adding the external label to an Urgent issue | Reject Urgent. An approved High result passes. Clearing the label leaves the level alone. |
 | A High waiting issue needs a Low prerequisite under a Medium parent | Report the incompatible minimum and parent. A raise past the parent cannot be approved alone. |
 | Competing Epic appears after approval or the parent becomes unreadable | Refuse the stale change before writing. An unrelated label edit does not trigger a priority change. |

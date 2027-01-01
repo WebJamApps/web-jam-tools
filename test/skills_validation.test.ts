@@ -172,7 +172,7 @@ Deno.test("every text span removed from a shortened skill description appears wo
       'filter by +- 2 months gig spacing, trigger venue-mining when density is sparse, generate voice-rule-compliant pitches, record Gate 1 venue-set approval, hold Gate 2 draft copy review loop and record fingerprints (--record-gate2), dispatch approved batches (--send --confirm-drafts), and track venue replies (--replies). Triggered by /book-gig <weekend> [location], "book gig", or "book gigs".',
     ],
     "delegate": [
-      'Does NOT decide which tier a task belongs to (that routing table lives in ~/WebJamApps/web-jam-tools/docs/ai-team-playbook.md, migrating from global CLAUDE.md per web-jam-tools#115) — this skill only fires once a tier is chosen, so the mechanics of the handoff are never skipped. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".',
+      'Use the handoff procedure after choosing a tier under the linked model tier design. Triggered when a Fable/Opus session is about to do mechanical or contained-coding work itself, or Josh/the session says "delegate" or "hand off".',
     ],
     "draft-pr": [
       '(`Closes #N` by default; `Part of #N (local step after merge)` with `--local-step` for post-merge local installer or laptop steps; `Part of #N` with `--part-of` for partial PRs or standing run-log/epic issues). Use this to finish ANY coding task in a WebJamApps repo across Claude Code, agy, or Codex instead of calling `gh pr create` directly. Triggered when the user says "open a PR", "draft PR", "finish the task", or when you\'ve completed a coding task on a feature branch.',
@@ -934,30 +934,25 @@ Deno.test("skills/design-issue/SKILL.md contains absolute standing rule that ski
   );
 });
 
-Deno.test("skills/design-issue/SKILL.md contains Sized for Flash rule", async () => {
-  const designIssuePath = `${SKILLS_DIR}design-issue/SKILL.md`;
-  const text = await Deno.readTextFile(designIssuePath);
-
-  assertStringIncludes(text, "### Sized for Flash");
-  assertStringIncludes(
-    text,
-    "An issue's model label comes from the triage table in `docs/ai-team-playbook.md`; the sizing checklist below keeps the size limit for everyday coding tasks (`Flash`). Sizing is governed by the reviewer's burden in one sitting (Josh's per-sitting review burden) rather than raw file count.",
-  );
-  assertStringIncludes(text, "- one repo;");
-  assertStringIncludes(text, "- one layer — frontend or backend, not both;");
-  assertStringIncludes(
-    text,
-    "- roughly 600 changed lines or fewer (additions + deletions), excluding lockfiles and generated files;",
-  );
-  assertStringIncludes(text, "- no schema or data migration;");
-  assertStringIncludes(
-    text,
-    "- acceptance criteria provable by running that repo's own test / lint / build commands.",
-  );
-  assertStringIncludes(
-    text,
-    "Anything over the line is split into multiple issues, and **every split carries its dependencies** — linked natively via GitHub issue dependencies (`blocked_by`), without adding the redundant `Blocked` label.",
-  );
+Deno.test("Design Issue points to the sizing checklist in the published design", async () => {
+  const skill = await Deno.readTextFile("skills/design-issue/SKILL.md");
+  const sizing = skill.split("### Sizing work")[1]?.split("### Sized by Case List")[0];
+  assertExists(sizing);
+  assertStringIncludes(sizing, "../../publications/design-issue-2.56.0.md#sizing");
+  assertFalse(skill.includes("roughly 600 changed lines"));
+  const document = await Deno.readTextFile("publications/design-issue-2.56.0.md");
+  const section = document.split("### Sizing\n")[1].split("\n### ")[0].replace(/\s+/g, " ");
+  for (
+    const requirement of [
+      "reviewer's burden in one sitting",
+      "one repository",
+      "one layer, frontend or backend, not both",
+      "roughly 600 changed lines or fewer (additions plus deletions), excluding lockfiles and generated files",
+      "no schema or data migration",
+      "that repository's own test, lint or build commands",
+      "each carrying its dependencies, linked natively",
+    ]
+  ) assertStringIncludes(section, requirement);
 });
 
 Deno.test("skills/design-issue/SKILL.md contains Decision-Readiness rule", async () => {
@@ -1289,7 +1284,9 @@ Deno.test("skills/design-issue/SKILL.md contains Design Tiers and Delegation Rul
 });
 
 // web-jam-tools#1337 runs the same three-surface check for fix-pr.
-for (const skill of ["design-issue", "file-issue", "pr-review", "fix-pr", "director"]) {
+for (
+  const skill of ["design-issue", "file-issue", "pr-review", "fix-pr", "director", "backlog-groom"]
+) {
   const surfaces = skill === "director"
     ? "Claude Code and Codex with agy workers only"
     : "Claude Code, agy, and Codex";
@@ -1305,6 +1302,13 @@ for (const skill of ["design-issue", "file-issue", "pr-review", "fix-pr", "direc
         `${SKILLS_DIR}${skill}/SKILL.md`,
         join(fixtureCanonical, `skills/${skill}/SKILL.md`),
       );
+
+      if (skill === "fix-pr" || skill === "director" || skill === "backlog-groom") {
+        await Deno.copyFile(
+          join(root, `skills/${skill}/design.md`),
+          join(fixtureCanonical, `skills/${skill}/design.md`),
+        );
+      }
 
       // 1. Claude Code and agy installation
       const claudeDest = join(tempHome, ".claude/skills");
@@ -1390,10 +1394,32 @@ for (const skill of ["design-issue", "file-issue", "pr-review", "fix-pr", "direc
         "Codex skill must resolve into fixture canonical clone",
       );
 
+      if (skill === "fix-pr" || skill === "director" || skill === "backlog-groom") {
+        const links = skill === "director"
+          ? [claudeSymlink, codexSymlink]
+          : [claudeSymlink, agySymlink, codexSymlink];
+        for (const link of links) {
+          const installed = await Deno.readTextFile(join(link, "SKILL.md"));
+          const source = installed.match(/^Requirements: `(~\/[^\n`]+)`/m)?.[1];
+          assertExists(source, link);
+          assertEquals(source, `~/WebJamApps/web-jam-tools/skills/${skill}/design.md`);
+          const file = join(tempHome, source.slice(2));
+          assertEquals(await Deno.realPath(join(link, "design.md")), file);
+          assertStringIncludes(
+            await Deno.readTextFile(file),
+            skill === "fix-pr"
+              ? "## The push"
+              : skill === "backlog-groom"
+              ? "## The Priority check"
+              : "## Review and notification",
+          );
+        }
+      }
+
       const publications = skill === "pr-review"
-        ? ["pr-review-2.13.0.md", "model-tier-order-1.31.0.md"]
+        ? ["pr-review-2.14.0.md", "model-tier-order-1.32.0.md"]
         : skill === "design-issue" || skill === "file-issue"
-        ? ["design-issue-2.55.0.md"]
+        ? ["design-issue-2.56.0.md"]
         : [];
       if (publications.length) {
         await Deno.mkdir(join(fixtureCanonical, "publications"));
@@ -1544,6 +1570,8 @@ Deno.test("skills/design-issue/SKILL.md creates undated design documents consist
     text,
     "Design documents (`<topic>-design.md`) are permanent architectural records",
   );
+  assertStringIncludes(text, "../../publications/design-issue-2.56.0.md#skill-designs-at-gate-2");
+  assertFalse(text.includes("The skill never archives, moves or deletes a design document"));
 });
 
 Deno.test("skills/design-issue/SKILL.md contains load-bearing-premises pointers (web-jam-tools#1700)", async () => {
@@ -1709,7 +1737,7 @@ Deno.test("skills/work-issue/SKILL.md keeps the unmet-blocker and Codex author s
 
 Deno.test("pr-review uses the tier design for reviewer selection", async () => {
   const text = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(text, "model-tier-order-1.31.0.md");
+  assertStringIncludes(text, "model-tier-order-1.32.0.md");
   assertStringIncludes(text.replace(/\s+/g, " "), "How the order is used");
 });
 
@@ -1728,7 +1756,7 @@ Deno.test("delegate points to current routing and complete procedural templates"
   const reference = await Deno.readTextFile("docs/skills/delegate.md");
   assertStringIncludes(
     skill,
-    "~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
+    "~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md",
   );
   for (
     const section of [
@@ -1783,89 +1811,21 @@ Deno.test("delegate points to current routing and complete procedural templates"
   assertStringIncludes(skill, '--author "Claude Code — Opus 4.8"');
 });
 
-// --- Historical tier-order pin in the playbook (web-jam-tools#1134) ---
-//
-// The tier order across all seven model labels is:
-// Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus (Sol, Astra, and Sonnet share a rung).
-// Stated in docs/ai-team-playbook.md; delegate points to the current design.
-// Must fail on any other tier-order line in that file.
-
-const EXPECTED_TIER_ORDER = "Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus";
-const TIER_ORDER_FILES = [
-  "docs/ai-team-playbook.md",
-];
-
-function assertTierOrder(text: string, file: string): void {
-  // Ignore Markdown emphasis and code spans; whitespace may include a wrapped line.
-  // Match every chain of at least three tier names, including the retired Flash levels.
-  const orders = text.replace(/[`*]/g, "").match(
-    /\b(?:Haiku|Luna|Flash(?:\s+(?:Med|Medium|High))?|Sol|Astra|Sonnet|Opus)\b(?:\s*[→=]\s*(?:Haiku|Luna|Flash(?:\s+(?:Med|Medium|High))?|Sol|Astra|Sonnet|Opus)\b){2,}/g,
-  ) ?? [];
-  assert(orders.length > 0, `${file} must state the tier order`);
-  for (const order of orders) {
-    const normalized = order.replace(/\s+/g, " ").replace(/\s*([→=])\s*/g, " $1 ");
-    assertEquals(normalized, EXPECTED_TIER_ORDER, `${file} must state only the current tier order`);
-  }
-}
-
-Deno.test(
-  "playbook tier-order pin states Luna → Haiku → Flash → Sol = Astra = Sonnet → Opus",
-  async () => {
-    for (const file of TIER_ORDER_FILES) {
-      const text = await Deno.readTextFile(file);
-      assertTierOrder(text, file);
-    }
-  },
-);
-
-Deno.test("tier-order check accepts Markdown and whitespace variations of the current order", () => {
+Deno.test("the playbook links to the published tier and triage sections without local copies", async () => {
+  const text = await Deno.readTextFile("docs/ai-team-playbook.md");
+  const master = "publications/model-tier-order-1.32.0.md";
+  const design = await Deno.readTextFile(master);
   for (
-    const text of [
-      EXPECTED_TIER_ORDER,
-      "**Tier order: `Luna`→`Haiku` → `Flash` → `Sol`=`Astra` = `Sonnet` → `Opus`.**",
-      "Luna  → Haiku\t→ Flash →\n  Sol = Astra = Sonnet → Opus",
-      `${EXPECTED_TIER_ORDER}\n${EXPECTED_TIER_ORDER}`,
-      `${EXPECTED_TIER_ORDER}\nA workflow hands off Flash → Sonnet.`,
+    const [anchor, heading] of [
+      ["the-tier-order", "## The tier order"],
+      ["triage-which-label-an-issue-gets", "### Triage: which label an issue gets"],
+      ["label-to-model-names", "### Label-to-model names"],
     ]
   ) {
-    assertTierOrder(text, "fixture.md");
+    assertStringIncludes(text, `(../${master}#${anchor})`);
+    assertStringIncludes(design, heading);
   }
-});
-
-Deno.test("tier-order check refuses missing orders", () => {
-  for (const text of ["", "No tier order here.", "Flash → Sonnet"]) {
-    assertThrows(() => assertTierOrder(text, "fixture.md"), Error, "must state the tier order");
-  }
-});
-
-Deno.test("tier-order check rejects any different chain alongside the correct order in each file", async () => {
-  const differentOrders = [
-    "Haiku → Flash → Sonnet → Sol → Opus",
-    "Haiku→Flash Med→Flash→Sonnet→Opus",
-    "`Haiku`  →  `Flash Med` →\n `Flash` → `Sonnet` → `Opus`",
-    "Flash Med → Flash → Sonnet → Opus",
-    "Luna → Haiku → Flash → Sol → Sonnet → Astra → Opus",
-    "Luna → Haiku → Flash → Sol = Astra → Sonnet → Opus",
-    "Luna → Haiku → Flash → Sol = Sonnet = Astra → Opus",
-    "Luna → Flash → Sol = Astra = Sonnet → Opus",
-    `${EXPECTED_TIER_ORDER} → Haiku`,
-  ];
-  for (const file of TIER_ORDER_FILES) {
-    const text = await Deno.readTextFile(file);
-    for (const different of differentOrders) {
-      // The unmodified file still contains the correct line: adding a second order must fail.
-      assertThrows(
-        () => assertTierOrder(`${text}\nTier order: ${different}.`, file),
-        Error,
-        `${file} must state only the current tier order`,
-      );
-    }
-    assertThrows(
-      () => assertTierOrder(text.replace(EXPECTED_TIER_ORDER, differentOrders[0]), file),
-      Error,
-      `${file} must state only the current tier order`,
-    );
-  }
+  assertFalse(/Luna\s*→\s*Haiku|\| Kind of work \| Label \|/.test(text));
 });
 
 Deno.test(
@@ -2413,12 +2373,12 @@ export function assertBacklogGroomRules(text: string): void {
   // 9. Does not restate the level tests, the shares or the ranking
   assertStringIncludes(
     text,
-    'what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.55.0.md`',
+    'what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`',
     "skills/backlog-groom/SKILL.md must point to Priority Levels in design-issue and file-issue design",
   );
   assertStringIncludes(
     text,
-    'the shares, the ranking, and the focus are in "The Priority check" in `~/Dropbox/web-jam-llms/Token_Savings/backlog-groom-design.md`',
+    'the shares, the ranking, and the focus are in "The Priority check" in `~/WebJamApps/web-jam-tools/skills/backlog-groom/design.md`',
     "skills/backlog-groom/SKILL.md must point to The Priority check in backlog-groom design",
   );
   assertFalse(
@@ -2614,7 +2574,7 @@ Deno.test(
 );
 
 function assertModelLabelGuidance(skill: string, text: string): void {
-  assertStringIncludes(text, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(text, "model-tier-order-1.32.0.md");
   for (
     const stale of [
       "exactly one label from",
@@ -2649,7 +2609,7 @@ Deno.test("filing skills point to the tier-order design and preserve paired lane
     assertThrows(() =>
       assertModelLabelGuidance(
         skill,
-        text.replaceAll("model-tier-order-design-2026-10-02.md", "missing"),
+        text.replaceAll("model-tier-order-1.32.0.md", "missing"),
       )
     );
     assertThrows(() =>
@@ -2658,42 +2618,21 @@ Deno.test("filing skills point to the tier-order design and preserve paired lane
   }
 });
 
-Deno.test("docs/ai-team-playbook.md and skills: triage issues to model labels by kind of work (web-jam-tools#1203)", async () => {
-  const playbook = await Deno.readTextFile("docs/ai-team-playbook.md");
-
-  // 1. docs/ai-team-playbook.md contains header line | Kind of work | Label |
-  assertStringIncludes(playbook, "| Kind of work | Label |");
-
-  // A row for each of the five kinds of work with its label cell
-  const kindsOfWork = [
-    { kind: "Mechanical one-off", label: "`Luna` or `Haiku`" },
-    { kind: "Logic- and safety-heavy coding", label: "`Sol` or `Sonnet`" },
-    { kind: "All other coding", label: "`Flash`" },
-    { kind: "Design, and coding whose list of cases cannot be closed", label: "`Opus`" },
-    { kind: "Recording", label: "`Astra`, only when Josh names it" },
-  ];
-  for (const { kind, label } of kindsOfWork) {
-    assert(playbook.includes(kind), `docs/ai-team-playbook.md must contain kind of work: ${kind}`);
-    const row = playbook.split("\n").find((l) => l.includes(kind) && l.includes(label));
-    assert(
-      row,
-      `docs/ai-team-playbook.md must contain row with kind '${kind}' and label '${label}'`,
-    );
-  }
-
-  // Four-point definition
+Deno.test("skills use the published triage table (web-jam-tools#1203)", async () => {
+  const tier = "publications/model-tier-order-1.32.0.md";
+  const design = await Deno.readTextFile(tier);
+  assertStringIncludes(design, "| Kind of work | Label |");
   for (
-    const def of [
-      "changes a guard, hook, matcher, filter, regular expression or permission rule",
-      "sends, writes or deletes something outside the repo",
-      "changes login, permissions or the handling of credentials",
-      "acceptance criteria list cases that a resolver, a classifier or a change of state has to get right",
+    const kind of [
+      "Mechanical one-off",
+      "Everyday coding",
+      "Shared-lane coding",
+      "High-consequence or hardest coding",
+      "Recording",
     ]
   ) {
-    assertStringIncludes(playbook, def);
+    assertStringIncludes(design, "| " + kind);
   }
-
-  // 2. skills/file-issue, design-issue, delegate, backlog-groom each contain docs/ai-team-playbook.md and "triage table"
   const skills = [
     "skills/file-issue/SKILL.md",
     "skills/design-issue/SKILL.md",
@@ -2706,8 +2645,8 @@ Deno.test("docs/ai-team-playbook.md and skills: triage issues to model labels by
     const text = await Deno.readTextFile(file);
     assertStringIncludes(
       text,
-      "docs/ai-team-playbook.md",
-      `${file} must contain docs/ai-team-playbook.md`,
+      tier,
+      `${file} must link to the published routing table`,
     );
     assertStringIncludes(text, "triage table", `${file} must contain 'triage table'`);
     assertFalse(
@@ -2716,19 +2655,17 @@ Deno.test("docs/ai-team-playbook.md and skills: triage issues to model labels by
     );
   }
 
-  // 3. skills/design-issue/SKILL.md sends guard, hook and matcher work to Sol or Sonnet and keeps Opus escalation
+  // 3. The tier design owns assignment and escalation for case-list work.
   const designIssueText = await Deno.readTextFile("skills/design-issue/SKILL.md");
   const caseListPassage = designIssueText.split("### Sized by Case List, Not Diff")[1]?.split(
     "### Closeable, Always",
   )[0];
-  assert(caseListPassage, "Missing Sized by Case List, Not Diff section");
-  assertStringIncludes(caseListPassage, "Sol");
-  assertStringIncludes(caseListPassage, "Sonnet");
-  assertStringIncludes(caseListPassage, "Opus");
-  assert(
-    caseListPassage.includes("`Sol` or `Sonnet`") || caseListPassage.includes("Sol or Sonnet"),
-    "design-issue passage must route to Sol or Sonnet",
+  assertExists(caseListPassage);
+  assertStringIncludes(
+    caseListPassage,
+    "../../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets",
   );
+  assertFalse(/\b(?:Sol|Sonnet|Opus)\b/.test(caseListPassage));
 
   // 4. skills/backlog-groom/SKILL.md states that it compares each open coding issue's label with the triage table and proposes a relabel per issue, asking Josh per item
   const backlogGroomText = await Deno.readTextFile("skills/backlog-groom/SKILL.md");
@@ -2781,9 +2718,22 @@ const FIX_PR_PUSH =
   'deno task --config ~/WebJamApps/web-jam-tools/deno.json push --repo-dir "$PWD" --fix-comment';
 
 const FIX_PR_RULES: ReadonlyArray<[string, string]> = [
-  ["selected fixer", "Whatever model runs this session does the work."],
-  ["push owner", "this session keeps step 6, since only the session Josh typed into may push."],
-  ["signed comment", "Its final line is the signature, `🤖 Fixed by <tool> — <model>`."],
+  ["selected fixer", "[Which model does the fix](./design.md#which-model-does-the-fix)"],
+  [
+    "push owner",
+    "[Who publishes a delegated repair](./design.md#who-publishes-a-delegated-repair)",
+  ],
+  ["Claude Code owner", "[Claude Code repair helpers](./design.md#claude-code-repair-helpers)"],
+  ["helper recovery", "[Recovering a helper comment](./design.md#recovering-a-helper-comment)"],
+  [
+    "Terra push owner",
+    "[Terra publishes its own repair](./design.md#terra-publishes-its-own-repair)",
+  ],
+  [
+    "Terra refusal",
+    "For Terra, stop before edits if the required launcher or comment recovery is unavailable.",
+  ],
+  ["signed comment", "[The comment](./design.md#the-comment)"],
   ["helper he did not ask for", "A helper exists only when the call asks for one by model."],
   [
     "agy helper",
@@ -3041,16 +2991,65 @@ Deno.test("fix-pr rule check fails when the review findings helper or fail-close
   );
 });
 
+Deno.test("fix-pr ships the public design with its instructions and guard references", async () => {
+  const design = await Deno.readTextFile(`${SKILLS_DIR}fix-pr/design.md`);
+  assertStringIncludes(FIX_PR_TEXT, "[Fix PR design](./design.md)");
+  assertStringIncludes(FIX_PR_TEXT, "If the file is missing or unreadable, stop");
+  assertStringIncludes(
+    FIX_PR_TEXT,
+    "https://github.com/WebJamApps/web-jam-tools/blob/dev/skills/fix-pr/design.md",
+  );
+  for (
+    const heading of [
+      "Revision History",
+      "What it is",
+      "What happens when the operator types it",
+      "Protecting the reviewer before a repair",
+      "Who publishes a delegated repair",
+      "Claude Code repair helpers",
+      "Publishing a verified handoff",
+      "Recovering a helper comment",
+      "Terra publishes its own repair",
+      "Proving who runs the command",
+      "Recovering a missing Terra comment",
+      "The push",
+      "The comment",
+      "Both surfaces — Claude Code, agy and Codex",
+      "Load-bearing premises",
+    ]
+  ) {
+    assert(
+      design.split("\n").some((line) => line === "## " + heading || line === "### " + heading),
+      heading,
+    );
+  }
+  assertFalse(/^>|^#+ .*\b(?:verbatim|decision record)\b|~\/Dropbox\//im.test(design));
+  for (
+    const path of [
+      "docs/cross-ai-rules.md",
+      "docs/safety-rules.md",
+      "skills/draft-pr/SKILL.md",
+      "skills/work-issue/SKILL.md",
+      "codex/rules/web-jam-tools.rules",
+    ]
+  ) {
+    assertStringIncludes(
+      await Deno.readTextFile(path),
+      "~/WebJamApps/web-jam-tools/skills/fix-pr/design.md",
+    );
+  }
+});
+
 Deno.test("skills/fix-pr/SKILL.md names its design and carries no revision or version (web-jam-tools#1998)", () => {
   assertStringIncludes(
     FIX_PR_TEXT.replace(/\s+/g, " "),
-    "Requirements: `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.",
+    "Requirements: `~/WebJamApps/web-jam-tools/skills/fix-pr/design.md`. If this skill and that design ever disagree, stop and tell Josh; never pick one.",
   );
   assert(!FIX_PR_TEXT.includes("(revision"));
   assert(!/^\s*version:/m.test(FIX_PR_TEXT.split("---")[1]));
 });
 
-// web-jam-tools#1954: "The version check" in pr-review-self-posting-design-2026-08-22.md —
+// web-jam-tools#1954: "The version check" in publications/pr-review-2.14.0.md —
 // web-jam-tools has no per-PR deno.json version bump; the one-bump rule is package.json's.
 Deno.test("no skill or rule tells an agent to bump deno.json per PR in web-jam-tools", async () => {
   const files = [
@@ -3080,4 +3079,20 @@ Deno.test("no skill or rule tells an agent to bump deno.json per PR in web-jam-t
     delegate,
     'web-jam-tools has no per-PR bump: leave\n  `deno.json`\'s `"version"` untouched.',
   );
+});
+
+Deno.test("planners, filing, grooming and Director use one Epic hierarchy rule", async () => {
+  const owner = "publications/design-issue-2.56.0.md";
+  const design = await Deno.readTextFile(owner);
+  assertEquals(design.match(/^### Epic hierarchy$/gm)?.length, 1);
+  assertStringIncludes(design, "An Epic is always a top-level issue.");
+  for (const skill of ["design-issue", "file-issue", "director", "backlog-groom"]) {
+    const entry = await Deno.readTextFile(`skills/${skill}/SKILL.md`);
+    assertStringIncludes(entry, owner + "#epic-hierarchy");
+    if (skill === "director" || skill === "backlog-groom") {
+      const consumer = await Deno.readTextFile(`skills/${skill}/design.md`);
+      assertStringIncludes(consumer, owner + "#epic-hierarchy");
+      assertFalse(/(?:repeat for|follow|for each) nested epics/i.test(entry + consumer));
+    }
+  }
 });

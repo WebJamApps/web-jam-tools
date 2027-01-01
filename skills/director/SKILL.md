@@ -5,8 +5,9 @@ description: Coordinate an Epic, a repository's Urgent issues, or its open pull 
 
 # Director
 
-Requirements: `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`. Read the
-linked model tier design too. If a design cannot be read or the instructions conflict, stop and
+Requirements: `~/WebJamApps/web-jam-tools/skills/director/design.md`. Read the
+[Director design](./design.md) and the [model tier design](../../publications/model-tier-order-1.32.0.md)
+at `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. If a design cannot be read or the instructions conflict, stop and
 report the missing file or discrepancy.
 
 Coordinate the scope Josh requested, preserve work in progress and bring questions, approvals and
@@ -69,7 +70,9 @@ For an Epic design assessment, read the current issue and its linked local desig
 `challenge-epic <run-id> <repo> <issue> <absolute-design-path>`, verify that they agree, and pass
 `{"digest":"<challenge digest>","agrees":true}` on stdin to `attest-epic` with the same four
 arguments. If they disagree or cannot be read, stop and report the discrepancy. A changed issue,
-design or session invalidates the assessment. Repeat for nested Epics.
+design or session invalidates the assessment. Before expanding the selection or resuming work,
+check [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy)
+in `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`.
 
 For a closed child, inspect its acceptance criteria and supporting work. Use
 `challenge-closed
@@ -324,7 +327,11 @@ body file. Finish with `finish-pr <run-id>
 `prepare-pr`, spawn the returned task, and observe its session before it posts. A failed or
 uncertain guarded post remains on hold; do not retry it without reconciling the saved state.
 
-For an unowned same-repository PR that needs repair, first run
+Before any repair assignment, follow [Review and notification](./design.md#review-and-notification)
+and the [Fix PR target check](../fix-pr/design.md#protecting-the-reviewer-before-a-repair).
+Apply [replacement selection](../../publications/model-tier-order-1.32.0.md#choosing-a-replacement-or-repair-worker-for-director)
+to any excluded candidate. Verify the publisher under [Approval for a force push](./design.md#approval-for-a-force-push).
+For an unowned same-repository PR that passes, run
 `prepare-repair-checkout <run-id> <repo> <pr>`. Director reserves the PR, checks its current refs
 and creates the returned isolated checkout without replacing an existing branch or directory. It can
 reuse the same clean checkout after a verified stopped repair. Use that exact path with `prepare-pr`

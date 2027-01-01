@@ -1,7 +1,7 @@
 /**
  * src/director/local_work.ts — what this computer still holds of a draft that Josh hands over
  * ("Handing over a standalone draft" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * `skills/director/design.md`).
  *
  * Nothing here changes a checkout or a session. A check that cannot be read holds the draft.
  */

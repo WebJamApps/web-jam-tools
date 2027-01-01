@@ -1,7 +1,7 @@
 // migrate.ts — web-jam-tools#2396
 //
 // Resumable repository-label migration CLI implementing "Replacing the
-// Hydrogen label" from model-tier-order-design-2026-10-02.md.
+// Hydrogen label" from publications/model-tier-order-1.32.0.md.
 //
 // Separates four distinct stages:
 //   - preview:  read-only inventory of --from / --to labels and paginated open issues

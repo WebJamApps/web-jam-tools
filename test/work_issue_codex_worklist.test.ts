@@ -133,6 +133,6 @@ Deno.test("surface roster and skill bodies include Codex", async () => {
   );
 
   // The tier-order design owns the model choices for every surface.
-  assertStringIncludes(workIssueText, "model-tier-order-design-2026-10-02.md");
+  assertStringIncludes(workIssueText, "model-tier-order-1.32.0.md");
   assertStringIncludes(workIssueText, "Codex and agy resolve their recorded session/conversation");
 });

@@ -2,7 +2,7 @@
  * Single authoritative per-terminal live-job limit, terminal origin verification,
  * per-conversation Antigravity liveness, and cross-run allowance reservation accounting
  * ("Counting live work in a terminal", "When another Director owns the work", and
- * "Two Directors using Neon" in `astra-epic-urgent-issues-design.md`).
+ * "Two Directors using Neon" in `skills/director/design.md`).
  */
 import { CLAUDE_WINDOWS_REQUIRED, readClaudeCapacity } from "./claude_capacity.ts";
 import { readCodexBalances } from "./codex_capacity.ts";

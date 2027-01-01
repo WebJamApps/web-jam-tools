@@ -4,7 +4,7 @@
  * The form guards shared by all four `deno task` GitHub-write CLIs
  * (post-pr-review, post-pr-comment, post-issue-comment, edit-issue). Per the
  * design's boundary (§4 of
- * ~/Dropbox/web-jam-llms/Token_Savings/pr-review-self-posting-design-2026-08-22.md):
+ * publications/pr-review-2.14.0.md):
  * these guards check that a body is well-formed and safe to publish. They
  * never check whether its findings are correct — that stays the reviewing
  * model's job, never the transport's.

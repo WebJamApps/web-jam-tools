@@ -4,7 +4,7 @@ import { authorizationEntries, UncertainAuthorship } from "./agent_messages.ts";
  *
  * Requirements: ~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md (revision 1.3.0),
  * "Opus coding and Josh’s choice of Fable" and "The delegation gate's Bash writes"; typed fix-pr
- * authorization is also specified in ~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md.
+ * authorization is also specified in ~/WebJamApps/web-jam-tools/skills/fix-pr/design.md.
  *
  * hooks/opus-delegation-gate.sh makes the cheap exits itself (a subagent call outside auto mode, no
  * target path, a path outside any git working tree) and pipes every remaining PreToolUse payload to

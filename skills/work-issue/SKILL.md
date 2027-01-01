@@ -24,7 +24,7 @@ Then check the model labels ("Model Label Check & Approval") and follow "## Step
 
 ## Model Label Check & Approval
 
-Lanes and working-model tracking follow `~/Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md`, "How the order is used" and "Issue labels follow the working model". If that path cannot be read, STOP and say so.
+Lanes and working-model tracking follow `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, "How the order is used" and "Issue labels follow the working model". If that path cannot be read, STOP and say so.
 
 1. Read the issue's known model labels and determine the executing model; use "How the order is used" in the tier-order design above for the eligible coding lanes and Josh's choice of Fable. Unknown labels grant no eligibility.
 2. Execute directly in an eligible current session. Claude Code may delegate to an eligible labeled tier; Sonnet work selected within agy stays in agy ("Sonnet work inside agy" in the tier-order design), never an Anthropic-billed Claude Code helper. Keep every surface’s approval and helper-ancestry checks.
@@ -224,7 +224,7 @@ When an issue's deliverables are strictly external documents (such as manual ver
 7. Do **not** switch branches or add dependencies. When lint and tests are green,
    push the feature branch using `deno task push` on every surface (Claude Code, agy, and Codex alike).
    Use the shared config invocation below from `REPO_DIR`, even when the target repo has no Deno config or `push` task, and pass the feature worktree with `--repo-dir "$PWD"`; do not change into the web-jam-tools main clone to push. See `~/WebJamApps/web-jam-tools/skills/draft-pr/SKILL.md` for the shared push step.
-   For force pushes, follow “The push” in `~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md`.
+   For force pushes, follow “The push” in `~/WebJamApps/web-jam-tools/skills/fix-pr/design.md`.
    Finish by opening a draft PR:
 
    ```sh

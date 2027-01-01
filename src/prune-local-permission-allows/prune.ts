@@ -10,7 +10,7 @@ export const R5_BLANKET_WILDCARDS = [
 ];
 
 // web-jam-tools#685, §3a of
-// ~/Dropbox/web-jam-llms/Token_Savings/pr-review-self-posting-design-2026-08-22.md:
+// publications/pr-review-2.14.0.md:
 // these two pre-approve EVERY task in deno.json and every script in
 // package.json — including the four named ALLOW_RULES entries
 // scripts/install-hooks.sh now registers for the guarded gh-write commands.

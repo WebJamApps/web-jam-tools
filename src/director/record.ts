@@ -1,6 +1,6 @@
 /**
  * src/director/record.ts — the private run record in "Recovery after interruptions" and the worker
- * ownership in "Both surfaces" (`~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * ownership in "Both surfaces" (`skills/director/design.md`).
  *
  * The record keeps the run's scope, issues, cross-repository dependencies, assignments with their
  * worker and session references, worktrees and pull requests, pending questions, decisions and

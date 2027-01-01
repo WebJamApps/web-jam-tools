@@ -3,7 +3,7 @@
  *
  * The one pure, synchronous `/fix-pr` target parser, shared by `scripts/push.ts`,
  * `scripts/resolve-fix-pr-target.ts` (through `hooks/lib/fix_run.ts`) and Claude Code's
- * `hooks/lib/opus_gate.ts`. Design: ~/Dropbox/web-jam-llms/Token_Savings/fix-pr-design-2026-10-10.md
+ * `hooks/lib/opus_gate.ts`. Design: ~/WebJamApps/web-jam-tools/skills/fix-pr/design.md
  * (revision 1.10.0), "Parsing the pull request target anywhere in the call" and "Accepting CircleCI
  * build and job links".
  *

@@ -1,6 +1,6 @@
 /**
  * src/director/draft_release.ts — an author hands its finished draft to Director ("Handing over a
- * standalone draft" in `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * standalone draft" in `skills/director/design.md`).
  *
  * The release covers one pull request, branch and commit. Director checks it all again before it
  * assigns work.

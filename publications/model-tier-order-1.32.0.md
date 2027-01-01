@@ -1,6 +1,6 @@
 # Model tier order
 
-**WebJamApps · Public edition · 1.31.0 · December 24, 2026**
+**WebJamApps · Public edition · 1.32.0 · December 31, 2026**
 
 An issue label answers “Who can take this work?” A pull request signature answers
 “Who actually did it?” The difference matters when choosing an independent reviewer.
@@ -14,22 +14,26 @@ qualify a reviewer.
 | Decision | Where to look |
 | --- | --- |
 | Which model can handle the task? | [Triage](#triage-which-label-an-issue-gets) and [models on hold](#models-on-hold) |
-| Which combinations can be filed? | [Model-label cases](#model-label-cases) and [the filing workflow](design-issue-2.55.0.md#the-model-label-rule) |
+| Which combinations can be filed? | [Model-label cases](#model-label-cases) and [the filing workflow](design-issue-2.56.0.md#the-model-label-rule) |
 | Who can review or repair the work? | [How the order is used](#how-the-order-is-used) and [handoffs](#applying-a-quota-fallback) |
 | What changes with effort? | [High and xhigh](#high-and-xhigh) and [local repair evidence](#evidence-from-local-repairs) |
 | How did the policy change? | [Revision history](#revision-history) |
 
-This edition describes the design as of December 24. Some changes were still rolling out.
+This edition describes the design as of December 31. Some changes were still rolling out.
 Scores, prices and availability reflect the measurements and assumptions recorded at the time.
 Director is the coordinator that assigns issues and tracks reviews. A rung measures review
 rank. A lane groups the workers eligible for a kind of task. The operator is the person
 who authorizes the work. Examples use `Human` for a manual assignment.
 
 Private discussions, decision logs, account details and machine records are omitted.
-The [issue design](design-issue-2.55.0.md) describes how the filing tools apply this policy.
+The [issue design](design-issue-2.56.0.md) describes how the filing tools apply this policy.
 For current operations, consult the installed skills and the operator’s instructions.
 
 ## The tier order
+
+The following line is compatibility input for the installed rank parser. Read it with the versioned rows below, including the Opus 5.6 promotion and the Hydrogen migration.
+
+**Luna → Haiku → Terra = Sonnet → Hydrogen → Sol = Opus → Astra = Neon = Carbon → Fable**
 
 The table gives the intended ranks, weakest first. The installed coordinator reads a compact rank list alongside the active label list. During [the Helium migration](#replacing-the-hydrogen-label), update both together. Move Opus to the architect rung when readers support 5.6 and [the holds](#models-on-hold). Resolve the single Sonnet label by [version and tool](#sonnet-and-helium-on-rung-4). Test each change independently and together.
 
@@ -85,9 +89,9 @@ Use Claude Opus 5.6 and Claude Sonnet 5.6 in Claude Code wherever the team selec
 
 For Sonnet on agy, see [version and rank](#sonnet-and-helium-on-rung-4) and [the separate allowance](#using-the-agy-claude-allowance-in-director). Check [Models on hold](#models-on-hold) before selecting any tool.
 
-For coordinator eligibility, invocation and authority, follow [Starting Director with Astra or Opus](../skills/director/SKILL.md).
+For coordinator eligibility, invocation and authority, follow [Starting Director with Astra or Opus](../skills/director/design.md#starting-director-with-astra-or-opus).
 
-The Claude Code identifiers are `claude-opus-5-6` and `claude-sonnet-5-6`. Use the exact ID for an automated launch. Verify the observed version on return. Retain the operator’s effort choice under [Choosing reasoning effort](#choosing-reasoning-effort). Resolve reviewer identity under [Identity and tier](pr-review-2.13.0.md#identity-and-tier).
+The Claude Code identifiers are `claude-opus-5-6` and `claude-sonnet-5-6`. Use the exact ID for an automated launch. Verify the observed version on return. Retain the operator’s effort choice under [Choosing reasoning effort](#choosing-reasoning-effort). Resolve reviewer identity under [Identity and tier](pr-review-2.14.0.md#identity-and-tier).
 
 Exercise a new issue, helper, draft, review, fix, quota transfer and restart with each exact ID. Check labels, signed authors and observed versions. Preserve a stopped 5.5 worker’s evidence and verify its outcome before assigning a successor. Never relabel that turn as 5.6. Reject an unexpected model before crediting a result. Check a positive balance for each held choice and confirm that planning, reservation and the final launch all exclude it.
 
@@ -106,7 +110,7 @@ Sonnet 5.6 in Claude Code can take [everyday and shared coding](#triage-which-la
 
 **One Sonnet label, two ranks.** Resolve the verified tool and version before matching a family name. Use Terra’s rank for agy `claude-sonnet-5-5-high` and for historical Sonnet 5.5 contributions. Use Helium’s rank for Claude Code `claude-sonnet-5-6`. Read the rank from the named peer in the [tier order](#the-tier-order). Keep the single GitHub label `Sonnet`. Preserve the tool and version from signed authorship and the verified handoff through planning, review, repairs and recovery. When the version affects eligibility and the evidence cannot establish it, resolve the missing evidence before dispatch.
 
-**Review by rank.** Determine whether the reviewer contributed using [Identity and tier](pr-review-2.13.0.md#identity-and-tier). Apply [the reviewer table](#how-the-order-is-used) to the eligible candidates. Test each Sonnet version against Helium and Terra in both directions, then check both versions against each other under [the model-switch cases](pr-review-2.13.0.md#validation-of-model-switch-eligibility).
+**Review by rank.** Determine whether the reviewer contributed using [Identity and tier](pr-review-2.14.0.md#identity-and-tier). Apply [the reviewer table](#how-the-order-is-used) to the eligible candidates. Test each Sonnet version against Helium and Terra in both directions, then check both versions against each other under [the model-switch cases](pr-review-2.14.0.md#validation-of-model-switch-eligibility).
 
 **Keep the scope after pickup.** File bounded work with `Helium`. A verified Claude Code Sonnet 5.6 worker may take it directly. Keep the original scope with the assignment when the [working label](#issue-labels-follow-the-working-model) changes to `Sonnet`. On a fresh pickup, check the issue requirements against [triage](#triage-which-label-an-issue-gets). A Sonnet label alone never downgrades bounded work to everyday coding. Test a restart after relabeling, a repair, an ordinary Terra issue and a Helium-only instruction. Confirm neither Terra nor agy Sonnet inherits shared work through the family label. Honor the [standing fallback](#helium-quota-fallback) separately.
 
@@ -148,11 +152,11 @@ Read each pair **High → xhigh**. For both current Claude releases see [Claude 
 
 Every skill and workflow recognizes Gemini Helium when the operator selects it in agy. The same identity follows a task from selection through any allowed handoff, review, repair and restart. Claude Code and Codex recognize Helium as an agy participant. A skill’s action permissions stay the same. See [Choosing reasoning effort](#choosing-reasoning-effort), [Starting helpers](#starting-helpers) and [Signing from agy’s model record](#signing-from-agys-model-record). Use [the reviewer table](#how-the-order-is-used) for each author.
 
-Check the same Helium identity at launch, in the session record, in an inherited helper, after a retry and on resume. Exercise [issue filing](design-issue-2.55.0.md#phase-3-filing), [backlog grooming](../skills/backlog-groom/SKILL.md), [work setup](../skills/work-issue/SKILL.md), a signed draft, an independent review, a repair and a [Gmail](../skills/handle-gmails/SKILL.md) run. In each permitted role, confirm that the selected model reaches the action and the resulting attribution agrees with the session. Repeat a disallowed action to check that recognizing the model grants no extra permission.
+Check the same Helium identity at launch, in the session record, in an inherited helper, after a retry and on resume. Exercise [issue filing](design-issue-2.56.0.md#phase-3-filing), [backlog grooming](../skills/backlog-groom/SKILL.md), [work setup](../skills/work-issue/SKILL.md), a signed draft, an independent review, a repair and a [Gmail](../skills/handle-gmails/SKILL.md) run. In each permitted role, confirm that the selected model reaches the action and the resulting attribution agrees with the session. Repeat a disallowed action to check that recognizing the model grants no extra permission.
 
 Use [Verifying the Helium rollout](#verifying-the-helium-rollout) to connect these workflow checks to the repository migration.
 
-Exercise [Choosing the Urgent queue](../skills/director/SKILL.md) with a Helium label filter, then with a Helium-only instruction. Check recovery after a label change, reviewer contention and an exhausted allowance against that section.
+Exercise [Choosing the Urgent queue](../skills/director/design.md#choosing-the-urgent-queue) with a Helium label filter, then with a Helium-only instruction. Check recovery after a label change, reviewer contention and an exhausted allowance against that section.
 
 The [Antigravity CLI](https://antigravity.google/docs/models/#gemini-helium) offers Low, Medium, High and xhigh. Its context limit is 512K. [The provider](https://antigravity.google/docs/plans/#baseline-quota) counts Helium, Hydrogen, Neon and Carbon against the same Gemini allowance. A change between them cannot restore exhausted capacity.
 
@@ -173,10 +177,10 @@ Helium replaces Hydrogen for new work. Retire Hydrogen from launchers, saved def
 Keep the rollout open until every native child closes and the related work has been checked against the installed tools. Use [label rules](#replacing-the-hydrogen-label). For each repository, report the installed revision, the initial inventory, changed and held assignments, verified label set and final rescan. Include repositories with zero transfers. Reconcile existing Helium labels and unrelated drift before crediting the result.
 
 1. **Check the shared workflows together.** Trace the installed rank and label readers through the playbook, worker selection, reviewer choice, plan validation, filing preview and the approved memory workflow for each tool. Exercise [Gemini Helium in Antigravity](#gemini-helium-in-antigravity) and confirm that a forbidden write stays forbidden. Check inherited helper identity during venue research with local data and the Gmail choice without sending mail. Preserve the original author of completed work.
-2. **Follow one real assignment through the controlled trial.** Start with an existing prerequisite draft using [Director’s issue links](../skills/director/SKILL.md). Verify the selected worker against the observed tool, model, effort and signed draft. Follow [the linked reservation trial](../skills/director/SKILL.md) through a changed target, a restart and a current independent review. Match the reviewer actually observed and the signed result to the same head and target. Verify one completed review for that revision and zero duplicate implementations.
+2. **Follow one real assignment through the controlled trial.** Start with an existing prerequisite draft using [Director’s issue links](../skills/director/design.md#existing-pull-requests-for-selected-issues). Verify the selected worker against the observed tool, model, effort and signed draft. Follow [the linked reservation trial](../skills/director/design.md#recognizing-the-reservation-just-made) through a changed target, a restart and a current independent review. Match the reviewer actually observed and the signed result to the same head and target. Verify one completed review for that revision and zero duplicate implementations.
 3. **Account for restrictions.** Apply [the selection rules](#applying-a-quota-fallback) throughout. Use simulated providers for repeatable regression checks. A fixture, an assigned label or an alternate worker cannot establish that a live Helium handoff succeeded. Keep the applicable live check open until the required participants are authorized and observed. A held assignment leaves independent verification available.
 
-The model workflow maintainers own this check when the shared readers change. A mismatch leaves the affected repository or workflow unverified. Director owns [review and notification](../skills/director/SKILL.md) and [Codex delivery evidence](../skills/director/SKILL.md).
+The model workflow maintainers own this check when the shared readers change. A mismatch leaves the affected repository or workflow unverified. Director owns [review and notification](../skills/director/design.md#review-and-notification) and [Codex delivery evidence](../skills/director/design.md#verifying-a-codex-follow-up).
 
 ### Coding work in the terminal
 
@@ -211,7 +215,7 @@ For Director, decide separately for coordination, implementation, review and rep
 
 ### Starting helpers
 
-Each workflow decides when to start a helper and which model does the work. See [Which model does the fix](../skills/fix-pr/SKILL.md) and [Which model does the run](../skills/backlog-groom/SKILL.md). For effort see [Choosing reasoning effort](#choosing-reasoning-effort).
+Each workflow decides when to start a helper and which model does the work. See [Which model does the fix](../skills/fix-pr/design.md#which-model-does-the-fix) and [Which model does the run](../skills/backlog-groom/SKILL.md). For effort see [Choosing reasoning effort](#choosing-reasoning-effort).
 
 | Tool | Native helper mechanism |
 |---|---|
@@ -231,7 +235,7 @@ Claude Code can already call a helper with Ultracode off. A dynamic workflow let
 | A large migration or a disputed bug | One requested workflow for independent checks | One helper can look for overlooked callers while another checks test coverage or tries to disprove the suspected cause. Keep the edits together once the evidence agrees. |
 | A series of broad, independent audits | Session Ultracode if the operator wants it for the whole series | Claude can plan another workflow for each substantial request. This saves repeated setup but can also spend the allowance again on a follow-up. |
 | A small issue, a failing test or a version conflict | Ordinary session | One person can follow the failing case through the change and rerun the test. Splitting this work repeats setup and adds handoffs. |
-| A formal pull request review or fix | The existing review or fix skill | Extra opinions do not establish independent authorship. Keep the review range, verdict and guarded post together. For a fix with Ultracode, see [Which model does the fix](../skills/fix-pr/SKILL.md). |
+| A formal pull request review or fix | The existing review or fix skill | Extra opinions do not establish independent authorship. Keep the review range, verdict and guarded post together. For a fix with Ultracode, see [Which model does the fix](../skills/fix-pr/design.md#which-model-does-the-fix). |
 | Design approvals and backlog changes | The existing skill | A workflow has no general pause for a human decision between stages. Return findings before a decision. Leave approval and any resulting writes with the skill. |
 
 **Did it improve coding results?** [StackChief’s controlled coding comparison](https://stackchief.com/blog/Best%20Claude%20Code%20Settings%202026:%20Effort,%20Models,%20Ultracode%20Benchmarked) held Opus 5.5 at medium effort for six tasks with three runs per setting. Only four tasks triggered workflows.
@@ -262,10 +266,10 @@ The skill maintainer keeps that division of work in the build instructions. The 
 
 ## How the order is used
 
-1. **Routing.** The architect who conducts the design follows [Architects for design-issue](#architects-for-design-issue). An implementation issue's model label names the lane that builds it. Opus can work either top coding label. Astra in Codex can also take that work under [Working a Sol or Opus issue on Astra](#working-a-sol-or-opus-issue-on-astra). Apply [Models on hold](#models-on-hold) before offering work. Use [version-specific eligibility](#sonnet-and-helium-on-rung-4) for Sonnet. Terra and both Sonnet versions can work everyday issues. `Carbon` is an on-demand agy specialist the operator chooses explicitly. No extra model labels or label-override approval are needed to choose within a multi-model lane, and no hook or skill may require them. Multiple labels are optional. How the filing tools apply model labels is designed in [The model-label rule](design-issue-2.55.0.md#the-model-label-rule). Work goes to the cheapest tier that can do the job right the first time. The triage table below names the label for each kind of work.
+1. **Routing.** The architect who conducts the design follows [Architects for design-issue](#architects-for-design-issue). An implementation issue's model label names the lane that builds it. Opus can work either top coding label. Astra in Codex can also take that work under [Working a Sol or Opus issue on Astra](#working-a-sol-or-opus-issue-on-astra). Apply [Models on hold](#models-on-hold) before offering work. Use [version-specific eligibility](#sonnet-and-helium-on-rung-4) for Sonnet. Terra and both Sonnet versions can work everyday issues. `Carbon` is an on-demand agy specialist the operator chooses explicitly. No extra model labels or label-override approval are needed to choose within a multi-model lane, and no hook or skill may require them. Multiple labels are optional. How the filing tools apply model labels is designed in [The model-label rule](design-issue-2.56.0.md#the-model-label-rule). Work goes to the cheapest tier that can do the job right the first time. The triage table below names the label for each kind of work.
    The valid shared-lane label set is `["Helium"]`. The valid everyday-lane label sets are `["Terra"]`, `["Sonnet"]` and `["Terra","Sonnet"]`, independent of order, and each permits the everyday workers. The valid top-lane label sets are `["Sol"]`, `["Opus"]` and `["Sol","Opus"]`, independent of order. Other known model labels (`Luna`, `Haiku`, `Astra`, `Neon`, `Carbon`) remain single-label choices. A set holding `Fable` can pass label validation without activating Fable. The mixed-lane refusal applies to sets without `Fable`. An unknown label never becomes permission to work the issue. The shared schema and issue-create guard accept these sets without an escalation reason, except that a set holding `Fable` needs one.
 2. **The issue names the model working it.** Once an agent starts work on an issue, the issue's model labels become the one label of the model doing the work, so the issue shows who took it and a second lane does not start it. "Issue labels follow the working model" below says how.
-3. **Review.** Use the actual author to pick the default reviewer. For automatic review, apply [Named-model eligibility](pr-review-2.13.0.md#named-model-eligibility) for identity, contributions, independence and the commit range. Require a rank at least as high as each contributor in that range. Recheck after a handoff or repair. Follow the operator’s direct review requests under the same policy. For a usage limit see [Applying a quota fallback](#applying-a-quota-fallback).
+3. **Review.** Use the actual author to pick the default reviewer. For automatic review, apply [Named-model eligibility](pr-review-2.14.0.md#named-model-eligibility) for identity, contributions, independence and the commit range. Require a rank at least as high as each contributor in that range. Recheck after a handoff or repair. Follow the operator’s direct review requests under the same policy. For a usage limit see [Applying a quota fallback](#applying-a-quota-fallback).
 
    | Author | Default reviewer |
    |---|---|
@@ -276,15 +280,19 @@ The skill maintainer keeps that division of work in the build instructions. The 
    | Hydrogen (historical work) | Astra through `$pr-review` in Codex. Opus through Claude Code is the second choice |
    | Sol (existing work) | Astra through `$pr-review` in Codex. Opus through `/pr-review` in Claude Code is the second choice |
    | Opus | Neon through `/pr-review` in agy. The operator may choose to review it personally |
-   | Astra | Neon through `/pr-review` in agy, or the operator |
+   | Astra | Claude Opus 5.6 through `/pr-review` in Claude Code |
    | Neon | Astra through `$pr-review` in Codex, or the operator |
    | Carbon | Astra through `$pr-review` in Codex, or Neon through `/pr-review` in agy, or the operator |
    | Fable (existing work) | The operator |
 
-4. **Fixing.** [Which model does the fix](../skills/fix-pr/SKILL.md) governs fix assignment, and [The comment](../skills/fix-pr/SKILL.md) specifies the signed record of the fix. [Reviewing another model’s fixes to a pull request you wrote](pr-review-2.13.0.md#reviewing-another-models-fixes-to-a-pull-request-you-wrote) governs the commit range for a subsequent review.
+   **Second review after fixes.** Keep the Astra row for every repaired head of an Astra-authored PR. Otherwise use the row of the highest-ranked contributor whose changes still need review. For a tie, consider the reviewers common to the tied rows in the order listed for the earliest outstanding contribution. Check independence and rank against everyone in the range. If the Astra row applies, keep its designated reviewer even during a Claude outage. Do not substitute Neon automatically. Hold only that assignment when the designated reviewer is unavailable or the rows have no common eligible choice. Keep unrelated work moving. Apply the same [independence and contribution checks](pr-review-2.14.0.md#named-model-eligibility) before assignment. If the designated reviewer cannot review independently, follow [Keeping a reviewer available](pr-review-2.14.0.md#keeping-a-reviewer-available).
+
+   **Routing trials.** A Terra repair on an Astra PR keeps the Astra row. Repeat with Claude unavailable and Neon available. Verify a hold. On a reviewed Terra PR with an outstanding Sonnet fix, use the Sonnet row. Add an unreviewed Astra behavioral change and verify the Astra row governs even if a later lower-ranked contributor also edits the branch. The original author remains Terra for [the repair target check](../skills/fix-pr/design.md#protecting-the-reviewer-before-a-repair). After an independent review covers the Astra fix, a fresh Terra-only change returns to the Terra row. In a separate trial add equally ranked contributors with no common reviewer and verify a hold.
+
+4. **Fixing.** [Which model does the fix](../skills/fix-pr/design.md#which-model-does-the-fix) governs fix assignment, and [The comment](../skills/fix-pr/design.md#the-comment) specifies the signed record of the fix. [Reviewing another model’s fixes to a pull request you wrote](pr-review-2.14.0.md#reviewing-another-models-fixes-to-a-pull-request-you-wrote) governs the commit range for a subsequent review.
 5. **The shared rung.** [Sonnet 5.6 and Helium](#sonnet-and-helium-on-rung-4) share Rung 4. Earlier Sol contributions count at Rung 5.
 6. **Everyday coding.** Terra and agy Sonnet 5.5 share Rung 3. Claude Code Sonnet 5.6 retains everyday eligibility.
-7. **The architect rung.** Opus, Astra, Neon and Carbon share Rung 6. Each can review an independent peer under item 3. Keep the defaults in the table. The operator selects Carbon explicitly. For work assignments see item 1. For coordinator privileges see [Starting Director with Astra or Opus](../skills/director/SKILL.md).
+7. **The architect rung.** Opus, Astra, Neon and Carbon share Rung 6. Each can review an independent peer under item 3. Keep the defaults in the table. The operator selects Carbon explicitly. For work assignments see item 1. For coordinator privileges see [Starting Director with Astra or Opus](../skills/director/design.md#starting-director-with-astra-or-opus).
 
 ## What it refuses to do
 
@@ -334,11 +342,11 @@ Coding belongs on the **top coding lane (`Sol` or `Opus`)** when **any** one of 
 - **Credential/auth, irreversible external mutation, or financial/tax math:** it changes login, OAuth, CORS, credential handling, email/outreach send paths, database writes/migrations, or accounting/tax/rustledger calculations (`src/accounting/*`);
 - **Open-ended or high-coherence scope:** its case list cannot be closed when the issue is written, or its non-test changed-line estimate exceeds about 350 lines.
 
-Bounded logic that does **not** trigger the `Sol` / `Opus` criteria above — such as standard `design:lint-*` rules, `render_design_doc`, `coverage-check`, `ubuntu-health`, `backlog-groom` ranking, `book-gig` reporting/UI, and ordinary >150–350 line features — stays on the **shared lane** under [Sonnet and Helium on Rung 4](#sonnet-and-helium-on-rung-4). Mechanical enforcement of the `Sol` / `Opus` path and size floor in the Gate 2 plan linter and filing commands is specified in [The model-label rule](design-issue-2.55.0.md#the-model-label-rule).
+Bounded logic that does **not** trigger the `Sol` / `Opus` criteria above — such as standard `design:lint-*` rules, `render_design_doc`, `coverage-check`, `ubuntu-health`, `backlog-groom` ranking, `book-gig` reporting/UI, and ordinary >150–350 line features — stays on the **shared lane** under [Sonnet and Helium on Rung 4](#sonnet-and-helium-on-rung-4). Mechanical enforcement of the `Sol` / `Opus` path and size floor in the Gate 2 plan linter and filing commands is specified in [The model-label rule](design-issue-2.56.0.md#the-model-label-rule).
 
-The design calls for one operational triage table in the team playbook. The `file-issue`, `design-issue`, `delegate` and `backlog-groom` skills point at it and carry no label list of their own. See [What it checks](../skills/backlog-groom/SKILL.md) for the backlog audit.
+This section owns the operational triage table. The `file-issue`, `design-issue`, `delegate` and `backlog-groom` skills point at it and carry no label list of their own. See [What it checks](../skills/backlog-groom/SKILL.md) for the backlog audit.
 
-See [Sizing](design-issue-2.55.0.md#sizing) for the definition of non-test lines and how the tools verify the estimate.
+See [Sizing](design-issue-2.56.0.md#sizing) for the definition of non-test lines and how the tools verify the estimate.
 
 Which labels need a written reason is set in "How the order is used", item 1: only a set holding `Fable` needs a reason.
 
@@ -404,7 +412,7 @@ Opus can implement the assignments in [How the order is used](#how-the-order-is-
 
 ### Architects for design-issue
 
-The operator can start an architect design session with Claude Opus 5.6 in Claude Code, GPT-6.3 Astra in Codex or Gemini 4 Neon in Antigravity. A direct invocation follows [The design-issue workflow](design-issue-2.55.0.md#the-model-conducting-the-design).
+The operator can start an architect design session with Claude Opus 5.6 in Claude Code, GPT-6.3 Astra in Codex or Gemini 4 Neon in Antigravity. A direct invocation follows [The design-issue workflow](design-issue-2.56.0.md#the-model-conducting-the-design).
 
 Astra shares Codex capacity with Sol, Terra and Luna. Neon shares the Gemini allowance with Helium. Opus shares Claude Code capacity with Sonnet and Haiku. When the operator accepts a design run, the reminder provides the command for the chosen session.
 
@@ -439,7 +447,7 @@ When the operator names an eligible issue with `$work-issue` in a GPT-6.3 Astra 
 
 **Eligibility.** Check the recorded worker against the current issue at setup. After validation, `canWorkModelLabels` also accepts Astra when the set of distinct model labels is nonempty and every member belongs to `TOP_MODEL_LABELS`. Keep the top label set and filing validation unchanged. A lone `Astra` still permits Astra alone. This permission works in one direction and grants nothing by rank. Apply the existing Fable rule to sets containing `Fable` and [Claiming an existing mixed-lane issue](#claiming-an-existing-mixed-lane-issue) to forbidden combinations. An unknown or retired model never supplies a match.
 
-**Attribution.** Follow [Issue labels follow the working model](#issue-labels-follow-the-working-model). A claim touches only model labels and leaves the issue author, priority and dependencies intact. An Astra implementation produces a draft signed `🤖 Work by Codex — GPT-6.3 Astra` and labeled `Astra`. Select the independent reviewer from [How the order is used](#how-the-order-is-used), item 3, using the contributors in the [review range](pr-review-2.13.0.md#reviewing-another-models-fixes-to-a-pull-request-you-wrote). A prior Sol assignment cannot make Astra its own reviewer. A later fix keeps its own credit.
+**Attribution.** Follow [Issue labels follow the working model](#issue-labels-follow-the-working-model). A claim touches only model labels and leaves the issue author, priority and dependencies intact. An Astra implementation produces a draft signed `🤖 Work by Codex — GPT-6.3 Astra` and labeled `Astra`. Select the independent reviewer from [How the order is used](#how-the-order-is-used), item 3, using the contributors in the [review range](pr-review-2.14.0.md#reviewing-another-models-fixes-to-a-pull-request-you-wrote). A prior Sol assignment cannot make Astra its own reviewer. A later fix keeps its own credit.
 
 **Cases.** Exercise each input independently with a recorded Codex session and simulated issue reads and edits. Use GPT-6.3 Astra High unless the row names a different worker. The examples assume all other checks pass unless stated.
 
@@ -490,7 +498,7 @@ The setup argument parser is built and tested against this closed literal case t
 
 ### Director assignment examples
 
-For each worker, choose the independent reviewer from [How the order is used](#how-the-order-is-used), item 3. Apply [triage](#triage-which-label-an-issue-gets), [effort](#choosing-reasoning-effort) and [Ultracode](#when-to-use-ultracode). For the order of work and reviewer availability see [Planning the whole Epic](../skills/director/SKILL.md).
+For each worker, choose the independent reviewer from [How the order is used](#how-the-order-is-used), item 3. Apply [triage](#triage-which-label-an-issue-gets), [effort](#choosing-reasoning-effort) and [Ultracode](#when-to-use-ultracode). For the order of work and reviewer availability see [Planning the whole Epic](../skills/director/design.md#planning-the-whole-epic).
 
 | Work | Worker | Allowance consideration |
 |---|---|---|
@@ -510,11 +518,11 @@ For new Director implementation work, apply the operator’s explicit model or t
 | `Terra` alone or with `Sonnet` on everyday work | Sonnet 5.6 in Claude Code or Sonnet 5.5 High on agy under [the allowance rule](#using-the-agy-claude-allowance-in-director) | Terra through Codex |
 | `Luna` alone | Haiku through Claude Code | Luna through Codex |
 
-Available means the tool supports the requested settings, its current allowance covers the planned work and an [independent reviewer](#how-the-order-is-used) is available. Compare eligible Sonnet versions by the work and review capacity available on each tool when [planning the whole Epic](../skills/director/SKILL.md). Skip an unverified Claude option. If no choice qualifies, follow [Usage limits](../skills/director/SKILL.md). Keep the existing [effort](#choosing-reasoning-effort) and [Ultracode](#when-to-use-ultracode) decisions.
+Available means the tool supports the requested settings, its current allowance covers the planned work and an [independent reviewer](#how-the-order-is-used) is available. Compare eligible Sonnet versions by the work and review capacity available on each tool when [planning the whole Epic](../skills/director/design.md#planning-the-whole-epic). Skip an unverified Claude option. If no choice qualifies, follow [Usage limits](../skills/director/design.md#usage-limits). Keep the existing [effort](#choosing-reasoning-effort) and [Ultracode](#when-to-use-ultracode) decisions.
 
-The operator authorizes both preferences at pickup. Use [ordinary setup](#issue-labels-follow-the-working-model) for Sonnet. Luna and Haiku remain separate single-label assignments. For Haiku, first claim the unstarted Luna issue and record the planned change in the [run record](../skills/director/SKILL.md). Recheck scope, eligibility, ownership and capacity, use the [guarded label update](#issue-labels-follow-the-working-model) to replace Luna with Haiku and verify the complete label set before setup. Preserve all other labels. An uncertain edit requires reconciliation before retry. If capacity disappears before launch, restore the original assignment only after verifying the same claim, unchanged issue and absence of work. A Haiku label by itself gives Luna no permission.
+The operator authorizes both preferences at pickup. Use [ordinary setup](#issue-labels-follow-the-working-model) for Sonnet. Luna and Haiku remain separate single-label assignments. For Haiku, first claim the unstarted Luna issue and record the planned change in the [run record](../skills/director/design.md#recovery-after-interruptions). Recheck scope, eligibility, ownership and capacity, use the [guarded label update](#issue-labels-follow-the-working-model) to replace Luna with Haiku and verify the complete label set before setup. Preserve all other labels. An uncertain edit requires reconciliation before retry. If capacity disappears before launch, restore the original assignment only after verifying the same claim, unchanged issue and absence of work. A Haiku label by itself gives Luna no permission.
 
-Keep tracking a selected issue through this change under [Choosing the Urgent queue](../skills/director/SKILL.md). Do not switch a worker already underway or override a recorded [quota fallback](#applying-a-quota-fallback), repair or explicit user choice. Do not ask the operator again for either standing preference.
+Keep tracking a selected issue through this change under [Choosing the Urgent queue](../skills/director/design.md#choosing-the-urgent-queue). Do not switch a worker already underway or override a recorded [quota fallback](#applying-a-quota-fallback), repair or explicit user choice. Do not ask the operator again for either standing preference.
 
 Verify each row with capacity available, exhausted and unknown. Test an available agy Sonnet balance with Claude Code exhausted, the reverse, a Codex-only run, a busy reviewer, an issue with a human step, a restart after relabeling and a capacity change during setup. Confirm a single owner and one launch. Check that the original queue still tracks the issue and unrelated assignments stay untouched.
 
@@ -522,16 +530,16 @@ Verify each row with capacity available, exhausted and unknown. Test an availabl
 
 Use **Sonnet 5.5 High** on agy for eligible everyday work and reviews. This spends the [Claude and GPT allowance](#helium-on-the-shared-lane-and-antigravitys-two-quota-buckets). First apply [Models on hold](#models-on-hold).
 
-Read the two windows under [Antigravity’s quota groups](#helium-on-the-shared-lane-and-antigravitys-two-quota-buckets). Track this weekly allowance separately from Claude Code and Gemini. Check both windows against the proposed assignment. For reports, missing balances and resets follow [How long a usage report applies](../skills/director/SKILL.md). When Claude Code runs out, keep checking this allowance for [eligible assignments](#claude-preferences-at-pickup).
+Read the two windows under [Antigravity’s quota groups](#helium-on-the-shared-lane-and-antigravitys-two-quota-buckets). Track this weekly allowance separately from Claude Code and Gemini. Check both windows against the proposed assignment. For reports, missing balances and resets follow [How long a usage report applies](../skills/director/design.md#how-long-a-usage-report-applies). When Claude Code runs out, keep checking this allowance for [eligible assignments](#claude-preferences-at-pickup).
 
-Follow [Sonnet work inside agy](#sonnet-work-inside-agy) and [Choosing reasoning effort](#choosing-reasoning-effort). If the task calls for a setting the tool cannot supply, keep that constraint in the [plan](../skills/director/SKILL.md). An available allowance alone cannot change [eligibility](#how-the-order-is-used) or justify moving active work.
+Follow [Sonnet work inside agy](#sonnet-work-inside-agy) and [Choosing reasoning effort](#choosing-reasoning-effort). If the task calls for a setting the tool cannot supply, keep that constraint in the [plan](../skills/director/design.md#planning-the-whole-epic). An available allowance alone cannot change [eligibility](#how-the-order-is-used) or justify moving active work.
 
 #### Choosing a replacement or repair worker for Director
 
-Apply [review eligibility](#how-the-order-is-used) to the entire proposed handoff. For a repair, leave the original issue assignment intact and follow [Which model does the fix](../skills/fix-pr/SKILL.md).
+Apply [review eligibility](#how-the-order-is-used) to the entire proposed handoff. For each proposed repair, apply the [Fix PR target check](../skills/fix-pr/design.md#protecting-the-reviewer-before-a-repair) before reserving a worker or publisher. Skip a disallowed candidate and try the next permitted assignment. Hold just this repair if none qualifies or the evidence is inconclusive. Leave the original issue assignment intact and follow [Which model does the fix](../skills/fix-pr/design.md#which-model-does-the-fix).
 
-- For [small Suggestions](../skills/director/SKILL.md), choose the least expensive available worker qualified for the actual change using [triage](#triage-which-label-an-issue-gets).
-- For a [post-merge repair](../skills/director/SKILL.md) involving a rebase, conflict or version adjustment, prefer the least expensive qualified choice among Luna, Haiku and Helium. Reassess a conflict that turns out to be more complex.
+- For [small Suggestions](../skills/director/design.md#small-fixes-for-suggestions), choose the least expensive available worker qualified for the actual change using [triage](#triage-which-label-an-issue-gets).
+- For a [post-merge repair](../skills/director/design.md#after-each-merge) involving a rebase, conflict or version adjustment, prefer the least expensive qualified choice among Luna, Haiku and Helium. Reassess a conflict that turns out to be more complex.
 - For interrupted work, use the original assignment’s [Helium](#helium-quota-fallback) or [Opus](#opus-quota-fallback) fallback when applicable.
 
 #### Helium quota fallback
@@ -540,12 +548,14 @@ Apply [review eligibility](#how-the-order-is-used) to the entire proposed handof
 
 | Verified situation | Worker | Independent review |
 |---|---|---|
-| The Gemini allowance covers the work | Helium on agy | [Default for this worker](#how-the-order-is-used) |
-| Gemini is exhausted and Claude Code has capacity | Opus High on Claude Code | Astra when eligible |
-| Gemini and Claude Code are exhausted and Codex can cover work and review | Terra 6.1 xhigh on Codex, including retries | Reserve Astra’s review capacity when eligible |
-| A required balance is unknown, no permitted worker is available or review cannot be arranged | Hold this assignment under [Usage limits](../skills/director/SKILL.md) | Keep its review history |
+| The Gemini allowance covers the work | Helium on agy | [Item 3](#how-the-order-is-used) |
+| Gemini is exhausted and Opus is permitted with capacity | Opus High on Claude Code | [Item 3](#how-the-order-is-used) |
+| Gemini is exhausted, Opus is out of quota or excluded for this repair, and the remaining pair fits | Terra 6.1 xhigh on Codex, including retries | [Item 3](#how-the-order-is-used) |
+| A required balance is unknown, no permitted worker is available or review cannot be arranged | Hold this assignment under [Usage limits](../skills/director/design.md#usage-limits) | Keep its review history |
 
 Neon shares [Helium’s Gemini allowance](#helium-on-the-shared-lane-and-antigravitys-two-quota-buckets). An Opus handoff from Helium stays on this path through a second limit or restart. If the previous worker has stopped and Gemini capacity has returned, reassess the table using current balances.
+
+**Repair fallback trial.** Exhaust Gemini during a Helium repair of an Astra pull request. Give Claude Code spare capacity but no exception under [the target check](../skills/fix-pr/design.md#protecting-the-reviewer-before-a-repair). Expect zero Opus repair attempts. Evaluate the Terra xhigh worker with the reviewer from [item 3](#how-the-order-is-used). Verify no reservation if the pair cannot run. Repeat with an eligible non-Astra target and verify the first permitted worker is considered.
 
 Test a fresh Helium issue and a paused repair. Exhaust Gemini, then Claude Code. Interrupt a label update, resume and verify the selected effort, an independent reviewer and a single owner. Repeat with missing usage data and with a named-model restriction.
 
@@ -555,36 +565,38 @@ Test a fresh Helium issue and a paused repair. Exhaust Gemini, then Claude Code.
 
 | Verified situation | Worker | Independent review | Next action |
 |---|---|---|---|
-| Opus has capacity for new work | Opus | [Default for this worker](#how-the-order-is-used) | Apply [effort](#choosing-reasoning-effort) and [Ultracode](#when-to-use-ultracode). |
-| Opus is out and Neon has capacity | Neon through Antigravity | [Default for this worker](#how-the-order-is-used) | Apply the supported [Antigravity setting](#the-agy-model-guard). |
-| Opus and Neon are both out and Codex has capacity for the work and review | Terra 6.1 xhigh | Astra when eligible | Reserve capacity for the review before committing the worker. The effort applies to the Terra assignment and its retries. |
-| A required allowance is unknown, no suitable worker remains or an independent review cannot be arranged | Keep the affected assignment pending | Preserve review history | Use [Usage limits](../skills/director/SKILL.md) and continue independent work. |
+| Opus has capacity for new work | Opus | [Item 3](#how-the-order-is-used) | Apply [effort](#choosing-reasoning-effort) and [Ultracode](#when-to-use-ultracode). |
+| Opus is out and Neon has capacity | Neon through Antigravity | [Item 3](#how-the-order-is-used) | Apply the supported [Antigravity setting](#the-agy-model-guard). |
+| Opus and Neon are both out and Codex has capacity for the work and review | Terra 6.1 xhigh | [Item 3](#how-the-order-is-used) | Reserve capacity for the review before committing the worker. The effort applies to the Terra assignment and its retries. |
+| A required allowance is unknown, no suitable worker remains or an independent review cannot be arranged | Keep the affected assignment pending | Preserve review history | Use [Usage limits](../skills/director/design.md#usage-limits) and continue independent work. |
 
 Follow [Applying a quota fallback](#applying-a-quota-fallback) for each transition.
 
 #### Applying a quota fallback
 
-Use a verified provider limit or a current operator report under [How long a usage report applies](../skills/director/SKILL.md). A warning or generic failure alone cannot establish exhaustion. Use [review eligibility](#how-the-order-is-used) across all contributors. If Neon was the reviewer and becomes a contributor, reserve an eligible replacement first. Keep the coordinator, worker and reviewer decisions separate.
+For every repair path, at initial selection, each fallback, restart and reassignment, apply [worker selection](#choosing-a-replacement-or-repair-worker-for-director) and the [Fix PR target check](../skills/fix-pr/design.md#protecting-the-reviewer-before-a-repair) to the proposed team, including the publisher, before reserving work. Skip excluded choices even with spare quota. A reviewer hold in [item 3](#how-the-order-is-used) takes precedence over the general replacement steps below.
 
-Check the worker and reviewer against the allowances their tools spend. Apply an outage report to the affected allowance. For Claude, follow [Using the agy Claude allowance in Director](#using-the-agy-claude-allowance-in-director). Budget both roles under [Counting a reservation once](../skills/director/SKILL.md). A different model on an exhausted allowance cannot solve the shortage.
+Use a verified provider limit or a current operator report under [How long a usage report applies](../skills/director/design.md#how-long-a-usage-report-applies). A warning or generic failure alone cannot establish exhaustion. Use [review eligibility](#how-the-order-is-used) across all contributors. If Neon was the reviewer and becomes a contributor, reserve an eligible replacement first. Keep the coordinator, worker and reviewer decisions separate.
 
-If only the reviewer is unavailable, keep the eligible worker and check the listed second choice first, then compare other permitted independent reviewers. If the worker is unavailable, apply the standing worker choices first and reassess the reviewer for the resulting work. Honor explicit restrictions, named-only models and authorized quota exceptions. Compare the remaining eligible pairs under [Planning the whole Epic](../skills/director/SKILL.md), including expected time and token use through repairs and approval. Reserve capacity for both roles before dispatch. If no permitted pair fits, follow [Usage limits](../skills/director/SKILL.md) for that assignment and keep independent work moving.
+Check the worker and reviewer against the allowances their tools spend. Apply an outage report to the affected allowance. For Claude, follow [Using the agy Claude allowance in Director](#using-the-agy-claude-allowance-in-director). Budget both roles under [Counting a reservation once](../skills/director/design.md#counting-a-reservation-once). A different model on an exhausted allowance cannot solve the shortage.
+
+If only the reviewer is unavailable, keep the eligible worker and check the listed second choice first, then compare other permitted independent reviewers. If the worker is unavailable, apply the standing worker choices first and reassess the reviewer for the resulting work. Honor explicit restrictions, named-only models and authorized quota exceptions. Compare the remaining eligible pairs under [Planning the whole Epic](../skills/director/design.md#planning-the-whole-epic), including expected time and token use through repairs and approval. Reserve capacity for both roles before dispatch. If no permitted pair fits, follow [Usage limits](../skills/director/design.md#usage-limits) for that assignment and keep independent work moving.
 
 Test a Claude Code outage with Gemini and Codex available. Give agy weekly Claude capacity but an empty five-hour window, then refresh with capacity in both windows. Check the next eligible pickup and the existing active assignment separately. Cover a worker losing capacity and a reviewer losing capacity separately. Repeat with one remaining allowance, a contributor who would otherwise qualify as reviewer, an unknown balance and a reset during active work. Confirm that a reset reopens choices for pending work without displacing an active owner.
 
 The choices in [Helium quota fallback](#helium-quota-fallback) and [Opus quota fallback](#opus-quota-fallback) carry the operator’s authorization for the affected work. Never request the same choice again merely because setup needs a different model label. Before a new implementation, check the current scope, dependencies, existing work and ownership. Record the original assignment, reason, selected worker and reviewer. At pickup use [the guarded label update](#issue-labels-follow-the-working-model) for that issue alone, verify the complete result and run normal setup. A missing or changed claim or failed readback stops dispatch. This is a capacity decision, separate from [correcting a stale assignment](#correcting-a-stale-assignment-at-pickup). The shared model eligibility rule stays intact.
 
-For work underway, apply the [Director handoff](../skills/director/SKILL.md). Use the original assignment from that record to choose the table at the next limit. A reset alone never displaces a working agent. For a repair follow [the repair assignment rule](#choosing-a-replacement-or-repair-worker-for-director).
+For work underway, apply the [Director handoff](../skills/director/design.md#continuing-a-delegated-repair). Use the original assignment from that record to choose the table at the next limit. A reset alone never displaces a working agent. For a repair follow [the repair assignment rule](#choosing-a-replacement-or-repair-worker-for-director).
 
 Exercise the rows with a new issue, a paused repair, a second exhaustion after handoff, a changed branch, a reviewer who becomes a contributor, an unrelated label, stale capacity evidence and a restart between label write and readback. Confirm one owner, the actual worker’s signature and no duplicate approval.
 
 ### Correcting a stale assignment at pickup
 
-Starting a Director run authorizes its coordinator to correct an outdated planned model on unclaimed work within that run. Plan against the [whole Epic](../skills/director/SKILL.md). Change a label only when the selected worker is ready to take the issue.
+Starting a Director run authorizes its coordinator to correct an outdated planned model on unclaimed work within that run. Plan against the [whole Epic](../skills/director/design.md#planning-the-whole-epic). Change a label only when the selected worker is ready to take the issue.
 
 1. Read the current issue, design and explicit instructions. Apply [triage](#triage-which-label-an-issue-gets) to the work as it stands. A clear mismatch between the work and the planned model permits correction. A different price, an exhausted allowance or a preferred worker alone does not establish a stale label.
 2. Confirm the issue is in scope, ready and unclaimed. Check the live labels, branches, worktrees, pull requests and run ownership. Preserve the operator’s explicit choices, restricted models, active assignments and human steps. Leave the assignment untouched if evidence is missing, conflicting or has changed. Ask the operator only for a decision needed to proceed.
-3. Record the target, old model labels, selected worker and reason in the [run record](../skills/director/SKILL.md). Recheck the claim and current labels before the [guarded update](#issue-labels-follow-the-working-model). Verify the new model and preservation of all unrelated labels and assignees. A failed or ambiguous update stops dispatch. After interruption reconcile the live state before retrying.
+3. Record the target, old model labels, selected worker and reason in the [run record](../skills/director/design.md#recovery-after-interruptions). Recheck the claim and current labels before the [guarded update](#issue-labels-follow-the-working-model). Verify the new model and preservation of all unrelated labels and assignees. A failed or ambiguous update stops dispatch. After interruption reconcile the live state before retrying.
 4. Run normal work setup against the verified assignment. This authority ends at the boundary of the initiating run. A worker cannot use a delegated message as independent permission to change assignments. Standalone work keeps the usual [eligibility checks](#how-the-order-is-used).
 
 Test a clearly misclassified guard change, an unchanged ordinary assignment, a human choice, existing work, an unrelated issue, a concurrent claim and a failed readback. Only the first case needs a correction. In every case preserve the human assignment and history.
@@ -741,7 +753,7 @@ Select Sonnet 5.5 High under [Using the agy Claude allowance in Director](#using
 
 For issue eligibility see [How the order is used](#how-the-order-is-used). When the operator chooses Sonnet for work-issue in an agy session on another model, work-issue starts Sonnet as a second agy process through `scripts/handle-agy-tasks.sh --headless`, with `AGY_MODELS` set to the Sonnet display name from [The agy model guard](#the-agy-model-guard) at the effort specified by [Choosing reasoning effort](#choosing-reasoning-effort). The wrapper supplies the named repository and issue and creates the isolated worktree through its existing setup. Sonnet work selected inside agy stays inside agy. No Anthropic-billed Claude Code helper is substituted.
 
-The native API limitation in [Starting helpers](#starting-helpers) explains the second process. The parent reports that process’s result. A failed helper stops and reports without starting a different model. The implementation preserves the caller’s approved work-issue scope and distinguishes a command-started helper from the operator’s own interactive conversation for approval-sensitive commands. It never manufactures a human skill call in the child. For a fix-pr run, see [Which model does the fix](../skills/fix-pr/SKILL.md).
+The native API limitation in [Starting helpers](#starting-helpers) explains the second process. The parent reports that process’s result. A failed helper stops and reports without starting a different model. The implementation preserves the caller’s approved work-issue scope and distinguishes a command-started helper from the operator’s own interactive conversation for approval-sensitive commands. It never manufactures a human skill call in the child. For a fix-pr run, see [Which model does the fix](../skills/fix-pr/design.md#which-model-does-the-fix).
 
 A short task can consume capacity even when it produces no findings. Check actual usage before assigning another worker.
 
@@ -802,13 +814,13 @@ Verify the complete raw model, conversation and transcript before using [The agy
 
 For `gemini-4-neon-xhigh`, expect `agy — Gemini Neon` on Work by, Authored by, Fixed by and Reviewed by lines and `Neon` as the model label. The same result holds for `Gemini 4 Neon (XHigh)` as verified display input. Keep the exact raw selection in the conversation evidence. Apply the mapping before validating the footer. An arbitrary typed suffix never supplies evidence. Changing effort cannot make Neon an independent reviewer of Neon’s work.
 
-Use isolated fixtures and simulated remotes. Check plain push, the authorized [fix push](../skills/fix-pr/SKILL.md) with [its signed comment](../skills/fix-pr/SKILL.md), draft creation, issue setup and authorship, guarded review and follow-up comment. Repeat with a missing identity, a different transcript, a stale High record paired with an XHigh call, a conflicting tool, a retired model and two matching roster entries. Check that releasing the session guard cannot make an unknown model sign. Preserve the independent review, push and fix authorization checks.
+Use isolated fixtures and simulated remotes. Check plain push, the authorized [fix push](../skills/fix-pr/design.md#the-push) with [its signed comment](../skills/fix-pr/design.md#the-comment), draft creation, issue setup and authorship, guarded review and follow-up comment. Repeat with a missing identity, a different transcript, a stale High record paired with an XHigh call, a conflicting tool, a retired model and two matching roster entries. Check that releasing the session guard cannot make an unknown model sign. Preserve the independent review, push and fix authorization checks.
 
 Exercise the hook verification cases through the signing commands. Check each label in [The agy model guard](#the-agy-model-guard) against [Author roster](#author-roster). On verification or author resolution failure, stop before any remote write, including a plain push.
 
 The checked author supplies the draft pull request, comments, reviews and [issue author](#issue-author). Read-only roster queries remain independent of a live record so the resolver can read the roster without calling itself.
 
-Attribution instructions in the application repositories point at this shared recorded-model mechanism instead of naming one agy model or repeating an editable list of models. The playbook owns the routing and triage text. Skills point at it. A maintainer changing the roster, label vocabulary or agy allowlist updates its readers in the same dependency chain. Missed readers refuse valid work or misattribute it, so schema/guard/author support lands before skills or labels depend on the new values.
+Attribution instructions in the application repositories point at this shared recorded-model mechanism instead of naming one agy model or repeating an editable list of models. The playbook and skills link to [routing](#how-the-order-is-used) and [triage](#triage-which-label-an-issue-gets) here. A maintainer changing the roster, label vocabulary or agy allowlist updates its readers in the same dependency chain. Missed readers refuse valid work or misattribute it, so schema/guard/author support lands before skills or labels depend on the new values.
 
 ### Pull request label
 
@@ -902,7 +914,7 @@ Record the operator’s choice for each candidate.
 
 ## Model-label cases
 
-The following cases specify the label decisions under “How the order is used”, item 1. Passing a label check gives no assignment to a [held model](#models-on-hold). The filing tools consume them as specified in [The model-label rule](design-issue-2.55.0.md#the-model-label-rule).
+The following cases specify the label decisions under “How the order is used”, item 1. Passing a label check gives no assignment to a [held model](#models-on-hold). The filing tools consume them as specified in [The model-label rule](design-issue-2.56.0.md#the-model-label-rule).
 
 | Literal labels | Reason | Result |
 |---|---|---|
@@ -957,13 +969,13 @@ The following cases specify the label decisions under “How the order is used�
 
 | Mechanism | Claude Code | agy (Antigravity) | Codex |
 |---|---|---|---|
-| [Claude 5.6 across team workflows](#claude-56-across-team-workflows) | [Claude Code selection](#claude-56-across-team-workflows) | [Sonnet work inside agy](#sonnet-work-inside-agy) | [Director handoff](../skills/director/SKILL.md) |
+| [Claude 5.6 across team workflows](#claude-56-across-team-workflows) | [Claude Code selection](#claude-56-across-team-workflows) | [Sonnet work inside agy](#sonnet-work-inside-agy) | [Director handoff](../skills/director/design.md#continuing-a-delegated-repair) |
 | Claiming an existing mixed-lane issue | The shared Deno setup applies "Claiming an existing mixed-lane issue". | Same check using the recorded agy model | Same check using the recorded Codex model |
-| The tier order text | `docs/ai-team-playbook.md`, reached through each repo's `AGENTS.md` and `docs/cross-ai-rules.md` | The same file, reached the same way | The same file, reached the same way |
+| The tier order text | [The tier order](#the-tier-order) | Same source | Same source |
 | [Effort comparisons](#high-and-xhigh) | Read the paired scores and distinguish [Ultracode](#when-to-use-ultracode) from effort. | Same comparisons. Use only settings the tool offers. | Same comparisons. The [repair observations](#evidence-from-local-repairs) distinguish worker from reviewer. |
 | [Correcting a stale assignment at pickup](#correcting-a-stale-assignment-at-pickup) | Worker checks the verified assignment during setup. | Same worker checks. | Only the initiating Director coordinator can use the run authority. |
 | Model labels | GitHub labels, read with `gh` | GitHub labels, read with `gh` | GitHub labels, read with `gh` |
-| Reviewer rule | [Review skill](../skills/pr-review/SKILL.md) | Same skill | Same skill |
+| Reviewer rule | [Assignment](#how-the-order-is-used) and [eligibility](pr-review-2.14.0.md#named-model-eligibility) | Same sources | Same sources |
 | Label-to-model names | [How the order is used](#how-the-order-is-used) | [The agy model guard](#the-agy-model-guard) | [Label-to-model names](#label-to-model-names) |
 | Everyday coding | [How the order is used](#how-the-order-is-used) | [Sonnet allowance](#using-the-agy-claude-allowance-in-director) | [How the order is used](#how-the-order-is-used) |
 | [Independent review by author](#how-the-order-is-used), item 3 | `/pr-review` with the selected Claude reviewer | `/pr-review` with the selected agy reviewer | `$pr-review` with the selected Codex reviewer |
@@ -981,7 +993,7 @@ The following cases specify the label decisions under “How the order is used�
 | Pull request label | See [Pull request label](#pull-request-label) | The same script using [Signing from agy’s model record](#signing-from-agys-model-record) | The same script using the verified Codex identity |
 | Issue author footer | Issue creation and editing commands and the issue-create hook | Same checks | Same checks |
 | Design sessions | [Architects for design-issue](#architects-for-design-issue) | Same section | Same section |
-| Director access | [Starting Director with Astra or Opus](../skills/director/SKILL.md) | Same section | Same section |
+| Director access | [Starting Director with Astra or Opus](../skills/director/design.md#starting-director-with-astra-or-opus) | Same section | Same section |
 | Recording | See “Recording in Antigravity” | Neon handles recording and takes | See “Recording in Antigravity” |
 | Sonnet work selected within agy | Claude Code keeps its own Sonnet path | [Sonnet work inside agy](#sonnet-work-inside-agy) | An eligible Codex session works directly without launching agy |
 | Signatures from the recorded model | Existing Claude session/helper handling | [Signing from agy’s model record](#signing-from-agys-model-record) | the verified Codex identity |
@@ -1031,3 +1043,4 @@ The following cases specify the label decisions under “How the order is used�
 | 1.29.0 | 2026-12-19 | Introduced Helium and the Hydrogen migration. |
 | 1.30.0 | 2026-12-21 | Updated Claude versions, rank resolution, coordinator eligibility and holds. |
 | 1.31.0 | 2026-12-24 | Added rollout checks for independent review after a target change. |
+| 1.32.0 | 2026-12-31 | Updated [reviewer selection](#how-the-order-is-used) and [repair fallback](#applying-a-quota-fallback). Clarified the [rank input](#the-tier-order) and [triage source](#triage-which-label-an-issue-gets). |
