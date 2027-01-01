@@ -2793,6 +2793,125 @@ for (const tool of QUESTION_HOSTS) {
     await run.refused("already replied to question", second.id, named, { reading });
   });
 
+  reads("a reply that names another pull request never settles the one shown", async (run) => {
+    const ask = async (number: number) =>
+      (await run.ask("--pr", `${ORDERED_REPO}#${number}`, `Who fixes PR ${number}?`)).question;
+    const first = await ask(1);
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const second = await ask(2);
+    const reading = "Terra fixes it.";
+    for (
+      const text of [
+        "For PR 3 use Terra",
+        "As for PR 1, use Terra",
+        "web-jam-tools#1 goes to Terra",
+        `https://github.com/${ORDERED_REPO}/pull/1 goes to Terra`,
+        "JaMmusic#2 goes to Terra",
+        "For PR 1 use Terra, not PR 2",
+        "For issue 1 use Terra",
+        "For PR 1 use Terra instead.",
+      ]
+    ) {
+      await run.show(second.text);
+      await run.refused("names other work", second.id, await run.say(text), { reading });
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]], text);
+    }
+    // The same message still settles the one it names.
+    const named = (await run.challenge(first.id)).messages.at(-1)!.ref.split("/").at(-1)!;
+    await run.attest(first.id, named, { reading });
+    assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+    // An earlier direction about other work is no direction for this one.
+    await run.show(second.text);
+    const neither = await run.say("neither of those");
+    const direction = { reading, rejects: true, direction: named };
+    await run.refused("names other work", second.id, neither, direction);
+  });
+
+  reads("a reply that names the question's own work, or none, settles it", async (run) => {
+    for (
+      const text of [
+        "For PR 2 use Terra",
+        "web-jam-tools#2 goes to Terra",
+        "Terra, same as PR 1",
+        "use Terra once PR 1 is merged",
+        "Terra for PR 2, and PR 1 can wait",
+        "Terra, because issue 9 is hers too",
+        "option 1",
+        "#1",
+      ]
+    ) {
+      const asked = `Who fixes this after "${text.replace(/\W/g, "")}"?`;
+      const { question } = await run.ask("--pr", `${ORDERED_REPO}#2`, asked);
+      await run.show(question.text);
+      await run.attest(question.id, await run.say(text), { reading: "Terra fixes it." });
+      assertEquals(await run.actions(), moving, text);
+    }
+    // The question itself can bring up another pull request.
+    const { question } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Hold this for PR 1?");
+    await run.show(question.text);
+    const reply = await run.say("yes, PR 1 goes first");
+    await run.attest(question.id, reply, { reading: "It waits for pull request 1." });
+  });
+
+  reads("a labeled option is not another pull request", async (run) => {
+    const ask = async (number: number, text: string) =>
+      (await run.ask("--pr", `${ORDERED_REPO}#${number}`, text)).question;
+    const reading = "Terra fixes pull request 1.";
+    const first = await ask(1, "Who fixes PR 1?\n1. Luna\n2. Terra");
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const second = await ask(2, "Who fixes PR 2?\n1. Luna\n2. Hold");
+    for (
+      const text of [
+        "For PR 1 use 2",
+        "For PR 1 use Terra and hold 2",
+        "For PR 1 use option 2 and hold 2",
+        "For PR 1 use option 2 and hold #2",
+        "For PR 1 use option 2 and hold PR 2",
+        "For PR 1 use option 1 and 2",
+        "For PR 1 use option 1, hold 2",
+      ]
+    ) {
+      await run.show(second.text);
+      await run.refused("answered another question", first.id, await run.say(text), { reading });
+    }
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    await run.show(second.text);
+    const named = await run.say("For PR 1 use option 2 (Terra).");
+    await run.refused("names other work", second.id, named, { reading });
+    await run.attest(first.id, named, { reading });
+    assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+  });
+
+  for (const text of ["Option #2 for PR 1", "PR 1: choice 2"]) {
+    reads(`"${text}" reaches the earlier pull request`, async (run) => {
+      const ask = async (number: number, text: string) =>
+        (await run.ask("--pr", `${ORDERED_REPO}#${number}`, text)).question;
+      const first = await ask(1, "Who fixes PR 1?\n1. Luna\n2. Terra");
+      await run.show(first.text);
+      await run.say("I need a moment");
+      const second = await ask(2, "Who fixes PR 2?");
+      await run.show(second.text);
+      await run.attest(first.id, await run.say(text), { reading: "Terra fixes it." });
+      assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+    });
+  }
+
+  reads("a numbered answer about one branch never covers another", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`], choices = "\n1. Rebase\n2. Hold";
+    const { question } = await run.ask(...pr, `Update the branch \`stage\`?${choices}`);
+    await run.show(question.text);
+    const answered = await run.command("answer", ...pr, question.id, await run.say("1"));
+    assertEquals(await run.actions(), moving);
+    for (const text of ["Should I update the branch `stage`?", "Update the branch stage now?"]) {
+      const again = await run.ask(...pr, text + choices);
+      assertEquals(again, { question: answered, created: false }, text);
+    }
+    assert((await run.ask(...pr, `Update the branch \`staging\`?${choices}`)).created);
+    assertEquals(await run.actions(), [[1, "blocked"], ...moving.slice(1)]);
+  });
+
   reads("a named pull request still leaves doubt when two questions are about it", async (run) => {
     const pr = `${ORDERED_REPO}#1`, reading = "Terra.";
     const { question: first } = await run.ask("--pr", pr, "Who fixes PR 1?");

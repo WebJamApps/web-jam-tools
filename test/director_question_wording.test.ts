@@ -107,6 +107,47 @@ Deno.test("other words for the same decision are recognized, and a different dec
   assertEquals(sameDecision(first + yes, `Is the branch updated?${yes}`), false);
 });
 
+Deno.test("a name stays exact when a question is put in other words", () => {
+  const offer = (text: string) => `${text}\n1. Rebase\n2. Hold`;
+  const same = (one: string, other: string) => sameDecision(offer(one), offer(other));
+  const pairs = [
+    ["stage", "staging"],
+    ["stage", "staged"],
+    ["release", "releases"],
+    ["update", "updating"],
+    ["update", "updated"],
+    ["now", "do"],
+    ["the", "a"],
+    ["IT", "it"],
+    ["PR 1", "PR 2"],
+    ["the branch", "branch"],
+  ];
+  for (const [one, other] of pairs) {
+    const ask = (name: string) => `Update the branch \`${name}\`?`;
+    for (const [a, b] of [[one, other], [other, one]]) {
+      assertEquals(same(ask(a), ask(b)), false, `${a} | ${b}`);
+      assertEquals(same(ask(a), `Should I update the branch \`${b}\`?`), false, `${a} | ${b}`);
+      assertEquals(same(ask(a), "Should I update the branch?"), false, a);
+      assertEquals(same("Should I update the branch?", ask(a)), false, a);
+    }
+    for (
+      const text of [
+        `Should I update the branch \`${one}\`?`,
+        `Do you want me to update the **branch** \`${one}\` now?`,
+        `Which option do you want for updating the branch \`${one}\`?`,
+      ]
+    ) assertEquals(same(ask(one), text), true, text);
+  }
+  // A name typed without code marks is not trimmed like a verb either.
+  for (const [one, other] of [["stage", "staging"], ["release", "released"]]) {
+    const ask = (name: string) => `Update the branch ${name}?`;
+    assertEquals(same(ask(one), ask(other)), false, one);
+    assertEquals(same(ask(`\`${one}\``), ask(other)), false, one);
+    assertEquals(same(ask(`\`${one}\``), `Should I update the branch ${one}?`), true, one);
+  }
+  assertEquals(same("Update the branch `update`?", "Update the branch updating?"), false);
+});
+
 Deno.test("only the name that was typed out counts as shown", () => {
   const one = "Keep the file `config_prod.ts`?", other = "Keep the file `configprod.ts`?";
   for (const shown of [one, `Checks passed.\n\n**${one}**`, "Keep the file config\\_prod.ts?"]) {

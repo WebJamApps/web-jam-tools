@@ -95,19 +95,25 @@ interface Mention {
   kind?: "pr" | "issue";
   /** The words rule it out, as in "not PR 1". */
   excluded: boolean;
+  /** It only compares or sets a time, as in "same as PR 1" or "once PR 1 is merged". */
+  aside: boolean;
 }
+
+const ASIDE =
+  /\b(?:same as|just like|once|until|before|(?<!\blook(?:s|ing)? )after)(?: (?:for|on|in))?\s*$/i;
 
 function mentions(text: string): Mention[] {
   return [...text.matchAll(NAMED)].map((match) => {
     const { url, path, a, repo, b, kind, c, more } = match.groups!;
-    const word = (path ?? kind)?.toLowerCase();
+    const word = (path ?? kind)?.toLowerCase(), before = text.slice(0, match.index);
     return {
       numbers: [a ?? b ?? c, ...more?.match(/\d+/g) ?? []].map(Number),
       ...(url || repo ? { repo: (url ?? repo).toLowerCase() } : {}),
       ...(word ? { kind: word.startsWith("issue") ? "issue" as const : "pr" as const } : {}),
       excluded:
         /\b(?:not|except|besides|instead of|(?:other|rather) than)(?: (?:for|on|about))?\s*$/i
-          .test(text.slice(0, match.index)),
+          .test(before),
+      aside: ASIDE.test(before),
     };
   });
 }
@@ -120,18 +126,64 @@ function names({ numbers, repo, kind }: Mention, target: string): boolean {
     (!kind || (kind === "pr") === target.startsWith("pr:"));
 }
 
+/** One labeled choice, as in "option 2". A list of numbers after the label can name other work. */
+const OPTION =
+  /\b(?:option|choice)\s*(?:number\s*)?#?(\d+)\b(?!(?:\s*(?:,|and|or|&|to|through|-))+\s*#?\d)/gi;
+
+/** His words without the labeled choices that the question lists, which are no other target. */
+function withoutChoices(text: string, question: string): string {
+  const listed = [...question.matchAll(/^\s*(\d+)[.)]\s/gm)].map(([, number]) => number);
+  return text.replace(OPTION, (label, number) => listed.includes(number) ? "" : label);
+}
+
+/**
+ * Whether his words name other work and not this question's own, so that they never settle it, even
+ * when it was the last question he was shown. Work that the question itself brings up is no other.
+ */
+function namesOtherWork(text: string, { question, open }: ReplyEvidence): boolean {
+  const own = [targetOf(question), question.assignment?.toLowerCase()].filter((target) =>
+    target !== undefined
+  );
+  // Pull requests and issues share their numbers, so a mixed-up word still names the same one.
+  const about = ({ numbers, repo }: Mention, target: string) =>
+    numbers.some((number) =>
+      names({ numbers: [number], repo, excluded: false, aside: false }, target)
+    );
+  const said = mentions(text).filter(({ repo, kind, aside }) => (repo || kind) && !aside);
+  if (said.some((item) => !item.excluded && own.some((target) => about(item, target)))) {
+    return false;
+  }
+  const asked = (item: Mention) =>
+    open.some(({ id, target }) => id !== question.id && !!target && about(item, target));
+  // A question about the whole run has no work of its own. His words can still be for one other.
+  if (!own.length) return said.length > 0 && said.every((item) => !item.excluded && asked(item));
+  const [owner, name] = own[0].replace(/^pr:|#.*$/g, "").split("/");
+  const broughtUp = mentions(question.text).flatMap(({ repo = name, numbers }) =>
+    numbers.map((number) => `${repo.includes("/") ? repo : `${owner}/${repo}`}#${number}`)
+  );
+  return said.some((item) => {
+    if (item.excluded) return own.some((target) => about(item, target));
+    if (broughtUp.some((target) => about(item, target))) return false;
+    // An issue and its pull request can be the same work, and only the saved question links them.
+    const comparable = !item.kind ||
+      own.some((target) => target.startsWith("pr:") === (item.kind === "pr"));
+    return comparable || asked(item);
+  });
+}
+
 /**
  * Whether Josh names this question's pull request or issue, so that his words fit it even though he
  * was shown another question since. Anything that could also fit another open question leaves doubt.
  */
 function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvidence): boolean {
-  const target = targetOf(question), said = mentions(reply.text);
+  const text = withoutChoices(reply.text, question.text);
+  const target = targetOf(question), said = mentions(text);
   if (
     !target || !said.some(({ repo, kind }) => repo || kind) ||
     !said.every((item) => !item.excluded && names(item, target))
   ) return false;
   const number = Number(target.split("#")[1]);
-  const mentioned = (reply.text.match(/\b\d+\b/g) ?? []).map(Number);
+  const mentioned = (text.match(/\b\d+\b/g) ?? []).map(Number);
   const doubt = open.some((other) => {
     if (other.id === question.id) return false;
     if (mentions(other.text).some(({ numbers }) => numbers.includes(number))) return true;
@@ -145,6 +197,8 @@ function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvid
 }
 
 const refuse = (message: string) => new DirectorRefusal("conflict", message);
+const OTHER_WORK =
+  "That message names other work; save it only for a question about that, or ask him what he wants here";
 
 /** Refuse the questions that only their own exact reply or a verified reading can settle. */
 function requireReadable(question: PendingQuestion): void {
@@ -513,6 +567,7 @@ export function judgeReply(
         `That message already replied to question ${used}; wait for what Josh sends about this one`,
       );
     }
+    if (reading !== undefined && namesOtherWork(reply.text, evidence)) throw refuse(OTHER_WORK);
     const later = evidence.messages.slice(evidence.messages.indexOf(reply) + 1);
     if (later.length && given.noLaterCorrection !== true) {
       throw refuse("Josh sent more after that reply; read it and use his latest words");
@@ -559,6 +614,9 @@ export function judgeReply(
     direction && evidence.messages.indexOf(direction) >= evidence.messages.indexOf(reply!)
   ) {
     throw refuse("Name a direction that Josh gave before the reply; a reply cannot be its own");
+  }
+  if (direction && !direction.command && namesOtherWork(direction.text, evidence)) {
+    throw refuse(OTHER_WORK);
   }
   if (given.rejects && !direction) {
     throw refuse("Josh turned the choices down; name his earlier direction or ask what he wants");

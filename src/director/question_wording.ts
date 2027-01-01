@@ -9,14 +9,21 @@ const PROSE = /^[(\[]*\p{Lu}?[\p{Ll}'-]*$/u;
 const EMPHASIS =
   /(^|[\s(["“])(\*{1,3}|_{1,3})(?=[\p{L}\p{N}(["“\uE000*_])([^\n]+?)(?<=\S)\2(?=[.,:;!?)\]"”*_]*(?:\s|$))/gmu;
 
-/** A question's words. Capitals, emphasis and the punctuation that ends a word change no decision. */
-function wording(text: string): string {
+/**
+ * A question's words, with a mark in place of each name in code, and those names. Capitals, emphasis
+ * and the punctuation that ends a word change no decision. `edit` changes the prose around the names.
+ */
+function marked(
+  text: string,
+  edit = (prose: string) => prose,
+): { words: string[]; names: string[] } {
   const names: string[] = [];
   const keep = (name: string) => `\uE000${names.push(name) - 1}\uE001`;
   let prose = text.replace(/[\uE000\uE001]/g, "")
     .replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, _ticks, code) => keep(code.trim()))
     .replace(/\\([*_`])/g, (_, character) => keep(character))
     .replace(/\\(?=[^\p{L}\p{N}\s])/gu, "");
+  prose = edit(prose);
   for (let before = ""; before !== prose;) {
     before = prose;
     // `_cache_` and `__init__` are more likely names than one emphasized word.
@@ -25,11 +32,20 @@ function wording(text: string): string {
       (all, lead, mark, inner) => mark[0] === "_" && !/\s/.test(inner) ? all : `${lead}${inner}`,
     );
   }
-  return prose.replace(/["“”]/g, "").replaceAll("’", "'").split(/\s+/)
+  const words = prose.replace(/["“”]/g, "").replaceAll("’", "'").split(/\s+/)
     .map((word) => word.replace(/[.,:;!?)]+$/, ""))
     .map((word) => PROSE.test(word) ? word.toLowerCase() : word)
-    .filter(Boolean).join(" ")
-    .replace(/\uE000(\d+)\uE001/g, (_, index) => names[Number(index)]);
+    .filter(Boolean);
+  return { words, names };
+}
+
+/** The words as one text, with the names back in place. */
+const unmarked = (words: string[], names: string[]): string =>
+  words.join(" ").replace(/\uE000(\d+)\uE001/g, (_, index) => names[Number(index)]);
+
+function wording(text: string): string {
+  const { words, names } = marked(text);
+  return unmarked(words, names);
 }
 
 /** Whether two texts are the same question, apart from how they are typed. */
@@ -67,7 +83,7 @@ export const repeatsQuestion = (one: string, other: string): boolean =>
 const ASKING =
   /(?<=^| )(?:(?:should|shall|can|could|may) (?:i|we)|(?:do|would) you (?:want|like) (?:me|us) to|go ahead and|please|the|an?)(?= |$)/g;
 const GENERIC = new Set(
-  ("i we you me us it this these one which who what how option choice choose pick model ok okay should shall can could may will " +
+  ("i we you me us it this these one which who what how option choice choose pick model ok OK okay should shall can could may will " +
     "would do does want like prefer be is are now").split(" "),
 );
 /** One pull request: "this PR", its number, or `repo#number "title"`. */
@@ -85,12 +101,17 @@ function withoutPullRequest(text: string, own?: { repository: string; number: nu
   });
 }
 
-const stem = (word: string) =>
-  /^[a-z]{5,}$/.test(word) ? word.replace(/(?:ing|ed|es|s|e)$/, "") : word;
+/** The forms of a request. Any other word keeps its ending, because it can be a name: `staging`. */
+const REQUEST = /^(?:(updat|rebas|merg|clos)(?:e|es|ed|ing)|(push)(?:|es|ed|ing))$/;
+const stem = (word: string) => {
+  const [, first, second] = REQUEST.exec(word) ?? [];
+  return first ?? second ?? word;
+};
 
 /**
  * Whether two texts put the same decision to Josh in other words. Choices of their own say what is
- * being decided, so then the wording can differ more. A yes or no needs the same request.
+ * being decided, so then the wording can differ more. A yes or no needs the same request. A name in
+ * code is never changed or left out, and the other text has to have it exactly.
  * `pullRequest` is the one that both are about, so naming it adds nothing.
  */
 export function sameDecision(
@@ -99,19 +120,29 @@ export function sameDecision(
   pullRequest?: { repository: string; number: number },
 ): boolean {
   if (!sameChoices(one, other)) return false;
-  const [first, second] = [one, other].map((text) =>
-    wording(withoutPullRequest(text.replace(CHOICE, ""), pullRequest)).replace(ASKING, "").split(
-      " ",
-    )
-      .filter(Boolean)
-  );
-  if (first.length && first.join(" ") === second.join(" ")) return true;
+  const texts = [one, other].map((text) => {
+    const { words, names } = marked(
+      text.replace(CHOICE, ""),
+      (prose) => withoutPullRequest(prose, pullRequest),
+    );
+    const asked = words.join(" ").replace(ASKING, "").split(" ").filter(Boolean);
+    return { asked, names, typed: ` ${unmarked(words, names)} ` };
+  });
+  const [first, second] = texts;
+  const has = ({ typed }: typeof first, { names, asked }: typeof first) =>
+    names.every((name, index) =>
+      !asked.includes(`\uE000${index}\uE001`) || typed.includes(` ${name} `)
+    );
+  if (!has(first, second) || !has(second, first)) return false;
+  const [whole, reworded] = texts.map(({ asked, names }) => unmarked(asked, names));
+  if (whole && whole === reworded) return true;
   if (!ownChoices(one)) return false;
-  const [a, b] = [first, second].map((words) =>
-    words.filter((word) => !GENERIC.has(word.toLowerCase())).map(stem)
+  const [a, b] = texts.map(({ asked, names }) => {
+    const words = asked.filter((word) => !GENERIC.has(word)).map(stem)
       .filter((word, index) => index > 0 || !/^(?:for|of|about|to)$/.test(word))
-  );
-  // "Update the branch" and "the branch updated" match. Longer questions can depend on the order.
-  if (a.length <= 2) [a, b].forEach((words) => words.sort());
-  return a.join(" ") === b.join(" ");
+      .map((word) => unmarked([word], names));
+    // "Update the branch" and "the branch updated" match. Longer questions can depend on the order.
+    return (words.length <= 2 ? words.sort() : words).join(" ");
+  });
+  return a === b;
 }
