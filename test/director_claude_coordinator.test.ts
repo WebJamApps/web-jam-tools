@@ -2828,6 +2828,31 @@ for (const tool of QUESTION_HOSTS) {
     await run.refused("names other work", second.id, neither, direction);
   });
 
+  // Each reply is for one of two open questions. Trying it on the other one first uses nothing up.
+  for (
+    const [text, number, refusal] of [
+      ["Use Terra for this PR once PR 1 is merged.", 2, "answered another question"],
+      ["For PR 1 use Terra, not PR 2", 1, "names other work"],
+    ] as const
+  ) {
+    reads(`"${text}" settles only pull request ${number}`, async (run) => {
+      const ids: string[] = [];
+      for (const item of [1, 2]) {
+        const asked = `Who fixes PR ${item}?`;
+        const { question } = await run.ask("--pr", `${ORDERED_REPO}#${item}`, asked);
+        ids.push(question.id);
+        await run.show(question.text);
+        if (item === 1) await run.say("I need a moment");
+      }
+      const reply = await run.say(text), reading = "Terra fixes it.";
+      await run.refused(refusal, ids[2 - number], reply, { reading });
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+      await run.attest(ids[number - 1], reply, { reading });
+      const state = (item: number) => item === number ? "review" : "blocked";
+      assertEquals(await run.actions(), [[1, state(1)], [2, state(2)], [3, "review"]]);
+    });
+  }
+
   reads("a reply that names the question's own work, or none, settles it", async (run) => {
     for (
       const text of [

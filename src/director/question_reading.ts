@@ -97,34 +97,85 @@ interface Mention {
   excluded: boolean;
   /** It only compares or sets a time, as in "same as PR 1" or "once PR 1 is merged". */
   aside: boolean;
+  /** Neither of those, and not part of a condition or a report such as "PR 1 is merged". */
+  direct: boolean;
 }
 
-const ASIDE =
-  /\b(?:same as|just like|once|until|before|(?<!\blook(?:s|ing)? )after)(?: (?:for|on|in))?\s*$/i;
+/** What can stand between one of the words below and the work that it is about. */
+const LINK = String.raw`(?:\s+(?:for|on|about|in))?(?:\s+the)?[\s*_"'` + "`(]*$";
+const EXCLUDED = new RegExp(
+  String.raw`(?:\b(?:not|nor|except|excluding|besides|instead of|(?:other|rather) than)|n['’]t)` +
+    LINK,
+  "i",
+);
+// "Look after PR 1" and "I'd like PR 1 to wait" are about that work itself.
+const CONDITION = `\\b(?:${
+  [
+    "once|until|till|before|when|while|if|unless|because|since|provided|assuming|pending|following",
+    "as soon as|the moment|depending on|whoever",
+    String.raw`same(?: \w+)? as|as (?:with|in|on)`,
+    String.raw`(?<!\blook(?:s|ing)? )after|(?<!(?:\bwould|\bi|\bwe|['’]d) )like`,
+  ].join("|")
+})\\b`;
+const CONDITIONAL = new RegExp(CONDITION, "i");
+/** As in "after merging PR 1" or "once you have closed PR 1". */
+const COMPLETING = String.raw`(?:\s+(?:(?:you|we|i|they)(?:['’]ve|['’]re| have| are)?\s+)?` +
+  String.raw`(?:done with|(?:merg|clos)(?:e|ed|ing)|(?:finish|land)(?:ed|ing)?))?`;
+const ASIDE = new RegExp(CONDITION + COMPLETING + LINK, "i");
+/** What follows work that is only reported on or ordered. "PR 1 is done by Terra" says what to do. */
+const REPORT =
+  /^[\s*_"'`(]*(?:(?:is|was|are|were|has|have|had|gets?|got)\s+(?:(?:been|be|already|now|just|finally|almost|still|not|all)\s+)*)?(?:merge[ds]|close[ds]|done|finishe[ds]|land(?:s|ed)|approved|ready|green|pass(?:es|ed|ing)|(?:goes |comes )?first)\b(?!\s+by\b)/i;
+/** What ends a list that shares one of the words above, as in "once PR 1 and PR 3 merge". */
+const LIST_END = /^\s*(?:(?:merge|close|finish|land|pass)\b|[.,;:!?)]|$)/i;
+/** The work that he was just shown, without its number. */
+const SHOWN_WORK = /\bthis (?:PR|pull request|issue|one)\b|(?<=\w )here\b(?!['’])/gi;
 
 function mentions(text: string): Mention[] {
-  return [...text.matchAll(NAMED)].map((match) => {
+  const found: Mention[] = [];
+  let end = 0;
+  for (const match of text.matchAll(NAMED)) {
     const { url, path, a, repo, b, kind, c, more } = match.groups!;
-    const word = (path ?? kind)?.toLowerCase(), before = text.slice(0, match.index);
-    return {
+    const word = (path ?? kind)?.toLowerCase();
+    const before = text.slice(0, match.index), after = text.slice(match.index + match[0].length);
+    const joined = /^,?\s*(?:and|or|nor|&)\s*$/i.test(before.slice(end).trim());
+    const earlier = joined ? found.at(-1) : undefined;
+    const shared = REPORT.test(after) || LIST_END.test(after) ? earlier : undefined;
+    const excluded = EXCLUDED.test(before) || !!shared?.excluded;
+    const aside = !excluded && (ASIDE.test(before) || !!shared?.aside);
+    found.push({
       numbers: [a ?? b ?? c, ...more?.match(/\d+/g) ?? []].map(Number),
       ...(url || repo ? { repo: (url ?? repo).toLowerCase() } : {}),
       ...(word ? { kind: word.startsWith("issue") ? "issue" as const : "pr" as const } : {}),
-      excluded:
-        /\b(?:not|except|besides|instead of|(?:other|rather) than)(?: (?:for|on|about))?\s*$/i
-          .test(before),
-      aside: ASIDE.test(before),
-    };
-  });
+      excluded,
+      aside,
+      direct: !excluded && !aside && !earlier?.aside && !REPORT.test(after) &&
+        !CONDITIONAL.test(before.split(/[.,;:!?()\n–—]/).at(-1)!),
+    });
+    end = match.index + match[0].length;
+  }
+  return found;
 }
 
+/** Whether his words point at the work that he was just shown, such as "this PR". */
+const pointsAtShown = (text: string): boolean =>
+  [...text.matchAll(SHOWN_WORK)].some(({ index }) => {
+    const before = text.slice(0, index);
+    return !EXCLUDED.test(before) && !ASIDE.test(before);
+  });
+
+type Work = Pick<Mention, "numbers" | "repo" | "kind">;
+
 /** Whether a mention names exactly this target. */
-function names({ numbers, repo, kind }: Mention, target: string): boolean {
+function names({ numbers, repo, kind }: Work, target: string): boolean {
   const [name, number] = target.replace(/^pr:/, "").split("#");
   return numbers.every((item) => item === Number(number)) &&
     (!repo || repo === name || repo === name.split("/")[1]) &&
     (!kind || (kind === "pr") === target.startsWith("pr:"));
 }
+
+/** Whether a mention includes this target. Pull requests and issues share their numbers. */
+const about = ({ numbers, repo }: Work, target: string): boolean =>
+  numbers.some((number) => names({ numbers: [number], repo }, target));
 
 /** One labeled choice, as in "option 2". A list of numbers after the label can name other work. */
 const OPTION =
@@ -140,16 +191,16 @@ function withoutChoices(text: string, question: string): string {
  * Whether his words name other work and not this question's own, so that they never settle it, even
  * when it was the last question he was shown. Work that the question itself brings up is no other.
  */
-function namesOtherWork(text: string, { question, open }: ReplyEvidence): boolean {
+function namesOtherWork({ text, asked: shown }: JoshMessage, evidence: ReplyEvidence): boolean {
+  const { question, open } = evidence;
   const own = [targetOf(question), question.assignment?.toLowerCase()].filter((target) =>
     target !== undefined
   );
-  // Pull requests and issues share their numbers, so a mixed-up word still names the same one.
-  const about = ({ numbers, repo }: Mention, target: string) =>
-    numbers.some((number) =>
-      names({ numbers: [number], repo, excluded: false, aside: false }, target)
-    );
-  const said = mentions(text).filter(({ repo, kind, aside }) => (repo || kind) && !aside);
+  // "This PR" settles what an unclear mention is: something else that he brings up.
+  const here = shown.includes(question.id) && pointsAtShown(text);
+  const said = mentions(text).filter(({ repo, kind, excluded, aside, direct }) =>
+    (repo || kind) && !aside && (excluded || direct || !here)
+  );
   if (said.some((item) => !item.excluded && own.some((target) => about(item, target)))) {
     return false;
   }
@@ -172,18 +223,27 @@ function namesOtherWork(text: string, { question, open }: ReplyEvidence): boolea
 }
 
 /**
- * Whether Josh names this question's pull request or issue, so that his words fit it even though he
- * was shown another question since. Anything that could also fit another open question leaves doubt.
+ * Whether Josh names this question's pull request or issue directly, so that his words fit it even
+ * though he was shown another question since. A comparison or a condition is not enough. Anything
+ * that could also fit another open question leaves doubt, and work that he rules out does not.
  */
 function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvidence): boolean {
   const text = withoutChoices(reply.text, question.text);
-  const target = targetOf(question), said = mentions(text);
+  const target = targetOf(question), all = mentions(text);
+  const said = all.filter(({ excluded, aside }) => !excluded && !aside);
   if (
-    !target || !said.some(({ repo, kind }) => repo || kind) ||
-    !said.every((item) => !item.excluded && names(item, target))
+    !target || pointsAtShown(text) ||
+    !said.some(({ repo, kind, direct }) => direct && (repo || kind)) ||
+    !said.every((item) => names(item, target)) ||
+    all.some((item) => item.excluded && about(item, target))
   ) return false;
   const number = Number(target.split("#")[1]);
-  const mentioned = (text.match(/\b\d+\b/g) ?? []).map(Number);
+  // Numbers on their own, as in "hold 2", can name the other work too.
+  const mentioned = [...text.replace(NAMED, (all) => "_".repeat(all.length)).matchAll(/\b\d+\b/g)]
+    .filter(({ index }) => {
+      const before = text.slice(0, index);
+      return !EXCLUDED.test(before) && !ASIDE.test(before);
+    }).map(([digits]) => Number(digits));
   const doubt = open.some((other) => {
     if (other.id === question.id) return false;
     if (mentions(other.text).some(({ numbers }) => numbers.includes(number))) return true;
@@ -567,7 +627,7 @@ export function judgeReply(
         `That message already replied to question ${used}; wait for what Josh sends about this one`,
       );
     }
-    if (reading !== undefined && namesOtherWork(reply.text, evidence)) throw refuse(OTHER_WORK);
+    if (reading !== undefined && namesOtherWork(reply, evidence)) throw refuse(OTHER_WORK);
     const later = evidence.messages.slice(evidence.messages.indexOf(reply) + 1);
     if (later.length && given.noLaterCorrection !== true) {
       throw refuse("Josh sent more after that reply; read it and use his latest words");
@@ -615,7 +675,7 @@ export function judgeReply(
   ) {
     throw refuse("Name a direction that Josh gave before the reply; a reply cannot be its own");
   }
-  if (direction && !direction.command && namesOtherWork(direction.text, evidence)) {
+  if (direction && !direction.command && namesOtherWork(direction, evidence)) {
     throw refuse(OTHER_WORK);
   }
   if (given.rejects && !direction) {
