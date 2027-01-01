@@ -62,14 +62,44 @@ export function folderAt(text: string, at: number, from: Folder): Folder {
   return folder;
 }
 
+/** Commands that can run out of the order they are written in, more than once or not at all. */
+const ANY_ORDER =
+  /\b(?:for|while|until|select|if|case|function|trap|coproc|Promise|setTimeout)\b|\w\s*\(\)\s*\{|=>|(?<!\bawait\s+)\btools\.\w+\(/;
+/** A quoted argument. What it holds separates no commands. */
+const QUOTED = /(?<=[\s=])(["'])(?:(?!\1)[^\n])*\1(?=[\s;|&)]|$)/g;
+const BACKGROUND = /(?<![&<>])&(?![&>])/;
+
+/**
+ * Whether the file written at `write` in `text` was there before the command at `run` started, or
+ * only after it ended. Undefined when the text leaves any doubt.
+ */
+export function writtenFirst(text: string, write: number, run: number): boolean | undefined {
+  if (!(write >= 0) || ANY_ORDER.test(text)) return undefined;
+  const plain = (from: number, to: number) =>
+    text.slice(from, to).replace(QUOTED, "").replace(/(&&|\|)\s*\n|\\\n/g, "$1 ");
+  const between = plain(Math.min(write, run), Math.max(write, run));
+  // The commands of one pipeline run together.
+  if (BACKGROUND.test(between) || !/[;\n]|&&|\|\|/.test(between)) return undefined;
+  if (run < write) return false;
+  // `a && write; run` runs even when `a` failed and nothing was written.
+  const list = plain(0, write).split(/[;\n]/).pop()!;
+  const skipped = /\|\|/.test(list + between) || (list.includes("&&") && /[;\n]/.test(between));
+  return skipped ? undefined : true;
+}
+
 /** The folder that a tool call names for its commands, or `from` when it names none. */
 export function callFolder(input: string, from: Folder): Folder {
   // Text typed into a running session reaches a shell that can be anywhere.
   if (/\bwrite_stdin\b/.test(input)) return undefined;
+  // Only a string that is the whole value names the folder. `"/a" + "/b"` has another one.
   const named = [
-    ...input.matchAll(/\b(?:workdir|cwd)\b["']?\s*(?::\s*(?:(["'`])(.+?)\1)?|[,}])/g),
+    ...input.matchAll(
+      /\b(?:workdir|cwd)\b["'`\]]*\s*(?:(?::|=(?![=>]))\s*(?:(["'`])((?:(?!\1)[^\\\n])+)\1(?=\s*[,}]))?|[,}])/g,
+    ),
   ].map((match) => match[2]);
   if (!named.length) return from;
+  // `...options` can replace the folder named beside it.
+  if (/[{,]\s*\.\.\.\s*[\w({[]/.test(input)) return undefined;
   const commands = input.match(/\bcmd\b["']?\s*[:,}]/g)?.length ?? 0;
   const [folder] = named;
   return !folder || REPLACED.test(folder) || named.some((one) => one !== folder) ||

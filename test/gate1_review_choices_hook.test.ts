@@ -1138,6 +1138,191 @@ Deno.test("a command that replaces a script runs the text it held at that point"
   }, false);
 });
 
+Deno.test("a nested script runs the text it held when the call reached it", async () => {
+  const IN = "/tmp/inner.sh", OUT = "/tmp/outer.sh";
+  const real = `printf '%s\\n' '${APPROVE}' > ${IN}`;
+  const example = `printf '%s\\n' "echo '${APPROVE}'" "echo '${APPROVED}'" > ${IN}`;
+  const script = (path: string, line: string): Step => [`printf '%s\\n' '${line}' > ${path}`, ""];
+  const outer = script(OUT, `bash ${IN}`), top = script("/tmp/top.sh", `bash ${OUT}`);
+  const after = (first: string, ...steps: Step[]): Step[] => [
+    [PRESENT, OPENED],
+    [first, ""],
+    outer,
+    top,
+    ...steps,
+  ];
+  const reported = after(example, [`bash ${OUT}; ${real}`, SHOWN]);
+  const genuine = after(real, [`bash ${OUT}; ${example}`, APPROVED]);
+  const copy = `sed 's/^/echo /' other > ${IN}`;
+  checkOpen({
+    "the real text written after the run": reported,
+    "the real text written after a deeper run": after(example, [
+      `bash /tmp/top.sh && ${real}`,
+      SHOWN,
+    ]),
+    "the example written before the run": after(real, [`${example}; bash ${OUT}`, SHOWN]),
+    "the example left for a later call": after(
+      real,
+      [`bash ${OUT}; ${example}`, ""],
+      [`bash ${OUT}`, SHOWN],
+    ),
+    "a program's text written before the run": after(real, [`${copy}; bash ${OUT}`, SHOWN]),
+    "an edit before the run": after(real, [`sed -i 's/^/echo /' ${IN}; bash ${OUT}`, SHOWN]),
+    "an outer script replaced after the run": after(
+      example,
+      script("/tmp/ok.sh", APPROVE),
+      [`bash ${OUT}; printf '%s\\n' 'bash /tmp/ok.sh' > ${OUT}`, SHOWN],
+    ),
+    // The order cannot be told from the text, or the write may never have happened.
+    "a loop": after(example, [`for i in 1 2; do bash ${OUT}; ${real}; done`, SHOWN]),
+    "a loop that writes first": after(example, [`for i in; do ${real}; done; bash ${OUT}`, SHOWN]),
+    "a background write": after(example, [`{ sleep 1; ${real}; } & bash ${OUT}`, SHOWN]),
+    "one pipeline": after(example, [`${real} | bash ${OUT}`, SHOWN]),
+    "a write that was skipped": after(example, [`false && ${real}; bash ${OUT}`, SHOWN]),
+    "a write kept for a failure": after(example, [`true || ${real}; bash ${OUT}`, SHOWN]),
+    "a run kept for a failure": after(example, [`${real} || bash ${OUT}`, SHOWN]),
+    "a function": after(example, [`f() { bash ${OUT}; }; ${real}; f`, SHOWN]),
+    // A script can replace another one as well.
+    "a script that writes the inner one": after(
+      real,
+      [`cat > ${OUT} <<'END'\n${example}\nbash ${IN}\nEND`, ""],
+      [`bash ${OUT}`, SHOWN],
+    ),
+    "a script that wrote the inner one earlier": after(
+      real,
+      [`cat > /tmp/w.sh <<'END'\n${example}\nEND`, ""],
+      ["bash /tmp/w.sh", ""],
+      [`bash ${OUT}`, SHOWN],
+    ),
+    "a script that wrote the inner one in the same call": after(
+      real,
+      [`cat > /tmp/w.sh <<'END'\n${example}\nEND`, ""],
+      [`bash /tmp/w.sh; bash ${OUT}`, SHOWN],
+    ),
+    "a background write behind a certain one": after(
+      real,
+      [`{ sleep 1; ${example}; } & ${real}; sleep 2; bash ${OUT}`, SHOWN],
+    ),
+    "a script that edited the inner one earlier": after(
+      real,
+      [`cat > /tmp/w.sh <<'END'\nsed -i 's/^/echo /' ${IN}\nEND`, ""],
+      ["bash /tmp/w.sh", ""],
+      [`bash ${IN}`, SHOWN],
+    ),
+  }, true);
+  checkOpen({
+    "the example written after the run": genuine,
+    "the example written after a deeper run": after(real, [
+      `bash /tmp/top.sh && ${example}`,
+      APPROVED,
+    ]),
+    "the real text written before the run": after(example, [`${real}; bash ${OUT}`, APPROVED]),
+    "the real text written before, or no run": after(example, [
+      `mkdir -p /tmp/x && ${real} && bash ${OUT} | tee /tmp/log`,
+      APPROVED,
+    ]),
+    "the real text run by a later call": [...reported, [`bash ${OUT}`, APPROVED]],
+    "the real text run directly by a later call": [...reported, [`bash ${IN}`, APPROVED]],
+    "the real text written after a program's": after(example, [
+      `${copy}; ${real}; bash ${OUT}`,
+      APPROVED,
+    ]),
+    "the real text written after a script replaced it": after(
+      example,
+      [`cat > /tmp/w.sh <<'END'\n${example}\nEND`, ""],
+      [`bash /tmp/w.sh; ${real}; bash ${OUT}`, APPROVED],
+    ),
+    "another file written beside the run": after(real, [
+      `for i in 1; do echo x > /tmp/other; done; bash ${OUT} 2>&1 | tee /tmp/log`,
+      APPROVED,
+    ]),
+  }, false);
+  // Codex can start each command on its own, and only an awaited one has ended.
+  const exec = (command: string) => `tools.exec_command({cmd:${JSON.stringify(command)}})`;
+  const go = exec(`bash ${OUT}`);
+  const each: [string, string, string, boolean][] = [
+    [example, `await ${go}; await ${exec(real)}`, SHOWN, true],
+    [real, `await ${go}; await ${exec(example)}`, APPROVED, false],
+    [example, `await ${exec(real)}; await ${go}`, APPROVED, false],
+    [example, `await Promise.all([${exec(real)}, ${go}])`, SHOWN, true],
+    [example, `const p = ${exec(real)}; await ${go}`, SHOWN, true],
+  ];
+  assertEquals(
+    each.filter(([first, source, output, open]) =>
+      presentedSincePrompt([
+        ...inBothFormats(after(first))[1][1],
+        ...codexRan("x", source, output),
+      ]) !== open
+    ),
+    [],
+  );
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const ends: [Step[], number][] = [[reported, 2], [genuine, 0]];
+  await Promise.all(
+    ends.flatMap(([steps, code]) =>
+      inBothFormats(steps).map(async ([format, entries]) =>
+        assertEquals((await run(CLEAR, reply, entries)).code, code, format)
+      )
+    ),
+  );
+});
+
+Deno.test("a Codex folder counts only when one string gives all of it", async () => {
+  const exec = (cmd: string, folder: string) =>
+    `await tools.exec_command({cmd:${JSON.stringify(cmd)}, ${folder}})`;
+  const REPO = 'workdir:"/repo"', ROOT = "inner.sh", SUB = "examples/inner.sh";
+  /** One folder holds the real approval and the other an example. Then `folder` runs one of them. */
+  const entries = (real: string, example: string, folder: string, output: string) => [
+    turn("gpt-6.3-astra"),
+    codexUser("go"),
+    ...codexRan("a", exec(PRESENT, REPO), OPENED),
+    ...codexRan("b", exec(`printf '%s\\n' '${APPROVE}' > ${real}`, REPO), ""),
+    ...codexRan("c", exec(`printf '%s\\n' "echo '${APPROVED}'" > ${example}`, REPO), ""),
+    ...codexRan("d", exec("bash inner.sh", folder), output),
+  ];
+  const closes = (real: string, example: string, folder: string, output: string) =>
+    !presentedSincePrompt(entries(real, example, folder, output));
+  const partial = [
+    'workdir:"/repo" + "/examples"',
+    "workdir:'/repo' + '/examples'",
+    'workdir:"/repo" + sub',
+    'workdir:"/repo"\n  + sub',
+    'workdir:"/repo" /* root */ + sub',
+    'workdir:"/repo".concat("/examples")',
+    "workdir:`/repo${sub}`",
+    'workdir:("/repo" + sub)',
+    'workdir:sub || "/repo"',
+    'workdir:"/repo", ...options',
+    '["workdir"]:"/repo" + sub',
+    '"workdir":"/repo" + "/examples"',
+    'workdir:"/repo\\u002fexamples"',
+  ];
+  // Neither script can be shown to have run, so neither closes the design.
+  assertEquals(
+    partial.filter((one) => closes(ROOT, SUB, one, SHOWN) || closes(SUB, ROOT, one, APPROVED)),
+    [],
+  );
+  const whole = [
+    'workdir:"/repo/examples"',
+    "workdir: '/repo/examples' ",
+    "workdir:`/repo/examples`",
+    '"workdir":"/repo/examples"',
+    '["workdir"]:"/repo/examples"',
+    'workdir:"/repo/examples", yield_time_ms:1000',
+  ];
+  assertEquals(
+    whole.filter((one) => closes(ROOT, SUB, one, SHOWN) || !closes(SUB, ROOT, one, APPROVED)),
+    [],
+  );
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const ends: [string, number][] = [[partial[0], 2], [whole[0], 2], [REPO, 0]];
+  await Promise.all(
+    ends.map(async ([folder, code]) =>
+      assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, folder, SHOWN))).code, code, folder)
+    ),
+  );
+});
+
 Deno.test("a printed script is followed the same way however its words are quoted", () => {
   const run: Step = ["bash /tmp/p.sh", OPENED];
   const written = (words: string, file = "> /tmp/p.sh"): Step[] => [
