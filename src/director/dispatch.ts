@@ -1,3 +1,8 @@
+import {
+  claudeSessionIdle,
+  currentInterruption,
+  unchangedInterruption,
+} from "./claude_interruption.ts";
 /** Worker handoff: preflight, durable intent, launch, then record observed identity. */
 import { gitLine, gitText } from "./git_output.ts";
 import {
@@ -174,7 +179,12 @@ export async function continuationInstructions(
   if (assignment.continuation?.askObstacle) {
     return "The previous continuation produced no observable worktree change. Explain the specific obstacle or progress to the coordinator before making further changes.";
   }
-  if (!repair) return prompt;
+  if (!repair) {
+    return assignment.handoffs.at(-1)?.interruptions?.some((f) => f.refusals.length)
+      ? "Preserve all earlier refusals. Never repeat a refused action through any tool.\n\n" +
+        prompt
+      : prompt;
+  }
   const { assignment: prior, target } = repair;
   const context = !prior.handoffs.at(-1)?.verifiedTarget && !prior.continuation &&
       prior.worktreeDigest === prior.prAction?.worktreeDigest
@@ -225,6 +235,7 @@ export function claudeLimit(
     model,
     sessionRef: outcome.evidence.sessionRef,
     recordedAt: (options?.now?.() ?? new Date()).toISOString(),
+    ...(outcome.quota.window ? { window: outcome.quota.window } : {}),
     ...(outcome.quota.resetAt ? { resetAt: outcome.quota.resetAt } : {}),
   };
 }
@@ -728,18 +739,6 @@ export function matchesNativeSpawn(
   return JSON.parse(outputs[0].payload.output).task_name === childPath;
 }
 
-async function claudeSessionIdle(session: string): Promise<boolean> {
-  if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) throw new Error("Unrecognized Claude session id");
-  const result = await new Deno.Command("pgrep", {
-    args: ["-f", `claude.*${session}`],
-    stdout: "null",
-    stderr: "null",
-  }).output();
-  if (result.code === 0) return false;
-  if (result.code === 1) return true;
-  throw new Error("Cannot check the worker process");
-}
-
 function randomHexToken(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
@@ -945,6 +944,7 @@ async function deliverClaudeContinuation(
         worker.sessionRef,
         turn.prompt,
         env,
+        currentInterruption(assignment),
       );
       const refsDigest = await invocationDigest(
         JSON.stringify({ pr: repair.target.pr, tip: repair.target.tip }),
@@ -964,6 +964,7 @@ async function deliverClaudeContinuation(
         worker.sessionRef,
         turn.prompt,
         env,
+        currentInterruption(assignment),
       );
       await recordExternalContinuation(
         runId,
@@ -1020,7 +1021,10 @@ async function deliverClaudeContinuation(
     after = await (options.fingerprint ?? worktreeFingerprint)(turn.cwd);
     observableChange = before !== after;
   } catch { /* progress remains unknown */ }
-  if (repair || (receipt && outcome.turn === "finished")) {
+  if (receipt && outcome.quota) {
+    // Verify the saved terminal event and checkout together before accepting this delivery.
+    outcome = { ...outcome, turn: "unknown" };
+  } else if (repair || (receipt && outcome.turn === "finished")) {
     try {
       const env = options.director?.env ?? ((name: string) => Deno.env.get(name));
       if (
@@ -1505,7 +1509,7 @@ export async function verifyStoppedWorker(
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   try {
     if (assignment.worker.tool === "claude-code") {
-      return await verifyClaudeSettings(
+      return await unchangedInterruption(assignment, env) && await verifyClaudeSettings(
         assignment.worker.sessionRef,
         assignment.worker.model,
         assignment.worker.effort,

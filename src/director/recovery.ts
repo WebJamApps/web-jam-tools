@@ -47,7 +47,7 @@ import {
   type DirectorOptions,
   finishRecovery,
   type ReadUnder,
-  reconcileWorkerAllowances,
+  reconcileWorkerNotices,
   recoverFailedPrLaunch,
   refuseAgyTransfer,
   releaseRecoveryHold,
@@ -371,7 +371,7 @@ export async function resumeAndReconcile(
     readUnder,
     inspectAllowanceWorker: currentSources.inspect,
   };
-  await reconcileWorkerAllowances(id, recoveryOptions);
+  await reconcileWorkerNotices(id, recoveryOptions);
   if (resumed.record.scope.kind !== "prs") {
     if (!currentSources.discover || !currentSources.plan) {
       throw new Error("Fresh discovery and planning evidence are required for recovery");

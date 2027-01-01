@@ -205,6 +205,7 @@ import {
 } from "./repair_question.ts";
 import { repairSnapshot, type SnapshotDeps } from "./repair_snapshot.ts";
 import { needsReleaseCheck, reconcileAllowances } from "./automatic_release.ts";
+import { interruptionCandidate, recoverInterruptions } from "./claude_recovery.ts";
 import { classifyWorkerNotices, workerChecks } from "./worker_notices.ts";
 import {
   type DirectorInvocation,
@@ -1462,16 +1463,24 @@ export async function reconcileWorkerAllowances(runId: string, options: Director
 }
 
 /** Only an authenticated owner may publish a legacy conversion. A repeat is read-only. */
-export async function reconcileWorkerNotices(runId: string, options: DirectorOptions = {}) {
+export async function reconcileWorkerNotices(
+  runId: string,
+  options: DirectorOptions = {},
+  holds?: Map<string, string>,
+) {
   const saved = await readRun(runId, options);
   if (
     !("record" in saved) ||
-    (!needsReleaseCheck(saved.record) &&
+    (!needsReleaseCheck(saved.record) && !saved.record.assignments.some(interruptionCandidate) &&
       !saved.record.pendingQuestions.some((q) => !q.answer && q.assignment))
   ) return;
   await changeWorkerRun(
     runId,
-    async (record) => await classifyWorkerNotices(record, options.env) ? record : undefined,
+    async (record) => {
+      const changed = await classifyWorkerNotices(record, options.env);
+      return await recoverInterruptions(record, options, nowIso(options), holds) ??
+        (changed ? record : undefined);
+    },
     options,
   );
 }
@@ -1481,6 +1490,7 @@ export async function workerStatus(
   runId: string,
   options: DirectorOptions = {},
   inspect?: import("./recovery.ts").RecoverySources["inspect"],
+  holds?: ReadonlyMap<string, string>,
 ) {
   const identity = await verifyCoordinator(options);
   const record = await readOwned(runId, identity, options);
@@ -1494,7 +1504,11 @@ export async function workerStatus(
         worker: "unknown",
         worktree: "unknown",
       }));
-      return { ...check, observation };
+      return {
+        ...check,
+        observation,
+        ...(holds?.has(check.key) ? { interruptionHold: holds.get(check.key) } : {}),
+      };
     }),
   );
   if (snapshot !== JSON.stringify(await readOwned(runId, identity, options))) {
@@ -4727,8 +4741,13 @@ export async function recordOutcomeAndQuestion(
   const add = question && await refusing(() => checkedQuestion(runId, question, options));
   return await changeWorkerRun(
     runId,
-    (record) => {
+    async (record) => {
       const next = recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options));
+      const worker = activeAssignment(next, key);
+      if (limit && worker && !activeAssignment(record, key)?.handoffs.at(-1)?.outcome) {
+        const { captureInterruptedCheckout } = await import("./interrupted_checkout.ts");
+        await captureInterruptedCheckout(worker, options);
+      }
       const withQuestion = add ? add(next) : next;
       const updated = limit && activeAssignment(withQuestion, key)?.status === "dispatched"
         ? addUsageLimit(withQuestion, limit)
@@ -5533,6 +5552,15 @@ export async function recordContinuation(
       );
       let verified = next;
       const assignment = activeAssignment(next, key);
+      if (
+        assignment?.worker.tool === "claude-code" && assignment.continuation?.outcome &&
+        evidence.observedPermissionMode === "auto" && evidence.turnStatus === "blocked" &&
+        worktreeSnapshot &&
+        worktreeSnapshot.path === assignment.worktree &&
+        /^[a-f0-9]{64}$/.test(worktreeSnapshot.digest)
+      ) {
+        assignment.continuation.outcome.stoppedCheckout = worktreeSnapshot;
+      }
       if (delivery && assignment?.continuation?.native) {
         assignment.continuation.native.delivery = delivery;
       }

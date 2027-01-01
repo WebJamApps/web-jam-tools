@@ -68,7 +68,7 @@ import { invocationDigest, readDirectorInvocation, sameInvocation } from "./invo
 import { type ClaudeOutcome, runClaudeTurn } from "./claude.ts";
 import { type AgyOutcome, PR_CALLER_REFUSED, runAgyPrAction } from "./agy.ts";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
-import { resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
+import { claudeLimit, resumeAgy, resumeClaude, verifyReservedRepairCheckout } from "./dispatch.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { availableReviewer, supportedNewLaunch } from "./launch_models.ts";
 import { isBranchName } from "./branch_target.ts";
@@ -1279,7 +1279,9 @@ export async function launchPrHandoff(
     handoffId,
     evidence,
     undefined,
-    undefined,
+    worker.tool === "claude-code"
+      ? claudeLimit(key, worker.model, outcome as ClaudeOutcome, options.director)
+      : undefined,
     options.director,
     true,
   );

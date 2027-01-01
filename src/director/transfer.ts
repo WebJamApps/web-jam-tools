@@ -258,7 +258,7 @@ export function transferPrompt(
   }
   return `Director handoff: ${handoffId}\n$${assignment.skill} ${
     assignment.repository.split("/")[1]
-  }#${target}\n\nContinue in the existing worktree, preserving the branch and findings. Do not reuse session-bound approvals; use your own normal permission controls and report blocked actions.`;
+  }#${target}\n\nContinue in the existing worktree, preserving the branch, prior contributions, failed checks and findings. Never retry a refused action or reproduce it through another tool. Do not reuse session-bound approvals; use your own normal permission controls and report blocked actions.`;
 }
 
 /** Check a pending transfer before releasing its recovery hold; this performs no mutation. */

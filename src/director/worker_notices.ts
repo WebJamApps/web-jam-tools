@@ -273,7 +273,15 @@ export function workerChecks(run: RunRecord) {
     const turn = a.continuation ?? handoff;
     const notice = workerRestriction(a);
     const status = turn.outcome?.turnStatus;
-    if (!notice && !status) return [];
+    const limit = run.usageLimits?.find((l) =>
+      !l.resolvedAt && l.assignment === a.key && l.sessionRef === a.worker.sessionRef
+    );
+    const interruption = handoff.interruptions?.find((i) =>
+      i.turn === (a.continuation ? "continuation:" : "handoff:") + turn.id
+    );
+    const uncertain = a.worker.tool === "claude-code" && turn.outcome?.status === "uncertain" &&
+      turn.outcome.observedPermissionMode === "auto" && !notice;
+    if (!notice && !status && !uncertain && !limit) return [];
     const check = a.skill === "work-issue"
       ? "setup, checkout and draft"
       : a.skill === "pr-review"
@@ -285,9 +293,23 @@ export function workerChecks(run: RunRecord) {
       handoffId: handoff.id,
       worker: a.worker,
       turn: turn.id,
-      reason: notice?.reason ?? status,
-      nextCheck:
-        `Inspect the original request, permission result and any live prompt before checking the ${check}. Keep the claim and recheck on new evidence or the next observation.`,
+      reason: notice?.reason ?? status ?? "uncertain",
+      ...(limit ? { limit: { window: limit.window, resetAt: limit.resetAt } } : {}),
+      ...(interruption
+        ? {
+          interruption: {
+            event: interruption.event,
+            noReply: interruption.noReply,
+            automatedRefusals: interruption.refusals.length,
+            checkout: interruption.checkout,
+          },
+        }
+        : {}),
+      nextCheck: interruption
+        ? "Worker stopped at a verified Claude limit. Preserve the checkout and any refused actions. Check current capacity and independent review before continuing."
+        : uncertain
+        ? "Verify the assigned session, last reply, refusal source, stopped worker and saved checkout against the live target. Keep this claim until verified."
+        : `Inspect the original request, permission result and any live prompt before checking the ${check}. Keep the claim and recheck on new evidence or the next observation.`,
     }];
   });
 }
