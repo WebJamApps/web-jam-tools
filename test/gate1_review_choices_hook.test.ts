@@ -1098,6 +1098,46 @@ Deno.test("a script is known by the folder that it runs in, not by its name alon
   );
 });
 
+Deno.test("a command that replaces a script runs the text it held at that point", () => {
+  const real = `printf '%s\\n' '${APPROVE}' > /tmp/x.sh`;
+  const example = `printf '%s\\n' "echo '${APPROVED}'" > /tmp/x.sh`;
+  const after = (first: string, second: string, output: string): Step[] => [
+    [PRESENT, OPENED],
+    [first, ""],
+    [second, output],
+  ];
+  checkOpen({
+    "the real text written after the run": after(example, `bash /tmp/x.sh; ${real}`, SHOWN),
+    "the real text written after both": after(
+      "true",
+      `${example} && bash /tmp/x.sh && ${real}`,
+      SHOWN,
+    ),
+    "a program's text written before the run": after(
+      real,
+      "sed 's/^/echo /' other > /tmp/x.sh; bash /tmp/x.sh",
+      SHOWN,
+    ),
+    "a program's text copied before the run": after(
+      real,
+      "sed 's/^/echo /' other | tee /tmp/x.sh; bash /tmp/x.sh",
+      SHOWN,
+    ),
+  }, true);
+  checkOpen({
+    "the real text written before the run": after(
+      example,
+      `echo "a \\"b\\""; ${real}; bash /tmp/x.sh`,
+      APPROVED,
+    ),
+    "the run's output kept beside it": after(
+      real,
+      "bash /tmp/x.sh > /tmp/x.log; cat /tmp/x.log",
+      APPROVED,
+    ),
+  }, false);
+});
+
 Deno.test("a printed script is followed the same way however its words are quoted", () => {
   const run: Step = ["bash /tmp/p.sh", OPENED];
   const written = (words: string, file = "> /tmp/p.sh"): Step[] => [

@@ -25,6 +25,7 @@ import {
   folderAt,
   mayBeSame,
   moves,
+  type NamedFile,
   REPLACED,
 } from "./command_folder.ts";
 import { stripCode } from "./detect_bare_issue_refs.ts";
@@ -267,10 +268,11 @@ function pathsTo(name: string, text: string): PathAt[] {
 /** A tool call, saved value or file, split into what it runs and what it only writes or prints. */
 function split(source: string, script: boolean): SplitText {
   const parts = script ? splitScript(source) : splitWrittenText(source);
-  // A program in the command can hold its own strings, so their escapes are read as well.
-  const commands = parts.commands.replace(/\\n/g, "\n").replace(/\\(["'`])/g, "$1");
-  return { ...parts, commands };
+  return { ...parts, commands: unescaped(parts.commands) };
 }
+
+/** A program in a command can hold its own strings, so their escapes are read as well. */
+const unescaped = (text: string) => text.replace(/\\n/g, "\n").replace(/\\(["'`])/g, "$1");
 
 /** Claude Code tools that read, search or write text and never run it. */
 const RUNS_NOTHING = /^(?:Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob)$/;
@@ -415,6 +417,28 @@ class CommandTrace {
     for (const { path, at } of patchedPaths(String(name), input, own)) {
       this.#change(folderAt(own, at, folder), path);
     }
+    // A script can also run before its new text is written, or hold what a program just wrote.
+    const ran = runs ? this.#ran(text, folder) : [];
+    const replaced = [
+      ...written.map(({ path, lead }) => ({
+        path,
+        folder: follow(lead),
+        from: 0,
+        to: unescaped(lead).length,
+      })),
+      ...(ran.length ? writtenPaths(text) : []).map(({ path, at }) => ({
+        path,
+        folder: folderAt(text, at, folder),
+        from: at,
+        to: Infinity,
+      })),
+    ];
+    for (const { path, folder, from, to } of ran.length ? replaced : []) {
+      const file = fileIn(folder, path).path;
+      if (ran.some((one) => one.file.path === file && one.at >= from && one.at < to)) {
+        this.#change(folder, path);
+      }
+    }
     const origins = [runs ? this.#read(own, script, folder) : combine([])];
     origins.push(...this.#logged(text, folder));
     if (origins[0].waits) {
@@ -465,6 +489,15 @@ class CommandTrace {
     return undefined;
   }
 
+  /** Each script file that `text` runs, and the folder that it runs from. */
+  #ran(text: string, folder: Folder): { file: NamedFile; from: Folder; at: number }[] {
+    return [...text.matchAll(RUNS_SCRIPT)].map(captured)
+      .filter(({ path }) => !OWN_SCRIPT.test(path)).map(({ path, at }) => {
+        const from = folderAt(text, at, folder);
+        return { file: fileIn(from, path), from, at };
+      });
+  }
+
   /**
    * What a saved text does when it runs in `folder`. It is read then, so that it uses the scripts
    * as they are by that time. One that runs itself has an end this cannot see.
@@ -510,12 +543,9 @@ class CommandTrace {
         if (saved) origins.push(this.#use(`value ${match[2]}`, saved, folder));
       }
     }
-    for (const match of text.matchAll(RUNS_SCRIPT)) {
-      const { path, at } = captured(match);
-      if (OWN_SCRIPT.test(path)) continue;
-      const file = fileIn(folderAt(text, at, folder), path);
+    for (const { file, from } of this.#ran(text, folder)) {
       const known = file.certain ? this.#scripts.get(file.path) : undefined;
-      origins.push(this.#use(`file ${file.path}`, known, folderAt(text, at, folder)));
+      origins.push(this.#use(`file ${file.path}`, known, from));
     }
     return combine(origins);
   }
