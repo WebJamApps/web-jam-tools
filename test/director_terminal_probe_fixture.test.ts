@@ -72,6 +72,42 @@ Deno.test("fixture positive recheck requires a held refusal and independently ow
   assertEquals(held, 1);
 });
 
+Deno.test("a changed shared pane gets one fresh probe only with blocked capacity and both locks", async () => {
+  const changed = {
+    failureReason: "interactive Codex client verification changed during check",
+    capacityBlocked: true,
+  };
+  const verified = { origin: "verified" };
+  const unblocked = { ...changed, capacityBlocked: false };
+  for (
+    const [first, locksHeld, second, expected, order] of [
+      [unblocked, true, verified, unblocked, ["probe"]],
+      [changed, false, verified, changed, ["probe", "capacity", "locks"]],
+      [changed, true, changed, changed, ["probe", "capacity", "locks", "probe"]],
+      [changed, true, verified, verified, ["probe", "capacity", "locks", "probe"]],
+    ] as const
+  ) {
+    const events: string[] = [];
+    const result = await recheckHeldPositive(
+      () => {
+        events.push("probe");
+        return Promise.resolve(events.length === 1 ? first : second);
+      },
+      (refusal) => {
+        assertEquals(refusal, changed);
+        events.push("capacity");
+        return Promise.resolve();
+      },
+      () => {
+        events.push("locks");
+        return Promise.resolve(locksHeld);
+      },
+    );
+    assertEquals(events, [...order]);
+    assertEquals(result, expected);
+  }
+});
+
 Deno.test("fixture verifies the server's own live lock by exact file identity", async () => {
   const dir = await Deno.makeTempDir();
   const path = `${dir}/lock`;

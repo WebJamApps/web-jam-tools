@@ -59,17 +59,21 @@ rest=\${stat##*) }
   }
 }
 
-/** Recheck only a missing-lock positive control after proving both refusal safety and live ownership. */
-export async function recheckHeldPositive<T extends { origin?: unknown; failureReason?: string }>(
+/** One fresh positive probe after a safe refusal and independent proof of live lock ownership. */
+export async function recheckHeldPositive<
+  T extends { origin?: unknown; failureReason?: string; capacityBlocked?: boolean },
+>(
   probe: () => Promise<T>,
   assertHeld: (result: T) => Promise<void>,
   ownsLock: () => Promise<boolean>,
 ): Promise<T> {
   const first = await probe();
-  if (
-    first.origin || first.failureReason !==
-      "caller Codex app server does not hold the exclusive writer lock for this thread"
-  ) return first;
+  const missingLock = first.failureReason ===
+    "caller Codex app server does not hold the exclusive writer lock for this thread";
+  const changed = first.failureReason ===
+      "interactive Codex client verification changed during check" &&
+    first.capacityBlocked === true;
+  if (first.origin || !(missingLock || changed)) return first;
   await assertHeld(first);
   return await ownsLock() ? await probe() : first;
 }
