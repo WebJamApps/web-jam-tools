@@ -73,6 +73,7 @@ import {
   OTHER_RUN,
   proceed,
   release,
+  RELEASED,
   replacedContinuation,
   REQUEST,
   reservation,
@@ -1246,6 +1247,72 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(unsized, own), 0.15);
     assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }), 0.3);
   }));
+
+for (const worker of [NEON, TERRA]) {
+  Deno.test(worker.model + " leaves one claimable review after finishing a PR", async () => {
+    const shared = worker.tool === "codex";
+    const saved = reservation(shared ? { codex: 0.2 } : { "agy-gemini": 0.1, codex: 0.2 });
+    const finished = endOriginal(heldRun(saved, worker));
+    const [work] = finished.assignments;
+    const { repository } = work, number = 71, head = "a".repeat(40), baseTip = "b".repeat(40);
+    const key = "pr:" + repository + "#" + number;
+    work.issueReviewer = "Astra";
+    work.pullRequest = { number, verifiedHead: head, baseBranch: "dev", baseTip };
+    const run = await reconcileAllowances(finished, {
+      inspectAllowanceWorker: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+      readExternalJobs: () => Promise.resolve([]),
+      readTerminalOrigin: () => Promise.resolve(undefined),
+    }, RELEASED);
+    const held = run.assignments[0].handoffs[0].allowanceReservation!;
+    assertEquals(held.releases?.map((item) => item.allowance) ?? [], shared ? [] : ["agy-gemini"]);
+    const total = (record: RunRecord) => activeAllowanceReservations([record]).minimums.codex;
+    assertEquals(total(run), 0.2);
+    const claim = { runId: run.runId, key, onlyIntended: true };
+    const reserved = activeAllowanceReservations([run], claim).minimums.codex;
+    assertEquals(reserved, 0);
+    assert(
+      allowanceFitsWithReservations({ remaining: [0.3], activeReserved: reserved, required: 0.2 }),
+    );
+
+    const reviewed = structuredClone(run);
+    reviewed.reviewReceipts = [{
+      repository,
+      number,
+      head,
+      baseBranch: "dev",
+      baseTip,
+      reviewer: "Astra",
+    }];
+    assertEquals(total(reviewed), 0);
+    for (const state of ["closed", "merged"]) {
+      const settled = structuredClone(run);
+      settled.updatedAt = AFTER;
+      settled.reviewQueue = {
+        readings: [{ repository, number, state, readAt: AFTER, refreshedAt: AFTER }],
+      };
+      assertEquals(total(settled), 0);
+    }
+
+    const running = structuredClone(run);
+    const astra = { ...TERRA, model: "gpt-6.3-astra" };
+    const [review] = recordHandoffOutcome(
+      heldRun(reservation({ codex: 0.2 }), astra, "pr-review"),
+      OTHER_KEY,
+      "handoff-1",
+      { reportedModel: astra.model, sessionRef: "reviewer" },
+      AFTER,
+    ).assignments;
+    Object.assign(review, { key, targetKind: "pr", number });
+    review.handoffs[0].intendedAt = AFTER;
+    running.assignments.push(review);
+    assertEquals(total(running), 0.2);
+
+    // A turn with conflicting activity is still reserved, even for the PR's own claim.
+    const unknown = structuredClone(finished);
+    unknown.assignments[0].handoffs[0].allowanceReservation!.activityUnverified = true;
+    assertEquals(activeAllowanceReservations([unknown], claim).minimums.codex, 0.2);
+  });
+}
 
 Deno.test("finished Codex work keeps the Codex share of the reviewer that its route named", () =>
   withDirectorFixture(async (fixture) => {
