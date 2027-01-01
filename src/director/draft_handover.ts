@@ -160,7 +160,7 @@ const bareReply = (reply: string) =>
 
 /** Plain whole-reply refusals that never authorize a handover. */
 const WHOLE_REFUSAL =
-  /^(?:(?:no|nope|nah)(?: |$))*(?:(?:no|nope|nah)(?: way| not now| not yet| not those| not these| not that)?|none(?: of them)?|neither(?: of them)?|not yet|not now|hold off|wait|cancel|stop|never ?mind|forget (?:it|that)|scratch that|dont|do not|(?:dont|do not) (?:do it|proceed|hand(?: them| it| that| those)? over|take(?: them| it| that| those)? over)|(?:leave|keep) (?:it|them|that|those)(?: alone| with (?:its|their) authors?)?|skip (?:it|them|that|those))(?: for now| yet)?$/;
+  /^(?:(?:no|nope|nah)(?: |$))*(?:(?:no|nope|nah)(?: way| not now| not yet| not those| not these| not that)?|none(?: of them)?|neither(?: of them)?|not yet|not now|hold(?: off| on)?|wait|cancel|stop|never ?mind|forget (?:it|that)|scratch that|dont|do not|(?:dont|do not) (?:do it|proceed|hand(?: them| it| that| those)? over|take(?: them| it| that| those)? over)|(?:leave|keep) (?:it|them|that|those)(?: alone| with (?:its|their) authors?)?|skip (?:it|them|that|those))(?: for now| yet)?$/;
 
 function isHandoverRefusal(text: string): boolean {
   const answer = bareReply(text);
@@ -311,6 +311,9 @@ function protectTitles(message: string, refs: DraftRef[]) {
 
 const COUNT_UNIT =
   /^\s+(?:tests?|commits?|files?|lines?|items?|times?|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|bytes?|kb|mb|gb|errors?|warnings?|failures?|bugs?|rounds?|passes?|percent|%|drafts?|prs?|pull\s+requests?|issues?|repos?|repositories|sessions?|checkouts?|runs?)\b/;
+// A draft word after the last number of a list ("the 11 and 12 drafts") is not a count.
+const DRAFT_UNIT = /^\s+(?:drafts?|prs?|pull\s+requests?)\b/;
+const LISTED_BEFORE = /\d\s*(?:,|&|,?\s*\band\b)\s*$/;
 const OPTION_PREFIX = /\b(?:option|choice|step|round|item|gate|build|phase|line|version|v)\s+$/;
 
 /**
@@ -364,6 +367,16 @@ function draftsNamedIn(
       return " ".repeat(m.length);
     },
   );
+  // "drafts 11 to 13" names every known draft in the range.
+  for (
+    const [, from, to] of scan.matchAll(
+      /(?<![a-z0-9_])(?:prs|drafts|pull[ \t]+requests)[ \t]*#?[ \t]*([1-9]\d*)[ \t]*(?:to|through|thru|-|–)[ \t]*#?([1-9]\d*)(?![a-z0-9_:]|\.\d|-\d)/g,
+    )
+  ) {
+    for (const { number } of refs) {
+      if (number >= Number(from) && number <= Number(to)) addByNumber(number);
+    }
+  }
   scan = scan.replace(
     /(?<![a-z0-9_./-])(?:(?:prs?|drafts?|pull[ \t]+requests?)[ \t]*#?|\#)[ \t]*([1-9]\d*)(?![a-z0-9_]|\.\d)/g,
     (m, num) => {
@@ -379,7 +392,7 @@ function draftsNamedIn(
       (m) => " ".repeat(m.length),
     );
 
-  for (const match of scan.matchAll(/(?<![a-z0-9_.:-])([1-9]\d*)(?![a-z0-9_:-]|\.\d)/g)) {
+  for (const match of scan.matchAll(/(?<![a-z0-9_.:-])([1-9]\d*)(?![a-z0-9_-]|:\d|\.\d)/g)) {
     const start = match.index!;
     const end = start + match[0].length;
     const lineStart = scan.lastIndexOf("\n", start - 1) + 1;
@@ -388,7 +401,9 @@ function draftsNamedIn(
     // Numbered list bullets ("1. #11") and option/count numbers do not name a draft.
     if (/^\s*$/.test(beforeOnLine) && /^[.)]\s/.test(after)) continue;
     if (OPTION_PREFIX.test(beforeOnLine)) continue;
-    if (COUNT_UNIT.test(after)) continue;
+    if (COUNT_UNIT.test(after) && !(DRAFT_UNIT.test(after) && LISTED_BEFORE.test(beforeOnLine))) {
+      continue;
+    }
     addByNumber(Number(match[1]));
   }
 
@@ -801,7 +816,10 @@ export async function attestDraftHandover(
 
   if (!verifiedQuestion && allowSeveral && !resolved.some((item) => reply.named.has(item.key))) {
     throw new DraftHold(
-      "Name the question that Josh answered so Director can verify which drafts were shown",
+      isBareQuestionAnswer(message.text)
+        ? "Name the question that Josh answered so Director can verify which drafts were shown"
+        : "Josh's message gives no number or exact title for these drafts. List them, ask him " +
+          "once and send that question's digest",
     );
   }
   if (!verifiedQuestion && !allowSeveral) {
@@ -813,9 +831,14 @@ export async function attestDraftHandover(
     }
     if (reply.named.size > 1) {
       const matched = refs.filter((ref) => reply.named.has(draftKey(ref)));
+      const retry = reply.named.has(resolved[0].key)
+        ? `. If his message already says which to take, send "several":true instead of asking`
+        : "";
       throw new DirectorRefusal(
         "conflict",
-        `Several drafts fit; ask Josh which one he means: ${formatTargets(matched).join(", ")}`,
+        `Several drafts fit; ask Josh which one he means: ${
+          formatTargets(matched).join(", ")
+        }${retry}`,
       );
     }
     if (reply.named.size === 1 && !reply.named.has(resolved[0].key)) {
@@ -863,7 +886,8 @@ export async function attestDraftHandover(
     if (verifiedQuestion && !namedByQuestion && !namedByMessage) {
       reason = "the question did not name it";
     } else if (!verifiedQuestion && allowSeveral && !namedByMessage) {
-      reason = "Josh's message did not name it";
+      reason = "Josh's message did not name it by number or exact title. List the drafts and " +
+        "ask him once";
     }
     if (!target.candidate || reason) {
       const ref = target.candidate ? target.candidate.pullRequest : target.problem;

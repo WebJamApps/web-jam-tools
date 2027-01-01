@@ -2038,6 +2038,9 @@ Deno.test("mixed instructions succeed while whole-reply declines are refused", a
         "none of them",
         "not yet",
         "hold off",
+        "hold",
+        "hold on",
+        "no, hold on",
         "leave them with their authors",
         "don't",
         "not now",
@@ -2141,6 +2144,12 @@ Deno.test("plain numbers and mixed separators name drafts while bullets stay exc
     "drafts 11, 12, & 13",
     "drafts 11/12/13",
     "PRs 11, 12 plus 13",
+    "take over drafts 11 to 13",
+    "hand over PRs 11-13",
+    "hand over drafts 11 through 13",
+    "take the 11 and 12 drafts, and 13",
+    "take the 11, 12 and 13 drafts",
+    "11: take it. 12: take it. 13: take it.",
   ];
   for (const text of directForms) {
     await withDirectorFixture(async (fx) => {
@@ -2180,6 +2189,42 @@ Deno.test("plain numbers and mixed separators name drafts while bullets stay exc
       assertEquals(res.held, []);
     });
   }
+
+  // A colon after a listed number does not hide it, but a time still names nothing.
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "codex", "prs");
+    await at.host.show("Hand over these drafts as of 12:30?\n- 11: Date\n- 13: Shade");
+    const messageId = await at.host.say("yes");
+    const ch = await at.challenge();
+    const res = await at.attest({
+      digest: ch.digest,
+      messageId,
+      question: ch.questions.at(-1)!.digest,
+      fits: [11, 12, 13],
+      several: true,
+    }) as { handedOver: Array<{ number: number }>; held: Array<{ number?: number }> };
+    assertEquals(res.handedOver.map((d) => d.number), [11, 13]);
+    assertEquals(res.held.map((d) => d.number), [12]);
+  });
+
+  // A described draft is held with what is missing, and a named pair points to "several".
+  await withDirectorFixture(async (fx) => {
+    const at = await multiHandoverFixture(fx, "codex", "prs");
+    const described = await at.host.say("hand over both calendar drafts");
+    const ch = await at.challenge();
+    await assertRejects(
+      () => at.attest({ digest: ch.digest, messageId: described, fits: [11, 12], several: true }),
+      DraftHold,
+      "gives no number or exact title",
+    );
+    const pair = await at.host.say("hand over draft 11, 12 is still mine");
+    const ch2 = await at.challenge();
+    await assertRejects(
+      () => at.attest({ digest: ch2.digest, messageId: pair, fits: [11] }),
+      Error,
+      'send "several":true',
+    );
+  });
 
   // Bare "12" alone hands over draft 12.
   await withDirectorFixture(async (fx) => {
