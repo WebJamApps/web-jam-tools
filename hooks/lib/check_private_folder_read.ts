@@ -396,19 +396,17 @@ function stripAffixGlob(
   pat: string,
 ): string {
   const regex = globToRegExp(pat);
-  // Bash counts whole characters, so none is cut in half.
-  const kept = Array.from(val);
-  const plain = Array.from(unprotectSingleQuotedMetachars(val));
+  // A placeholder is as long as its character, so a position means the same in both strings.
+  const plain = unprotectSingleQuotedMetachars(val);
   const suffix = op.startsWith("%");
   const shortest = op.length === 1;
-  for (let step = 0; step <= kept.length; step++) {
-    const cut = suffix === shortest ? kept.length - step : step;
-    const [affix, rest] = suffix
-      ? [plain.slice(cut), kept.slice(0, cut)]
-      : [plain.slice(0, cut), kept.slice(cut)];
-    if (regex.test(affix.join(""))) return rest.join("");
-  }
-  return val;
+  // Bash counts whole characters, so none is cut in half.
+  const cuts = [0];
+  for (const ch of plain) cuts.push(cuts.at(-1)! + ch.length);
+  if (suffix === shortest) cuts.reverse();
+  const cut = cuts.find((at) => regex.test(suffix ? plain.slice(at) : plain.slice(0, at)));
+  if (cut === undefined) return val;
+  return suffix ? val.slice(0, cut) : val.slice(cut);
 }
 
 function sliceBashSubstring(value: string, offsetRaw: string, lenRaw?: string): string | null {

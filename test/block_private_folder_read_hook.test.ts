@@ -31,6 +31,20 @@ import {
   getPrivateDropboxFolders,
 } from "../hooks/lib/check_private_folder_read.ts";
 
+// The guard reads inherited variables, so the ones that these tests expect to be unset are removed
+// first. A value from the caller's environment would otherwise change what the guard decides.
+for (
+  const name of [
+    "D",
+    "NOT_SET_ANYWHERE",
+    "STEP",
+    "UNKNOWN_DIRECTORY",
+    "UNRESOLVED",
+    "UNSET",
+    "UNSET_VAR",
+  ]
+) Deno.env.delete(name);
+
 const SCRIPT_PATH = new URL(
   "../hooks/block-private-folder-read.sh",
   import.meta.url,
