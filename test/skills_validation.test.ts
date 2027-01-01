@@ -1991,8 +1991,13 @@ Deno.test("memory-cleanup points to its design and procedural reference within t
       "ask Josh to approve enough removal rows",
       "Then **STOP and wait for explicit approval.**",
       "memory-cleanup:rules-cuts --dry-run",
+      "\ndeno task --config ~/WebJamApps/web-jam-tools/deno.json memory-cleanup:scan\n",
+      "`area-rule`: moves an area-specific rule verbatim",
+      "`backstory`: removed (worked examples,",
     ]
   ) assertStringIncludes(text, required);
+  // These run from the home folder, where a task without its config is not found.
+  assertEquals(text.match(/deno task memory-(?:index|cleanup:(?:scan|run))\b.*/g), null);
 
   for (
     const file of [
