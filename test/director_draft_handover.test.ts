@@ -1345,8 +1345,11 @@ const naturalMultiCases: Array<
   [offerThree, "yes, **11** and **12**", [11, 12], [11, 12]],
   [offerThree, "yes, but not 13", [11, 12], [11, 12]],
   [offerThree, "no, only 11", [11], [11]],
+  [offerThree, "take 11, but only after I push, and take 12 now", [12], [12]],
+  ["Hand over drafts 11 and 12? Draft 13 will stay with its author.", "yes", [11, 12], [11, 12]],
   ["Hand over drafts 11 and 12?", "yes, and 13 too", [11, 12, 13], [11, 12, 13]],
   // Natural direct multi-draft requests without a question; unmentioned drafts stay held.
+  [null, "take 11 after I push and take 12 now", [12], [12]],
   [null, "hand over drafts 11 and 12, Neon is out of tokens.", [11, 12, 13], [11, 12]],
   [null, "hand over 11, 12 and 13.", [11, 12, 13], [11, 12, 13]],
   [null, "hand over drafts 11 and 12, the sessions are gone", [11, 12], [11, 12]],
@@ -1361,6 +1364,32 @@ const naturalMultiCases: Array<
 ];
 
 for (const hostTool of QUESTION_HOSTS) {
+  Deno.test(hostTool + " keeps a menu number separate from a draft with that number", async () => {
+    await withDirectorFixture(async (fx) => {
+      const at = await multiHandoverFixture(fx, hostTool, "prs");
+      const unrelated = await at.makeDraft(1, "Unrelated change");
+      at.open.push(unrelated.pr);
+      at.bodies.set(1, unrelated.body);
+      await at.host.show("1. Hand over drafts 11 and 12\n2. Wait");
+      const messageId = await at.host.say("1");
+      const { digest, questions } = await at.challenge();
+      await assertRejects(
+        () => at.attest({ digest, messageId, fits: [1] }),
+        DraftHold,
+        "numbered question",
+      );
+      const result = await at.attest({
+        digest,
+        messageId,
+        question: questions.at(-1)!.digest,
+        fits: [11, 12, 1],
+        several: true,
+      }) as { held: Array<{ number: number }> };
+      assertEquals(result.held.map((d) => d.number), [1]);
+      assertEquals((await at.record()).draftHandovers?.map((d) => d.number), [11, 12]);
+    });
+  });
+
   Deno.test(
     hostTool + " accepts natural multi-draft requests, approvals, and coordinator-chosen subsets",
     async () => {

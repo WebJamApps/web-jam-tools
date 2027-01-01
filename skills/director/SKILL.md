@@ -306,13 +306,19 @@ at the new head. Leave both checkouts intact for the next review.
 
 When the queue returns `notices`, pass each one on to Josh once and keep the rest of the queue
 moving. Josh can hand over any standalone draft in his own words, and only he can for one from
-Antigravity. Run `challenge-draft-handover <run-id>`, compare his message with every listed draft
-and problem draft and send
+Antigravity. Run `challenge-draft-handover <run-id>` and compare his whole message with every
+listed draft and problem draft. Read it together with the question or choice he answered.
+Only include drafts Josh approved for handover now. A yes covers just the drafts offered.
+A number selects the action in that option. A mention, a status update, a question or a
+request to wait gives no permission. For example, “take 11 after I push and take 12 now”
+approves only 12. If he approved nothing, leave the drafts with their authors and do not attest.
+For a handover, send
 `{"digest":"<challenge digest>","messageId":"<his message>","fits":[<PR number>]}` on stdin to
-`attest-draft-handover <run-id>` (add `"several":true` when he named several or answered a
-question naming them, and `"question":"<question digest>"` when he answered a question or list you
-showed). For matching numbers across repositories use `"WebJamApps/<repo>#<number>"`. List every
-draft that fits. If none fit, or if several fit when he meant one, ask him which one he means;
+`attest-draft-handover <run-id>`. Add `"several":true` for a request or offer naming several
+drafts, even if he chose just one. Add `"question":"<question digest>"` when he answered a
+question or list you showed. For matching
+numbers across repositories use `"WebJamApps/<repo>#<number>"`. List every draft that fits.
+If none fit, or if several fit when he meant one, ask him which one he means. Remember that
 offering several drafts to hand over is one question and saves no hold. Never choose for him, and
 never count your own words or another agent's as his. Tell him what the command reports about
 unpublished work. If it stops, tell him what it found, leave the checkout and session alone and

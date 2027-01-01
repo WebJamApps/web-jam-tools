@@ -246,6 +246,15 @@ function isBareQuestionAnswer(text: string): boolean {
   return words.length > 0 && words.every((word) => BARE_ANSWER_WORDS.has(word));
 }
 
+/** A numbered choice refers to the offered drafts. It cannot add a draft with the same number. */
+function selectsListItem(reply: string, question: HandoverQuestion): boolean {
+  const choice = /^([1-9]\d*)[.)]?$/.exec(reply.trim());
+  if (!choice) return false;
+  return question.text.split("\n").some((line) =>
+    /^\s*([1-9]\d*)[.)]\s/.exec(line)?.[1] === choice[1]
+  );
+}
+
 const isWordChar = (ch: string | undefined) => !!ch && /[A-Za-z0-9_]/.test(ch);
 const draftKey = (ref: DraftRef) => ref.repository.toLowerCase() + "#" + ref.number;
 
@@ -779,7 +788,13 @@ export async function attestDraftHandover(
       });
     }
   }
-  const reply = draftsNamedIn(message.text, refs, reposForNumber);
+  const menuChoice = current.turnQuestions.get(messageId)?.questions.some((item) =>
+    selectsListItem(message.text, item)
+  );
+  if (menuChoice && (!verifiedQuestion || !selectsListItem(message.text, verifiedQuestion))) {
+    throw new DraftHold("Name the numbered question Josh answered");
+  }
+  const reply = draftsNamedIn(menuChoice ? "" : message.text, refs, reposForNumber);
   const questionMentions = verifiedQuestion
     ? draftsNamedIn(verifiedQuestion.text, refs, reposForNumber)
     : undefined;
