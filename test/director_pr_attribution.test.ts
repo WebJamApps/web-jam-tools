@@ -748,6 +748,16 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
             `- ✅ The branch was rebased after the review of \`${short(A)}\`.`,
         ),
         scoped(fits, `- ✅ Reviewed the three commits from ${whole}: a merge and one fix.`),
+        // The right number of commits, and numbers of anything else.
+        ...[
+          ", 3 commits total.",
+          ", three commits: one by Opus and two by Terra.",
+          ". That is three commits.",
+          ", covering one repair by Terra.",
+          " because one commit was replaced.",
+          ". Ran 15 tests in total.",
+          ". One commit message has a typo.",
+        ].map((tail) => scoped(fits, `- ✅ Reviewed ${whole}${tail}`)),
         // A hyphenated word and an issue's title do not narrow the review.
         scoped(
           `Commit \`${short(C)}\` is a read-only check for o/r#7 "Send only to an idle tab".`,
@@ -777,6 +787,27 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
     for (
       const item of [
         scoped(fits),
+        // One commit contradicts a range of three, however it is written and wherever it stands.
+        ...[
+          ", 1 commit total.",
+          ", one commit total.",
+          ", a single commit.",
+          ", 1 small fix commit by Terra.",
+          ", one (1) commit.",
+          ", a one-commit update.",
+          ", the new commit.",
+          ", 1 total.",
+          ", total of 1.",
+          ", a pair of commits.",
+          ", eleven commits.",
+          " because the base moved, 1 commit total.",
+          ". 1 commit total.",
+          ". That is one commit.",
+          ". This range has one commit.",
+          ".\n- 1 commit total.",
+          ".\n- ✅ Commits reviewed: 1.",
+        ].map((tail) => scoped(fits, `- ✅ Reviewed ${whole}${tail}`)),
+        scoped("1 commit total.", `- ✅ Reviewed ${whole}.`),
         scoped(`I did not review ${whole}.`),
         scoped(`It is wrong that I reviewed ${whole}.`),
         scoped(`I reviewed only the tests from ${whole}.`),
@@ -983,6 +1014,7 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           "Reviewed both commits.",
           "Reviewed all 2 commits.",
           "All four commits were reviewed.",
+          "1 commit total.",
           "Coverage: B through C.",
           "Inspection of the tests.",
           // What follows a whole claim can take it back.
@@ -1022,6 +1054,9 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       const [scope, covered] of [
         ["Reviewed all three commits.", true],
         ["Reviewed both commits.", false],
+        [`Reviewed ${whole}, 3 commits total.`, true],
+        [`Reviewed ${whole}, 1 commit total.`, false],
+        [`Reviewed ${whole}, a single commit.`, false],
         [`Incremental review: \`${short(B)}\`..\`${short(C)}\`.`, false],
       ] as const
     ) {

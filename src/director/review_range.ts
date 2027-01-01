@@ -139,30 +139,95 @@ const RANGE_LIKE = new RegExp(
     String.raw`\b${BOUND}\s+(?:[\w-]+\s+){0,2}\x60[0-9a-f]{7,40}\x60`,
   "iu",
 );
-const NUMBERS = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const NUMBERS = (
+  "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen " +
+  "sixteen seventeen eighteen nineteen twenty"
+).split(" ");
+/** Other words for a number. */
+const QUANTITIES: Record<string, number> = {
+  both: 2,
+  couple: 2,
+  dozen: 12,
+  lone: 1,
+  pair: 2,
+  single: 1,
+  sole: 1,
+  solitary: 1,
+};
+const NUMBER = String.raw`(?:${[...NUMBERS, ...Object.keys(QUANTITIES)].join("|")}|\d+)`;
+/** "Commit messages" and "commit history" are not commits. */
+const COMMITS = String
+  .raw`commits?\b(?![ -](?:messages?|history|lists?|logs?|ids?|hash(?:es)?|trailers?|authors?)\b)`;
 const COUNTED = new RegExp(
-  String.raw`\b((?:(?:both|single|new|fix|${NUMBERS.join("|")}|\d+)[ -])+)` +
-    String.raw`(?:commits?|changes?|fix(?:es)?|corrections?)\b|\bthe (?:(?:new|fix) )*commit\b`,
+  String.raw`\b((?:(?:new|fix|${NUMBER})[ -])+)` +
+    String
+      .raw`(?:${COMMITS}|(?:changes?|fix(?:es)?|corrections?)\b)|\bthe (?:(?:new|fix) )*commit\b`,
   "giu",
 );
+/** A number of commits, with up to three words that describe them, as in "one small fix commit". */
+const SOME_COMMITS = String.raw`\b(${NUMBER}(?:[ -]${NUMBER})*)(?: \(\d+\))?(?: of)?` +
+  String
+    .raw`(?:[ -](?!(?:${NUMBER}|and|or|in|of|to|for|from|by|with|per|on|at|since|after|across)\b)` +
+  String.raw`[\w-]+?){0,3}[ -]${COMMITS}`;
+const COMMITS_COUNTED = new RegExp(
+  String.raw`${SOME_COMMITS}|\bthe (?:(?:new|fix) )*${COMMITS}(?<!s)`,
+  "giu",
+);
+/** A number given as the total, wherever it stands. */
+const IN_TOTAL = String.raw`(?:in total|total|in all|altogether|overall)\b`;
+const TOTALED = new RegExp(
+  String.raw`\b(${NUMBER}(?:[ -]${NUMBER})*) ${IN_TOTAL}|${SOME_COMMITS},? ${IN_TOTAL}|` +
+    String
+      .raw`\b(?:total|commits?(?: (?:count|total|reviewed|read|covered))?)(?: of|:| is| was| =)+ ?` +
+    String.raw`(${NUMBER}(?:[ -]${NUMBER})*)\b(?! (?!${COMMITS})[a-z])`,
+  "giu",
+);
+/** A sentence that only gives the size of what was read, such as "That is one commit." */
+const SIZE = new RegExp(
+  String
+    .raw`^[(\s]*(?:(?:(?:the|this) (?:range|review|round|diff|update)|that|this|it|there|these|which)` +
+    String
+      .raw`(?: (?:is|was|are|were|makes?|covers?|has|have|holds?|contains?|includes?|spans?)|['’]s)? )?` +
+    String.raw`(?:(?:a|the|just|exactly) )*(?:total(?: of|:)? )?${SOME_COMMITS}` +
+    String
+      .raw`(?:,? (?:${IN_TOTAL}|reviewed|read|covered|checked|in (?:this|the) (?:range|review|round)))*` +
+    String.raw`\s*(?:$|[.,;:()])`,
+  "iu",
+);
+
+const numbersIn = (words: string): number[] =>
+  words.toLowerCase().split(/[ -]/).flatMap((word) => {
+    if (/^\d+$/.test(word)) return [Number(word)];
+    const number = QUANTITIES[word] ?? NUMBERS.indexOf(word);
+    return number < 0 ? [] : [number];
+  });
+/** Every number that a pattern finds. "The commit" gives none, and means one. */
+const numbersOf = (text: string, pattern: RegExp): number[] =>
+  [...text.replace(/`[^`]*`/g, "``").matchAll(pattern)].flatMap((match) => {
+    const words = match.slice(1).find((group) => group !== undefined);
+    return words === undefined ? [1] : numbersIn(words);
+  });
 
 /**
- * How many commits a claim says it covers, leaving out the reason that it gives. After the range,
- * which ends at `end`, a fix can be one of several commits, so only a number of commits counts.
+ * How many commits a claim says it covers, leaving out the reason that it gives unless that holds a
+ * total. After the range, which starts at `end`, a fix can be one of several commits, so only a
+ * number of commits counts there, whether it is one or more.
  */
 function countsOf(sentence: string, end = sentence.length): number[] {
-  return [...sentence.split(/\bbecause\b/i)[0].matchAll(COUNTED)].flatMap((match) => {
-    const words = match[1];
-    if (match.index > end && !/commits$/i.test(match[0])) return [];
-    if (words === undefined) return [1];
-    return words.toLowerCase().split(/[ -]/).flatMap((word) => {
-      if (word === "both") return [2];
-      if (word === "single") return [1];
-      if (/^\d+$/.test(word)) return [Number(word)];
-      return NUMBERS.includes(word) ? [NUMBERS.indexOf(word) + 1] : [];
-    });
-  });
+  const reason = /\bbecause\b/i.exec(sentence)?.index ?? sentence.length;
+  return [
+    ...numbersOf(sentence.slice(0, Math.min(end, reason)), COUNTED),
+    ...numbersOf(sentence.slice(end, Math.max(end, reason)), COMMITS_COUNTED),
+    ...numbersOf(sentence.slice(end), TOTALED),
+    ...numbersOf(sentence.slice(reason), TOTALED),
+  ];
 }
+
+/** How many commits a sentence without a range gives as the size of the review. */
+const sizeOf = (sentence: string): number[] => [
+  ...numbersOf(SIZE.exec(sentence)?.[0] ?? "", COMMITS_COUNTED),
+  ...numbersOf(sentence, TOTALED),
+];
 
 /** The bullets and paragraphs of one section, each on one line. */
 function sectionBlocks(body: string, heading: string): string[] {
@@ -292,6 +357,7 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
   }
   const claims: StatedRange[] = [];
   const wholeClaims: StatedRange[] = [];
+  const sizes: number[] = [];
   // A second Scope row, or a range in another row, leaves it open which claim holds. Another row
   // describes its own check, so its words limit the claim only when they name a commit.
   let limited = scopes > 1 ||
@@ -299,6 +365,7 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
   for (const block of [...changes, ...scope]) {
     const sentences = sentencesOf(block);
     const ranged = sentences.filter((sentence) => sentence.match(RANGE));
+    sizes.push(...sentences.filter((item) => !ranged.includes(item)).flatMap(sizeOf));
     if (FIXED.test(block) && !ranged.length) {
       // The first sentence is the fix. A later one can turn to the review without saying "I".
       limited ||= limitsAside(block, ABOUT_REVIEW) || sentences.slice(1).some(leavesOut);
@@ -323,7 +390,7 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
     }
   }
   const [first, ...others] = claims;
-  const counts = [...claims, ...wholeClaims].flatMap((claim) => claim.counts);
+  const counts = [...[...claims, ...wholeClaims].flatMap((claim) => claim.counts), ...sizes];
   const started = wholeClaims.filter(({ start }) => start !== undefined);
   // Claims that name different authors, or only sometimes name one, leave the coverage in doubt.
   const differs = ({ start, author }: StatedRange) =>
@@ -331,7 +398,7 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
   if (limited || (first && [...others, ...started].some(differs))) return "unproven";
   if (first) return { ...first, counts };
   if (body.match(RANGE) || changes.length) return "unproven";
-  if (!wholeClaims.length) return undefined;
+  if (!wholeClaims.length) return sizes.length ? { whole: true, counts } : undefined;
   const [head = wholeClaims[0], ...rest] = started;
   return rest.some(({ start }) => start !== head.start) ? "unproven" : { ...head, counts };
 }
