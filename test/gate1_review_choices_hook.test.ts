@@ -658,7 +658,69 @@ Deno.test("printing an approval example leaves the waiting design open", () => {
     "a heredoc with a joined error stream": after(`cat 2>&1 <<'END'\n${SHOWN}\nEND`),
     "a heredoc on a second command": after(`echo hi && cat - <<'END'\n${SHOWN}\nEND`),
     "a heredoc after a pipe": after(`echo hi | cat - <<'END'\n${SHOWN}\nEND`),
+    "an evaluated changed copy": after(`eval "$(${EXAMPLE} | sed 's/^/echo /')"`),
+    "a shell string built from a changed copy": after(`bash -c "$(${EXAMPLE} | sed 's/^/echo /')"`),
+    "a printf format that drops its text": after(`printf 'cat /tmp/n #%.0s' '\n${SHOWN}' | sh`),
+    "a numbered copy": into("| cat -n | sh"),
+    "a copy of another file": into("| cat /tmp/other.sh | sh"),
+    "a copy of a file named like an option": into("| cat -- -u | sh"),
   }, true);
+});
+
+Deno.test("running a saved example leaves the waiting design open", () => {
+  const save = `printf '%s\\n' '${APPROVE}' > /tmp/example.sh`;
+  const after = (...commands: string[]): Step[] => [
+    [PRESENT, OPENED],
+    ...commands.map((one): Step => [one, ""]),
+    ["bash /tmp/example.sh", SHOWN],
+  ];
+  checkOpen({
+    "a changed copy": after(`${EXAMPLE} | sed 's/^/echo /' > /tmp/example.sh`),
+    "a changed copy made by tee": after(`${EXAMPLE} | sed 's/^/echo /' | tee /tmp/example.sh`),
+    "a changed copy in a heredoc": after(
+      `sed 's/^/echo /' > /tmp/example.sh <<'END'\n${SHOWN}\nEND`,
+    ),
+    "a changed copy added to a script": after(
+      "echo 'set -e' > /tmp/example.sh",
+      `${EXAMPLE} | sed 's/^/echo /' >> /tmp/example.sh`,
+    ),
+    "a changed copy run by the same command": [
+      [PRESENT, OPENED],
+      [`${EXAMPLE} | sed 's/^/echo /' > /tmp/example.sh; bash /tmp/example.sh`, SHOWN],
+    ],
+    "a printf format that drops its text": after(
+      `printf 'cat /tmp/n #%.0s' '\n${APPROVE}' > /tmp/example.sh`,
+    ),
+    "a changed copy with a substitution": after(
+      `printf '%s\\n' "${APPROVE} $(date)" | sed 's/^/echo /' > /tmp/example.sh`,
+    ),
+    "a script changed in place": after(save, "sed -i 's/^/echo /' /tmp/example.sh"),
+    "a script changed in place by Perl": after(save, "perl -pi -e 's/^/echo /' /tmp/example.sh"),
+    "a script changed by a patch": after(
+      save,
+      `apply_patch <<'END'\n*** Begin Patch\n*** Update File: /tmp/example.sh\n-deno\n+echo deno\n*** End Patch\nEND`,
+    ),
+  }, true);
+  const edited = [
+    user("go"),
+    ...ran("a", PRESENT, OPENED),
+    ...ran("b", save, ""),
+    {
+      type: "assistant",
+      message: {
+        role: "assistant",
+        model: OPUS,
+        content: [{
+          type: "tool_use",
+          id: "c",
+          name: "Edit",
+          input: { file_path: "/tmp/example.sh", old_string: "deno", new_string: "echo deno" },
+        }],
+      },
+    },
+    ...ran("d", "bash /tmp/example.sh", SHOWN),
+  ];
+  assertEquals(presentedSincePrompt(edited), true);
 });
 
 Deno.test("a genuine approval closes the design however its shell is reached", () => {
@@ -687,6 +749,35 @@ Deno.test("a genuine approval closes the design however its shell is reached", (
     "a script written with escaped spaces": after(
       ["printf '%s\\n' deno\\ task\\ design:gate1-approve\\ /d.md > /tmp/ok.sh", ""],
       ["bash /tmp/ok.sh", APPROVED],
+    ),
+    "an unbuffered copy": into("| cat -u | sh"),
+    "a copy whose options end": into("| cat -- | sh"),
+    "a copy of its input by name": into("| cat -u -- - | sh"),
+    "a copy of its input by path": into("| cat /dev/stdin | sh"),
+    "a copied heredoc": after([`cat -u <<'END' | sh\n${APPROVE}\nEND`, APPROVED]),
+    "a saved script": after(
+      [`printf '%s\\n' '${APPROVE}' > /tmp/ok.sh`, ""],
+      ["bash /tmp/ok.sh", APPROVED],
+    ),
+    "a script saved through a copy": after(
+      [`printf '%s\\n' '${APPROVE}' | cat -u | tee /tmp/ok.sh`, ""],
+      ["bash /tmp/ok.sh", APPROVED],
+    ),
+    "a script with a variable": after(
+      [`echo "${APPROVE.replace("/d.md", "$DESIGN")}" > /tmp/ok.sh`, ""],
+      ["bash /tmp/ok.sh", APPROVED],
+    ),
+    "a script with a substitution": after(
+      [`echo "${APPROVE.replace("/d.md", "$(pwd)/d.md")}" > /tmp/ok.sh`, ""],
+      ["bash /tmp/ok.sh", APPROVED],
+    ),
+    "a heredoc script with a substitution": after(
+      [`cat > /tmp/ok.sh <<END\n${APPROVE.replace("/d.md", "$(pwd)/d.md")}\nEND`, ""],
+      ["bash /tmp/ok.sh", APPROVED],
+    ),
+    "a script beside one changed in place": after(
+      [`printf '%s\\n' '${APPROVE}' > /tmp/ok.sh; sed -i 's/a;b/c/' /tmp/other.md`, ""],
+      ["sed -n 1p /tmp/ok.sh; bash /tmp/ok.sh", APPROVED],
     ),
   }, false);
 });
@@ -733,6 +824,11 @@ Deno.test("the hook refuses the reported commands in both transcript formats", a
     [[`cat <<'END' | env -u DEBUG bash\n${PRESENT}\nEND`, OPENED]],
     [[PRESENT, OPENED], [`${EXAMPLE} | xargs -0 echo`, SHOWN]],
     [[PRESENT, OPENED], [`${EXAMPLE} | bash -c 'cat'`, SHOWN]],
+    [
+      [PRESENT, OPENED],
+      [`${EXAMPLE} | sed 's/^/echo /' > /tmp/example.sh`, ""],
+      ["bash /tmp/example.sh", SHOWN],
+    ],
     [
       ["printf '%s\\n' deno\\ task\\ design:gate1\\ /d.md > /tmp/p.sh", ""],
       ["bash /tmp/p.sh", OPENED],

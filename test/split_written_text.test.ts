@@ -3,7 +3,9 @@ import { assertEquals } from "@std/assert";
 import { splitScript, splitWrittenText } from "../hooks/lib/split_written_text.ts";
 
 const SAVE = "printf '%s\\n' 'cat x' > /tmp/a.sh";
-const SAVED = [{ path: "/tmp/a.sh", content: "cat x\n", added: false, uncertain: false }];
+const SAVED = [
+  { path: "/tmp/a.sh", content: "cat x\n", added: false, uncertain: false, altered: false },
+];
 
 Deno.test("each string of a Codex script is read as the shell would receive it", () => {
   for (

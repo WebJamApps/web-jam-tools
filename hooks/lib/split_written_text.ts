@@ -202,6 +202,15 @@ const INERT = new Set(
 /** Shell words that only hand over to the command after them. */
 const PREFIX = /^(?:time|exec|builtin|!)$/;
 
+/** Whether `cat` with these arguments prints exactly its input, and no other file. */
+function copiesInput(args: string[]): boolean {
+  const end = args.indexOf("--");
+  const isInput = (arg: string) => arg === "-" || arg === "/dev/stdin";
+  return args.every((arg, at) =>
+    at === end || isInput(arg) || ((end < 0 || at < end) && /^-u+$/.test(arg))
+  );
+}
+
 function shellUse(args: string[], depth: number): Use {
   let readsInput = false, runsArgument = false, i = 0;
   for (; i < args.length && /^[-+]./.test(args[i]); i++) {
@@ -260,7 +269,7 @@ function stageUse(stage: Stage, depth: number): Use {
     if (!name) return "maybe";
     if (SHELL_INTERPRETER_NAMES.has(name)) return shellUse(argv.slice(1), depth);
     if (name === "tee") return "passes";
-    if (name === "cat") return argv.slice(1).every((one) => one === "-") ? "passes" : "alters";
+    if (name === "cat") return copiesInput(argv.slice(1)) ? "passes" : "alters";
     if (INERT.has(name)) return "alters";
     if (name === "source" || name === ".") return argv[1] === "/dev/stdin" ? "runs" : "maybe";
     // `env -S` splits a string into the command, which the shared resolver skips as a value.
@@ -342,9 +351,9 @@ function unescapePrintf(text: string): { text: string; uncertain: boolean } {
   return { text: out, uncertain };
 }
 
-/** What `echo` or `printf` prints for these words. */
+/** What `echo` or `printf` prints for these words. `uncertain` when it could print something else. */
 function renderPrinted(words: readonly Word[]): { content: string; uncertain: boolean } {
-  let uncertain = words.some((one) => !one.known);
+  let uncertain = false;
   const decode = (text: string) => {
     const decoded = unescapePrintf(text);
     uncertain ||= decoded.uncertain;
@@ -386,6 +395,8 @@ export interface WrittenText {
   added: boolean;
   /** Part of it is not in the command, so the file can hold more than `content` shows. */
   uncertain: boolean;
+  /** A program or format could have changed it, so the file may not run what `content` shows. */
+  altered: boolean;
 }
 
 export interface SplitText {
@@ -434,13 +445,13 @@ export function splitWrittenText(text: string, depth = 0): SplitText {
     rest: string,
     content: string,
     { known, runs }: Pick<Word, "known" | "runs">,
+    exact = true,
   ) => {
     const followed = follow(stages);
-    const use = RUN_BY.test(before)
-      ? "runs"
-      : followed.use === "unused" && MAY_RUN_BY.test(before)
-      ? "maybe"
-      : followed.use;
+    let use = followed.use;
+    if (use === "unused" && RUN_BY.test(before)) use = followed.altered ? "altered" : "runs";
+    else if (use === "unused" && MAY_RUN_BY.test(before)) use = "maybe";
+    if (use === "runs" && !exact) use = "altered";
     const inside = runs.map((one) => `\n(${nested(one)})`).join("");
     const redirects = stages[0].redirects.map(({ fd, op, target }) => ` ${fd}${op} ${target.text}`);
     const tail = () => redirects.join("") + (rest ? ` |${nested(rest)}` : "");
@@ -448,11 +459,18 @@ export function splitWrittenText(text: string, depth = 0): SplitText {
       result.unknown ||= !known;
       return `${own}${inside}\n${nested(content)}\n:${tail()}`;
     }
-    if (use === "unused" && followed.files.length && !inside) {
+    if (use === "unused" && followed.files.length) {
       for (const { path, added, altered } of followed.files) {
-        result.written.push({ path, content, added, uncertain: !known || altered });
+        const changed = altered || !exact;
+        result.written.push({
+          path,
+          content,
+          added,
+          uncertain: !known || changed,
+          altered: changed,
+        });
       }
-      return own;
+      return own + inside;
     }
     if (use === "unused") shown.push(content);
     else {
@@ -497,7 +515,8 @@ export function splitWrittenText(text: string, depth = 0): SplitText {
         [{ start, words: [{ text: "cat", known: true, runs: [] }], redirects }, ...rest],
         rest.length ? text.slice(rest[0].start, end) : "",
         content,
-        { known: !uncertain, runs: words.flatMap((one) => one.runs) },
+        { known: words.every((one) => one.known), runs: words.flatMap((one) => one.runs) },
+        !uncertain,
       );
       at = from = end;
     } else {

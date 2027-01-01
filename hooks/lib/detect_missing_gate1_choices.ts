@@ -206,6 +206,16 @@ function writtenPaths(text: string): string[] {
     .map((match) => match[1]).filter((path) => !path.startsWith("/dev/"));
 }
 
+/** Text naming each file that a call changes in place: an edit, a patch, or `sed -i` and its like. */
+function editedPaths(name: string, input: unknown, own: string, commands: string): string[] {
+  const edit = /^(?:Multi)?Edit$/.test(name) && isRecord(input) ? [String(input.file_path)] : [];
+  const patched = [...own.matchAll(/\*\*\* Update File: (?:(?!\\n)[^\n"'`])+/g)].flat();
+  const inPlace = [...commands.matchAll(/\b(?:sed|perl)(?=\s)/g)]
+    .map((match) => expressionAt(commands, match.index, ";|&\n"))
+    .filter((one) => /\s-(?:\w*i|-in-place)/.test(one));
+  return [...edit, ...patched, ...inPlace];
+}
+
 function mentions(text: string, path: string): boolean {
   const at = text.indexOf(path);
   return at >= 0 && !/[\w.-]/.test(text[at - 1] ?? "") &&
@@ -235,6 +245,8 @@ interface Origin {
 
 /** Something that this transcript does not show. */
 const UNSEEN: Origin = { presents: false, approves: false, waits: false, unknown: true };
+/** What is left of `origin` once its text may have changed: it never counts as an approval. */
+const changed = (origin: Origin): Origin => ({ ...origin, approves: false, unknown: true });
 /** The presenting command in part, as when `xargs deno task` is given the rest. */
 const NAMES_PRESENT = /\bdesign:(?:gate1|cli)(?![\w-])|\bdesign-issue\/cli\.ts/;
 
@@ -271,17 +283,21 @@ class CommandTrace {
     const runs = !RUNS_NOTHING.test(String(name));
     const { commands: text, written } = runs ? split(own, script) : { commands: own, written: [] };
     // A file can be written and run in one command, so its text is read first.
-    for (const { path, content, added, uncertain } of written) {
+    for (const { path, content, added, uncertain, altered } of written) {
       const before = added ? this.#scripts.get(path) ?? UNSEEN : undefined;
       this.#scripts.set(
         path,
         combine([
-          this.#read(content),
+          altered ? changed(this.#read(content)) : this.#read(content),
           ...uncertain ? [UNSEEN] : [],
           ...before ? [before] : [],
         ]),
       );
       if (!added) this.#logs.delete(path);
+    }
+    const edited = editedPaths(String(name), input, own, text);
+    for (const [path, origin] of this.#scripts) {
+      if (edited.some((one) => mentions(one, path))) this.#scripts.set(path, changed(origin));
     }
     const origins = [runs ? this.#read(own, script) : combine([])];
     for (const [path, origin] of this.#logs) if (mentions(text, path)) origins.push(origin);
@@ -292,11 +308,16 @@ class CommandTrace {
       }
     }
     const origin = combine(origins);
+    const logged = origin.presents || origin.approves || origin.unknown;
     for (const path of runs ? writtenPaths(text) : []) {
       // What a program wrote is not in the transcript, so running it later could do anything.
       this.#scripts.set(path, UNSEEN);
-      if (origin.presents || origin.approves || origin.unknown) this.#logs.set(path, origin);
+      if (logged) this.#logs.set(path, origin);
       else this.#logs.delete(path);
+    }
+    // Printed text can hold the output of a command that ran inside it.
+    for (const { path, uncertain } of written) {
+      if (uncertain && logged) this.#logs.set(path, origin);
     }
     if (
       isRecord(input) && typeof input.file_path === "string" && typeof input.content === "string"
