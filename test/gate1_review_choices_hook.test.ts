@@ -4,6 +4,7 @@ import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import {
   asksForDesignApproval,
   offersBothChoices,
+  presentedSincePrompt,
 } from "../hooks/lib/detect_missing_gate1_choices.ts";
 
 const hook = (name: string) => new URL(`../hooks/${name}`, import.meta.url).pathname;
@@ -551,6 +552,197 @@ Deno.test("writing or searching for an approval never approves the waiting desig
     cases.map(async ([name, entries]) => (await run(CLEAR, reply, entries)).code === 2 ? "" : name),
   );
   assertEquals(wrong.filter(Boolean), []);
+});
+
+type Step = [command: string, output: string];
+/** The same commands, each with what it prints, as Claude Code and as Codex record them. */
+const inBothFormats = (steps: Step[]): [string, Entry[]][] => [
+  ["Claude Code", [
+    user("go"),
+    ...steps.flatMap(([command, output], at) => ran(`c${at}`, command, output)),
+  ]],
+  ["Codex", [
+    turn("gpt-6.3-astra"),
+    codexUser("go"),
+    ...steps.flatMap(([command, output], at) =>
+      codexRan(`c${at}`, `await tools.exec_command({cmd:${JSON.stringify(command)}})`, output)
+    ),
+  ]],
+];
+const PRESENT = "deno task design:gate1 /d.md";
+const APPROVE = "deno task design:gate1-approve /d.md";
+const APPROVED = "[design:gate1-approve] Gate 1 approved for /d.md";
+/** An example that prints the approval command and its result, and runs neither. */
+const EXAMPLE = `printf '%s\\n' '${APPROVE}' '${APPROVED}'`;
+const SHOWN = `${APPROVE}\n${APPROVED}`;
+
+/** Checks every case in both formats and names each one that gives the other answer. */
+function checkOpen(cases: Record<string, Step[]>, open: boolean) {
+  const wrong = Object.entries(cases).flatMap(([name, steps]) =>
+    inBothFormats(steps).filter(([, entries]) => presentedSincePrompt(entries) !== open)
+      .map(([format]) => `${format}: ${name}`)
+  );
+  assertEquals(wrong, []);
+}
+
+Deno.test("a presentation piped to a shell counts however the shell is reached", () => {
+  const into = (stage: string): Step[] => [[`printf '%s\\n' '${PRESENT}' ${stage}`, OPENED]];
+  const heredoc = (open: string): Step[] => [[`${open}\n${PRESENT}\nEND`, OPENED]];
+  checkOpen({
+    "an option that takes a value": heredoc("cat <<'END' | env -u DEBUG bash"),
+    "a joined error stream": heredoc("cat <<'END' 2>&1 | sh"),
+    "a joined error stream before the heredoc": heredoc("cat 2>&1 <<'END' | sh"),
+    "a joined error stream after printf": into("2>&1 | sh"),
+    "both streams piped": into("|& sh"),
+    "a pipe that ends its line": into("|\n  bash"),
+    "a plain shell": into("| bash"),
+    "a shell with options": into("| bash -eo pipefail -s -- x"),
+    "another user's shell": into("| sudo -u x bash"),
+    "a time limit": into("| timeout -s KILL 9 sh"),
+    "a wrapper with the command in a string": into("| env -S 'bash -x'"),
+    "a wrapper this file does not know": into("| chronic bash"),
+    "a wrapper with nothing after it": into("| sudo -i"),
+    "a program in a variable": into('| "$RUNNER"'),
+    "a shell inside a shell": into("| bash -c 'bash'"),
+    "a shell with more than one command": into("| bash -c 'echo hi; sh'"),
+    "a sourced input": into("| source /dev/stdin"),
+    "a script that reads its input": into("| bash /tmp/runner.sh"),
+    "a substitution in an argument": into('| echo "$(sh)"'),
+    "a remote shell": into("| ssh host bash"),
+    "a program that can change the text first": into("| sed 's/x/y/' | sh"),
+    "a loop": into('| while read -r line; do eval "$line"; done'),
+    "a copy kept on the way": into("| tee /tmp/copy.sh | sh"),
+    "the command in part": [["printf 'design:gate1 /d.md' | xargs deno task", OPENED]],
+    "a group": [[`{ echo 'set -e'; echo '${PRESENT}'; } | sh`, OPENED]],
+    "an evaluated substitution": [[`eval "$(printf '%s\\n' '${PRESENT}')"`, OPENED]],
+    "a shell string with its own pipeline": [
+      [`bash -lc 'cd /x && printf "%s\\n" "${PRESENT}" | sh' && echo 'ok'`, OPENED],
+    ],
+    "a double-quoted shell string": [
+      [`bash -ec "printf '%s\\n' \\"${PRESENT}\\" | sh"`, OPENED],
+    ],
+    "an evaluated string": [[`eval '${PRESENT}'`, OPENED]],
+    "its output sent through a pipe to a file": [
+      [`echo y | ${PRESENT} 2>&1 | tee /tmp/new.log`, ""],
+      ["cat /tmp/new.log", OPENED],
+    ],
+    "its output printed to a file": [
+      [`echo "$(${PRESENT})" > /tmp/new.log`, ""],
+      ["cat /tmp/new.log", OPENED],
+    ],
+  }, true);
+});
+
+Deno.test("printing an approval example leaves the waiting design open", () => {
+  const after = (command: string): Step[] => [[PRESENT, OPENED], [command, SHOWN]];
+  const into = (stage: string) => after(`${EXAMPLE} ${stage}`);
+  checkOpen({
+    "xargs that only prints": into("| xargs -0 echo"),
+    "xargs that prints from a shell": into("| xargs -0 sh -c 'echo \"$0\"'"),
+    "a shell that only copies": into("| bash -c 'cat'"),
+    "a shell that only searches": into("| bash -c 'grep approve'"),
+    "a shell that only checks": into("| tee /dev/stderr | bash -n"),
+    "a shell told not to run it": into("| tee /dev/stderr | bash -o noexec"),
+    "a shell that prints its help": into("| bash --help"),
+    "a shell that reads another file": into("| bash < /tmp/other.sh"),
+    "a Python program": into("| python3 -c 'import sys; print(sys.stdin.read())'"),
+    "a Python module": into("| python3 -m json.tool"),
+    "a changed copy": into("| sed 's/^/echo /' | sh"),
+    "text sent elsewhere first": into("> /tmp/n | sh; cat /tmp/n"),
+    "text sent to the error stream": into(">&2 | sh"),
+    "a wrapper around printf": after(`command printf '\n${SHOWN}\n'`),
+    "a substituted file": after(`cat <(printf '\n${SHOWN}\n')`),
+    "text beside a substitution": after(`printf '%s\\n' "$(date)" '\n${SHOWN}\n'`),
+    "a heredoc given to another program": after(`sed 's/^//' <<'END'\n${SHOWN}\nEND`),
+    "a heredoc with a substitution": after(`cat <<END\n$(date)\n${SHOWN}\nEND`),
+    "a heredoc with a joined error stream": after(`cat 2>&1 <<'END'\n${SHOWN}\nEND`),
+    "a heredoc on a second command": after(`echo hi && cat - <<'END'\n${SHOWN}\nEND`),
+    "a heredoc after a pipe": after(`echo hi | cat - <<'END'\n${SHOWN}\nEND`),
+  }, true);
+});
+
+Deno.test("a genuine approval closes the design however its shell is reached", () => {
+  const after = (...steps: Step[]): Step[] => [[PRESENT, OPENED], ...steps];
+  const into = (stage: string) => after([`printf '%s\\n' '${APPROVE}' ${stage}`, APPROVED]);
+  checkOpen({
+    "a plain shell": into("| sh"),
+    "a shell with its streams joined": into("2>&1 | env -u DEBUG bash -s 2>&1 | tee /tmp/log"),
+    "a shell behind time": into("| time nice -n 5 bash"),
+    "a shell inside a shell": into("| bash -c sh"),
+    "the input by name": into("| bash /dev/stdin"),
+    "a copied input": into("| cat | tee /tmp/copy | sh -"),
+    "a sourced input": into("| . /dev/stdin"),
+    "xargs with the whole text as its script": into("| xargs -0 sh -c"),
+    "xargs with each line as its script": into("| xargs -I{} sh -c '{}'"),
+    "xargs with a named mark": into("| xargs -I ROW bash -c ROW"),
+    "a heredoc": after([`cat <<'END' | bash\n${APPROVE}\nEND`, APPROVED]),
+    "its reply from a pipe": after([
+      `echo yes | ${APPROVE} --reply-file /dev/stdin | tee /tmp/log`,
+      APPROVED,
+    ]),
+    "its reply from a heredoc": after([
+      `${APPROVE} --reply-file /dev/stdin <<'END'\nyes\nEND`,
+      APPROVED,
+    ]),
+    "a script written with escaped spaces": after(
+      ["printf '%s\\n' deno\\ task\\ design:gate1-approve\\ /d.md > /tmp/ok.sh", ""],
+      ["bash /tmp/ok.sh", APPROVED],
+    ),
+  }, false);
+});
+
+Deno.test("a printed script is followed the same way however its words are quoted", () => {
+  const run: Step = ["bash /tmp/p.sh", OPENED];
+  const written = (words: string, file = "> /tmp/p.sh"): Step[] => [
+    [`printf '%s\\n' ${words} ${file}`, ""],
+    run,
+  ];
+  checkOpen({
+    "single quotes": written(`'${PRESENT}'`),
+    "escaped spaces": written("deno\\ task\\ design:gate1\\ /d.md"),
+    "joined quotes": written(`'deno task design:'"gate1 /d.md"`),
+    "escapes inside double quotes": written(`"cd \\"/x\\"; ${PRESENT}"`),
+    "ANSI-C quotes": written(`$'${PRESENT}'`),
+    "a word the shell expands": written("{deno\\ task,}\\ design:gate1"),
+    "a variable": written('"deno task $NAME"'),
+    "a substitution": written('"$(cat part)"'),
+    "a copy made by tee": written(`'${PRESENT}'`, "| tee /tmp/p.sh"),
+    "a line added to an unseen file": written("'echo hi'", ">> /tmp/p.sh"),
+    "a changed copy": written("'deno task design:x /d.md'", "| sed s/x/gate1/ > /tmp/p.sh"),
+    "an escape this file does not decode": [
+      ["printf 'deno\\040task design:gate1 /d.md' > /tmp/p.sh", ""],
+      run,
+    ],
+    "echo with escapes": [[`echo -e 'cd /x\\n${PRESENT}' > /tmp/p.sh`, ""], run],
+    "a file that another program wrote": [["sed 's/@/gate1/' template > /tmp/p.sh", ""], run],
+  }, true);
+  // A script that only reads an old log presents nothing, and neither does a command beside one.
+  checkOpen({
+    "an inert script with escaped spaces": written("cat\\ saved.log"),
+    "an inert script with joined quotes": written(`'cat '"saved.log"`),
+    "a filter beside an old log": [[`echo '{"a":1}' | jq . ; cat saved.log`, OPENED]],
+    "a program beside an old log": [
+      [`echo '{"a":1}' | python3 -c 'print(1)'; cat saved.log`, OPENED],
+    ],
+  }, false);
+});
+
+Deno.test("the hook refuses the reported commands in both transcript formats", async () => {
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const cases: Step[][] = [
+    [[`cat <<'END' | env -u DEBUG bash\n${PRESENT}\nEND`, OPENED]],
+    [[PRESENT, OPENED], [`${EXAMPLE} | xargs -0 echo`, SHOWN]],
+    [[PRESENT, OPENED], [`${EXAMPLE} | bash -c 'cat'`, SHOWN]],
+    [
+      ["printf '%s\\n' deno\\ task\\ design:gate1\\ /d.md > /tmp/p.sh", ""],
+      ["bash /tmp/p.sh", OPENED],
+    ],
+  ];
+  await Promise.all(
+    cases.flatMap(inBothFormats).map(async ([format, entries]) =>
+      assertEquals((await run(CLEAR, reply, entries)).code, 2, `${format}: ${entries.length} rows`)
+    ),
+  );
 });
 
 Deno.test("a presentation counts when its state folder is a relative path", async () => {
