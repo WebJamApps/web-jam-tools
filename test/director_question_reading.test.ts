@@ -455,6 +455,109 @@ Deno.test("a list settles neither unless the whole reply is one direction for al
   ]);
 });
 
+Deno.test("formatting and links never change what a reply about two pull requests means", () => {
+  const ONE = URL_OF(1), TWO = URL_OF(2);
+  const choices = [
+    "Use Terra for PR 1 or PR 2",
+    "Use Terra for PR 2 or PR 1",
+    "For PR 1 or PR 2 use Terra",
+    "Hold PR 1 or PR 2",
+    "Use Terra for PRs 1 or 2",
+    "Use Terra for 2 or 1",
+    "For PR 1 and PR 2, use Terra for the first and hold the second",
+    "Once PR 1 and PR 2 are ready, use Terra for the first",
+  ];
+  const joint = [
+    "Use Terra for PR 1 and PR 2",
+    "Use Terra for PR 2 and PR 1",
+    "For PR 1 and PR 2, use Terra",
+    "Hold PR 1 and PR 2",
+    "Use Terra for PRs 1 and 2",
+    "Use Terra for PR 2, not PR 1",
+    "Use Terra once PR 1 is merged",
+    "Use Terra for PR 2",
+  ];
+  const marks: [string, string][] = [
+    ["**", "**"],
+    ["*", "*"],
+    ["_", "_"],
+    ["__", "__"],
+    ["***", "***"],
+    ["`", "`"],
+    ["**_", "_**"],
+    ["\u200b", "\u200b"],
+  ];
+  /** The reply with each word, each pull request, each list or all of it marked. */
+  const formatted = (text: string): string[] => [
+    text,
+    text.replace(/ /g, "\u00a0"),
+    text.replace(/ (or|and) /g, "\n$1 "),
+    ...marks.flatMap(([open, close]) => {
+      const mark = (words: string) => `${open}${words}${close}`;
+      return [
+        mark(text),
+        ...[/\b(?:or|and)\b/g, /\bPRs? \d/g, /\b\d/g, /\bPRs?\b/g, /\b\w+\b/g, /PRs? \d.*\d/g]
+          .map((part) => text.replace(part, mark)),
+      ];
+    }),
+  ];
+  check([], choices.flatMap(formatted));
+  check([2], joint.flatMap(formatted));
+  check([1], ["Hold PR 1", "Use Terra for PR 1, not PR 2"].flatMap(formatted));
+  // However he writes "or", and with or without "PR" in front of each number.
+  const words = ["/", " | ", ", or ", " or else ", " and/or ", " vs. ", " (or) ", ' "or" '];
+  words.push(" — or — ", " or, ", " ~~or~~ ", " OR ", "\n\nor\n\n", "; or ", ", otherwise ");
+  check(
+    [],
+    words.flatMap((word) =>
+      [["PR 1", "PR 2"], ["PR 2", "PR 1"], ["#2", "#1"], ["PRs 2", "1"], ["2", "1"], [TWO, ONE]]
+        .flatMap((pair) =>
+          ["Use Terra for =", "For = use Terra", "Hold =", "=: Terra", "Terra takes ="]
+            .map((order) => order.replace("=", pair.join(word)))
+        )
+    ),
+  );
+  // A number that is a time, an amount, a version or a list marker names no pull request.
+  check([2], [
+    "Use Terra for PR 2 in 1 hour",
+    "Use Terra at 1:30",
+    "Use Terra, version 6.1",
+    "1. Use Terra",
+    "Use Terra once 1 is merged",
+    "Use Terra for 2, not 1",
+  ]);
+  /** The same list with a link after its last number, or around all of it. */
+  const linked = (word: string) => [
+    `PRs 1 ${word} 2 (${TWO})`,
+    `PR 1 ${word} 2 (${TWO})`,
+    `PRs 1 ${word} 2: ${TWO}`,
+    `PRs 1 **${word}** 2 (${TWO})`,
+    `PRs 1 ${word} 2 (see ${TWO})`,
+    `#1 ${word} #2 (${TWO})`,
+    `PR 1 (${ONE}) **${word}** PR 2 (${TWO})`,
+    `[PR 1](${ONE}) _${word}_ [PR 2](${TWO})`,
+    `**${ONE}** ${word} **${TWO}**`,
+  ];
+  const orders = ["Use Terra for =", "For = use Terra", "Hold =", "=: Terra"];
+  const all = (lists: string[]) =>
+    lists.flatMap((list) => orders.map((order) => order.replace("=", list)));
+  check([], [
+    ...all(linked("or")),
+    ...all([
+      `PRs 2 or 1 (${ONE})`,
+      `1 or 2 (${TWO})`,
+      `[PRs 1 or 2](${TWO})`,
+      `[PRs 1 or 2](${ONE})`,
+      `[**PRs 1** or 2](${TWO})`,
+      `[1 or 2](${TWO})`,
+    ]),
+  ]);
+  check([2], [
+    ...all(linked("and")),
+    ...all([`[PR 2: wait 2 or 3 minutes](${TWO})`]),
+  ]);
+});
+
 Deno.test("one direction for both, or a passing mention, still settles the one shown", () => {
   check([2], [
     "Use Terra for PR 1 and PR 2",

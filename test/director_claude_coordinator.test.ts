@@ -2885,6 +2885,8 @@ for (const tool of QUESTION_HOSTS) {
         "Use Terra for PR 1 and use Luna for PR 2",
         "For PR 1 and PR 2, use Terra for the first and hold the second",
         "Use Terra for PR 1 or PR 2",
+        "Use Terra for PR 1 **or** PR 2",
+        "Use Terra for **PR 1** or **PR 2**",
         // The number and the link name different pull requests.
         `Use Terra for [PR 2](https://github.com/${ORDERED_REPO}/pull/1)`,
       ]

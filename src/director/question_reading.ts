@@ -93,6 +93,11 @@ const targetOf = ({ pullRequest, assignment }: PendingQuestion): string | undefi
 const NAMED =
   /(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[(?<label>[^[\]\n]{0,300})\]\()?(?:https?:\/\/)?(?:www\.)?github\.com\/(?<url>[\w.-]+\/[\w.-]+)\/(?<path>pull|issues)\/(?<a>\d+)(?:\/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?(?:\s+"[^"\n]*"(?=\)))?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)\s*(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:\/[\w.-]+)?)#(?<b>\d+)/gi;
 
+/** His words without the marks that only change how they look, such as bold or code. */
+const unformatted = (text: string): string =>
+  text.replace(/[*`\u200B-\u200D\u2060\uFEFF]/g, "")
+    .replace(/(?<![\w./#-])_+(?=\S)|(?<=\S)_+(?![\w/#-]|\.\w)/g, "");
+
 /** One place where a text names work. A number and the link right after it are one place. */
 interface Span {
   start: number;
@@ -105,6 +110,8 @@ interface Span {
   link: boolean;
   /** Its number and its link, or the link's own label, name different work. */
   conflict: boolean;
+  /** It leaves a choice between its numbers, as in "PRs 1 or 2". */
+  choice: boolean;
 }
 
 interface Mention extends Span {
@@ -118,12 +125,16 @@ interface Mention extends Span {
   background: boolean;
   /** The words just before it tell Director to do something with it. */
   ordered: boolean;
+  /** It leaves a choice, between its own numbers or with the mention before it. */
+  choice: boolean;
   /** The first mention in the same list, as in "PR 1, PR 2 and PR 3". */
   list: number;
 }
 
 const WORKERS = WORKER_LABELS.join("|");
 
+/** What leaves a choice between two numbers or mentions. */
+const OR = /\b(?:n?or|vs|versus|else|otherwise|alternatively)\b/i;
 /** What can stand between one of the words below and the work that it is about. */
 const LINK = String.raw`(?:\s+(?:for|on|about|in))?(?:\s+the)?[\s*_"'` + "`(]*$";
 const EXCLUDED = new RegExp(
@@ -220,10 +231,13 @@ function spans(text: string): Span[] {
       ...(word ? { kind: word.startsWith("issue") ? "issue" as const : "pr" as const } : {}),
       link: !!url,
       conflict: false,
+      choice: OR.test(more ?? ""),
     };
-    const labels: Work[] = label ? spans(label) : [];
+    const labels: (Work & { choice?: boolean })[] = label ? spans(label) : [];
     if (/^\W*\d+\W*$/.test(label ?? "")) labels.push({ numbers: [Number(label!.match(/\d+/))] });
-    item.conflict = labels.some((named) => !sameWork(named, item));
+    // The link can only be one of the numbers that its label leaves a choice between.
+    item.conflict = labels.some((named) => named.choice || !sameWork(named, item)) ||
+      /^\W*\d+\W+n?or\W+\d+\W*$/i.test(label ?? "");
     const last = found.at(-1), gap = text.slice(last?.end ?? 0, item.start);
     const bare = item.link && BARE_LABEL.exec(gap);
     if (bare) {
@@ -295,7 +309,9 @@ function mentions(text: string): Mention[] {
   for (const span of spans(text)) {
     const before = text.slice(0, span.lead), after = text.slice(span.end);
     const gap = text.slice(found.at(-1)?.end ?? 0, span.start).replace(/[*_`]/g, "").trim();
-    const earlier = /^,?\s*(?:and|or|nor|&)$/i.test(gap) ? found.at(-1) : undefined;
+    // "(or)", "— or —" and "or else" leave the same choice as a plain "or".
+    const choice = OR.test(gap) && gap.match(/[\p{L}\d]+/gu)!.length <= 3;
+    const earlier = choice || /^,?\s*(?:and|&)$/i.test(gap) ? found.at(-1) : undefined;
     const shared = REPORT.test(after) || LIST_END.test(after) ? earlier : undefined;
     const words = before.replace(COURTESY, " "), lead = leadUp(words, after);
     // "After this fix (a link)" still sets a time, although the link stands in brackets.
@@ -309,6 +325,7 @@ function mentions(text: string): Mention[] {
       ...lead,
       direct: lead.direct && leadUp(outside, after).direct && !excluded && !aside &&
         !earlier?.aside,
+      choice: span.choice || !!earlier && choice,
       list: found.length && (earlier || gap === ",") ? found.at(-1)!.list : found.length,
     });
   }
@@ -325,8 +342,6 @@ const CAN_WAIT =
 /** Words for one part of a list, as in "use Terra for the first". */
 const PART_OF_LIST =
   /\bthe (?:first|second|third|last|former|latter|others?|rest|(?:small|bigg|larg|easi|hard)er)\b/i;
-/** Two ways to name work with a choice between them, as in "PR 1 or PR 2" or "PRs 1 or 2". */
-const ALTERNATIVE = /^\s*,?\s*n?or\b|\d\s*,?\s*n?or\s*#?\d/i;
 /** The few whole replies that give one direction for everything in a list, here written as "=". */
 const ONE_DIRECTION = (() => {
   const worker = `(?:${WORKERS})(?: (?:at )?(?:low|medium|high|xhigh|max)(?: effort)?)?`;
@@ -381,13 +396,7 @@ function sharedOrder(text: string, all: Mention[], { list, aside }: Mention): bo
   let words = "", from = 0;
   for (const items of lists) {
     const [{ start }] = items, { end } = items.at(-1)!, own = !aside && items[0].list === list;
-    if (
-      own &&
-      items.some((item, index) =>
-        ALTERNATIVE.test(text.slice(items[index - 1]?.end ?? item.start, item.start)) ||
-        !item.link && ALTERNATIVE.test(text.slice(item.start, item.end))
-      )
-    ) return false;
+    if (own && items.some(({ choice }) => choice)) return false;
     words += text.slice(from, start).replace(/[=_]/g, " ") + (own ? "=" : "_");
     from = end;
   }
@@ -437,22 +446,22 @@ const listedIn = (question: string): number[] =>
 const withoutChoices = (text: string, question: string): string =>
   text.replace(OPTION, (label, number) => listedIn(question).includes(Number(number)) ? "" : label);
 
-/** Plain numbers that an order is about, as in "hold 2" or "use Terra for 1 or 2". */
-const ORDERED_NUMBER =
-  /\b(?:for|on|hold|pause|keep|leave|skip|stop|put)\s+(\d+(?:(?:\s*(?:,|and|or|&))+\s*\d+)*)\b(?!(?:\s*(?:,|and|or|&))+\s*\d|\s*(?:[%:/]|\.\d|(?:more|of|hours?|hrs?|h|minutes?|mins?|days?|weeks?|times?|am|pm|commits?|files?|tests?)\b))/gi;
+/** A plain number that is no time, amount, version or list marker, as in "hold 2" or "1 or 2". */
+const PLAIN_NUMBER =
+  /(?<![\w.:#-])(?<!^\s*(?=\d+[.)]\s))\d+\b(?!\s*(?:[%:]\s*\d|%|(?:more|of|hours?|hrs?|h|minutes?|mins?|days?|weeks?|times?|am|pm|commits?|files?|tests?)\b)|\.\d)/gim;
 
 /** The pull requests and issues that the other open questions are about. */
 const otherTargets = ({ question, open }: ReplyEvidence): string[] =>
   open.flatMap(({ id, target }) => id !== question.id && target ? [target] : []);
 
-/** Whether an order is about a plain number that is no choice here but is another question's work. */
-function ordersPlainOther(text: string, evidence: ReplyEvidence): boolean {
+/** Whether a plain number that is no choice here is another open question's work. */
+function numbersOther(text: string, evidence: ReplyEvidence): boolean {
   const choices = listedIn(evidence.question.text), others = otherTargets(evidence);
-  return [...masked(text).matchAll(ORDERED_NUMBER)]
-    .flatMap(([, numbers]) => numbers.match(/\d+/g)!.map(Number))
-    .some((number) =>
-      !choices.includes(number) && others.some((target) => about({ numbers: [number] }, target))
-    );
+  return [...masked(text).matchAll(PLAIN_NUMBER)].some(({ 0: digits, index }) => {
+    const before = text.slice(0, index), number = Number(digits);
+    return !choices.includes(number) && !EXCLUDED.test(before) && !ASIDE.test(before) &&
+      others.some((target) => about({ numbers: [number] }, target));
+  });
 }
 
 /**
@@ -491,9 +500,9 @@ function directsOther(text: string, mine: Mention[], all: Mention[], evidence: R
  */
 function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
   const { question } = evidence;
-  const text = withoutChoices(reply.text, question.text), all = mentions(text);
+  const text = withoutChoices(unformatted(reply.text), question.text), all = mentions(text);
   // A number and a link that disagree leave it open which work he means.
-  if (all.some(({ conflict }) => conflict) || ordersPlainOther(text, evidence)) return true;
+  if (all.some(({ conflict }) => conflict) || numbersOther(text, evidence)) return true;
   const own = [targetOf(question), question.assignment?.toLowerCase()].filter((target) =>
     target !== undefined
   );
@@ -543,7 +552,7 @@ function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
  * that could also fit another open question leaves doubt, and work that he rules out does not.
  */
 function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvidence): boolean {
-  const text = withoutChoices(reply.text, question.text);
+  const text = withoutChoices(unformatted(reply.text), question.text);
   const target = targetOf(question), all = mentions(text);
   const said = all.filter(({ excluded, aside }) => !excluded && !aside);
   if (
