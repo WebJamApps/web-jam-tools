@@ -370,24 +370,29 @@ function inPlaceFiles(perl: boolean, args: readonly string[]): string[] {
 /** A string that another program is given to run, such as a Python helper's shell command. */
 const PASSED = /(?:[[(,:=]\s*|\s-\w*c\s+|\beval\s+)(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1/g;
 
-/** Every file that the commands in `text` change in place. */
-function editedFiles(text: string): string[] {
+/** Every file that the commands in `text`, which follow `before`, change in place. */
+function editedFiles(text: string, before = ""): EditedFile[] {
   if (!/\b(?:sed|perl)\s/.test(text)) return [];
-  const files = [...text.matchAll(PASSED)].flatMap((match) => editedFiles(match[2]));
+  const files = [...text.matchAll(PASSED)].flatMap((match) =>
+    editedFiles(match[2], `${before}${text.slice(0, match.index)}${match[1]}`)
+  );
   for (let at = 0; at < text.length;) {
     const { stages, end } = readPipeline(text, at);
+    const lead = before + text.slice(0, at);
     for (const { words } of stages) {
       const names = words.map((one) => one.text);
       const program = names.findIndex((one) => /^(?:\S*\/)?g?(?:sed|perl)$/.test(one));
       if (program >= 0) {
         const edited = inPlaceFiles(names[program].endsWith("perl"), names.slice(program + 1));
-        files.push(...edited);
+        files.push(...edited.map((path) => ({ path, lead })));
         // `xargs` adds the files it was given.
         if (edited.length && names.slice(0, program).some((one) => /^(?:\S*\/)?xargs$/.test(one))) {
-          files.push(ANY_FILE);
+          files.push({ path: ANY_FILE, lead });
         }
       }
-      for (const { runs } of words) files.push(...runs.flatMap(editedFiles));
+      for (const { runs } of words) {
+        files.push(...runs.flatMap((one) => editedFiles(one, `${lead}(`)));
+      }
     }
     // After a comment or a quote that never closes, the next command is on the next line.
     const next = /[#"'$]/.test(text[end] ?? "") ? text.indexOf("\n", end) : end;
@@ -453,8 +458,13 @@ function renderPrinted(words: readonly Word[]): { content: string; uncertain: bo
   return { content, uncertain };
 }
 
-export interface WrittenText {
+export interface EditedFile {
   path: string;
+  /** What comes before the command that names it, which can change the folder `path` starts from. */
+  lead: string;
+}
+
+export interface WrittenText extends EditedFile {
   content: string;
   /** It is added to what the file already holds. */
   added: boolean;
@@ -469,7 +479,7 @@ export interface SplitText {
   commands: string;
   written: WrittenText[];
   /** The files that it changes in place, as the command spells them. */
-  edited: string[];
+  edited: EditedFile[];
   /** Text given to a program that might run it. */
   possible: string[];
   /** It runs text that the command does not show. */
@@ -503,10 +513,10 @@ export function splitWrittenText(text: string, depth = 0): SplitText {
   };
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) return { ...result, commands: text, unknown: true };
   const shown: string[] = [];
-  const nested = (source: string) => {
+  const nested = (source: string, lead: string) => {
     const part = splitWrittenText(source, depth + 1);
-    result.written.push(...part.written);
-    result.edited.push(...part.edited);
+    result.written.push(...part.written.map((one) => ({ ...one, lead: lead + one.lead })));
+    result.edited.push(...part.edited.map((one) => ({ ...one, lead: lead + one.lead })));
     result.possible.push(...part.possible);
     result.unknown ||= part.unknown;
     return part.commands;
@@ -522,22 +532,24 @@ export function splitWrittenText(text: string, depth = 0): SplitText {
     exact = true,
   ) => {
     const followed = follow(stages);
+    const lead = result.commands + before;
     let use = followed.use;
     if (use === "unused" && RUN_BY.test(before)) use = followed.altered ? "altered" : "runs";
     else if (use === "unused" && MAY_RUN_BY.test(before)) use = "maybe";
     if (use === "runs" && !exact) use = "altered";
-    const inside = runs.map((one) => `\n(${nested(one)})`).join("");
+    const inside = runs.map((one) => `\n(${nested(one, `${lead}(`)})`).join("");
     const redirects = stages[0].redirects.map(({ fd, op, target }) => ` ${fd}${op} ${target.text}`);
-    const tail = () => redirects.join("") + (rest ? ` |${nested(rest)}` : "");
+    const tail = () => redirects.join("") + (rest ? ` |${nested(rest, lead)}` : "");
     if (use === "runs") {
       result.unknown ||= !known;
-      return `${own}${inside}\n${nested(content)}\n:${tail()}`;
+      return `${own}${inside}\n${nested(content, `${lead}(`)}\n:${tail()}`;
     }
     if (use === "unused" && followed.files.length) {
       for (const { path, added, altered } of followed.files) {
         const changed = altered || !exact;
         result.written.push({
           path,
+          lead,
           content,
           added,
           uncertain: !known || changed,
@@ -572,7 +584,8 @@ export function splitWrittenText(text: string, depth = 0): SplitText {
     const before = text.slice(at, match.index);
     if (pattern === NESTED) {
       const body = match[2] ?? match[3].replace(/\\(?:\n|(["`$\\]))/g, "$1");
-      result.commands += `${before}${match[1]}'${nested(body)}'`;
+      const lead = `${before}${match[1]}'`;
+      result.commands += `${lead}${nested(body, result.commands + lead)}'`;
       at = from = match.index + match[0].length;
     } else if (pattern === PRINTER) {
       const start = match.index + match[1].length + match[2].length;
@@ -663,9 +676,10 @@ export function splitScript(source: string): SplitText {
     possible: [],
     unknown: false,
   };
-  const add = (part: SplitText) => {
-    result.written.push(...part.written);
-    result.edited.push(...part.edited);
+  const add = (part: SplitText, lead: string) => {
+    const placed = <T extends EditedFile>(one: T): T => ({ ...one, lead: lead + one.lead });
+    result.written.push(...part.written.map(placed));
+    result.edited.push(...part.edited.map(placed));
     result.possible.push(...part.possible);
     result.unknown ||= part.unknown;
     return part.commands;
@@ -691,7 +705,9 @@ export function splitScript(source: string): SplitText {
         const expression = expressionAt(source, end + 2, "}");
         const saved = /^\s*load\(\s*(["'`])(.+?)\1\s*\)\s*$/.exec(expression)?.[2];
         value += `${read(source.slice(from, end))}\${${saved ?? expression.replace(/\W+/g, "_")}}`;
-        if (!saved && /\W/.test(expression)) extra += ` (${add(splitScript(expression))})`;
+        if (!saved && /\W/.test(expression)) {
+          extra += ` (${add(splitScript(expression), `${result.commands}(`)})`;
+        }
         end += expression.length + 2;
         from = end + 1;
       }
@@ -703,7 +719,8 @@ export function splitScript(source: string): SplitText {
       continue;
     }
     value += read(source.slice(from, end));
-    result.commands += quote + add(splitWrittenText(value)) + quote + extra;
+    result.commands += quote + add(splitWrittenText(value), result.commands + quote) + quote +
+      extra;
     i = end + 1;
   }
   return result;

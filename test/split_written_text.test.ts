@@ -20,7 +20,7 @@ Deno.test("each string of a Codex script is read as the shell would receive it",
       "an apostrophe in plain text": `don't\nrun(${JSON.stringify(SAVE)})`,
       "a string inside a template": `\`\${run(${JSON.stringify(SAVE)})}\``,
     })
-  ) assertEquals(splitScript(script).written, SAVED, name);
+  ) assertEquals(splitScript(script).written.map(({ lead: _, ...one }) => one), SAVED, name);
 });
 
 Deno.test("a template names the folder it loads and hides what it computes", () => {

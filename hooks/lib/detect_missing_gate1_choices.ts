@@ -18,6 +18,15 @@
  */
 
 import { normalize } from "node:path";
+import {
+  callFolder,
+  fileIn,
+  type Folder,
+  folderAt,
+  mayBeSame,
+  moves,
+  REPLACED,
+} from "./command_folder.ts";
 import { stripCode } from "./detect_bare_issue_refs.ts";
 import { findQuestionPositions, stripNonProse } from "./detect_clear_communication_violations.ts";
 import {
@@ -201,48 +210,40 @@ function savedValues(script: string): [string, string][] {
   });
 }
 
+/** A path in some text, and where it stands there. */
+interface PathAt {
+  path: string;
+  at: number;
+}
+
+/** The first capture of a match, with its place. It always ends the match. */
+const captured = (match: RegExpMatchArray): PathAt => ({
+  path: match[1],
+  at: match.index! + match[0].length - match[1].length,
+});
+
 /** The files a command writes, by redirect or `tee`. */
-function writtenPaths(text: string): string[] {
+function writtenPaths(text: string): PathAt[] {
   return [...text.matchAll(/(?:(?<![=-])>>?|\btee\s(?:\s*-a\s)?)\s*["']?([^\s"'`;|&<>()]{3,})/g)]
-    .map((match) => match[1]).filter((path) => !path.startsWith("/dev/"));
+    .map(captured).filter(({ path }) => !path.startsWith("/dev/"));
 }
 
 /** Each file that an edit or a patch changes. */
-function patchedPaths(name: string, input: unknown, own: string): string[] {
+function patchedPaths(name: string, input: unknown, own: string): PathAt[] {
   if (RUNS_NOTHING.test(name)) {
-    return /^(?:Multi)?Edit$/.test(name) && isRecord(input) ? [String(input.file_path)] : [];
+    return /^(?:Multi)?Edit$/.test(name) && isRecord(input)
+      ? [{ path: String(input.file_path), at: 0 }]
+      : [];
   }
-  return [...own.matchAll(/\*\*\* Update File: ((?:(?!\\n)[^\n"'`])+)/g)].map((one) =>
-    one[1].trim()
-  );
+  return [...own.matchAll(/\*\*\* Update File: ((?:(?!\\n)[^\n"'`])+)/g)].map((one) => ({
+    path: one[1].trim(),
+    at: one.index,
+  }));
 }
-
-/** The parts of a path that the shell, `find` or `xargs` replaces. */
-const REPLACED = /\$\([^)]*\)|\$\{[^}]*\}|\$\w+|\$.|`[^`]*`|\{[^}]*\}|\[[^\]]*\]|[*?]/;
-
-/** A command that changes the folder that relative paths start from. */
-const MOVES = /\b(?:cd|pushd|popd)\b/;
-/** The folder that a tool call names for its command, which is the capture. */
-const FOLDER = /\b(?:workdir|cwd)["']?\s*:\s*["'`]([^"'`]+)/g;
 
 /** `text` with each path in it written the shortest way. */
 function shortPaths(text: string): string {
   return text.replace(/[^\s"'`;|&<>()=]*\/[^\s"'`;|&<>()=]*/g, (path) => normalize(path));
-}
-
-/** Matches every path that `path` could stand for. A relative one can be in any absolute folder. */
-function pathPattern(path: string, moved: boolean): RegExp {
-  const source = (text: string) =>
-    text.split(REPLACED).map((part) => part.replace(/[.+^$(){}|[\]\\]/g, "\\$&")).join(".*");
-  if (path.startsWith("/")) return new RegExp(`^${source(path)}$`, "s");
-  const inside = path.replace(/^(?:(?:\.\.|~)\/)+/, "");
-  return new RegExp(`^(?:${source(path)}|${moved ? "" : "/"}(?:.*/)?${source(inside)})$`, "s");
-}
-
-/** Whether two normalized paths can name one file. Relative ones share a folder until it `moved`. */
-function mayBeSame(one: string, other: string, moved: boolean): boolean {
-  return one === other || pathPattern(one, moved).test(other) ||
-    pathPattern(other, moved).test(one);
 }
 
 /** Whether `text` names this exact file. A full stop can end the sentence or start an extension. */
@@ -253,6 +254,14 @@ function mentions(text: string, path: string): boolean {
     ) return true;
   }
   return false;
+}
+
+/** Every word in `text` that could be a path to a file called `name`. */
+function pathsTo(name: string, text: string): PathAt[] {
+  return [...text.matchAll(/[^\s"'`;|&<>()=]+/g)].map((match) => ({
+    path: match[0].replace(/[.,:]+$/, ""),
+    at: match.index,
+  })).filter(({ path }) => path.split("/").pop() === name);
 }
 
 /** A tool call, saved value or file, split into what it runs and what it only writes or prints. */
@@ -292,6 +301,15 @@ function combine(origins: readonly Origin[]): Origin {
   };
 }
 
+/** Text that a later command can run: a script file, or a value that Codex saved. */
+interface Runnable {
+  parts: { text: string; altered: boolean }[];
+  /** It can also hold something this transcript does not show. */
+  unknown: boolean;
+  /** Its text is a Codex script. */
+  script: boolean;
+}
+
 /**
  * Follows each result back to the command that printed it. The command can sit in the call itself,
  * in a value Codex saved earlier, in a script file, or in an earlier call that was still running or
@@ -299,68 +317,106 @@ function combine(origins: readonly Origin[]): Origin {
  */
 class CommandTrace {
   #calls = new Map<string, Origin>();
-  #saved = new Map<string, Origin>();
-  #scripts = new Map<string, Origin>();
+  #saved = new Map<string, Runnable>();
+  #scripts = new Map<string, Runnable>();
   #logs = new Map<string, Origin>();
   #running: { ids: Set<string>; origin: Origin }[] = [];
-  #moved = false;
-  #folders = new Set<string>();
+  /** What each script and saved value does from each folder, until one of them changes. */
+  #reads = new Map<string, Origin>();
+  #reading = new Set<string>();
+  #start: Folder = "";
+  /** Calls still running that can leave the shell in another folder. */
+  #moving = new Set<string>();
 
   newTurn() {
     this.#logs.clear();
+    this.#moving.clear();
   }
 
-  /** Records what a script now does. The same file under another spelling is no longer certain. */
-  #save(path: string, origin: Origin) {
-    const file = normalize(path);
-    if (!REPLACED.test(file)) this.#change(file);
-    // Saved again, so that the latest script comes last.
-    this.#scripts.delete(file);
-    this.#scripts.set(file, origin);
+  /** Notes the folder that the transcript gives for the commands that follow. */
+  startIn(folder: unknown) {
+    if (typeof folder === "string" && folder) this.#start = normalize(folder);
   }
 
-  /** Notes whether relative paths can now start from another folder. */
-  #follow(own: string, input: string) {
-    const named = [...input.matchAll(FOLDER)].map((match) => normalize(match[1]));
-    if (!named.length && /\b(?:exec_command|shell|Bash)\b/.test(own)) named.push("");
-    for (const folder of named) this.#folders.add(folder);
-    this.#moved ||= this.#folders.size > 1 || MOVES.test(own);
+  /** Records what a script now holds. The same file under another path is no longer certain. */
+  #save(folder: Folder, path: string, parts: Runnable["parts"], unknown = false, added = false) {
+    const file = fileIn(folder, path);
+    const before = added ? this.#scripts.get(file.path) ?? { parts: [], unknown: true } : undefined;
+    if (!REPLACED.test(path)) this.#change(folder, path);
+    this.#reads.clear();
+    // Without its folder, no later command can be shown to run this file.
+    if (!file.certain) return;
+    this.#scripts.set(file.path, {
+      parts: [...before?.parts ?? [], ...parts],
+      unknown: unknown || !!before?.unknown,
+      script: false,
+    });
   }
 
-  #change(path: string) {
-    const file = normalize(path);
-    for (const [script, origin] of this.#scripts) {
-      if (mayBeSame(script, file, this.#moved)) this.#scripts.set(script, changed(origin));
+  /** Notes that a file may not hold what this transcript last showed. */
+  #change(folder: Folder, path: string) {
+    const { path: file } = fileIn(folder, path);
+    this.#reads.clear();
+    for (const [script, { parts, script: isScript }] of this.#scripts) {
+      if (!mayBeSame(script, file)) continue;
+      const altered = parts.map(({ text }) => ({ text, altered: true }));
+      this.#scripts.set(script, { parts: altered, unknown: true, script: isScript });
     }
+    for (const [log, origin] of this.#logs) {
+      if (log !== file && mayBeSame(log, file)) this.#logs.set(log, changed(origin));
+    }
+  }
+
+  /** Notes what a file now holds the output of, or that it holds none. */
+  #log(folder: Folder, path: string, origin?: Origin) {
+    const file = fileIn(folder, path);
+    if (origin) this.#logs.set(file.path, file.certain ? origin : changed(origin));
+    else this.#logs.delete(file.path);
+  }
+
+  /** What the commands whose output `text` names did. */
+  #logged(text: string, folder: Folder): Origin[] {
+    const named = this.#logs.size ? shortPaths(text) : "";
+    return [...this.#logs].flatMap(([log, origin]) => {
+      if (log.startsWith("/") && mentions(named, log)) return [origin];
+      const name = log.split("/").pop()!.replace(/^\*/, "");
+      const files = pathsTo(name, text).map(({ path, at }) =>
+        fileIn(folderAt(text, at, folder), path)
+      );
+      if (files.some((one) => one.certain && one.path === log)) return [origin];
+      return files.some((one) => mayBeSame(one.path, log)) ? [changed(origin)] : [];
+    });
   }
 
   call(id: unknown, name: unknown, input: unknown) {
     const { text: own, script } = callText(name, input);
     for (const [key, value] of script ? savedValues(own) : []) {
-      this.#saved.set(key, this.#read(value, true));
+      this.#saved.set(key, {
+        parts: [{ text: value, altered: false }],
+        unknown: false,
+        script: true,
+      });
+      this.#reads.clear();
     }
     const runs = !RUNS_NOTHING.test(String(name));
     const { commands: text, written, edited } = runs
       ? split(own, script)
       : { commands: own, written: [], edited: [] };
-    if (runs) this.#follow(own, typeof input === "string" ? input : JSON.stringify(input) ?? "");
+    const said = typeof input === "string" ? input : JSON.stringify(input) ?? "";
+    const from = this.#moving.size ? undefined : this.#start;
+    const folder = runs ? callFolder(`${name}\n${said}`, from) : from;
+    const follow = (lead: string) => folderAt(lead, lead.length, folder);
     // A file can be written and run in one command, so its text is read first.
-    for (const { path, content, added, uncertain, altered } of written) {
-      const before = added ? this.#scripts.get(normalize(path)) ?? UNSEEN : undefined;
-      this.#save(
-        path,
-        combine([
-          altered ? changed(this.#read(content)) : this.#read(content),
-          ...uncertain ? [UNSEEN] : [],
-          ...before ? [before] : [],
-        ]),
-      );
-      if (!added) this.#logs.delete(normalize(path));
+    for (const { path, lead, content, added, uncertain, altered } of written) {
+      this.#save(follow(lead), path, [{ text: content, altered }], uncertain, added);
+      if (!added) this.#log(follow(lead), path);
     }
-    for (const path of [...edited, ...patchedPaths(String(name), input, own)]) this.#change(path);
-    const origins = [runs ? this.#read(own, script) : combine([])];
-    const named = this.#logs.size ? shortPaths(text) : "";
-    for (const [path, origin] of this.#logs) if (mentions(named, path)) origins.push(origin);
+    for (const { path, lead } of edited) this.#change(follow(lead), path);
+    for (const { path, at } of patchedPaths(String(name), input, own)) {
+      this.#change(folderAt(own, at, folder), path);
+    }
+    const origins = [runs ? this.#read(own, script, folder) : combine([])];
+    origins.push(...this.#logged(text, folder));
     if (origins[0].waits) {
       const words = new Set(own.match(/[\w-]+/g));
       for (const { ids, origin } of this.#running) {
@@ -368,25 +424,30 @@ class CommandTrace {
       }
     }
     const origin = combine(origins);
-    const logged = origin.presents || origin.approves || origin.unknown;
-    for (const path of runs ? writtenPaths(text) : []) {
+    const logged = origin.presents || origin.approves || origin.unknown ? origin : undefined;
+    for (const { path, at } of runs ? writtenPaths(text) : []) {
       // What a program wrote is not in the transcript, so running it later could do anything.
-      this.#save(path, UNSEEN);
-      if (logged) this.#logs.set(normalize(path), origin);
-      else this.#logs.delete(normalize(path));
+      this.#save(folderAt(text, at, folder), path, [], true);
+      this.#log(folderAt(text, at, folder), path, logged);
     }
     // Printed text can hold the output of a command that ran inside it.
-    for (const { path, uncertain } of written) {
-      if (uncertain && logged) this.#logs.set(normalize(path), origin);
+    for (const { path, lead, uncertain } of written) {
+      if (uncertain && logged) this.#log(follow(lead), path, logged);
     }
     if (
       isRecord(input) && typeof input.file_path === "string" && typeof input.content === "string"
-    ) this.#save(input.file_path, this.#read(input.content));
+    ) this.#save(from, input.file_path, [{ text: input.content, altered: false }]);
     this.#calls.set(String(id), origin);
+    // Claude Code keeps one shell, and its next row gives the folder that this leaves it in.
+    if (name === "Bash" && moves(text)) {
+      this.#moving.add(String(id));
+      this.#start = undefined;
+    }
   }
 
   /** Whether this result left a design waiting, or nothing when it says neither. */
   result(id: unknown, output: string): boolean | undefined {
+    this.#moving.delete(String(id));
     const origin = this.#calls.get(String(id)) ?? UNSEEN;
     const last = (pattern: RegExp) => [...output.matchAll(pattern)].at(-1)?.index ?? -1;
     // A source that cannot be seen may have presented a design, and never counts as an approval.
@@ -404,12 +465,36 @@ class CommandTrace {
     return undefined;
   }
 
-  /** What `source` does, with the saved values and script files it uses. */
-  #read(source: string, script = false): Origin {
+  /**
+   * What a saved text does when it runs in `folder`. It is read then, so that it uses the scripts
+   * as they are by that time. One that runs itself has an end this cannot see.
+   */
+  #use(key: string, saved: Runnable | undefined, folder: Folder): Origin {
+    if (!saved || this.#reading.has(key)) return UNSEEN;
+    const id = JSON.stringify([key, folder ?? null]);
+    let origin = this.#reads.get(id);
+    if (!origin) {
+      this.#reading.add(key);
+      origin = combine([
+        ...saved.parts.map(({ text, altered }) => {
+          const from = saved.script ? callFolder(text, folder) : folder;
+          const part = this.#read(text, saved.script, from);
+          return altered ? changed(part) : part;
+        }),
+        ...saved.unknown ? [UNSEEN] : [],
+      ]);
+      this.#reading.delete(key);
+      this.#reads.set(id, origin);
+    }
+    return origin;
+  }
+
+  /** What `source` does in `folder`, with the saved values and script files it uses. */
+  #read(source: string, script: boolean, folder: Folder): Origin {
     const { commands: text, possible, unknown } = split(source, script);
     // Text that a program might run can have presented a design. It never counts as an approval.
     const mightPresent = possible.some((one) => {
-      const { presents, unknown } = this.#read(one);
+      const { presents, unknown } = this.#read(one, false, undefined);
       return presents || unknown || NAMES_PRESENT.test(one);
     });
     const origins: Origin[] = [{
@@ -422,15 +507,15 @@ class CommandTrace {
     if (/\bload\(/.test(source)) {
       for (const match of source.matchAll(/(["'`])([^"'`\n]+)\1/g)) {
         const saved = this.#saved.get(match[2]);
-        if (saved) origins.push(saved);
+        if (saved) origins.push(this.#use(`value ${match[2]}`, saved, folder));
       }
     }
-    for (const [, path] of text.matchAll(RUNS_SCRIPT)) {
+    for (const match of text.matchAll(RUNS_SCRIPT)) {
+      const { path, at } = captured(match);
       if (OWN_SCRIPT.test(path)) continue;
-      const file = normalize(path);
-      const known = this.#scripts.get(file) ??
-        [...this.#scripts].findLast(([path]) => file.endsWith(`/${path}`))?.[1];
-      origins.push(known ?? UNSEEN);
+      const file = fileIn(folderAt(text, at, folder), path);
+      const known = file.certain ? this.#scripts.get(file.path) : undefined;
+      origins.push(this.#use(`file ${file.path}`, known, folderAt(text, at, folder)));
     }
     return combine(origins);
   }
@@ -449,6 +534,7 @@ export function presentedSincePrompt(entries: readonly TranscriptEntry[]): boole
       open = false;
       continue;
     }
+    if (entry.type === "turn_context" && isRecord(entry.payload)) trace.startIn(entry.payload.cwd);
     const item = codexItem(entry);
     if (item?.type === "function_call" || item?.type === "custom_tool_call") {
       trace.call(item.call_id, item.name, item.input ?? item.arguments);
@@ -456,6 +542,7 @@ export function presentedSincePrompt(entries: readonly TranscriptEntry[]): boole
       open = trace.result(item.call_id, outputText(item.output)) ?? open;
     }
     if (entry.isSidechain === true || !Array.isArray(entry.message?.content)) continue;
+    trace.startIn(entry.cwd);
     for (const block of entry.message.content) {
       if (block.type === "tool_use") trace.call(block.id, block.name, block.input);
       else if (block.type === "tool_result") {

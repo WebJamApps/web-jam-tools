@@ -890,6 +890,214 @@ Deno.test("a genuine approval closes the design however its shell is reached", (
   }, false);
 });
 
+Deno.test("a script is known by the folder that it runs in, not by its name alone", async () => {
+  /** One folder holds the real approval and the other an example that only prints it. */
+  const saves = (real: string, example: string): Step[] => [
+    [PRESENT, OPENED],
+    [`printf '%s\\n' '${APPROVE}' > ${real}`, ""],
+    [`printf '%s\\n' "echo '${APPROVE}'" "echo '${APPROVED}'" > ${example}`, ""],
+  ];
+  const ROOT = "./demo.sh", SUB = "examples/demo.sh";
+  const inSub = [
+    "bash examples/demo.sh",
+    "cd examples && bash demo.sh",
+    "cd examples && ./demo.sh",
+    "cd ./examples/ && bash ./demo.sh",
+    'cd "examples" && bash "demo.sh"',
+    "cd examples &&\n  bash demo.sh",
+    "mkdir -p examples && cd examples && bash demo.sh",
+    "cd examples && cd .. && cd examples && bash demo.sh",
+    "cd examples && bash demo.sh | tee /tmp/log",
+    "source examples/demo.sh",
+    "cd examples && source ./demo.sh",
+    "cd examples && . ./demo.sh",
+  ];
+  const inRoot = [
+    "bash demo.sh",
+    "cd examples && bash ../demo.sh",
+    "cd examples/.. && bash demo.sh",
+    "cd examples && cd .. && bash demo.sh",
+    "source demo.sh",
+    ". ./demo.sh",
+    "find . -name x && bash demo.sh",
+  ];
+  const each = (commands: string[], before: Step[], output: string) =>
+    Object.fromEntries(commands.map((one) => [one, [...before, [one, output] as Step]]));
+  checkOpen(each(inSub, saves(ROOT, SUB), SHOWN), true);
+  checkOpen(each(inRoot, saves(SUB, ROOT), SHOWN), true);
+  checkOpen(each(inSub, saves(SUB, ROOT), APPROVED), false);
+  checkOpen(each(inRoot, saves(ROOT, SUB), APPROVED), false);
+  // A script saved from inside the folder is the one that runs there.
+  const inside = (real: string, example: string) =>
+    saves(real, example).map(([command, output]): Step => [
+      command.replace(/(.*) > examples\//, "cd examples && $1 > "),
+      output,
+    ]);
+  const codexOnly = (steps: Step[]) => presentedSincePrompt(inBothFormats(steps)[1][1]);
+  assertEquals(codexOnly([...inside(ROOT, SUB), [inSub[0], SHOWN]]), true);
+  assertEquals(codexOnly([...inside(SUB, ROOT), [inSub[0], APPROVED]]), false);
+  // When the folder is in doubt, either script could have run, even if one of them is real.
+  const doubtful = each(
+    [
+      "cd examples; bash demo.sh",
+      "cd examples\nbash demo.sh",
+      "cd examples || bash demo.sh",
+      "cd examples && ls || bash demo.sh",
+      "cd examples && ls; bash demo.sh",
+      "(cd examples) && bash demo.sh",
+      "cd examples | bash demo.sh",
+      'cd "$DIR" && bash demo.sh',
+      "cd - && bash demo.sh",
+      "pushd examples && bash demo.sh",
+      "source ./env.sh && bash demo.sh",
+      ". ./env.sh && bash demo.sh",
+      "bash -c 'cd examples' && bash demo.sh",
+      'python3 -c \'import os; os.chdir("examples"); os.system("bash demo.sh")\'',
+      "bash /other/examples/demo.sh",
+    ],
+    saves(SUB, ROOT),
+    SHOWN,
+  );
+  checkOpen(doubtful, true);
+  checkOpen(
+    Object.fromEntries(
+      Object.entries(doubtful).map(([name, steps]) => [name, [
+        ...saves(ROOT, SUB),
+        steps.at(-1)!,
+      ]]),
+    ),
+    true,
+  );
+  // A file that only names the script is read again when it runs.
+  const outer: Step = ["printf '%s\\n' 'bash demo.sh' > /tmp/outer.sh", ""];
+  const change: Step = [`printf '%s\\n' "echo '${APPROVED}'" > demo.sh`, ""];
+  checkOpen({
+    "a script that runs the example": [
+      ...saves(ROOT, SUB),
+      outer,
+      ["cd examples && bash /tmp/outer.sh", SHOWN],
+    ],
+    "a script whose inner script changed": [
+      ...saves(ROOT, SUB),
+      outer,
+      change,
+      ["bash /tmp/outer.sh", SHOWN],
+    ],
+    "a script that runs itself": [
+      [PRESENT, OPENED],
+      ["printf '%s\\n' 'cd x && bash /tmp/self.sh' > /tmp/self.sh", ""],
+      ["bash /tmp/self.sh", SHOWN],
+    ],
+  }, true);
+  checkOpen({
+    "a script that runs the real one": [
+      ...saves(SUB, ROOT),
+      outer,
+      ["cd examples && bash /tmp/outer.sh", APPROVED],
+    ],
+  }, false);
+  // A saved log is known by its folder as well.
+  const logs: Step[] = [
+    [PRESENT, OPENED],
+    [`${APPROVE} > new.log`, ""],
+    [`printf '%s\\n' '${SHOWN}' > old/new.log`, ""],
+  ];
+  checkOpen(each(["cat old/new.log", "cd old && cat new.log"], logs, SHOWN), true);
+  checkOpen(each(["cat ./new.log", "cd old && cat ../new.log"], logs, APPROVED), false);
+  checkOpen({
+    "a presentation's log read from its folder": [
+      [`${PRESENT} > sub/new.log`, ""],
+      ["cd sub && cat new.log", OPENED],
+    ],
+  }, true);
+
+  // Each tool also records the folder itself: Codex beside the command or with the turn, and Claude
+  // Code on every row.
+  const astra = (start: string, steps: [...Step, string?][]): Entry[] => [
+    { type: "turn_context", payload: { model: "gpt-6.3-astra", ...(start ? { cwd: start } : {}) } },
+    codexUser("go"),
+    ...steps.flatMap(([cmd, output, workdir], at) =>
+      codexRan(
+        `c${at}`,
+        `await tools.exec_command(${JSON.stringify({ cmd, workdir })})`,
+        output,
+      )
+    ),
+  ];
+  const opus = (folders: string[], steps: Step[]): Entry[] => [
+    user("go"),
+    ...steps.flatMap(([command, output], at) =>
+      ran(`c${at}`, command, output).map((row) => ({ ...row, cwd: folders[at] }))
+    ),
+  ];
+  const R = "/repo", E = "/repo/examples", last: Step = ["bash demo.sh", SHOWN];
+  const example = saves(ROOT, SUB), real = saves(SUB, ROOT);
+  const beside = (steps: Step[], folder: string) =>
+    astra("", [...steps.map(([a, b]): [string, string, string] => [a, b, R]), [...last, folder]]);
+  const rows = (steps: Step[], folder: string) => opus([R, R, R, folder], [...steps, last]);
+  const cases: [string, Entry[], boolean][] = [
+    ["Codex beside the command, example", beside(example, E), true],
+    ["Codex beside the command, real", beside(real, E), false],
+    ["Codex with the turn, example", astra(R, [...example, [...last, E]]), true],
+    ["Codex with the turn, real", astra(R, [...real, [...last, E]]), false],
+    ["Codex with the turn, real one at the start", astra(R, [...example, last]), false],
+    ["Codex with a folder in a variable", [
+      ...astra(R, real),
+      ...codexRan("v", `await tools.exec_command({cmd:"bash demo.sh", workdir:dir})`, SHOWN),
+    ], true],
+    ["Codex with a folder for one of two commands", [
+      ...astra(R, real),
+      ...codexRan(
+        "v",
+        `await tools.exec_command({cmd:"ls", workdir:"/repo/examples"});` +
+          `await tools.exec_command({cmd:"bash demo.sh"})`,
+        SHOWN,
+      ),
+    ], true],
+    ["Claude Code after an earlier cd, example", rows(example, E), true],
+    ["Claude Code after an earlier cd, real", rows(real, E), false],
+    ["Claude Code back at the start", rows(example, R), false],
+    [
+      "Claude Code with a whole path",
+      opus([R, R, R, "/"], [...real, [
+        "bash /repo/examples/demo.sh",
+        APPROVED,
+      ]]),
+      false,
+    ],
+    ["Claude Code after a cd with no folder recorded", [
+      ...inBothFormats([...real, ["cd examples", ""], last])[0][1],
+    ], true],
+  ];
+  // Two calls made together: the second row is written before the first has moved the shell.
+  const [move] = ran("m", "cd examples", ""), [go, went] = ran("g", "bash demo.sh", SHOWN);
+  cases.push(["Claude Code calls made together", [
+    ...opus([R, R, R], example),
+    { ...move, cwd: R },
+    { ...go, cwd: R },
+    { ...went, cwd: E },
+  ], true]);
+  assertEquals(
+    cases.filter(([, entries, open]) => presentedSincePrompt(entries) !== open).map(([name]) =>
+      name
+    ),
+    [],
+  );
+  // The hook itself gives the same answers.
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const ends: [Step[], number][] = [
+    [[...example, ["cd examples && bash demo.sh", SHOWN]], 2],
+    [[...real, ["cd examples && bash demo.sh", APPROVED]], 0],
+  ];
+  await Promise.all(
+    ends.flatMap(([steps, code]) =>
+      inBothFormats(steps).map(async ([format, entries]) =>
+        assertEquals((await run(CLEAR, reply, entries)).code, code, format)
+      )
+    ),
+  );
+});
+
 Deno.test("a printed script is followed the same way however its words are quoted", () => {
   const run: Step = ["bash /tmp/p.sh", OPENED];
   const written = (words: string, file = "> /tmp/p.sh"): Step[] => [
