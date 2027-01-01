@@ -1206,6 +1206,7 @@ for (const skill of ["work-issue", "pr-review", "fix-pr"] as const) {
         `#!/bin/sh
 printf '%s\\n' "$@" > args
 cat init
+[ -s init ] || exit 0
 grep -q '"permissionMode":"auto"' init || exec sleep 20
 touch worked
 cat rest
@@ -1219,10 +1220,23 @@ cat rest
           { type: "result", subtype: "success", is_error: false, session_id: id },
         ]),
       );
+      // A launch can also fail to report any mode at all.
+      const openings: Record<string, string> = {
+        "no opening": rows([{ type: "assistant", session_id: id, message: { model } }]),
+        malformed: "not json\n",
+        nothing: "",
+      };
       const turn = async (mode: string | undefined, sessionRef?: string) => {
         await Deno.writeTextFile(
           `${fx.root}/init`,
-          rows([{ type: "system", subtype: "init", session_id: id, model, permissionMode: mode }]),
+          openings[mode!] ??
+            rows([{
+              type: "system",
+              subtype: "init",
+              session_id: id,
+              model,
+              permissionMode: mode,
+            }]),
         );
         await Deno.remove(`${fx.root}/worked`).catch(() => {});
         const outcome = await runClaudeTurn({
@@ -1263,8 +1277,12 @@ cat rest
       Deno.env.set("PATH", `${bin}:${Deno.env.get("PATH")}`);
       Deno.env.set("HOME", home);
       try {
-        const held = [[undefined, "did not report"], ["acceptEdits", "acceptEdits mode"]] as const;
-        for (const [mode, reason] of held) {
+        const held = [
+          [undefined, "unknown", "did not report"],
+          ["acceptEdits", "acceptEdits", "acceptEdits mode"],
+          ...Object.keys(openings).map((name) => [name, "unknown", "did not report"] as const),
+        ] as const;
+        for (const [mode, reported, reason] of held) {
           const { evidence } = await turn(mode);
           const saved = recordHandoffOutcome(intended, key, "start", evidence, now);
           // Later evidence that names no mode cannot release the hold.
@@ -1275,8 +1293,8 @@ cat rest
           }, now);
           for (const record of [saved, again]) {
             const outcome = activeAssignment(record, key)!.handoffs[0].outcome!;
-            assertEquals(outcome.status, "uncertain");
-            assertEquals(outcome.observedPermissionMode, mode ?? "unknown");
+            assertEquals(outcome.status, "uncertain", mode);
+            assertEquals(outcome.observedPermissionMode, reported);
             assertStringIncludes(outcome.reason, reason);
           }
         }
@@ -1286,14 +1304,27 @@ cat rest
         const outcome = activeAssignment(dispatched, key)!.handoffs[0].outcome!;
         assertEquals([outcome.status, outcome.observedPermissionMode], ["dispatched", "auto"]);
         const resumed = beginContinuation(dispatched, key, "next", now);
-        for (const [mode, reason] of [...held, ["auto", undefined]] as const) {
+        for (const [mode, reported, reason] of [...held, ["auto", "auto", undefined]] as const) {
           const next = await turn(mode, id);
           const ended = next.turn !== "unknown";
           const saved = observeContinuation(resumed, key, "next", next.evidence, ended, true, now);
           const outcome = activeAssignment(saved, key)!.continuation!.outcome!;
-          assertEquals(outcome.status, reason ? "uncertain" : "observed");
-          assertEquals(outcome.observedPermissionMode, mode ?? "unknown");
-          if (reason) assertStringIncludes(outcome.reason, reason);
+          assertEquals(outcome.status, reason ? "uncertain" : "observed", mode);
+          assertEquals(outcome.observedPermissionMode, reported);
+          if (reason) {
+            assertStringIncludes(outcome.reason, reason);
+            // A later receipt with everything except the mode cannot release the hold.
+            const receipt = {
+              sessionRef: id,
+              reportedModel: model,
+              observedEffort: effort,
+              turnStatus: "finished",
+            } as const;
+            const again = observeContinuation(saved, key, "next", receipt, true, true, now);
+            const held = activeAssignment(again, key)!.continuation!.outcome!;
+            assertEquals([held.status, held.observedPermissionMode], ["uncertain", reported]);
+            assertStringIncludes(held.reason, reason);
+          }
           await saveRecord(saved, fx.options(SESSION_A));
           const read = await recordOf(fx, run.runId);
           assertEquals(activeAssignment(read, key)!.continuation!.outcome, outcome);

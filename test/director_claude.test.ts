@@ -151,8 +151,9 @@ Deno.test("conflicting, malformed or out-of-order events preserve only observed 
   ) {
     const evidence = new ClaudeEvidence();
     for (const event of stream) evidence.accept(JSON.stringify(event));
+    const observedPermissionMode = stream[0] === init ? "auto" : "unknown";
     assertEquals(evidence.outcome(0), {
-      evidence: { exitCode: 0, observedPermissionMode: "auto", sessionRef: "s" },
+      evidence: { exitCode: 0, observedPermissionMode, sessionRef: "s" },
       turn: "unknown",
     });
   }
@@ -231,6 +232,62 @@ Deno.test("a turn outside auto mode stops at once and keeps the reported mode", 
       assertEquals(result.evidence.reportedModel, finished ? "m" : undefined);
       assertEquals(starts.length, finished ? 1 : 0);
     }
+  }
+});
+
+Deno.test("a turn without a readable opening event stops at once with an unknown mode", async () => {
+  const row = (value: unknown) => JSON.stringify(value) + "\n";
+  const init = row({
+    type: "system",
+    subtype: "init",
+    session_id: "s",
+    model: "m",
+    permissionMode: "auto",
+  });
+  const assistant = row({ type: "assistant", session_id: "s", message: { model: "m" } });
+  const result = row({ type: "result", session_id: "s", subtype: "success", is_error: false });
+  const user = row({ type: "user", session_id: "s", message: { role: "user", content: [] } });
+  const hook = row({ type: "system", subtype: "hook_started", session_id: "s" });
+  for (
+    // The number is how many of the chunks are read before the worker is stopped.
+    const [chunks, reads, mode] of [
+      [[assistant, result], 1, "unknown"],
+      [[assistant, init, result], 1, "unknown"],
+      [[user, init, assistant, result], 1, "unknown"],
+      [["not json\n", init, assistant, result], 1, "unknown"],
+      [["[]\n", init, assistant, result], 1, "unknown"],
+      [[init.slice(0, 40) + "\n", assistant, result], 1, "unknown"],
+      [[hook, assistant, result], 2, "unknown"],
+      [["x".repeat(1024 * 1024 + 1), init], 1, "unknown"],
+      // The stream ends before any opening event.
+      [[], 0, "unknown"],
+      [[hook], 1, "unknown"],
+      [["not json"], 1, "unknown"],
+      [[init.slice(0, 40)], 1, "unknown"],
+      // Claude Code's own hook events can come first.
+      [[hook, init, assistant, result], 4, "auto"],
+    ] as const
+  ) {
+    const signals: unknown[] = [];
+    let read = 0;
+    const outcome = await collectClaudeTurn({
+      stdout: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (read < chunks.length) controller.enqueue(new TextEncoder().encode(chunks[read++]));
+          else controller.close();
+        },
+      }, { highWaterMark: 0 }),
+      status: Promise.resolve({ code: 0 }),
+      kill: (signal) => {
+        signals.push(signal);
+      },
+    });
+    const name = chunks.map((chunk) => chunk.slice(0, 60)).join("");
+    assertEquals(outcome.evidence.observedPermissionMode, mode, name);
+    assertEquals(outcome.turn, mode === "auto" ? "finished" : "unknown", name);
+    assertEquals(outcome.evidence.reportedModel, mode === "auto" ? "m" : undefined, name);
+    assertEquals(signals, mode === "auto" ? [] : ["SIGKILL"], name);
+    assertEquals(read, reads, name);
   }
 });
 

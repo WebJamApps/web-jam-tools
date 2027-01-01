@@ -118,6 +118,11 @@ export class ClaudeEvidence {
     return this.mode !== undefined && this.mode !== CLAUDE_WORKER_MODE;
   }
 
+  /** Nothing later can show which mode this turn began in. */
+  missedOpening(): void {
+    this.mode ??= "unknown";
+  }
+
   accept(line: string): void {
     let value: Record<string, unknown>;
     try {
@@ -125,9 +130,12 @@ export class ClaudeEvidence {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
       value = parsed as Record<string, unknown>;
     } catch {
+      this.missedOpening();
       this.invalid = true;
       return;
     }
+    // Claude Code's own hook events can come before the opening event, but no work can.
+    if (value.type !== "system") this.missedOpening();
     if (value.type === "system" && value.subtype === "init") {
       this.mode ??= typeof value.permissionMode === "string" &&
           /^[A-Za-z]{1,40}$/.test(value.permissionMode)
@@ -303,9 +311,12 @@ export async function collectClaudeTurn(
 ): Promise<ClaudeOutcome> {
   const observed = new ClaudeEvidence();
   let notified = false;
+  const checkMode = () => {
+    if (observed.wrongMode()) throw new Error("Claude did not start in the assigned mode");
+  };
   const read = (line: string) => {
     observed.accept(line);
-    if (observed.wrongMode()) throw new Error("Claude did not start in the assigned mode");
+    checkMode();
   };
   try {
     let pending = "";
@@ -327,7 +338,10 @@ export async function collectClaudeTurn(
     }
     pending += decoder.decode();
     if (pending.trim()) read(pending);
+    observed.missedOpening();
+    checkMode();
   } catch {
+    observed.missedOpening();
     try {
       child.kill("SIGKILL");
     } catch {

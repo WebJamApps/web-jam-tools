@@ -19,6 +19,7 @@ if [ "$2" = continue ]; then
   case "$*" in *" --resume worker") ;; *) exit 1 ;; esac
 fi
 export CLAUDE_CODE_SESSION_ID=worker
+echo '{"type":"system","subtype":"init","session_id":"worker","model":"claude-opus-5-6","permissionMode":"auto"}'
 if [ "$2" = conflict ]; then export CODEX_THREAD_ID=other; fi
 exec "${Deno.execPath()}" run --cached-only --no-prompt --allow-env --config "${repo}deno.json" \
   "${repo}scripts/whoami.ts" --signing-author "${author}" > result 2>&1
