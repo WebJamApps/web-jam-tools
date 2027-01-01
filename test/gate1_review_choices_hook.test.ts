@@ -1267,6 +1267,259 @@ Deno.test("a nested script runs the text it held when the call reached it", asyn
   );
 });
 
+Deno.test("a write that may not have happened leaves later calls in doubt", async () => {
+  const IN = "/tmp/inner.sh", OUT = "/tmp/outer.sh";
+  const real = `printf '%s\\n' '${APPROVE}' > ${IN}`;
+  const example = `printf '%s\\n' "echo '${APPROVE}'" "echo '${APPROVED}'" > ${IN}`;
+  const before = (first: string, ...steps: Step[]): Step[] => [
+    [PRESENT, OPENED],
+    [first, ""],
+    [`printf '%s\\n' 'bash ${IN}' > ${OUT}`, ""],
+    ...steps,
+  ];
+  /** The example is saved, a call may replace it, and the next call runs the wrapper. */
+  const then = (command: string) => before(example, [command, ""], [`bash ${OUT}`, SHOWN]);
+  const skipped = {
+    "true ||": then(`true || ${real}`),
+    "false &&": then(`false && ${real}`),
+    "false && before more": then(`false && ${real}; echo done`),
+    "past a folder that may be missing": then(`cd /missing && ${real}`),
+    "a group after ||": then(`true || { echo x; ${real}; }`),
+    "a group after && on lines of its own": then(`false && {\n  echo x\n  ${real}\n}`),
+    "a subshell after &&": then(`false && (echo x; ${real})`),
+    "a condition": then(`if false; then ${real}; fi`),
+    "a loop over nothing": then(`for i in; do ${real}; done`),
+    "a function nobody calls": then(`f() { ${real}; }`),
+    "past an exit": then(`exit 0; ${real}`),
+    "past set -e": then(`set -e; false; ${real}`),
+    "in the background": then(`{ sleep 9; ${real}; } &`),
+    "a wrapper that was skipped": before(
+      example,
+      [`cat > /tmp/w.sh <<'END'\n${real}\nEND`, ""],
+      ["true || bash /tmp/w.sh", ""],
+      [`bash ${OUT}`, SHOWN],
+    ),
+    "a wrapper that skips it": before(
+      example,
+      [`cat > /tmp/w.sh <<'END'\ntrue || ${real}\nEND`, ""],
+      ["bash /tmp/w.sh", ""],
+      [`bash ${OUT}`, SHOWN],
+    ),
+    "a skipped log of an approval": before(
+      example,
+      [`${PRESENT} > /tmp/log`, ""],
+      ["true || echo x > /tmp/log", ""],
+      ["cat /tmp/log", OPENED],
+    ),
+  };
+  checkOpen(skipped, true);
+  checkOpen({
+    "a plain write": before(example, [real, ""], [`bash ${OUT}`, APPROVED]),
+    "a plain write after a skipped one": before(
+      example,
+      [`true || echo x > ${IN}; ${real}`, ""],
+      [`bash ${OUT}`, APPROVED],
+    ),
+    "a plain write before a skipped one elsewhere": before(
+      example,
+      [`${real}; true || echo x > /tmp/other.sh`, ""],
+      [`bash ${OUT}`, APPROVED],
+    ),
+    "a plain write before a loop": before(
+      example,
+      [`${real}; for i in 1 2; do echo "$i"; done`, ""],
+      [`bash ${OUT}`, APPROVED],
+    ),
+    "a wrapper that writes it": before(
+      example,
+      [`cat > /tmp/w.sh <<'END'\n${real}\nEND`, ""],
+      ["bash /tmp/w.sh", ""],
+      [`bash ${OUT}`, APPROVED],
+    ),
+    "a log kept past a change of folder": [
+      [PRESENT, OPENED],
+      [`cd /repo && ${PRESENT} > /tmp/log`, ""],
+      ["cat /tmp/log", OPENED],
+      [`cd /repo && ${APPROVE} > /tmp/log`, ""],
+      ["cat /tmp/log", APPROVED],
+    ],
+  }, false);
+
+  // A value that Codex saved follows the same rule.
+  const store = (command: string) => `store("run", ${JSON.stringify(command)});`;
+  const load = `await tools.exec_command({cmd:load("run")})`;
+  const values = (second: string, output: string) => [
+    ...inBothFormats([[PRESENT, OPENED]])[1][1],
+    ...codexRan("v1", store(EXAMPLE), ""),
+    ...codexRan("v2", second, ""),
+    ...codexRan("v3", load, output),
+  ];
+  assertEquals(presentedSincePrompt(values(`if (ready) ${store(APPROVE)}`, SHOWN)), true);
+  assertEquals(presentedSincePrompt(values(`ready && ${store(APPROVE)}`, SHOWN)), true);
+  assertEquals(presentedSincePrompt(values(store(APPROVE), APPROVED)), false);
+
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const ends = [skipped["true ||"], skipped["false &&"]].flatMap(inBothFormats);
+  await Promise.all(
+    ends.map(async ([format, entries]) =>
+      assertEquals((await run(CLEAR, reply, entries)).code, 2, format)
+    ),
+  );
+});
+
+Deno.test("a script's own writes keep their place among the scripts that it runs", async () => {
+  const IN = "/tmp/inner.sh", OUT = "/tmp/outer.sh";
+  const real = `printf '%s\\n' '${APPROVE}' > ${IN}`;
+  const example = `printf '%s\\n' "echo '${APPROVE}'" "echo '${APPROVED}'" > ${IN}`;
+  const wrapper = (body: string, path = OUT): Step => [`cat > ${path} <<'END'\n${body}\nEND`, ""];
+  const after = (first: string, ...steps: Step[]): Step[] => [
+    [PRESENT, OPENED],
+    [first, ""],
+    ...steps,
+  ];
+  const go: Step = [`bash ${OUT}`, SHOWN], closes: Step = [`bash ${OUT}`, APPROVED];
+  const genuine = after(real, wrapper(`bash ${IN}\n${example}`), closes);
+  checkOpen({
+    "the run, then the example": genuine,
+    "the same on one line": after(real, wrapper(`bash ${IN}; ${example}`), closes),
+    "the same one level down": after(
+      real,
+      wrapper(`bash ${IN}\n${example}`, "/tmp/deep.sh"),
+      wrapper("bash /tmp/deep.sh"),
+      closes,
+    ),
+    "the run, then an edit": after(real, wrapper(`bash ${IN}\nsed -i 's/^/echo /' ${IN}`), closes),
+    "the real text, then the run": after(example, wrapper(`${real}\nbash ${IN}`), closes),
+    "the example, the real text, then the run": after(
+      example,
+      wrapper(`${example}\n${real}\nbash ${IN}`),
+      closes,
+    ),
+    "a wrapper that leaves the real text": after(
+      example,
+      wrapper(`${example}\nbash ${IN}\n${real}`),
+      [`bash ${OUT}`, ""],
+      [`bash ${IN}`, APPROVED],
+    ),
+    "a wrapper that writes a script in two steps": after(
+      example,
+      wrapper(`printf '%s\\n' 'echo x' > ${IN}\n${real.replace(" > ", " >> ")}`, "/tmp/w.sh"),
+      [`bash /tmp/w.sh; bash ${IN}`, APPROVED],
+    ),
+  }, false);
+  const later = after(real, wrapper(`bash ${IN}\n${example}`), [`bash ${OUT}`, ""], go);
+  checkOpen({
+    "only the replacement on a later run": later,
+    "a log that the wrapper replaced": after(
+      `${APPROVE} > /tmp/log`,
+      wrapper(`echo '${APPROVED}' > /tmp/log`),
+      [`bash ${OUT}`, ""],
+      ["cat /tmp/log", APPROVED],
+    ),
+    "the replacement in the same call": after(
+      real,
+      wrapper(`bash ${IN}\n${example}`),
+      [`bash ${OUT} > /dev/null; bash ${OUT}`, SHOWN],
+    ).slice(0, 3).concat([[`bash ${OUT} > /dev/null`, ""], go]),
+    "the example, then the run": after(real, wrapper(`${example}\nbash ${IN}`), go),
+    "the run, then the real text": after(example, wrapper(`bash ${IN}\n${real}`), go),
+    "a loop in the wrapper": after(
+      example,
+      wrapper(`for i in 1; do bash ${IN}; ${real}; done`),
+      go,
+    ),
+    "a write that the wrapper skips": after(example, wrapper(`true || ${real}\nbash ${IN}`), go),
+    "a write in the background": after(example, wrapper(`(sleep 9; ${real}) &\nbash ${IN}`), go),
+  }, true);
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const ends: [Step[], number][] = [[genuine, 0], [later, 2]];
+  await Promise.all(
+    ends.flatMap(([steps, code]) =>
+      inBothFormats(steps).map(async ([format, entries]) =>
+        assertEquals((await run(CLEAR, reply, entries)).code, code, format)
+      )
+    ),
+  );
+  // Scripts that run each other many times over still end, and soon.
+  const many = Array.from({ length: 14 }, (_, at) =>
+    wrapper(
+      `for i in 1 2; do bash /tmp/s${at + 1}.sh; echo x > /tmp/n${at}.sh; bash /tmp/s${
+        at + 1
+      }.sh; done`,
+      `/tmp/s${at}.sh`,
+    ));
+  const values = Array.from({ length: 40 }, (_, at) => {
+    const all = Array.from({ length: at }, (_, one) => `load("v${one}")`).join("; ");
+    return codexRan(`v${at}`, `store("v${at}", \`echo x > /tmp/v${at}.sh; ${all}\`)`, "");
+  });
+  const began = performance.now();
+  checkOpen({ "many scripts": after(real, ...many, ["bash /tmp/s0.sh", SHOWN]) }, true);
+  const [, [, opened]] = inBothFormats([[PRESENT, OPENED]]);
+  const run39 = codexRan("z", 'await eval(load("v39"))', SHOWN);
+  assertEquals(presentedSincePrompt([...opened, ...values.flat(), ...run39]), true);
+  assertEquals(performance.now() - began < 5000, true);
+});
+
+Deno.test("options copied into a Codex call can name its folder", async () => {
+  /** The turn starts in `/repo`. One folder holds the real approval and the other an example. */
+  const entries = (real: string, example: string, stores: string[], call: string, out: string) => [
+    { type: "turn_context", payload: { model: "gpt-6.3-astra", cwd: "/repo" } },
+    codexUser("go"),
+    ...codexRan("a", `await tools.exec_command({cmd:${JSON.stringify(PRESENT)}})`, OPENED),
+    ...[`printf '%s\\n' '${APPROVE}' > ${real}`, `printf '%s\\n' "echo '${APPROVED}'" > ${example}`]
+      .flatMap((cmd, at) =>
+        codexRan(`w${at}`, `await tools.exec_command({cmd:${JSON.stringify(cmd)}})`, "")
+      ),
+    ...stores.flatMap((one, at) => codexRan(`s${at}`, one, "")),
+    ...codexRan("z", call, out),
+  ];
+  const ROOT = "/repo/inner.sh", SUB = "/repo/examples/inner.sh";
+  const copied = 'await tools.exec_command({cmd:"bash inner.sh", ...load("opts")})';
+  const sub = 'store("opts", {workdir:"/repo/examples"})';
+  /** Whether the call closes the design when the real approval is in the turn's own folder. */
+  const atRoot = (stores: string[], call: string, out = SHOWN) =>
+    !presentedSincePrompt(entries(ROOT, SUB, stores, call, out));
+  const inSub = (stores: string[], call: string, out = APPROVED) =>
+    !presentedSincePrompt(entries(SUB, ROOT, stores, call, out));
+
+  // The copied options are in plain sight, so the script that ran is known.
+  for (
+    const [stores, call] of [
+      [[sub], copied],
+      [[sub], 'await tools.exec_command({...load("opts"), cmd:"bash inner.sh"})'],
+      [['const o = {workdir:"/repo/examples"};\nstore("opts", o);'], copied],
+    ] as [string[], string][]
+  ) assertEquals([atRoot(stores, call), inSub(stores, call)], [false, true], call);
+
+  // Options that name no folder leave the turn's own.
+  const quiet = 'store("opts", {yield_time_ms:1000})';
+  assertEquals([atRoot([quiet], copied, APPROVED), inSub([quiet], copied, SHOWN)], [true, false]);
+  const whole = 'store("opts", {cmd:"bash inner.sh"})';
+  const passed = 'await tools.exec_command({...load("opts")})';
+  assertEquals([atRoot([whole], passed, APPROVED), inSub([whole], passed, SHOWN)], [true, false]);
+
+  // Nothing else says which folder it was, so neither script counts.
+  for (
+    const [stores, call] of [
+      [[], copied],
+      [['store("opts", options())'], copied],
+      [['store("opts", {...more})'], copied],
+      [['store("opts", {["work" + "dir"]:"/repo/examples"})'], copied],
+      [['store("opts", {workdir:sub})'], copied],
+      [[quiet, `if (ready) ${sub}`], copied],
+      [[quiet], `${sub};\n${copied}`],
+      [[sub], 'await tools.exec_command({cmd:"bash inner.sh", workdir:"/repo", ...load("opts")})'],
+      [[], 'const o = {workdir:sub};\nawait tools.exec_command({cmd:"bash inner.sh", ...o})'],
+      [[], 'await tools.exec_command({cmd:"bash inner.sh", ...options})'],
+      [[], 'await tools.exec_command(Object.assign({cmd:"bash inner.sh"}, options))'],
+    ] as [string[], string][]
+  ) assertEquals([atRoot(stores, call), inSub(stores, call)], [false, false], `${stores} ${call}`);
+
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [sub], copied, SHOWN))).code, 2);
+  assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [quiet], copied, APPROVED))).code, 0);
+});
+
 Deno.test("a Codex folder counts only when one string gives all of it", async () => {
   const exec = (cmd: string, folder: string) =>
     `await tools.exec_command({cmd:${JSON.stringify(cmd)}, ${folder}})`;

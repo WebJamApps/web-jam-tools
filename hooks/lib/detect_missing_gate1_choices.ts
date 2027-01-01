@@ -19,6 +19,7 @@
 
 import { normalize } from "node:path";
 import {
+  anyOrder,
   callFolder,
   fileIn,
   type Folder,
@@ -27,7 +28,7 @@ import {
   moves,
   type NamedFile,
   REPLACED,
-  writtenFirst,
+  writeOrder,
 } from "./command_folder.ts";
 import { stripCode } from "./detect_bare_issue_refs.ts";
 import { findQuestionPositions, stripNonProse } from "./detect_clear_communication_violations.ts";
@@ -198,8 +199,15 @@ function callText(name: unknown, input: unknown): { text: string; script: boolea
   return { text: `${name}\n${flatten(values)}`, script };
 }
 
-/** What each `store("name", value)` in a Codex script saves, with the variables the value uses. */
-function savedValues(script: string): [string, string][] {
+/** A `store("name", value)` in a Codex script, and whether the script always reaches it. */
+interface SavedValue {
+  key: string;
+  value: string;
+  sure: boolean;
+}
+
+/** What each one saves, with the variables the value uses. */
+function savedValues(script: string): SavedValue[] {
   const declared = [...script.matchAll(/\b(?:const|let|var)\s+(\w+)\s*=/g)].reverse();
   return [...script.matchAll(/\bstore\(\s*(["'`])(.+?)\1\s*,/g)].map((match) => {
     let value = expressionAt(script, match.index + match[0].length, ")");
@@ -208,7 +216,7 @@ function savedValues(script: string): [string, string][] {
         value += `\n${expressionAt(script, item.index + item[0].length, ";\n")}`;
       }
     }
-    return [match[2], value];
+    return { key: match[2], value, sure: writeOrder(script, match.index, "/") === "before" };
   });
 }
 
@@ -286,8 +294,18 @@ interface Origin {
   waits: boolean;
   /** It runs something this transcript does not show. */
   unknown: boolean;
-  /** The files that it writes or edits. */
-  changes: readonly { folder: Folder; path: string }[];
+  /** The files that it writes or edits, in that order. */
+  changes: readonly Change[];
+}
+
+/** A file that a command writes or changes. */
+interface Change {
+  folder: Folder;
+  path: string;
+  /** Whether it surely happens, and in its place among the others. */
+  sure: boolean;
+  /** What the file then holds, unless this transcript does not show it. */
+  text?: { parts: Runnable["parts"]; unknown: boolean; added: boolean };
 }
 
 /** Something that this transcript does not show. */
@@ -299,9 +317,44 @@ const UNSEEN: Origin = {
   changes: [],
 };
 /** What is left of `origin` once its text may have changed: it never counts as an approval. */
-const changed = (origin: Origin): Origin => ({ ...origin, approves: false, unknown: true });
+const changed = (origin: Origin): Origin => ({
+  ...origin,
+  approves: false,
+  unknown: true,
+  changes: origin.changes.map((one) => ({ ...one, sure: false })),
+});
 /** The presenting command in part, as when `xargs deno task` is given the rest. */
 const NAMES_PRESENT = /\bdesign:(?:gate1|cli)(?![\w-])|\bdesign-issue\/cli\.ts/;
+
+/** How many pieces one file is followed through before its text counts as unseen. */
+const MOST_PARTS = 50;
+
+/**
+ * The same changes with one for each file, which leaves the same text behind. Scripts that run each
+ * other could otherwise list a file more times than memory holds.
+ */
+function lastOfEach(changes: readonly Change[]): Change[] {
+  const last = new Map<string, Change>();
+  let newest = "";
+  for (let change of changes) {
+    const key = JSON.stringify([change.folder ?? null, change.path]), before = last.get(key);
+    const { sure, text } = change;
+    if (before && sure && text?.added) {
+      // Text added to a file needs what the file held, and nothing in between may have changed it.
+      const parts = [...before.text?.parts ?? [], ...text.parts];
+      change = before.sure && before.text && newest === key && parts.length <= MOST_PARTS
+        ? {
+          ...change,
+          text: { parts, unknown: before.text.unknown || text.unknown, added: before.text.added },
+        }
+        : { ...change, sure: false };
+    }
+    last.delete(key);
+    last.set(key, change);
+    newest = key;
+  }
+  return [...last.values()];
+}
 
 function combine(origins: readonly Origin[]): Origin {
   return {
@@ -309,7 +362,7 @@ function combine(origins: readonly Origin[]): Origin {
     approves: origins.some((one) => one.approves),
     waits: origins.some((one) => one.waits),
     unknown: origins.some((one) => one.unknown),
-    changes: origins.flatMap((one) => one.changes),
+    changes: lastOfEach(origins.flatMap((one) => one.changes)),
   };
 }
 
@@ -322,13 +375,21 @@ interface Runnable {
   script: boolean;
 }
 
-/** A file that one call writes or changes, and where its text does so. */
-interface Write {
-  folder: Folder;
-  path: string;
-  at: number;
-  /** Records what the file then holds. */
-  apply: () => void;
+/** A change to a file, and where the text that makes it stands. */
+type Write = Change & { at: number };
+
+/** What is left once `text` reaches its command at `run`, or its own end. */
+function changesBy(text: string, writes: readonly Write[], run?: number): Change[] {
+  const place = ({ at }: Write) => Number.isNaN(at) ? Infinity : at;
+  const ordered: Change[] = [], anytime: Change[] = [];
+  for (const { at, ...write } of [...writes].sort((one, other) => place(one) - place(other) || 0)) {
+    const order = writeOrder(text, at, write.path, run);
+    if (order === "before") ordered.push(write);
+    else if (order === "perhaps") ordered.push({ ...write, sure: false });
+    // A write that can happen at any time can also replace what was written for certain.
+    else if (order === "anytime") anytime.push({ ...write, sure: false });
+  }
+  return lastOfEach([...ordered, ...anytime]);
 }
 
 /** A script file that some text runs, the folder that it runs from and where the text names it. */
@@ -337,6 +398,9 @@ interface ScriptRun {
   from: Folder;
   at: number;
 }
+
+/** How many scripts one call may lead to before the rest count as unseen. */
+const MOST_READS = 500;
 
 /**
  * Follows each result back to the command that printed it. The command can sit in the call itself,
@@ -352,6 +416,7 @@ class CommandTrace {
   /** What each script and saved value does from each folder, until one of them changes. */
   #reads = new Map<string, Origin>();
   #reading = new Set<string>();
+  #readsLeft = MOST_READS;
   #start: Folder = "";
   /** Calls still running that can leave the shell in another folder. */
   #moving = new Set<string>();
@@ -392,6 +457,12 @@ class CommandTrace {
     }
   }
 
+  /** Makes one change. A file that it perhaps left alone is no longer certain. */
+  #apply({ folder, path, sure, text }: Change) {
+    if (sure && text) this.#save(folder, path, text.parts, text.unknown, text.added);
+    else this.#alter(folder, path);
+  }
+
   /** The same for a log that another path could name. */
   #doubtLog(folder: Folder, path: string, exact = false) {
     const { path: file } = fileIn(folder, path);
@@ -401,8 +472,10 @@ class CommandTrace {
   }
 
   /** Notes what a file now holds the output of, or that it holds none. */
-  #log(folder: Folder, path: string, origin?: Origin) {
-    const file = fileIn(folder, path);
+  #log(folder: Folder, path: string, sure: boolean, origin?: Origin) {
+    const file = fileIn(folder, path), before = this.#logs.get(file.path);
+    // A command that perhaps did not run leaves the older output in place.
+    if (!sure && before) origin = combine([before, ...origin ? [origin] : []]);
     if (origin) this.#logs.set(file.path, file.certain ? origin : changed(origin));
     else this.#logs.delete(file.path);
   }
@@ -423,10 +496,17 @@ class CommandTrace {
 
   call(id: unknown, name: unknown, input: unknown) {
     const { text: own, script } = callText(name, input);
-    for (const [key, value] of script ? savedValues(own) : []) {
+    this.#readsLeft = MOST_READS;
+    const stored = script ? savedValues(own) : [];
+    for (const { key, value, sure } of stored) {
+      // A script that perhaps skips this leaves the older value, if there is one.
+      const before = sure ? undefined : this.#saved.get(key);
       this.#saved.set(key, {
-        parts: [{ text: value, altered: false }],
-        unknown: false,
+        parts: [
+          ...before?.parts.map(({ text }) => ({ text, altered: true })) ?? [],
+          { text: value, altered: !!before },
+        ],
+        unknown: !!before,
         script: true,
       });
       this.#reads.clear();
@@ -435,45 +515,40 @@ class CommandTrace {
     const parts: SplitText = runs
       ? split(own, script)
       : { commands: own, written: [], edited: [], possible: [], unknown: false };
-    const { commands: text, written, edited } = parts;
+    const { commands: text, written } = parts;
     const said = typeof input === "string" ? input : JSON.stringify(input) ?? "";
     const from = this.#moving.size ? undefined : this.#start;
-    const folder = runs ? callFolder(`${name}\n${said}`, from) : from;
+    const folder = runs
+      ? this.#folder(`${name}\n${said}`, script, from, new Set(stored.map(({ key }) => key)))
+      : from;
     const follow = (lead: string) => folderAt(lead, lead.length, folder);
+    const happens = (at: number, path: string) => writeOrder(text, at, path) === "before";
     const writes: Write[] = [
-      ...written.map(({ path, lead, content, added, uncertain, altered }) => ({
-        folder: follow(lead),
-        path,
-        at: unescaped(lead).length,
-        apply: () => this.#save(follow(lead), path, [{ text: content, altered }], uncertain, added),
-      })),
-      ...edited.map(({ path, lead }) => ({
-        folder: follow(lead),
-        path,
-        at: unescaped(lead).length,
-        apply: () => this.#alter(follow(lead), path),
-      })),
+      ...runs ? this.#writes(parts, folder) : [],
       ...patchedPaths(String(name), input, own).map(({ path, at }) => ({
         folder: folderAt(own, at, folder),
         path,
         at: NaN,
-        apply: () => this.#alter(folderAt(own, at, folder), path),
+        sure: true,
       })),
     ];
-    for (const { folder, path } of writes) if (!REPLACED.test(path)) this.#doubtLog(folder, path);
-    for (const { path, lead, added } of written) if (!added) this.#log(follow(lead), path);
-    // What a program wrote is not in the transcript, so running it later could do anything.
     const outputs = (runs ? writtenPaths(text) : []).map(({ path, at }) => ({
       folder: folderAt(text, at, folder),
       path,
       at,
     }));
-    writes.push(...outputs.map((one) => ({
-      ...one,
-      apply: () => this.#save(one.folder, one.path, [], true),
-    })));
-    if (!runs) { for (const { apply } of writes) apply(); }
-    const origins = runs ? this.#readCall(own, parts, folder, writes) : [combine([])];
+    for (const { folder, path } of writes) if (!REPLACED.test(path)) this.#doubtLog(folder, path);
+    for (const { path, lead, added } of written) {
+      if (!added) this.#log(follow(lead), path, happens(unescaped(lead).length, path));
+    }
+    if (!runs) { for (const write of writes) this.#apply(write); }
+    const origins = [runs ? this.#readParts(own, parts, folder, writes) : combine([])];
+    for (const change of origins[0].changes) {
+      if (!REPLACED.test(change.path)) this.#doubtLog(change.folder, change.path, true);
+      // What is written to a path that the shell fills in says nothing about the other scripts.
+      if (change.sure || !change.text || !REPLACED.test(change.path)) this.#apply(change);
+      else this.#save(change.folder, change.path, [], true);
+    }
     origins.push(...this.#logged(text, folder));
     if (origins[0].waits) {
       const words = new Set(own.match(/[\w-]+/g));
@@ -483,13 +558,13 @@ class CommandTrace {
     }
     const origin = combine(origins);
     const logged = origin.presents || origin.approves || origin.unknown ? origin : undefined;
-    for (const { folder, path } of outputs) {
+    for (const { folder, path, at } of outputs) {
       if (!REPLACED.test(path)) this.#doubtLog(folder, path);
-      this.#log(folder, path, logged);
+      this.#log(folder, path, happens(at, path), logged);
     }
     // Printed text can hold the output of a command that ran inside it.
     for (const { path, lead, uncertain } of written) {
-      if (uncertain && logged) this.#log(follow(lead), path, logged);
+      if (uncertain && logged) this.#log(follow(lead), path, true, logged);
     }
     if (
       isRecord(input) && typeof input.file_path === "string" && typeof input.content === "string"
@@ -523,53 +598,96 @@ class CommandTrace {
   }
 
   /**
-   * What each part of a call does, with every script read as it stood when the call ran it. The
-   * files are then left as the whole call leaves them.
+   * The folder that a call or a saved value names. Options copied from a value that Codex saved are
+   * read with it, unless this same script saves that value again.
    */
-  #readCall(source: string, parts: SplitText, folder: Folder, writes: readonly Write[]): Origin[] {
-    const text = parts.commands, scripts = this.#ran(text, folder);
-    const place = ({ at }: { at: number }) => Number.isNaN(at) ? Infinity : at;
-    const sorted = (all: Write[]) => all.sort((one, other) => place(one) - place(other));
-    /** The files that a script changes, in place of the command that runs it. */
-    const changedBy = (origin: Origin, at: number): Write[] =>
-      origin.changes.map(({ folder, path }) => ({
-        folder,
+  #folder(input: string, script: boolean, from: Folder, again = new Set<string>()): Folder {
+    if (!script) return callFolder(input, from);
+    const loaded: string[] = [];
+    const text = input.replace(
+      /(\.\.\.\s*)?\bload\(\s*(["'`])(.+?)\2\s*\)/g,
+      (all, copied, _, key) => {
+        const saved = this.#saved.get(key);
+        if (!saved || saved.unknown || again.has(key)) return all;
+        const value = saved.parts.map((one) => one.text).join("\n");
+        loaded.push(value);
+        // Only an object written out in full shows every option that it holds.
+        return copied && /^\s*(?:\w+\s*\n\s*)?(?![^]*[{,]\s*\[)\{/.test(value) ? "" : all;
+      },
+    );
+    return callFolder([text, ...loaded].join("\n"), from, true);
+  }
+
+  /** The files that the commands in `parts` write or edit. */
+  #writes({ commands: text, written, edited }: SplitText, folder: Folder): Write[] {
+    const place = (lead: string) => ({
+      folder: folderAt(lead, lead.length, folder),
+      at: unescaped(lead).length,
+      sure: true,
+    });
+    return [
+      ...written.map(({ path, lead, content, added, uncertain, altered }) => ({
+        ...place(lead),
+        path,
+        text: { parts: [{ text: content, altered }], unknown: uncertain, added },
+      })),
+      ...edited.map(({ path, lead }) => ({ ...place(lead), path })),
+      // What a program wrote is not in the transcript, so running it later could do anything.
+      ...writtenPaths(text).map(({ path, at }) => ({
+        folder: folderAt(text, at, folder),
         path,
         at,
-        apply: () => this.#alter(folder, path),
-      }));
-    const before = this.#scripts;
+        sure: true,
+        text: { parts: [], unknown: true, added: false },
+      })),
+    ];
+  }
+
+  /**
+   * What some text does, with every script that it runs read as it stood at that moment. The changes
+   * are those that the whole text leaves behind, the ones made by its scripts included.
+   */
+  #readParts(
+    source: string,
+    parts: SplitText,
+    folder: Folder,
+    writes: readonly Write[],
+  ): Origin {
+    const text = parts.commands, scripts = this.#ran(text, folder), loads = /\bload\(/.test(source);
     const readAt = (at: number, all: readonly Write[], read: () => Origin): Origin => {
-      if (!all.length) return read();
+      const changes = changesBy(text, all, at);
+      if (!changes.length) return read();
+      const before = this.#scripts, reads = this.#reads;
       this.#scripts = new Map(before);
-      const doubtful: Write[] = [];
-      for (const write of all) {
-        const first = writtenFirst(text, write.at, at);
-        if (first) write.apply();
-        else if (first === undefined) doubtful.push(write);
-      }
-      // A write that can happen at any time can also replace what was written for certain.
-      for (const { folder, path } of doubtful) this.#alter(folder, path);
+      this.#reads = new Map();
+      for (const change of changes) this.#apply(change);
       const origin = read();
       this.#scripts = before;
-      this.#reads.clear();
+      this.#reads = reads;
       return origin;
     };
-    /** Every part, when the call makes these changes. The place where a saved value runs is unknown. */
-    const readAll = (all: readonly Write[]) => [
-      readAt(NaN, /\bload\(/.test(source) ? all : [], () => this.#readText(source, parts, folder)),
-      ...scripts.map((one) => readAt(one.at, all, () => this.#run(one))),
+    const madeBy = (origin: Origin, at: number) => origin.changes.map((one) => ({ ...one, at }));
+    /** The place where a saved value runs is unknown. */
+    const readOwn = (all: readonly Write[]) =>
+      readAt(NaN, loads ? all : [], () => this.#readText(source, parts, folder));
+    let own = readOwn(writes);
+    const ran = scripts.map(() => combine([])), repeats = anyOrder(text);
+    const made = (but?: number) => [
+      ...writes,
+      ...madeBy(own, NaN),
+      ...ran.flatMap((one, index) => index === but ? [] : madeBy(one, scripts[index].at)),
     ];
-    let all = sorted([...writes]), origins = readAll(all);
-    const changes = origins.flatMap((one, index) => changedBy(one, scripts[index - 1]?.at ?? NaN));
-    if (changes.length) {
-      // A script can run a file before or after writing it, and so can the scripts after it.
-      all = sorted([...writes, ...changes]);
-      origins = readAll(all);
-    }
-    for (const { apply } of all) apply();
-    for (const { folder, path } of changes) this.#doubtLog(folder, path, true);
-    return origins;
+    const readScripts = () =>
+      scripts.forEach((one, index) => {
+        // Its own changes come after it, unless it can run again.
+        const all = made(repeats ? undefined : index);
+        ran[index] = readAt(one.at, all, () => this.#run(one));
+      });
+    readScripts();
+    // A script can also meet the changes of one that stands after it.
+    if (repeats && ran.some(({ changes }) => changes.length)) readScripts();
+    if (loads && ran.some(({ changes }) => changes.length)) own = readOwn(made());
+    return { ...combine([own, ...ran]), changes: changesBy(text, made()) };
   }
 
   /** Each script file that `text` runs. */
@@ -587,13 +705,18 @@ class CommandTrace {
    */
   #use(key: string, saved: Runnable | undefined, folder: Folder): Origin {
     if (!saved || this.#reading.has(key)) return UNSEEN;
+    // Text that was added to a file runs after what the file held.
+    const parts = saved.script || saved.parts.some(({ altered }) => altered)
+      ? saved.parts
+      : [{ text: saved.parts.map(({ text }) => text).join("\n"), altered: false }];
     const id = JSON.stringify([key, folder ?? null]);
     let origin = this.#reads.get(id);
     if (!origin) {
+      if (this.#readsLeft-- <= 0) return UNSEEN;
       this.#reading.add(key);
       origin = combine([
-        ...saved.parts.map(({ text, altered }) => {
-          const from = saved.script ? callFolder(text, folder) : folder;
+        ...parts.map(({ text, altered }) => {
+          const from = saved.script ? this.#folder(text, true, folder) : folder;
           const part = this.#read(text, saved.script, from);
           return altered ? changed(part) : part;
         }),
@@ -617,24 +740,8 @@ class CommandTrace {
   /** What `source` does in `folder`, with the saved values and script files it uses. */
   #read(source: string, script: boolean, folder: Folder): Origin {
     const parts = split(source, script);
-    const { commands: text, written, edited } = parts;
-    const named = <T extends { path: string }>(files: T[]) =>
-      files.filter(({ path }) => !REPLACED.test(path));
-    const changes = [
-      ...[...named(written), ...edited].map(({ path, lead }) => ({
-        folder: folderAt(lead, lead.length, folder),
-        path,
-      })),
-      ...named(writtenPaths(text)).map(({ path, at }) => ({
-        folder: folderAt(text, at, folder),
-        path,
-      })),
-    ];
-    return combine([
-      { ...combine([]), changes },
-      this.#readText(source, parts, folder),
-      ...this.#ran(text, folder).map((one) => this.#run(one)),
-    ]);
+    const origin = this.#readParts(source, parts, folder, this.#writes(parts, folder));
+    return { ...origin, changes: origin.changes.filter(({ path }) => !REPLACED.test(path)) };
   }
 
   /** The same without the script files that it runs or writes. */

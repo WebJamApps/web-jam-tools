@@ -69,26 +69,63 @@ const ANY_ORDER =
 const QUOTED = /(?<=[\s=])(["'])(?:(?!\1)[^\n])*\1(?=[\s;|&)]|$)/g;
 const BACKGROUND = /(?<![&<>])&(?![&>])/;
 
+/** Commands that can end a script, or a loop, before the commands after them. */
+const STOPS =
+  /\b(?:exit|return|break|continue|throw|kill)\b|\bexec[ \t]+\S|\bset\s+(?:-\w*e|-o\s+errexit)/;
+
 /**
- * Whether the file written at `write` in `text` was there before the command at `run` started, or
- * only after it ended. Undefined when the text leaves any doubt.
+ * When a file is written: surely `before` a command starts, `perhaps` before it or not at all, only
+ * `after` it ended, or at `anytime`, where the text leaves the order open.
  */
-export function writtenFirst(text: string, write: number, run: number): boolean | undefined {
-  if (!(write >= 0) || ANY_ORDER.test(text)) return undefined;
-  const plain = (from: number, to: number) =>
+export type WriteOrder = "before" | "perhaps" | "after" | "anytime";
+
+/** Whether `text` can run its commands in another order than it gives them. */
+export const anyOrder = (text: string): boolean => ANY_ORDER.test(text) || BACKGROUND.test(text);
+
+/** When `text` writes `path` at `write`, next to its command at `run` or to its own end. */
+export function writeOrder(text: string, write: number, path: string, run?: number): WriteOrder {
+  const plain = (from: number, to?: number) =>
     text.slice(from, to).replace(QUOTED, "").replace(/(&&|\|)\s*\n|\\\n/g, "$1 ");
-  const between = plain(Math.min(write, run), Math.max(write, run));
+  // By the end of the text, only what surrounds the write or comes before it can still matter.
+  if (
+    !(write >= 0) || Number.isNaN(run) ||
+    ANY_ORDER.test(run === undefined ? plain(0, write) : text)
+  ) return "anytime";
+  const between = run === undefined
+    ? plain(write)
+    : plain(Math.min(write, run), Math.max(write, run));
+  if (BACKGROUND.test(between)) return "anytime";
   // The commands of one pipeline run together.
-  if (BACKGROUND.test(between) || !/[;\n]|&&|\|\|/.test(between)) return undefined;
-  if (run < write) return false;
-  // `a && write; run` runs even when `a` failed and nothing was written.
-  const list = plain(0, write).split(/[;\n]/).pop()!;
-  const skipped = /\|\|/.test(list + between) || (list.includes("&&") && /[;\n]/.test(between));
-  return skipped ? undefined : true;
+  if (run !== undefined && !/[;\n]|&&|\|\|/.test(between)) return "anytime";
+  if (run !== undefined && run < write) return "after";
+  const before = plain(0, write);
+  let list = before.split(/[;\n]/).pop()!;
+  // If a folder is not there to enter, neither is a file that is named from inside it.
+  if (run === undefined && !/^[/~$`{]/.test(path)) {
+    list = list.replace(/\bcd\s+[^\s;&|]+\s*&&\s*/g, "");
+  }
+  let open = before;
+  for (let inner = ""; inner !== open;) {
+    inner = open;
+    open = inner.replace(/[({][^(){}]*[)}]/g, "");
+  }
+  // `a && write; run` runs even when `a` failed and nothing was written. So does `a && { write; }`.
+  const skipped = run === undefined
+    ? /&&|\|\|/.test(list)
+    : /\|\|/.test(list + between) || (list.includes("&&") && /[;\n]/.test(between));
+  return skipped || /(?:&&|\|\|)[^;\n]*[({]/.test(open) || (run === undefined && STOPS.test(before))
+    ? "perhaps"
+    : "before";
 }
 
-/** The folder that a tool call names for its commands, or `from` when it names none. */
-export function callFolder(input: string, from: Folder): Folder {
+/** Options copied into a call, which can name a folder that the call itself does not show. */
+const COPIED = /[{,]\s*\.\.\.\s*[\w({[]|\bObject\.assign\(/;
+
+/**
+ * The folder that a tool call names for its commands, or `from` when it names none. A Codex script
+ * can also copy it from other options.
+ */
+export function callFolder(input: string, from: Folder, script = false): Folder {
   // Text typed into a running session reaches a shell that can be anywhere.
   if (/\bwrite_stdin\b/.test(input)) return undefined;
   // Only a string that is the whole value names the folder. `"/a" + "/b"` has another one.
@@ -97,9 +134,8 @@ export function callFolder(input: string, from: Folder): Folder {
       /\b(?:workdir|cwd)\b["'`\]]*\s*(?:(?::|=(?![=>]))\s*(?:(["'`])((?:(?!\1)[^\\\n])+)\1(?=\s*[,}]))?|[,}])/g,
     ),
   ].map((match) => match[2]);
+  if (script && COPIED.test(input)) return undefined;
   if (!named.length) return from;
-  // `...options` can replace the folder named beside it.
-  if (/[{,]\s*\.\.\.\s*[\w({[]/.test(input)) return undefined;
   const commands = input.match(/\bcmd\b["']?\s*[:,}]/g)?.length ?? 0;
   const [folder] = named;
   return !folder || REPLACED.test(folder) || named.some((one) => one !== folder) ||
