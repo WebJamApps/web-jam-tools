@@ -1224,6 +1224,9 @@ cat rest
       const openings: Record<string, string> = {
         "no opening": rows([{ type: "assistant", session_id: id, message: { model } }]),
         malformed: "not json\n",
+        "no subtype": rows([
+          { type: "system", session_id: id, model, permissionMode: "acceptEdits" },
+        ]),
         nothing: "",
       };
       const turn = async (mode: string | undefined, sessionRef?: string) => {

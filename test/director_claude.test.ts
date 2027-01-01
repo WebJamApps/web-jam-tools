@@ -247,10 +247,42 @@ Deno.test("a turn without a readable opening event stops at once with an unknown
   const assistant = row({ type: "assistant", session_id: "s", message: { model: "m" } });
   const result = row({ type: "result", session_id: "s", subtype: "success", is_error: false });
   const user = row({ type: "user", session_id: "s", message: { role: "user", content: [] } });
-  const hook = row({ type: "system", subtype: "hook_started", session_id: "s" });
+  const hook = row({
+    type: "system",
+    subtype: "hook_started",
+    hook_event: "SessionStart",
+    session_id: "s",
+  });
+  const startup = [
+    hook,
+    row({ type: "system", subtype: "hook_progress", hook_event: "SessionStart", session_id: "s" }),
+    row({ type: "system", subtype: "hook_response", hook_event: "Setup", session_id: "s" }),
+    row({ type: "system", subtype: "plugin_install", status: "started", session_id: "s" }),
+  ];
+  // Each is a system event, but none is one that Claude Code sends while it starts.
+  const malformed = [
+    {},
+    { subtype: null },
+    { subtype: 7 },
+    { subtype: "" },
+    { subtype: "Init" },
+    { subtype: "status" },
+    { subtype: "hook_started" },
+    { subtype: "hook_started", hook_event: "PreToolUse" },
+    { subtype: ["plugin_install"] },
+  ].map((fields) =>
+    row({ type: "system", session_id: "s", model: "m", permissionMode: "acceptEdits", ...fields })
+  );
   for (
     // The number is how many of the chunks are read before the worker is stopped.
     const [chunks, reads, mode] of [
+      ...malformed.flatMap((bad) =>
+        [
+          [[bad, assistant, result], 1, "unknown"],
+          [[bad, init, assistant, result], 1, "unknown"],
+          [[hook, bad, init, assistant, result], 2, "unknown"],
+        ] as const
+      ),
       [[assistant, result], 1, "unknown"],
       [[assistant, init, result], 1, "unknown"],
       [[user, init, assistant, result], 1, "unknown"],
@@ -264,29 +296,38 @@ Deno.test("a turn without a readable opening event stops at once with an unknown
       [[hook], 1, "unknown"],
       [["not json"], 1, "unknown"],
       [[init.slice(0, 40)], 1, "unknown"],
-      // Claude Code's own hook events can come first.
+      // Claude Code's own startup events can come first.
       [[hook, init, assistant, result], 4, "auto"],
+      [[...startup, init, assistant, result], 7, "auto"],
     ] as const
   ) {
-    const signals: unknown[] = [];
+    const signals: unknown[] = [], starts: unknown[] = [];
     let read = 0;
-    const outcome = await collectClaudeTurn({
-      stdout: new ReadableStream<Uint8Array>({
-        pull(controller) {
-          if (read < chunks.length) controller.enqueue(new TextEncoder().encode(chunks[read++]));
-          else controller.close();
+    const outcome = await collectClaudeTurn(
+      {
+        stdout: new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (read < chunks.length) controller.enqueue(new TextEncoder().encode(chunks[read++]));
+            else controller.close();
+          },
+        }, { highWaterMark: 0 }),
+        status: Promise.resolve({ code: 0 }),
+        kill: (signal) => {
+          signals.push(signal);
         },
-      }, { highWaterMark: 0 }),
-      status: Promise.resolve({ code: 0 }),
-      kill: (signal) => {
-        signals.push(signal);
       },
-    });
-    const name = chunks.map((chunk) => chunk.slice(0, 60)).join("");
+      undefined,
+      (event) => {
+        starts.push(event);
+        return Promise.resolve();
+      },
+    );
+    const name = chunks.map((chunk) => chunk.slice(0, 120)).join("");
     assertEquals(outcome.evidence.observedPermissionMode, mode, name);
     assertEquals(outcome.turn, mode === "auto" ? "finished" : "unknown", name);
     assertEquals(outcome.evidence.reportedModel, mode === "auto" ? "m" : undefined, name);
     assertEquals(signals, mode === "auto" ? [] : ["SIGKILL"], name);
+    assertEquals(starts.length, mode === "auto" ? 1 : 0, name);
     assertEquals(read, reads, name);
   }
 });

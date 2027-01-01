@@ -96,6 +96,18 @@ export function claudeArguments(turn: ClaudeTurn): string[] {
   return args;
 }
 
+/**
+ * The only events Claude Code sends before its opening event, as listed under
+ * https://code.claude.com/docs/en/headless
+ */
+function startupEvent({ type, subtype, hook_event }: Record<string, unknown>): boolean {
+  if (type !== "system") return false;
+  const hook = subtype === "hook_started" || subtype === "hook_progress" ||
+    subtype === "hook_response";
+  return subtype === "plugin_install" ||
+    hook && (hook_event === "SessionStart" || hook_event === "Setup");
+}
+
 /** Accumulate only identity fields; modelUsage includes helpers and is not main-model evidence. */
 export class ClaudeEvidence {
   private session?: string;
@@ -134,9 +146,9 @@ export class ClaudeEvidence {
       this.invalid = true;
       return;
     }
-    // Claude Code's own hook events can come before the opening event, but no work can.
-    if (value.type !== "system") this.missedOpening();
-    if (value.type === "system" && value.subtype === "init") {
+    const opening = value.type === "system" && value.subtype === "init";
+    if (!opening && !startupEvent(value)) this.missedOpening();
+    if (opening) {
       this.mode ??= typeof value.permissionMode === "string" &&
           /^[A-Za-z]{1,40}$/.test(value.permissionMode)
         ? value.permissionMode
