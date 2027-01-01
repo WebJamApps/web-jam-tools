@@ -164,11 +164,12 @@ const COUNTED = new RegExp(
       .raw`(?:${COMMITS}|(?:changes?|fix(?:es)?|corrections?)\b)|\bthe (?:(?:new|fix) )*commit\b`,
   "giu",
 );
-/** A number of commits, with up to three words that describe them, as in "one small fix commit". */
+const DESCRIBES = String
+  .raw`(?!(?:${NUMBER}|and|or|in|of|to|for|from|by|with|per|on|at|since|after|across|` +
+  String.raw`all|each|every|no|the|these|this|those)\b)[\w-]+?`;
+/** A number of commits, with a few words that describe them, as in "one small, tested commit". */
 const SOME_COMMITS = String.raw`\b(${NUMBER}(?:[ -]${NUMBER})*)(?: \(${NUMBER}\))?(?: of)?` +
-  String
-    .raw`(?:[ -](?!(?:${NUMBER}|and|or|in|of|to|for|from|by|with|per|on|at|since|after|across)\b)` +
-  String.raw`[\w-]+?){0,3}[ -]${COMMITS}`;
+  String.raw`(?:[ -]${DESCRIBES}(?:,?[ -]${DESCRIBES}){0,3})?[ -]${COMMITS}`;
 const COMMITS_COUNTED = new RegExp(
   String.raw`${SOME_COMMITS}|\bthe (?:(?:new|fix) )*${COMMITS}(?<!s)`,
   "giu",
@@ -179,7 +180,8 @@ const TOTALED = new RegExp(
   String.raw`\b(${NUMBER}(?:[ -]${NUMBER})*) ${IN_TOTAL}|${SOME_COMMITS},? ${IN_TOTAL}|` +
     String
       .raw`\b(?:total|commits?(?: (?:count|total|reviewed|read|covered))?)(?: of|:| is| was| =)+ ?` +
-    String.raw`(${NUMBER}(?:[ -]${NUMBER})*)\b(?! (?!${COMMITS})[a-z])`,
+    String
+      .raw`(?:(?:only|just) )?(?:${SOME_COMMITS}|(${NUMBER}(?:[ -]${NUMBER})*)\b(?! (?!${COMMITS})[a-z]))`,
   "giu",
 );
 /** A sentence that only gives the size of what was read, such as "That is one commit." */
@@ -188,10 +190,42 @@ const SIZE = new RegExp(
     .raw`^[(\s]*(?:(?:(?:the|this) (?:range|review|round|diff|update)|that|this|it|there|these|which)` +
     String
       .raw`(?: (?:is|was|are|were|makes?|covers?|has|have|holds?|contains?|includes?|spans?)|['’]s)? )?` +
-    String.raw`(?:(?:a|the|just|exactly) )*(?:total(?: of|:)? )?${SOME_COMMITS}` +
+    String.raw`(?:(?:a|the|just|only|exactly) )*(?:total(?: of|:)? )?${SOME_COMMITS}` +
     String
-      .raw`(?:,? (?:${IN_TOTAL}|reviewed|read|covered|checked|in (?:this|the) (?:range|review|round)))*` +
+      .raw`(?:,? (?:${IN_TOTAL}|reviewed|read|covered|checked|by [a-z]+|in (?:this|the) (?:range|review|round)))*` +
     String.raw`\s*(?:$|[.,;:()])`,
+  "iu",
+);
+
+const WAS_COVERED = String
+  .raw`(?:reviewed|read|checked|covered|inspected|examined|audited)(?![\w-])`;
+/** How many were read, without the word "commit" beside it, as in "3 commits, 1 reviewed". */
+const READ_COUNT = new RegExp(
+  String.raw`(?:^|[,;:(—–] ?|\b(?:and|but|with|which) )(${NUMBER}(?:[ -]${NUMBER})*) ` +
+    String.raw`(?:of (?:them|these|those|which) )?(?:(?:is|are|was|were|has been|have been) )?` +
+    String.raw`${WAS_COVERED}|\b${WAS_COVERED} (${NUMBER})(?= ?(?:$|[.,;:)]| of\b))`,
+  "giu",
+);
+const ORDINAL = "(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|last|final)";
+/** One number out of another, as in "1 of 3 commits", "1/3 commits" or "commits reviewed: 1 of 3". */
+const SHARE = new RegExp(
+  String
+    .raw`(?<![\w./#])(?:(${NUMBER}(?:[ -]${NUMBER})*)(?: (?!(?:and|or|reviews?)\b)[\w-]+){0,4}?|` +
+    String.raw`${ORDINAL}(?:[ -]${NUMBER})?(?: commits?)?)` +
+    String.raw` ?(?:/|\b(?:out )?of\b) ?(?:(?:a|all|the|these|those|total|of) )*` +
+    String.raw`(${NUMBER}(?:[ -]${NUMBER})*)(?![\w/]|\.\d)` +
+    String
+      .raw`(?:(?:[ -]${DESCRIBES}){0,3}[ -](?:${COMMITS}|(?:changes?|fix(?:es)?|corrections?|files?)\b)|` +
+    String.raw`(?= ?(?:$|[.,;:)]|(?:(?:is|are|was|were) )?${WAS_COVERED})))`,
+  "giu",
+);
+/** A share without both numbers, as in "a third of the commits". */
+const FRACTION = new RegExp(
+  String.raw`(?:(?:(?<![\d.])(?!100\b)\d+(?:\.\d+)? ?(?:%|percent)|[¼-¾⅐-⅞]|` +
+    String
+      .raw`\b(?:half|thirds?|quarters?|fifths?|part|portion|fraction|subset|majority|minority|` +
+    String.raw`bulk|few|handful|sample|selection)) of|\bhalf) ` +
+    String.raw`(?:(?:all|the|these|those|${NUMBER}) )*${COMMITS}`,
   "iu",
 );
 
@@ -203,12 +237,37 @@ const numbersIn = (words: string): number[] =>
   });
 /** Put one plain word in place of code, so that code between two words never separates them. */
 const maskCode = (text: string) => text.replace(/`[^`]*`/g, "code");
+/** Code that holds words and a number, or "commit" after another word, can be part of a count. */
+const WORDS_AS_CODE = new RegExp(
+  String.raw`^(?![0-9a-f]{7,40}$)(?=.*\b${NUMBER}\b|.*[a-z][ -]+commits?\b)[\w ,:;()/-]+$`,
+  "iu",
+);
+/** The ways to read a text that has code in it. A count that either one shows has to hold. */
+const readings = (text: string) => [
+  ...new Set([
+    maskCode(text),
+    text.replace(/`([^`]*)`/g, (_code, words) => WORDS_AS_CODE.test(words) ? words : "code"),
+  ]),
+];
 /** Every number that a pattern finds. "The commit" gives none, and means one. */
 const numbersOf = (text: string, pattern: RegExp): number[] =>
-  [...maskCode(text).matchAll(pattern)].flatMap((match) => {
+  readings(text).flatMap((reading) => [...reading.matchAll(pattern)]).flatMap((match) => {
     const words = match.slice(1).find((group) => group !== undefined);
     return words === undefined ? [1] : numbersIn(words);
   });
+
+/** Whether a sentence about the work that was read says that it was only a share of the commits. */
+const isPartial = (sentence: string) =>
+  // No code is a share by accident, so any code here can be read as words.
+  [...readings(sentence), sentence.replace(/`(?![0-9a-f]{7,40}`)([^`]*)`/g, "$1")].some((text) =>
+    FRACTION.test(text) ||
+    (/\bcommits?\b/i.test(text) || sentence.match(RANGE) || READS.test(text) ||
+        !text.replace(SHARE, "").replace(/[\s().]/g, "")) &&
+      [...text.matchAll(SHARE)].some(([, share, total]) => {
+        const [parts, [size]] = [numbersIn(share ?? ""), numbersIn(total)];
+        return !parts.length || parts.some((part) => part !== size);
+      })
+  );
 
 /**
  * How many commits a claim says it covers, leaving out the reason that it gives unless that holds a
@@ -222,13 +281,15 @@ function countsOf(sentence: string, end = sentence.length): number[] {
     ...numbersOf(sentence.slice(end, Math.max(end, reason)), COMMITS_COUNTED),
     ...numbersOf(sentence.slice(end), TOTALED),
     ...numbersOf(sentence.slice(reason), TOTALED),
+    ...numbersOf(sentence.slice(end), READ_COUNT),
   ];
 }
 
 /** How many commits a sentence without a range gives as the size of the review. */
 const sizeOf = (sentence: string): number[] => [
-  ...numbersOf(SIZE.exec(maskCode(sentence))?.[0] ?? "", COMMITS_COUNTED),
+  ...readings(sentence).flatMap((text) => numbersOf(SIZE.exec(text)?.[0] ?? "", COMMITS_COUNTED)),
   ...numbersOf(sentence, TOTALED),
+  ...(/\bcommits?\b/i.test(sentence) ? numbersOf(sentence, READ_COUNT) : []),
 ];
 
 /** A word that can be part of a count. Seven digits or more can be a commit ID. */
@@ -236,22 +297,26 @@ const COUNT_WORD = String.raw`(?:${NUMBER.replace(String.raw`\d+`, String.raw`\d
   String.raw`commits?|changes?|fix(?:es)?|corrections?|new|reviewed|read|covered|total|in|all|of)`;
 /** A count written as code: a number alone, or with the words beside it, as in "1 commit". */
 const COUNT_AS_CODE = new RegExp(
-  String.raw`\x60 ?(?=[^\x60]*\b${NUMBER}\b)(${COUNT_WORD}(?:[ :-]+${COUNT_WORD})*) ?\x60`,
-  "giu",
+  String.raw`^\x60 ?(?=[^\x60]*\b${NUMBER}\b)(${COUNT_WORD}(?:[ :-]+${COUNT_WORD})*) ?\x60$`,
+  "iu",
 );
 /** The word "commit" written as code after a number. */
 const COMMIT_AS_CODE = new RegExp(
-  String.raw`(?<=\b${NUMBER}(?: (?:[\w-]+|\x60[^\x60]*\x60)){0,3}[ -])\x60 ?(commits?) ?\x60`,
+  String.raw`(?<=\b${NUMBER}(?:,? (?:[\w-]+|\x60[^\x60]*\x60)){0,3}[ -])\x60 ?(commits?) ?\x60`,
   "giu",
 );
 
+/** Write every code mark the same way. */
+const codeMarks = (text: string) =>
+  text.replace(/<\/?code>/gi, "`").replace(/(?<!`)(`{2,})(?!`)([^`]+)\1(?!`)/g, "`$2`");
+
 /**
- * The text that a reader sees, with single spaces and every code mark written the same way. Markup
- * and spacing never change what a review says. `plain` removes emphasis and the marks on a count.
+ * The text that a reader sees, with single spaces. Markup and spacing never change what a review
+ * says, except that `isCrossedOut` finds what the reviewer took back. `plain` removes emphasis and
+ * the marks on a count.
  */
 const shown = (text: string) =>
-  text.replace(/<\/?code>/gi, "`")
-    .replace(/(?<!`)(`{2,})(?!`)([^`]+)\1(?!`)/g, "`$2`")
+  codeMarks(text)
     .replace(/\[([^\]]*)\]\([^()\s]*(?:\s+"[^"]*")?\)/g, "$1")
     .replace(
       /(`[^`]*`)|<!--.*?-->|<\/?[a-z][^<>]*>|~~|[\u00ad\u200b-\u200d\u2060\ufeff]/giu,
@@ -261,14 +326,35 @@ const shown = (text: string) =>
     .replace(/[\u2010\u2011]/g, "-")
     .replace(/\s+/g, " ");
 
-/** The bullets and paragraphs of one section, each on one line. */
+/** Whether GitHub crosses out part of a text, between one or two tildes or in a tag. */
+function hasCrossedOut(text: string): boolean {
+  if (/<(?:del|s|strike)(?:\s[^<>]*)?>/i.test(text)) return true;
+  const open = new Set<string>();
+  for (const { 0: mark, index } of text.matchAll(/(?<![~\\])~~?(?!~)/g)) {
+    if (open.has(mark) && /\S/.test(text[index - 1])) return true;
+    if (/\S/.test(text[index + mark.length] ?? " ")) open.add(mark);
+  }
+  return false;
+}
+/** A crossed-out passage that runs over several lines, which can hold bullets without a mark. */
+const CROSSED_OUT_LINES = /<(del|s|strike)(?:\s[^<>]*)?>(?:(?!<\/\1\s*>)[^\n])*\n/iu;
+/** Whether a block that says what was read has a crossed-out part, so that its claim is in doubt. */
+const isCrossedOut = (block: string) => {
+  if (!hasCrossedOut(maskCode(codeMarks(block)))) return false;
+  const text = shown(block);
+  return /^[-*+]\s+(?:\*\*|__)\s*scope\b/iu.test(text) || /\bcommits?\b/i.test(text) ||
+    [COMMIT, REVIEW_NAMED].some((about) => about.test(text)) ||
+    sentencesOf(text).some((sentence) => READS.test(sentence));
+};
+
+/** The bullets and paragraphs of one section, each on one line, as they were written. */
 function sectionBlocks(body: string, heading: string): string[] {
   const blocks: string[] = [];
   for (const line of reviewSection(body, heading)) {
     if (!blocks.length || /^[-*+]\s/.test(line)) blocks.push(line);
     else blocks.push(`${blocks.pop()} ${line}`);
   }
-  return blocks.map(shown);
+  return blocks;
 }
 
 /** Strip Markdown emphasis (* and boundary _) outside inline code spans, preserving identifiers. */
@@ -294,7 +380,7 @@ const plain = (text: string) =>
   stripEmphasis(
     text.replace(/^[-*+]\s+/, "").replace(/^(\*\*|__)\s*Scope\b[^*]*?\1:?\s*/i, "")
       .replace(/^[✅🛑🟡]\s*/u, ""),
-  ).replace(COUNT_AS_CODE, "$1").replace(COMMIT_AS_CODE, "$1");
+  ).replace(/`[^`]*`/g, (code) => code.replace(COUNT_AS_CODE, "$1")).replace(COMMIT_AS_CODE, "$1");
 
 /**
  * The plain sentences of a block, without the title that follows an issue's number. Emphasis can
@@ -378,11 +464,16 @@ function readClaim(sentence: string, commit: string): StatedRange | undefined {
  * Undefined means that the review gives no range at all.
  */
 export function statedRange(body: string, commit: string): StatedRange | "unproven" | undefined {
-  const changes = sectionBlocks(body, "### Changes Since Last Review");
+  const written = ["### Changes Since Last Review", "### Checklist Verification"]
+    .map((heading) => sectionBlocks(body, heading));
+  const [changes, checklist] = written.map((blocks) => blocks.map(shown));
+  const lines = body.replace(/^ {0,3}(`{3,}|~{3,})[\s\S]*?^ {0,3}\1/gm, "").split("\n")
+    .map((line) => maskCode(codeMarks(line))).join("\n");
+  if (written.flat().some(isCrossedOut) || CROSSED_OUT_LINES.test(lines)) return "unproven";
   const scope: string[] = [], rows: string[] = [];
   let scopes = 0;
   let current = rows;
-  for (const block of sectionBlocks(body, "### Checklist Verification")) {
+  for (const block of checklist) {
     // A nested bullet without a label of its own belongs to the row above it.
     if (/^[-*+]\s+\*\*[^*]+\*\*:/.test(block)) {
       current = /^[-*+]\s+\*\*\s*scope\b/iu.test(block) ? scope : rows;
@@ -403,9 +494,10 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
     sizes.push(...sentences.filter((item) => !ranged.includes(item)).flatMap(sizeOf));
     if (FIXED.test(block) && !ranged.length) {
       // The first sentence is the fix. A later one can turn to the review without saying "I".
-      limited ||= limitsAside(block, ABOUT_REVIEW) || sentences.slice(1).some(leavesOut);
+      limited ||= limitsAside(block, ABOUT_REVIEW) || sentences.slice(1).some(leavesOut) ||
+        sentences.some((item) => READS.test(item) && isPartial(item));
     } else {
-      limited ||= limits(block);
+      limited ||= limits(block) || sentences.some(isPartial);
       for (const item of sentences) {
         if (
           ranged.includes(item) ||

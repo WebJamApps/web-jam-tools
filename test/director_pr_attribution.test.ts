@@ -725,6 +725,14 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       return item;
     };
     const whole = range(T1), fits = "The files match the issue.";
+    const crossedOut = (text: string) => [
+      `~~${text}~~`,
+      `~${text}~`,
+      `**~~${text}~~**`,
+      `<del>${text}</del>`,
+      `<s>${text}</s>`,
+      `<strike>${text}</strike>`,
+    ];
     for (
       const item of [
         scoped(`Reviewed ${whole}.`),
@@ -741,6 +749,7 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: the parser never read quotes.`),
         scoped(`Reviewed ${whole}.\n- **Test Plan**: ✅ I did not read the old logs.`),
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: empty pages are skipped only once.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: ~~a missing test~~ the test is there.`),
         // Words about an earlier review, or Josh's request, do not describe this one.
         scoped(
           "The fix covers the items in the last review. Josh explicitly requested this review.",
@@ -765,6 +774,18 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           // Code that names no number of commits is not a count.
           ": the `commit` field and the `1` flag.",
           ". The `total` field is 1.",
+          // All of the commits, and a share of something else.
+          ", 3 of 3 commits reviewed.",
+          ", 3/3 commits.",
+          ", all three of the three commits.",
+          ", `3 small fix commits` by Terra.",
+          ", 3 commits, all reviewed.",
+          ", 100% of the commits.",
+          ". 12 of 14 tests passed.",
+          ". Opus fixed 2 of 3 findings.",
+          // Code and a tilde that crosses nothing out.
+          ". `~~text~~` is code.",
+          ". It took ~5 minutes for ~3 files.",
         ].map((tail) => scoped(fits, `- ✅ Reviewed ${whole}${tail}`)),
         // A hyphenated word and an issue's title do not narrow the review.
         scoped(
@@ -836,8 +857,51 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           ". That  is  one  commit.",
           ".\n- ✅ Commits reviewed: `1`.",
           ".\n- ✅ `Commits reviewed: 1`.",
+          ", `1 small fix commit` by Terra.",
+          ", `1 small` fix commit.",
+          ", 1 `small fix commit`.",
+          ", `one small, tested fix commit`.",
+          ", 1 small, tested fix commit.",
+          // The size of the whole range never hides that only a part was read.
+          ", 1 of 3 commits reviewed.",
+          ", 1/3 commits.",
+          ", 1 / 3 commits.",
+          ", 1 of the 3 commits.",
+          ", 1 out of 3 commits.",
+          ", one of three commits.",
+          ", `1 of 3 commits` reviewed.",
+          ", `1` of `3` commits.",
+          ", **1** of 3 commits.",
+          ", commit 1 of 3.",
+          ", the last of the 3 commits.",
+          ", 1 commit reviewed out of 3.",
+          ", 1 reviewed of 3 commits.",
+          ", 3 commits, 1 reviewed.",
+          ", 3 commits, of which one was reviewed.",
+          ", 3 commits (1 of them reviewed).",
+          ", 33% of the commits.",
+          ", ⅓ of the commits.",
+          ", a third of the commits.",
+          ". 1 of 3 commits reviewed.",
+          ".\n- ✅ Commits reviewed: 1 of 3.",
+          ".\n- ✅ Commits reviewed: 1/3.",
+          ".\n- ✅ Commits reviewed: 1 small fix commit.",
+          ".\n- ✅ 3 commits, 1 reviewed.",
+          ".\n- ✅ Only 1 commit.",
+          ".\n- ✅ 1 of 3.",
+          ", 1 small, tested `commit`.",
+          ", `33% of the commits`.",
         ].map((tail) => scoped(fits, `- ✅ Reviewed ${whole}${tail}`)),
         scoped("1 commit total.", `- ✅ Reviewed ${whole}.`),
+        // A reviewer who crosses out a claim takes it back.
+        ...crossedOut(`Reviewed ${whole}.`).flatMap((claim) => [
+          scoped(fits, `- ✅ ${claim}`),
+          scoped(claim),
+          scoped(claim, `- ✅ Reviewed ${whole}.`),
+        ]),
+        scoped(fits, `- ✅ Reviewed ${whole}, ~~1 commit~~ 3 commits.`),
+        scoped(fits, `<del>\n\n- ✅ Reviewed ${whole}.\n\n</del>`),
+        scoped(fits, `- ✅ <del>Old note.\n- ✅ Reviewed ${whole}.\n- ✅ End.</del>`),
         scoped(`I did not review ${whole}.`),
         scoped(`It is wrong that I reviewed ${whole}.`),
         scoped(`I reviewed only the tests from ${whole}.`),
@@ -1049,6 +1113,10 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           "1 commit total.",
           "`1` commit total.",
           "1  commit total.",
+          "1 of 3 commits reviewed.",
+          "Reviewed 1/3 commits.",
+          "`1 small fix commit` by Terra.",
+          ...crossedOut("Reviewed all three commits."),
           "Coverage: B through C.",
           "Inspection of the tests.",
           // What follows a whole claim can take it back.
@@ -1094,6 +1162,11 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         [`Reviewed ${whole}, \`1\` commit total.`, false],
         [`Reviewed ${whole}, 1  commit total.`, false],
         [`Reviewed ${whole}, a single commit.`, false],
+        [`Reviewed ${whole}, 3 of 3 commits reviewed.`, true],
+        [`Reviewed ${whole}, 1 of 3 commits reviewed.`, false],
+        [`Reviewed ${whole}, 1/3 commits.`, false],
+        [`Reviewed ${whole}, \`1 small fix commit\` by Terra.`, false],
+        [`~~Reviewed ${whole}.~~`, false],
         [`Incremental review: \`${short(B)}\`..\`${short(C)}\`.`, false],
       ] as const
     ) {
