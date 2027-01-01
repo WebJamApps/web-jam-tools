@@ -23,7 +23,8 @@ export interface SkillMove {
   /** Earlier screened bytes for the same approval may occur in intermediate commits only. */
   priorScreens?: string[];
   planFingerprint: string;
-  approvedAt: string;
+  /** Shared publications identify a location only. They never grant approval. */
+  approvedAt?: string;
   runId: string;
   mergeCommit?: string;
 }
@@ -35,6 +36,35 @@ export function toolsClone(): string {
 export function ownerPath(skill: string): string {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(skill)) throw new Error("Invalid skill name");
   return path.join(toolsClone(), "skills", skill, "design.md");
+}
+
+const sharedName = /^publications\/(design-issue|pr-review|model-tier-order)-\d+\.\d+\.\d+\.md$/;
+
+export function publicationOwner(relative: string): string | undefined {
+  return /^skills\/([a-z0-9-]+)\/design\.md$/.exec(relative)?.[1] ??
+    sharedName.exec(relative)?.[1];
+}
+
+/** A versioned publication is already merged. The run directory alone cannot nominate
+ * an arbitrary file, change the approved version, or turn a private draft into a master. */
+function verifyShared(move: SkillMove, name: string, dir: string) {
+  const repo = toolsClone();
+  const relative = path.relative(repo, move.destination);
+  const commit = move.mergeCommit;
+  if (
+    !commit || sharedName.exec(relative)?.[1] !== name ||
+    path.join(repo, relative) !== move.destination || move.publicCopyBound !== undefined ||
+    move.approvedAt !== undefined || move.priorScreens !== undefined
+  ) {
+    throw new Error("Invalid shared publication in " + dir);
+  }
+  skillGit(repo, "merge-base", "--is-ancestor", commit, "refs/heads/dev");
+  if (
+    !skillGit(repo, "ls-tree", commit, "--", relative).startsWith("100644 blob ") ||
+    computeFingerprint(skillGit(repo, "show", commit + ":" + relative)) !== move.publicFingerprint
+  ) {
+    throw new Error("Shared publication differs from its recorded merge in " + dir);
+  }
 }
 
 export function livePath(move: SkillMove): string {
@@ -97,9 +127,15 @@ export function skillMoves(
   const moves: SkillMove[] = [];
   for (const id of directories(runs)) {
     if (!/^\d{8}T\d{6}Z-[0-9a-f]{8}$/.test(id)) continue;
-    const skills = path.join(runs, id, "skills");
-    for (const name of directories(skills)) {
-      const dir = path.join(skills, name);
+    const entries = ["skills", "publications"].flatMap((kind) => {
+      const base = path.join(runs, id, kind);
+      return directories(base).map((name) => ({
+        dir: path.join(base, name),
+        name,
+        shared: kind === "publications",
+      }));
+    });
+    for (const { dir, name, shared } of entries) {
       const raw = optional(() => readRegular(path.join(dir, "publication.json")));
       if (raw === undefined) continue;
       const move: SkillMove = JSON.parse(raw);
@@ -114,9 +150,10 @@ export function skillMoves(
       if (scope !== undefined && move.root !== scope) continue;
       if (file && move.destination !== file && move.source !== requested) continue;
       if (
-        move.runId !== id || move.destination !== ownerPath(name) ||
+        move.runId !== id || typeof move.destination !== "string" ||
+        (!shared && (move.destination !== ownerPath(name) || !move.approvedAt)) ||
         !isCanonicalDesignPath(move.root, move.source) ||
-        !move.approvedAt || move.mergeCommit !== undefined ||
+        move.mergeCommit !== undefined ||
         (move.priorScreens !== undefined &&
           (!Array.isArray(move.priorScreens) ||
             move.priorScreens.some((hash) =>
@@ -136,6 +173,7 @@ export function skillMoves(
         if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Invalid merge commit in " + dir);
         move.mergeCommit = commit;
       }
+      if (shared) verifyShared(move, name, dir);
       moves.push(move);
     }
   }
@@ -342,7 +380,7 @@ export function checkedSkillDraft(
   stateDir?: string,
 ): SkillMove | undefined {
   const relative = path.relative(repo, file);
-  if (!/^skills\/[a-z0-9-]+\/design\.md$/.test(relative)) return;
+  if (!publicationOwner(relative)) return;
   const move = moves.find((m) => m.destination === path.join(toolsClone(), relative));
   if (!move) return;
   if (!linkedCheckout(repo)) return;

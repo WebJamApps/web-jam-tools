@@ -730,3 +730,70 @@ Deno.test("published revisions screen the outgoing history even when the final v
     assertStringIncludes(hook.error, "Private material");
     assertEquals(hook.code !== 0, true);
   }));
+
+Deno.test("a versioned publication resolves the old path, issue and owner after Dropbox cleanup without granting approval", () =>
+  fixture(async (f) => {
+    const name = "pr-review", relative = "publications/" + name + "-2.14.0.md";
+    const destination = path.join(f.repo, relative);
+    const dir = path.join(f.privateDir, "publications", name);
+    const id = path.join(dir, "publication.json");
+    const candidate = {
+      runId: f.runId,
+      root: f.root,
+      source: f.source,
+      destination,
+      sourceFingerprint: computeFingerprint(original),
+      publicFingerprint: computeFingerprint(published),
+      planFingerprint: computeFingerprint(f.planFor(published)),
+    };
+    const save = (override: Record<string, unknown> = {}) =>
+      write(id, JSON.stringify({ ...candidate, ...override }));
+    write(destination, published);
+    git(f.repo, "add", relative);
+    git(f.repo, "commit", "-m", "publish review requirements");
+    const commit = git(f.repo, "rev-parse", "HEAD");
+    save();
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Invalid shared publication");
+    write(path.join(dir, "merge-commit"), commit);
+    Deno.removeSync(f.source);
+    for (
+      const topic of [
+        f.source,
+        destination,
+        relative,
+        name,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + relative,
+      ]
+    ) {
+      assertEquals((await resolveCanonicalDesignDoc({ topic })).match?.path, destination);
+    }
+    const issue = await resolveCanonicalDesignDoc({
+      topic: "#20",
+      runner: () =>
+        Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            title: "Review",
+            body: f.source + " and " + relative + "#requirements",
+          }),
+          stderr: "",
+        }),
+    });
+    assertEquals(issue.match?.path, destination);
+    assertEquals(listDesignDocsUnderRoot(f.root), [destination]);
+    assertEquals((await getGate1Status(f.source)).status, "changed since approval");
+    assertEquals(Deno.readTextFileSync(f.record), f.approved);
+    assertEquals((await lintDesignDocFile(destination, {})).valid, true);
+    for (
+      const fake of [{ destination: f.repo + "/publications/other-1.0.0.md" }, {
+        approvedAt: "2026-01-01",
+        publicCopyBound: true,
+      }, { publicFingerprint: "0".repeat(64) }]
+    ) {
+      save(fake);
+      assertThrows(() => listDesignDocsUnderRoot(f.root));
+    }
+    save();
+    write(path.join(dir, "merge-commit"), f.base);
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "differs from its recorded merge");
+  }));

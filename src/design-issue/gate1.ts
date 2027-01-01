@@ -6,6 +6,7 @@ import * as path from "@std/path";
 import {
   livePath,
   masterPath,
+  publicationOwner,
   type SkillMove,
   skillMoves,
   sourcePath,
@@ -1357,9 +1358,7 @@ export async function resolveCanonicalDesignDoc(
   const moves = skillMoves(physicalRoot, options.stateDir);
   const explicit = (value: string) => {
     const rel = value.replace(/^https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\//, "");
-    return /^skills\/[a-z0-9-]+\/design\.md$/.test(rel)
-      ? path.join(toolsClone(), rel)
-      : path.resolve(expandHome(value));
+    return publicationOwner(rel) ? path.join(toolsClone(), rel) : path.resolve(expandHome(value));
   };
   let topic = normalizeTopicSlug(input);
   let milestone = "";
@@ -1429,10 +1428,11 @@ export async function resolveCanonicalDesignDoc(
     const named = designPathsInBody(issue.body);
     for (
       const match of issue.body.matchAll(
-        /(?:^|[\s`"'(<])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|(?:~?\/)[^\s`"'<>]*?\/)?skills\/[a-z0-9-]+\/design\.md)(?=$|[\s`"'<>),.#])/gm,
+        /(?:^|[\s`"'(<])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|(?:~?\/)[^\s`"'<>]*?\/)?(?:skills\/[a-z0-9-]+\/design\.md|publications\/[a-z0-9-]+-\d+\.\d+\.\d+\.md))(?=$|[\s`"'<>),.#])/gm,
       )
     ) {
       const file = explicit(match[1]);
+      if (!publicationOwner(path.relative(toolsClone(), file))) continue;
       if (file.startsWith(toolsClone() + "/")) named.push(file);
     }
     for (const expanded of named) {
@@ -1511,7 +1511,7 @@ export async function resolveCanonicalDesignDoc(
   }
   docs.sort((a, b) => a.path.localeCompare(b.path));
   const owners = new Map(
-    moves.map((m) => [livePath(m), path.basename(path.dirname(m.destination))]),
+    moves.map((m) => [livePath(m), publicationOwner(path.relative(toolsClone(), m.destination))]),
   );
   const names = (doc: ExistingDesignDocMatch) => {
     const former = designName(doc.filename);

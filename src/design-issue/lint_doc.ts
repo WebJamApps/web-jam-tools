@@ -11,6 +11,7 @@ import { loadGate1Record, type PremiseRow } from "./gate1_record.ts";
 import {
   checkedSkillDraft,
   livePath,
+  publicationOwner,
   readRegular,
   type SkillMove,
   skillMoves,
@@ -2347,10 +2348,13 @@ export async function lintDesignSnapshot(
   absPath: string,
   options: LintDesignDocOptions,
 ) {
-  if (/\/skills\/[a-z0-9-]+\/design\.md$/.test(absPath)) {
+  const repo = path.resolve(
+    path.dirname(absPath),
+    path.basename(path.dirname(absPath)) === "publications" ? ".." : "../..",
+  );
+  if (publicationOwner(path.relative(repo, absPath))) {
     const requested = options.dropboxDir ?? options.designDocsRoot;
     const root = requested ? resolveDesignDocsRoot(requested) : undefined;
-    const repo = path.resolve(path.dirname(absPath), "../..");
     const move = checkedSkillDraft(
       skillMoves(root, options.stateDir, path.join(toolsClone(), path.relative(repo, absPath))),
       repo,
