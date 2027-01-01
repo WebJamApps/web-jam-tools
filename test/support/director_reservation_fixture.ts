@@ -79,7 +79,12 @@ export const continuedRun = (
   original: AllowanceReservation,
   continuation: AllowanceReservation | undefined,
   worker = NEON,
-): RunRecord => proceed(endOriginal(heldRun(original, worker)), "continuation-1", continuation);
+): RunRecord => {
+  // This fixture represents the older whole-reservation release, including its reviewer.
+  const ended = endOriginal(heldRun(original, worker));
+  ended.assignments[0].handoffs[0].allowanceReservation!.releasedAt = AT;
+  return proceed(ended, "continuation-1", continuation);
+};
 
 /** The first follow-up released its worker share and never started; a second one is pending. */
 export function replacedContinuation(): RunRecord {

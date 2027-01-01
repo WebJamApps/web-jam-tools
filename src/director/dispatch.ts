@@ -48,6 +48,7 @@ import {
   type DirectorOptions,
   type LaunchEvidence,
   ObservedLaunchRefusal,
+  reconcileWorkerAllowances,
   recordAgyWorkerStart,
   recordCodexTerminal,
   recordContinuation,
@@ -254,6 +255,7 @@ export async function verifyRunCandidate(
   discover: DiscoveryProducer | undefined,
   options: DirectorOptions = {},
 ): Promise<string[]> {
+  await reconcileWorkerAllowances(runId, options);
   const snapshot = await refreshDirectorDiscovery(runId, discover, options);
   const { verifyCoordinator } = await import("./identity.ts");
   const { readRun } = await import("./store.ts");

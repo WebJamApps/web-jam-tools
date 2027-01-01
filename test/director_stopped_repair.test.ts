@@ -30,6 +30,7 @@ import {
 import { parseRunRecord } from "../src/director/record.ts";
 import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import {
+  codexReviewBudget,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -74,6 +75,7 @@ for (
       await fx.invocation(SESSION_A, "prs web-jam-tools");
       let codex = [0.9];
       const options = fx.options(SESSION_A, {
+        allowanceMinimums: { codex: 0.1 },
         readAllowanceBalances: () => Promise.resolve({ codex }),
       });
       const repo = "WebJamApps/web-jam-tools";
@@ -1001,7 +1003,7 @@ for (
       if (mode === "takeover") {
         await fx.session(SESSION_C);
         await fx.invocation(SESSION_C, `resume ${run.runId}`);
-        const takeover = fx.options(SESSION_C);
+        const takeover = fx.options(SESSION_C, codexReviewBudget());
         await directorCommand(["resume", run.runId], {
           director: takeover,
           queueSource: source,

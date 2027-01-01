@@ -794,15 +794,27 @@ Deno.test("executeClearVenueHold & runBookGigCli: Outcome 1 — clears field via
     days: [8, 9, 10],
   };
 
+  // Keep the hold active for both reads so only the PATCH can clear it.
+  const refDate = new Date("2026-09-13T12:00:00Z");
+  const fetchAtRefDate = async () => {
+    const now = Date.now;
+    try {
+      Date.now = () => refDate.getTime();
+      return await fetchCandidates(
+        { weekend, backendUrl: "https://mock.api", token: "t" },
+        mockFetch,
+      );
+    } finally {
+      Date.now = now;
+    }
+  };
+
   // Before clearing: venue is excluded with resumeBooking message
-  const before = await fetchCandidates(
-    { weekend, backendUrl: "https://mock.api", token: "t" },
-    mockFetch,
-  );
+  const before = await fetchAtRefDate();
   assertEquals(before.length, 1);
   assertEquals(before[0].isExcluded, true);
   assertEquals(
-    identifyCandidateBadge(before[0], new Date("2026-09-13T12:00:00Z"), weekend).badge,
+    identifyCandidateBadge(before[0], refDate, weekend).badge,
     "Don't contact until 1 Jan 2027 (resumeBooking)",
   );
 
@@ -821,16 +833,10 @@ Deno.test("executeClearVenueHold & runBookGigCli: Outcome 1 — clears field via
   assertEquals(patchCall?.body, { resumeBooking: null });
 
   // After clearing: venue re-fetches eligible without the resumeBooking exclusion
-  const after = await fetchCandidates(
-    { weekend, backendUrl: "https://mock.api", token: "t" },
-    mockFetch,
-  );
+  const after = await fetchAtRefDate();
   assertEquals(after.length, 1);
   assertEquals(after[0].isExcluded, false);
-  assertEquals(
-    identifyCandidateBadge(after[0], new Date("2026-09-13T12:00:00Z"), weekend).isExcluded,
-    false,
-  );
+  assertEquals(identifyCandidateBadge(after[0], refDate, weekend).isExcluded, false);
 });
 
 Deno.test("executeClearVenueHold: Outcome 2 — refuses when venue cannot be found by name or id (#990)", async () => {

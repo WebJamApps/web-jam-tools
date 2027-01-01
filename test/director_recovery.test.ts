@@ -1046,7 +1046,11 @@ Deno.test("PR queue recovers a busy agy review launch once, preserves an unrelat
           h1.handoffId,
           "agy",
           "An Antigravity process is already running",
-          resumedDir,
+          {
+            ...resumedDir,
+            inspectAllowanceWorker: () =>
+              Promise.resolve({ worker: "running", worktree: "unknown" }),
+          },
         );
         return { evidence: { exitCode: 1 }, turn: "unknown" as const };
       },
@@ -1066,8 +1070,25 @@ Deno.test("PR queue recovers a busy agy review launch once, preserves an unrelat
       });
     await assertRejects(reconcile, Error, "still running");
 
-    // Once agy is idle, race two concurrent recoveries: exactly one clears PR 1's hold.
     agyBusy = false;
+    // A stopped launcher releases just the review allowance. Pickup never repeats the launch.
+    const pickup = () =>
+      directorCommand(["observe-workers", run.runId], {
+        director: resumedDir,
+        recoveryInspect: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+      });
+    await pickup();
+    await pickup();
+    const afterPickup = await readRun(run.runId, resumedDir);
+    assert("record" in afterPickup);
+    const refused = afterPickup.record.assignments.find((a) => a.key === h1.key)!;
+    assertEquals(refused.handoffs.at(-1)?.allowanceReservation?.releases?.map((r) => r.basis), [
+      "launch-refused",
+    ]);
+    assert(afterPickup.record.recoveryHolds?.includes(h1.key.toLowerCase()));
+    assertEquals(agyStarts, 0);
+
+    // Exactly one concurrent recovery clears PR 1's hold.
     clock = new Date("2026-12-20T12:01:00.000Z");
     const raced = await Promise.allSettled([reconcile(), reconcile()]);
     assertEquals(raced.filter((r) => r.status === "fulfilled").length, 1);

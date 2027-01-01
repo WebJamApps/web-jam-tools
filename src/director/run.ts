@@ -98,7 +98,6 @@ import {
   recordNativeRead,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
-  releaseEndedReservation,
   reservationReleased,
   resolveUsageLimit,
   reviewObstacle,
@@ -205,6 +204,7 @@ import {
   repairPushBindingFromSnapshot,
 } from "./repair_question.ts";
 import { repairSnapshot, type SnapshotDeps } from "./repair_snapshot.ts";
+import { needsReleaseCheck, reconcileAllowances } from "./automatic_release.ts";
 import { classifyWorkerNotices, workerChecks } from "./worker_notices.ts";
 import {
   type DirectorInvocation,
@@ -266,6 +266,8 @@ export interface DirectorOptions extends CoordinatorCheckOptions, StoreOptions {
   terminalProbeTimeoutMs?: number;
   /** Report a safe terminal-verification failure at a delivery boundary. */
   reportTerminalFailure?: (reason: string) => void;
+  /** The provider's current worker identity and liveness, independent of checkout progress. */
+  inspectAllowanceWorker?: import("./recovery.ts").RecoverySources["inspect"];
   /** Test or adapter seam for live local external jobs/helpers outside Director records. */
   readExternalJobs?: (origin?: TerminalOrigin) => Promise<ExternalLocalJob[]>;
   /** Test or adapter seam for the coordinator's unfiltered native worker listing. */
@@ -1427,16 +1429,49 @@ export async function recoverTerminalPermissions(runId: string, options: Directo
   }
 }
 
+/** Save the worker outcome and any proven releases in one owner-authenticated write. */
+function changeWorkerRun(
+  runId: string,
+  change: Parameters<typeof changeRun>[1],
+  options: DirectorOptions,
+  preserveMonitor = false,
+) {
+  return refusing(() =>
+    withFileLock(ownershipLockPath(options), () =>
+      changeRun(
+        runId,
+        async (record) => {
+          const changed = await change(record);
+          const next = await reconcileAllowances(changed ?? record, options, nowIso(options));
+          return next === record && !changed ? undefined : next;
+        },
+        true,
+        options,
+        false,
+        preserveMonitor,
+      ), options)
+  );
+}
+
+/** Read-only fast path. The decision itself always uses a fresh record under both locks. */
+export async function reconcileWorkerAllowances(runId: string, options: DirectorOptions = {}) {
+  const saved = await readRun(runId, options);
+  if ("record" in saved && needsReleaseCheck(saved.record)) {
+    await changeWorkerRun(runId, () => undefined, options, true);
+  }
+}
+
 /** Only an authenticated owner may publish a legacy conversion. A repeat is read-only. */
 export async function reconcileWorkerNotices(runId: string, options: DirectorOptions = {}) {
   const saved = await readRun(runId, options);
   if (
-    !("record" in saved) || !saved.record.pendingQuestions.some((q) => !q.answer && q.assignment)
+    !("record" in saved) ||
+    (!needsReleaseCheck(saved.record) &&
+      !saved.record.pendingQuestions.some((q) => !q.answer && q.assignment))
   ) return;
-  await changeRun(
+  await changeWorkerRun(
     runId,
     async (record) => await classifyWorkerNotices(record, options.env) ? record : undefined,
-    true,
     options,
   );
 }
@@ -2610,6 +2645,7 @@ export function claimAssignment(
   options: DirectorOptions = {},
 ): Promise<{ record: RunRecord; key: string; handoffId: string }> {
   return refusing(async () => {
+    await reconcileWorkerAllowances(runId, options);
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     const key = assignmentKey(request.repository, request.number, request.targetKind);
@@ -3393,9 +3429,12 @@ function changePrReservation(
   attempt: RepairCheckout | Assignment,
   change: (record: RunRecord) => RunRecord | undefined,
   options: DirectorOptions,
+  checkRelease = false,
 ) {
   if (!savedLink(before, attempt.repository, attempt.number)) {
-    return changeRun(before.runId, change, true, options);
+    return checkRelease
+      ? changeWorkerRun(before.runId, change, options)
+      : changeRun(before.runId, change, true, options);
   }
   return withFileLock(ownershipLockPath(options), async () => {
     const runs = (await listRuns(options)).map((entry) => {
@@ -3408,7 +3447,8 @@ function changePrReservation(
       before.runId,
       (record) => {
         requireLinkedOwnership(record, runs, attempt);
-        return change(record);
+        const next = change(record);
+        return checkRelease && next ? reconcileAllowances(next, options, nowIso(options)) : next;
       },
       true,
       options,
@@ -4338,8 +4378,8 @@ export function recordPrLaunchRefusal(
         readDirectorInvocation(identity, options, "record-refusal")),
   };
   return bound
-    ? changePrReservation(bound, activeAssignment(bound, key)!, change, refusalOptions)
-    : changeRun(runId, change, true, refusalOptions);
+    ? changePrReservation(bound, activeAssignment(bound, key)!, change, refusalOptions, true)
+    : changeWorkerRun(runId, change, refusalOptions);
 }
 
 /**
@@ -4417,7 +4457,8 @@ export function recoverFailedPrLaunch(
         if (revalidate && await revalidate(structuredClone(record)) !== true) {
           throw new DirectorRefusal("conflict", "The fresh PR recovery evidence changed");
         }
-        const next = recordPrFailedLaunchRecovery(record, {
+        const checked = await reconcileAllowances(record, options, nowIso(options));
+        const next = recordPrFailedLaunchRecovery(checked, {
           key,
           handoffId,
           reason,
@@ -4617,10 +4658,9 @@ export function recordOutcome(
   evidence: HandoffEvidence,
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
-  return changeRun(
+  return changeWorkerRun(
     runId,
     (record) => recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options)),
-    true,
     options,
   );
 }
@@ -4636,7 +4676,7 @@ export function recordCodexTerminal(
   /** The verified turn, when the CLI started this worker. */
   verifiedTurn?: string,
 ): Promise<RunRecord> {
-  return changeRun(
+  return changeWorkerRun(
     runId,
     (record) => {
       const assignment = activeAssignment(record, key);
@@ -4654,10 +4694,8 @@ export function recordCodexTerminal(
       }
       handoff.outcome.turnStatus = turnStatus;
       if (verifiedTurn) handoff.verifiedTurn = verifiedTurn;
-      releaseEndedReservation(handoff.allowanceReservation, nowIso(options));
       return record;
     },
-    true,
     options,
   );
 }
@@ -4674,7 +4712,7 @@ export async function recordOutcomeAndQuestion(
   holdUncertain = false,
 ): Promise<RunRecord> {
   const add = question && await refusing(() => checkedQuestion(runId, question, options));
-  return await changeRun(
+  return await changeWorkerRun(
     runId,
     (record) => {
       const next = recordHandoffOutcome(record, key, handoffId, evidence, nowIso(options));
@@ -4692,7 +4730,6 @@ export async function recordOutcomeAndQuestion(
       }
       return updated;
     },
-    true,
     options,
   );
 }
@@ -4709,6 +4746,7 @@ export function claimContinuation(
   currentCapacity?: "all",
 ): Promise<{ record: RunRecord; continuationId: string }> {
   return refusing(async () => {
+    await reconcileWorkerAllowances(runId, options);
     const identity = await verifyCoordinator(options);
     const call = await invocation(identity, options);
     const continuationId = crypto.randomUUID();
@@ -5324,7 +5362,10 @@ export function resolveIssueContinuation(
           finished: assessed.finished,
           reserveSuccessor: reserveMeta,
         });
-        const saved = await save(next, options);
+        const saved = await save(
+          await reconcileAllowances(next, options, nowIso(options)),
+          options,
+        );
         const decision = saved.continuationRecoveryDecisions!.at(-1)!;
         return {
           alreadyRecovered: false,
@@ -5445,85 +5486,80 @@ export async function recordContinuation(
   recheckNativeReceipt?: () => Promise<NativeDelivery | undefined>,
 ): Promise<RunRecord> {
   const add = question && await refusing(() => checkedQuestion(runId, question, options));
-  const commit = () =>
-    changeRun(
-      runId,
-      async (current) => {
-        if (receiptExpected !== undefined && JSON.stringify(current) !== receiptExpected) {
-          throw new DirectorRefusal(
-            "conflict",
-            "The continuation changed during receipt observation",
-          );
-        }
-        const delivery = await recheckNativeReceipt?.();
-        const pending = activeAssignment(current, key);
-        if (
-          pending?.continuation?.native &&
-          (!delivery || !receiptExpected ||
-            delivery.observedGeneration !== current.coordinator.generation)
-        ) {
-          throw new DirectorRefusal(
-            "conflict",
-            pending.skill === "fix-pr"
-              ? "The native repair delivery has not been verified"
-              : "The native issue delivery has not been verified",
-          );
-        }
-        const next = observeContinuation(
-          current,
-          key,
-          continuationId,
-          evidence,
-          ended,
-          observableChange,
-          nowIso(options),
+  return await changeWorkerRun(
+    runId,
+    async (current) => {
+      if (receiptExpected !== undefined && JSON.stringify(current) !== receiptExpected) {
+        throw new DirectorRefusal(
+          "conflict",
+          "The continuation changed during receipt observation",
         );
-        let verified = next;
-        const assignment = activeAssignment(next, key);
-        if (delivery && assignment?.continuation?.native) {
-          assignment.continuation.native.delivery = delivery;
-        }
-        if (
-          assignment?.worktree && assignment.continuation?.outcome?.status === "observed" &&
-          assignment.continuation.outcome.attempted
-        ) {
-          const digest = worktreeSnapshot?.path === assignment.worktree &&
-              /^[0-9a-f]{64}$/i.test(worktreeSnapshot.digest)
-            ? worktreeSnapshot.digest
-            : undefined;
-          verified = setAssignmentProgress(next, key, assignment.handoffs.at(-1)!.id, {
-            worktree: assignment.worktree,
-            ...(digest ? { worktreeDigest: digest } : {}),
-          });
-        }
-        const withQuestion = add ? add(verified) : verified;
-        const receiptHold = receiptExpected !== undefined &&
-          withQuestion.recoveryReceiptHolds?.find((item) =>
-            item.key.toLowerCase() === key.toLowerCase() &&
-            item.continuationId === continuationId &&
-            item.coordinatorSessionId === withQuestion.coordinator.sessionId &&
-            item.coordinatorGeneration === withQuestion.coordinator.generation
-          );
-        if (
-          receiptHold &&
-          activeAssignment(withQuestion, key)?.continuation?.outcome?.status === "observed" &&
-          !question && !limit && !evidence.noticeReason
-        ) {
-          withQuestion.recoveryHolds = withQuestion.recoveryHolds?.filter((item) =>
-            item.toLowerCase() !== key.toLowerCase()
-          );
-          withQuestion.recoveryReceiptHolds = withQuestion.recoveryReceiptHolds?.filter((item) =>
-            item !== receiptHold
-          );
-        }
-        return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
-      },
-      true,
-      options,
-    );
-  return await (recheckNativeReceipt
-    ? refusing(() => withFileLock(ownershipLockPath(options), commit, options))
-    : commit());
+      }
+      const delivery = await recheckNativeReceipt?.();
+      const pending = activeAssignment(current, key);
+      if (
+        pending?.continuation?.native &&
+        (!delivery || !receiptExpected ||
+          delivery.observedGeneration !== current.coordinator.generation)
+      ) {
+        throw new DirectorRefusal(
+          "conflict",
+          pending.skill === "fix-pr"
+            ? "The native repair delivery has not been verified"
+            : "The native issue delivery has not been verified",
+        );
+      }
+      const next = observeContinuation(
+        current,
+        key,
+        continuationId,
+        evidence,
+        ended,
+        observableChange,
+        nowIso(options),
+      );
+      let verified = next;
+      const assignment = activeAssignment(next, key);
+      if (delivery && assignment?.continuation?.native) {
+        assignment.continuation.native.delivery = delivery;
+      }
+      if (
+        assignment?.worktree && assignment.continuation?.outcome?.status === "observed" &&
+        assignment.continuation.outcome.attempted
+      ) {
+        const digest = worktreeSnapshot?.path === assignment.worktree &&
+            /^[0-9a-f]{64}$/i.test(worktreeSnapshot.digest)
+          ? worktreeSnapshot.digest
+          : undefined;
+        verified = setAssignmentProgress(next, key, assignment.handoffs.at(-1)!.id, {
+          worktree: assignment.worktree,
+          ...(digest ? { worktreeDigest: digest } : {}),
+        });
+      }
+      const withQuestion = add ? add(verified) : verified;
+      const receiptHold = receiptExpected !== undefined &&
+        withQuestion.recoveryReceiptHolds?.find((item) =>
+          item.key.toLowerCase() === key.toLowerCase() &&
+          item.continuationId === continuationId &&
+          item.coordinatorSessionId === withQuestion.coordinator.sessionId &&
+          item.coordinatorGeneration === withQuestion.coordinator.generation
+        );
+      if (
+        receiptHold &&
+        activeAssignment(withQuestion, key)?.continuation?.outcome?.status === "observed" &&
+        !question && !limit && !evidence.noticeReason
+      ) {
+        withQuestion.recoveryHolds = withQuestion.recoveryHolds?.filter((item) =>
+          item.toLowerCase() !== key.toLowerCase()
+        );
+        withQuestion.recoveryReceiptHolds = withQuestion.recoveryReceiptHolds?.filter((item) =>
+          item !== receiptHold
+        );
+      }
+      return limit ? addUsageLimit(withQuestion, limit) : withQuestion;
+    },
+    options,
+  );
 }
 
 export function recordObstacleReview(
@@ -6134,7 +6170,7 @@ export async function recordTransferOutcome(
   launchId?: string,
 ): Promise<RunRecord> {
   const add = question && await refusing(() => checkedQuestion(runId, question, options));
-  return await changeRun(
+  return await changeWorkerRun(
     runId,
     (record) => {
       const intent = record.transferIntents?.find((item) => item.id === id);
@@ -6159,7 +6195,6 @@ export async function recordTransferOutcome(
         : next;
       return add ? add(completed) : completed;
     },
-    true,
     options,
   );
 }

@@ -4147,6 +4147,10 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
     days: [16, 17, 18],
   };
 
+  // Evaluate the holds, recent campaigns and badge years on the same fixture date.
+  const refDate = new Date(weekend.start);
+  const daysAgo = (days: number) => new Date(refDate.getTime() - days * 86_400_000).toISOString();
+
   // Genuine shape of /outreach/candidates response from web-jam-back buildCandidateReason
   const genuineCandidatesResponse = {
     candidates: [
@@ -4267,7 +4271,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
     {
       _id: "camp-1",
       venueId: "venue-cooldown",
-      sentAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(), // 2 days ago
+      sentAt: daysAgo(2), // 2 days ago
       targetDates: "2026-10-16 to 2026-10-18",
       targetWeekend: {
         start: "2026-10-16",
@@ -4281,8 +4285,8 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
     {
       _id: "camp-replied-1",
       venueId: "venue-cooldown-replied",
-      sentAt: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString(),
-      repliedAt: new Date(Date.now() - 1 * 24 * 60 * 60 * 1000).toISOString(), // 1 day ago
+      sentAt: daysAgo(4),
+      repliedAt: daysAgo(1), // 1 day ago
       targetDates: "2026-10-16 to 2026-10-18",
       targetWeekend: {
         start: "2026-10-16",
@@ -4315,10 +4319,17 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
     return Promise.resolve(new Response("Not Found", { status: 404 }));
   };
 
-  const candidates = await fetchCandidates(
-    { weekend, backendUrl: "https://test.local", token: "test-token" },
-    mockFetch,
-  );
+  const now = Date.now;
+  let candidates: CandidateVenue[];
+  try {
+    Date.now = () => refDate.getTime();
+    candidates = await fetchCandidates(
+      { weekend, backendUrl: "https://test.local", token: "test-token" },
+      mockFetch,
+    );
+  } finally {
+    Date.now = now;
+  }
 
   // Verify all candidates are returned (unvetted venue with no direct chat notes is excluded from pool)
   assertEquals(candidates.length, 7);
@@ -4328,7 +4339,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const returning = candidates.find((c) => c._id === "venue-eligible-returning");
   assert(returning !== undefined);
   assertEquals(returning.isExcluded, false);
-  const returningBadge = identifyCandidateBadge(returning);
+  const returningBadge = identifyCandidateBadge(returning, refDate);
   assertEquals(returningBadge.badge, "Returning · Last: Jun 15");
   assertEquals(returningBadge.cssClass, "badge-returning");
   assertEquals(returningBadge.isExcluded, false);
@@ -4337,7 +4348,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const newVenue = candidates.find((c) => c._id === "venue-eligible-new");
   assert(newVenue !== undefined);
   assertEquals(newVenue.isExcluded, false);
-  const newBadge = identifyCandidateBadge(newVenue);
+  const newBadge = identifyCandidateBadge(newVenue, refDate);
   assertEquals(newBadge.badge, "no gigs yet");
   assertEquals(newBadge.cssClass, "badge-eligible");
   assertEquals(newBadge.isExcluded, false);
@@ -4346,7 +4357,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const seasonalHold = candidates.find((c) => c._id === "venue-seasonal-hold");
   assert(seasonalHold !== undefined);
   assertEquals(seasonalHold.isExcluded, true);
-  const seasonalBadge = identifyCandidateBadge(seasonalHold);
+  const seasonalBadge = identifyCandidateBadge(seasonalHold, refDate);
   assertStringIncludes(seasonalBadge.badge, "Don't contact until 1 Jan 2027 (resumeBooking)");
   assertEquals(seasonalBadge.cssClass, "badge-seasonal-hold");
   assertEquals(seasonalBadge.isExcluded, true);
@@ -4355,7 +4366,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const directChat = candidates.find((c) => c._id === "venue-direct-chat");
   assert(directChat !== undefined);
   assertEquals(directChat.isExcluded, true);
-  const directChatBadge = identifyCandidateBadge(directChat);
+  const directChatBadge = identifyCandidateBadge(directChat, refDate);
   assertEquals(directChatBadge.badge, "Direct Chat Active");
   assertEquals(directChatBadge.cssClass, "badge-direct-chat");
   assertEquals(directChatBadge.isExcluded, true);
@@ -4364,7 +4375,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const gigSpacing = candidates.find((c) => c._id === "venue-gig-spacing");
   assert(gigSpacing !== undefined);
   assertEquals(gigSpacing.isExcluded, true);
-  const gigSpacingBadge = identifyCandidateBadge(gigSpacing);
+  const gigSpacingBadge = identifyCandidateBadge(gigSpacing, refDate);
   assertEquals(gigSpacingBadge.badge, "Gig Spacing: Nov 20 Show");
   assertEquals(gigSpacingBadge.cssClass, "badge-gig-spacing");
   assertEquals(gigSpacingBadge.isExcluded, true);
@@ -4373,7 +4384,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const cooldown = candidates.find((c) => c._id === "venue-cooldown");
   assert(cooldown !== undefined);
   assertEquals(cooldown.isExcluded, true);
-  const cooldownBadge = identifyCandidateBadge(cooldown);
+  const cooldownBadge = identifyCandidateBadge(cooldown, refDate);
   assertStringIncludes(cooldownBadge.badge, "Cooldown Active: Sent");
   assertEquals(cooldownBadge.cssClass, "badge-cooldown");
   assertEquals(cooldownBadge.isExcluded, true);
@@ -4382,7 +4393,7 @@ Deno.test("fetchCandidates: surfaces held, spacing-conflict, direct-chat, and co
   const cooldownReplied = candidates.find((c) => c._id === "venue-cooldown-replied");
   assert(cooldownReplied !== undefined);
   assertEquals(cooldownReplied.isExcluded, true);
-  const cooldownRepliedBadge = identifyCandidateBadge(cooldownReplied);
+  const cooldownRepliedBadge = identifyCandidateBadge(cooldownReplied, refDate);
   assertStringIncludes(cooldownRepliedBadge.badge, "Cooldown Active: Replied");
   assertEquals(cooldownRepliedBadge.cssClass, "badge-cooldown");
   assertEquals(cooldownRepliedBadge.isExcluded, true);

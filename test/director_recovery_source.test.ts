@@ -511,3 +511,66 @@ Deno.test("a published issue draft never substitutes for external worker deliver
     assertEquals(calls, 1);
   }
 });
+
+Deno.test("a stopped native repair must match the saved delivery rather than a later terminal turn", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_B);
+    const assignment: Assignment = {
+      key: "pr:WebJamApps/example#12",
+      repository: "WebJamApps/example",
+      number: 12,
+      skill: "fix-pr",
+      worker: { tool: "codex", model: ASTRA_MODEL, effort: "high", sessionRef: SESSION_B },
+      status: "dispatched",
+      handoffs: [{
+        id: "original",
+        intendedAt: "2026-12-19T00:00:00.000Z",
+        outcome: {
+          status: "dispatched",
+          turnStatus: "finished",
+          recordedAt: "2026-12-19T00:01:00.000Z",
+          reason: "verified",
+        },
+      }],
+      continuation: {
+        id: "followup",
+        intendedAt: "2026-12-19T00:02:00.000Z",
+        priorTurnStatus: "finished",
+        priorPrompted: false,
+        askObstacle: false,
+        native: {
+          path: "/root/worker",
+          coordinatorSessionId: SESSION_C,
+          sessionId: SESSION_B,
+          priorTurnId: "first",
+          worktreeDigest: "a".repeat(64),
+          promptDigest: "b".repeat(64),
+          delivery: {
+            turnId: "second",
+            resultRef: "receipt",
+            resultDigest: "c".repeat(64),
+            observedGeneration: 1,
+          },
+        },
+      },
+    };
+    const inspect = localRecoverySource(fixture.options(SESSION_C), {
+      author: () => Promise.resolve("Codex"),
+    });
+    for (const turn_id of ["second", "later"]) {
+      const events = [
+        { type: "event_msg", payload: { type: "task_started", turn_id } },
+        { type: "turn_context", payload: { model: ASTRA_MODEL, effort: "high", turn_id } },
+        { type: "event_msg", payload: { type: "task_complete", turn_id } },
+      ];
+      await Deno.writeTextFile(
+        fixture.sessionPath(SESSION_B),
+        events.map((row) => JSON.stringify(row) + "\n").join(""),
+        { append: true },
+      );
+      assertEquals(
+        (await inspect(assignment)).worker,
+        turn_id === "second" ? "stopped" : "unknown",
+      );
+    }
+  }));

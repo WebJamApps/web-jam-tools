@@ -24,6 +24,12 @@ export const FIXTURE_ROSTER = [
 /** session_meta of a session Josh started in the Codex TUI. */
 export const HUMAN_META = { source: "cli", originator: "codex-tui" };
 
+/** Simulate enough Codex capacity for the retained review and a subsequent worker. */
+export const codexReviewBudget = () => ({
+  allowanceMinimums: { codex: 0.1 },
+  readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
+});
+
 export const EPIC_SCOPE = {
   kind: "epic" as const,
   repository: "WebJamApps/web-jam-tools",
@@ -198,6 +204,8 @@ export async function withDirectorFixture(
           : {}),
         readPullRequest: (repository, number) =>
           Promise.resolve(openPullRequest(repository, number)),
+        // Simulated workers have no real provider transcript or local process to inspect.
+        inspectAllowanceWorker: () => Promise.resolve({ worker: "stopped", worktree: "unknown" }),
         lockWaitMs: 5_000,
         ...extra,
       };

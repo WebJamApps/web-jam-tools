@@ -6,6 +6,7 @@ import {
   assertThrows,
 } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
+import { reconcileAllowances } from "../src/director/automatic_release.ts";
 import {
   activeAllowanceReservations,
   agyCheckoutIdle,
@@ -13,6 +14,7 @@ import {
   agyWorkerRunningState,
   allowanceFitsWithReservations,
   CODEX_CLIENT_START_BOUNDS_BASH,
+  continuationNeeds,
   countTerminalLiveJobs,
   evaluateAllowanceFit,
   type ExternalLocalJob,
@@ -31,7 +33,9 @@ import {
 import {
   claimAssignment,
   claimContinuation,
+  reconcileWorkerAllowances,
   recordAgyWorkerStart,
+  recordContinuation,
   recordOutcome,
   recordRoutingIntent,
   refreshPullRequestRun,
@@ -41,6 +45,7 @@ import { nativeTaskName } from "../src/director/native_handoff.ts";
 import {
   observeContinuation,
   parseRunRecord,
+  recordHandoffOutcome,
   type RunRecord,
   takeOver,
 } from "../src/director/record.ts";
@@ -69,6 +74,7 @@ import {
   OTHER_RUN,
   proceed,
   release,
+  RELEASED,
   replacedContinuation,
   REQUEST,
   reservation,
@@ -1243,6 +1249,114 @@ Deno.test("a finished worker's reviewer share ends only with current evidence ab
     assertEquals(gemini(undefined, { ...own, key: `pr:${repository}#99` }), 0.3);
   }));
 
+Deno.test("two refused follow-ups keep the last delivered turn's shared PR review allowance", async () => {
+  for (const delivered of [false, true]) {
+    let run = endOriginal(heldRun(reservation({ codex: 0.2 }), TERRA));
+    run.assignments[0].issueReviewer = "Astra";
+    run.assignments[0].pullRequest = { number: 71 };
+    if (delivered) {
+      run = observeContinuation(
+        proceed(run, "finished", reservation({ codex: 0.1 })),
+        OTHER_KEY,
+        "finished",
+        { sessionRef: "conversation-1", reportedModel: TERRA.model, turnStatus: "finished" },
+        true,
+        true,
+        RELEASED,
+      );
+    }
+    for (const id of ["refused-1", "refused-2"]) {
+      run = observeContinuation(
+        proceed(run, id, reservation({ codex: 0.3 }), AFTER),
+        OTHER_KEY,
+        id,
+        { notStarted: true },
+        true,
+        undefined,
+        AFTER,
+      );
+      const { counts, minimums } = activeAllowanceReservations([run]);
+      const needs = await continuationNeeds(
+        { coordinatorSessionId: SESSION_B, runs: [run], nativeListing: {}, externalJobs: [] },
+        run,
+        run.assignments[0],
+        reservation({ codex: 0.05 }),
+      );
+      const expected = delivered ? 0.1 : 0.2;
+      assertEquals([counts.codex, minimums.codex, needs.get("codex")], [1, expected, expected], id);
+    }
+  }
+});
+
+for (const worker of [NEON, TERRA]) {
+  Deno.test(worker.model + " leaves one claimable review after finishing a PR", async () => {
+    const shared = worker.tool === "codex";
+    const saved = reservation(shared ? { codex: 0.2 } : { "agy-gemini": 0.1, codex: 0.2 });
+    const finished = endOriginal(heldRun(saved, worker));
+    const [work] = finished.assignments;
+    const { repository } = work, number = 71, head = "a".repeat(40), baseTip = "b".repeat(40);
+    const key = "pr:" + repository + "#" + number;
+    work.issueReviewer = "Astra";
+    work.pullRequest = { number, verifiedHead: head, baseBranch: "dev", baseTip };
+    const run = await reconcileAllowances(finished, {
+      inspectAllowanceWorker: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+      readExternalJobs: () => Promise.resolve([]),
+      readTerminalOrigin: () => Promise.resolve(undefined),
+    }, RELEASED);
+    const held = run.assignments[0].handoffs[0].allowanceReservation!;
+    assertEquals(held.releases?.map((item) => item.allowance) ?? [], shared ? [] : ["agy-gemini"]);
+    const total = (record: RunRecord) => activeAllowanceReservations([record]).minimums.codex;
+    assertEquals(total(run), 0.2);
+    const claim = { runId: run.runId, key, onlyIntended: true };
+    const reserved = activeAllowanceReservations([run], claim).minimums.codex;
+    assertEquals(reserved, 0);
+    assert(
+      allowanceFitsWithReservations({ remaining: [0.3], activeReserved: reserved, required: 0.2 }),
+    );
+
+    const reviewed = structuredClone(run);
+    reviewed.reviewReceipts = [{
+      repository,
+      number,
+      head,
+      baseBranch: "dev",
+      baseTip,
+      reviewer: "Astra",
+    }];
+    assertEquals(total(reviewed), 0);
+    for (const state of ["closed", "merged"]) {
+      const settled = structuredClone(run);
+      settled.updatedAt = AFTER;
+      settled.reviewQueue = {
+        readings: [{ repository, number, state, readAt: AFTER, refreshedAt: AFTER }],
+      };
+      assertEquals(total(settled), 0);
+    }
+
+    const running = structuredClone(run);
+    const astra = { ...TERRA, model: "gpt-6.3-astra" };
+    const [review] = recordHandoffOutcome(
+      heldRun(reservation({ codex: 0.2 }), astra, "pr-review"),
+      OTHER_KEY,
+      "handoff-1",
+      { reportedModel: astra.model, sessionRef: "reviewer" },
+      AFTER,
+    ).assignments;
+    Object.assign(review, { key, targetKind: "pr", number });
+    review.handoffs[0].intendedAt = AFTER;
+    running.assignments.push(review);
+    assertEquals(total(running), 0.2);
+
+    // A turn with conflicting activity is still reserved, even for the PR's own claim.
+    const unknown = structuredClone(finished);
+    unknown.assignments[0].handoffs[0].allowanceReservation!.activityUnverified = true;
+    assertEquals(activeAllowanceReservations([unknown], claim).minimums.codex, 0.2);
+    unknown.assignments[0].status = "completed";
+    assertEquals(total(unknown), 0.2);
+    assertEquals(activeAllowanceReservations([unknown], claim).minimums.codex, 0);
+  });
+}
+
 Deno.test("finished Codex work keeps the Codex share of the reviewer that its route named", () =>
   withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
@@ -1734,6 +1848,8 @@ await Deno.rename(reqDir + "/server-stopped.tmp", reqDir + "/server-stopped");
         join(root, "reconnected-1"),
       ]),
     );
+    // The negative controls must outlive every probe, even on slow hosts.
+    // The fixture's finally block closes these panes with its private tmux server.
     const p2 = parsePane(
       await runTmux([
         "new-window",
@@ -1752,7 +1868,7 @@ while [ ! -f "${join(root, "start-2b")}" ] && [ ! -f "${
 if [ -f "${join(root, "start-2b")}" ]; then
   "$1" run -A "$4" connect "$6" "${join(root, "ready-2b")}" "${join(root, "stop-2b")}"
 fi
-sleep 120`,
+exec sleep infinity`,
         "pane2-shell",
         clientBin,
         "run",
@@ -1812,7 +1928,7 @@ sleep 120`,
         "-t",
         "shared",
         "sleep",
-        "120",
+        "infinity",
       ]),
     );
 
@@ -3014,6 +3130,46 @@ Deno.test("shared-server mid-check exit and unreadable verification fail closed 
     );
     assertEquals(await resolveTerminalOrigin(delivery), undefined);
 
+    // The previous coordinator in this pane can still see a worker after takeover.
+    const finished = recordHandoffOutcome(
+      heldRun(reservation({ codex: 0.15, "claude-code": 0.12 }), TERRA),
+      OTHER_KEY,
+      "handoff-1",
+      {
+        sessionRef: "worker-1",
+        reportedModel: TERRA.model,
+        observedEffort: "high",
+        turnStatus: "finished",
+      },
+      AFTER,
+    );
+    const owned = takeOver(finished, run.coordinator, AFTER);
+    const item = owned.assignments[0];
+    item.issueReviewer = "Opus";
+    const task = await nativeTaskName(
+      item.handoffs[0].id,
+      item.repository,
+      item.number,
+      item.skill,
+      TERRA.model,
+      TERRA.effort,
+    );
+    const held = await reconcileAllowances(owned, {
+      ...delivery,
+      readNativeListing: (session) =>
+        Promise.resolve(
+          {
+            "/root": "running",
+            ["/root/" + task]: session === SESSION_B ? "running" : "completed",
+          } as const,
+        ),
+    }, AFTER);
+    assertEquals(held.assignments[0].handoffs[0].allowanceReservation?.activityUnverified, true);
+    assertEquals(activeAllowanceReservations([held]).minimums.codex, 0.15);
+    const cleared = await reconcileAllowances(held, delivery, AFTER);
+    assertEquals(cleared.assignments[0].handoffs[0].allowanceReservation?.releases?.length, 1);
+    assertEquals(activeAllowanceReservations([cleared]).minimums["claude-code"], 0.12);
+
     for (
       const scenario of [
         "pane-unreadable",
@@ -3619,7 +3775,8 @@ Deno.test("a continuation needs room for an earlier attempt that is still runnin
     assertEquals(await attempt(explicit, 0.15, named), [[0.05, 0], [0.15, 0]]);
     const older = followed(undefined);
     await assertRejects(() => attempt(older, 0.9, named), Error, "own outstanding agy-gemini");
-    assertEquals(await attempt(older, REQUEST), [[0, 0], [0.1, 0]]);
+    // With the worker stopped, only the unsized independent review still needs room.
+    await assertRejects(() => attempt(older, REQUEST), Error, "own outstanding codex");
   }));
 
 Deno.test("a replaced continuation keeps the reservation inferred for it", async () => {
@@ -4045,3 +4202,228 @@ Deno.test("uncertain follow-up occupies its own terminal and an unknown origin s
   delete c.outcome;
   assertEquals(await occupied(second), 1);
 });
+
+Deno.test("worker exit and repeat pickup release only the exact worker share across providers", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    for (
+      const [worker, allowance] of [
+        [NEON, "agy-gemini"],
+        [
+          { tool: "claude-code", model: "claude-opus-4-6", effort: "high", ultracode: false },
+          "claude-code",
+        ],
+        [TERRA, "codex"],
+      ] as const
+    ) {
+      const options = fixture.options(SESSION_A, {
+        stateDir: join(fixture.root, crypto.randomUUID(), "director"),
+        inspectAllowanceWorker: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+        readNativeListing: () => Promise.resolve({ "/root": "running" }),
+      });
+      const run = await startRun(EPIC_SCOPE, options);
+      const reviewer = allowance === "codex" ? "agy-gemini" : "codex";
+      const { assignments } = heldRun(reservation({ [allowance]: 0.15, [reviewer]: 0.12 }), worker);
+      const item = assignments[0];
+      item.issueReviewer = allowance === "codex" ? "Neon" : "Astra";
+      item.worktree = fixture.root;
+      const recoveryHolds = [OTHER_KEY.toLowerCase()];
+      await saveRecord({ ...run, assignments, recoveryHolds }, options);
+      const exit = () =>
+        recordOutcome(run.runId, OTHER_KEY, "handoff-1", {
+          sessionRef: "worker-1",
+          reportedModel: worker.model,
+          observedEffort: "high",
+          turnStatus: "finished",
+        }, options);
+      const saved = await exit();
+      await assertRejects(exit);
+      const releases = saved.assignments[0].handoffs[0].allowanceReservation?.releases;
+      assertEquals(
+        releases?.map((r) => [r.allowance, r.amount, r.roles, r.basis, r.decidedBy.sessionId]),
+        [[allowance, 0.15, ["worker"], "turn-ended", SESSION_A]],
+      );
+      for (let i = 0; i < 2; i++) {
+        await reconcileWorkerAllowances(run.runId, { ...options });
+        const read = await readRun(run.runId, options);
+        assert("record" in read);
+        assertEquals(read.record.assignments, saved.assignments);
+        assertEquals(read.record.assignments[0].worktree, fixture.root);
+        assertEquals(read.record.recoveryHolds, recoveryHolds);
+        const totals = activeAllowanceReservations([read.record]);
+        assertEquals([totals.counts[allowance], totals.minimums[reviewer]], [0, 0.12]);
+      }
+    }
+  }));
+
+Deno.test("unknown or conflicting activity holds a stopped turn until its new owner verifies it", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    const saved = endOriginal(heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 })));
+    const owned = takeOver(
+      { ...run, assignments: saved.assignments, coordinator: saved.coordinator },
+      run.coordinator,
+      AFTER,
+    );
+    await saveRecord(owned, options);
+    const read = async () => {
+      const current = await readRun(run.runId, options);
+      assert("record" in current);
+      return current.record;
+    };
+    for (
+      const readExternalJobs of [
+        () => Promise.reject(new Error("unreadable")),
+        () => Promise.resolve([{ id: "live", tool: "agy" as const, sessionRef: "conversation-1" }]),
+      ]
+    ) {
+      await reconcileWorkerAllowances(run.runId, { ...options, readExternalJobs });
+      const held = await read();
+      assertEquals(held.assignments[0].handoffs[0].allowanceReservation?.releases, undefined);
+      assertEquals(activeAllowanceReservations([held]).minimums["agy-gemini"], 0.15);
+    }
+    await Promise.all([
+      reconcileWorkerAllowances(run.runId, options),
+      reconcileWorkerAllowances(run.runId, options),
+    ]);
+    const decision = (await read()).assignments[0].handoffs[0].allowanceReservation?.releases;
+    assertEquals(decision?.map((r) => r.decidedBy), [{
+      sessionId: SESSION_A,
+      coordinatorGeneration: owned.coordinator.generation,
+    }]);
+  }));
+
+Deno.test("settled delivered continuations retry unverified activity without releasing reviewer shares", async () => {
+  const stopped = {
+    inspectAllowanceWorker: () =>
+      Promise.resolve({ worker: "stopped" as const, worktree: "changed" as const }),
+    readExternalJobs: () => Promise.resolve([]),
+    readTerminalOrigin: () => Promise.resolve(undefined),
+  };
+  const evidence = {
+    sessionRef: "conversation-1",
+    reportedModel: NEON.model,
+    turnStatus: "finished" as const,
+  };
+  for (const claimState of ["running", "unknown"] as const) {
+    let run = continuedRun(
+      reservation({ "agy-gemini": 0.15, codex: 0.12 }),
+      reservation({ "agy-gemini": 0.1, codex: 0.05 }),
+    );
+    run.assignments[0].issueReviewer = "Astra";
+    run = observeContinuation(run, OTHER_KEY, "continuation-1", evidence, true, true, AFTER);
+    const blocked = (worker: "running" | "unknown") => ({
+      ...stopped,
+      inspectAllowanceWorker: () => Promise.resolve({ worker, worktree: "changed" as const }),
+    });
+    run = await reconcileAllowances(run, blocked("running"), AFTER);
+    assertEquals(run.assignments[0].continuation?.allowanceReservation?.activityUnverified, true);
+    run = await reconcileAllowances(run, blocked(claimState), AFTER);
+    run = proceed(run, "continuation-2", reservation({ "agy-gemini": 0.1, codex: 0.05 }), AFTER);
+    run = observeContinuation(run, OTHER_KEY, "continuation-2", evidence, true, true, AFTER);
+
+    const stillUnknown = await reconcileAllowances(run, blocked("unknown"), AFTER);
+    assertEquals(
+      stillUnknown.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+    assertEquals(activeAllowanceReservations([stillUnknown]).minimums["agy-gemini"], 0.2);
+    const conflicting = await reconcileAllowances(run, {
+      ...stopped,
+      readExternalJobs: () =>
+        Promise.resolve([{ id: "live", tool: "agy" as const, continuationId: "continuation-1" }]),
+    }, AFTER);
+    assertEquals(
+      conflicting.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+
+    const wrongOwner = structuredClone(run);
+    wrongOwner.assignments[0].previousContinuations![0].coordinatorGeneration = 999;
+    const unverifiedOwner = await reconcileAllowances(wrongOwner, stopped, AFTER);
+    assertEquals(
+      unverifiedOwner.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+    const ambiguous = structuredClone(run);
+    ambiguous.assignments[0].previousContinuations!.push(
+      structuredClone(ambiguous.assignments[0].previousContinuations![0]),
+    );
+    const unverifiedAttempt = await reconcileAllowances(ambiguous, stopped, AFTER);
+    assertEquals(
+      unverifiedAttempt.assignments[0].settledContinuations?.[0].allowanceReservation.releases,
+      undefined,
+    );
+    assertEquals(activeAllowanceReservations([unverifiedAttempt]).minimums["agy-gemini"], 0.1);
+
+    for (let i = 0; i < 3; i++) run = await reconcileAllowances(run, stopped, AFTER);
+    const assignment = run.assignments[0];
+    const releases = assignment.settledContinuations![0].allowanceReservation.releases;
+    assertEquals(releases?.map((item) => [item.allowance, item.amount, item.roles, item.basis]), [
+      ["agy-gemini", 0.1, ["worker"], "turn-ended"],
+    ]);
+    assertEquals(assignment.previousContinuations![0].allowanceReservation?.releases, releases);
+    assertEquals(activeAllowanceReservations([run]).counts["agy-gemini"], 0);
+    assertEquals(activeAllowanceReservations([run]).minimums.codex, 0.05);
+  }
+});
+
+Deno.test("pickup racing a successor cannot spend or release its fresh reservation", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const options = fixture.options(SESSION_A, {
+      readAllowanceBalances: () => Promise.resolve({ "agy-gemini": [1], codex: [1] }),
+      allowanceMinimums: { "agy-gemini": 0.1, codex: 0.05 },
+    });
+    const run = await startRun(EPIC_SCOPE, options);
+    const { assignments } = endOriginal(heldRun(reservation({ "agy-gemini": 0.15, codex: 0.12 })));
+    await saveRecord({ ...run, assignments }, options);
+    const pickup = reconcileWorkerAllowances(run.runId, {
+      ...options,
+      inspectAllowanceWorker: async () => {
+        entered.resolve();
+        await resume.promise;
+        return { worker: "stopped", worktree: "unknown" };
+      },
+    });
+    await Promise.race([entered.promise, pickup]);
+    const successor = claimContinuation(run.runId, OTHER_KEY, options);
+    resume.resolve();
+    const [, { continuationId }] = await Promise.all([pickup, successor]);
+    await reconcileWorkerAllowances(run.runId, {
+      ...options,
+      readExternalJobs: () => Promise.resolve([{ id: "live", continuationId, tool: "agy" }]),
+    });
+    const saved = await readRun(run.runId, options);
+    assert("record" in saved);
+    const attempt = saved.record.assignments[0];
+    assertEquals(attempt.handoffs[0].allowanceReservation?.releases?.length, 1);
+    assertEquals(attempt.continuation?.allowanceReservation?.releases, undefined);
+    const before = activeAllowanceReservations([saved.record]);
+    assertEquals([before.minimums["agy-gemini"], before.minimums.codex], [0.1, 0.12]);
+    const result = await recordContinuation(
+      run.runId,
+      OTHER_KEY,
+      continuationId,
+      {
+        sessionRef: "conversation-1",
+        reportedModel: NEON.model,
+        turnStatus: "finished",
+      },
+      true,
+      true,
+      undefined,
+      undefined,
+      options,
+    );
+    assertEquals(
+      result.assignments[0].continuation?.allowanceReservation?.releases?.map((r) => r.amount),
+      [0.1],
+    );
+    const after = activeAllowanceReservations([result]);
+    assertEquals([after.counts["agy-gemini"], after.minimums.codex], [0, 0.12]);
+  }));

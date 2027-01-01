@@ -144,6 +144,8 @@ export interface AllowanceReservation {
   releases?: AllowanceRelease[];
   /** Reconstructed from the assignment because the older record held no reservation. */
   inferred?: true;
+  /** A saved turn end conflicted with activity, or activity could not be read. */
+  activityUnverified?: true;
 }
 
 /** What a finished or refused continuation reserved, with any release decision made about it. */
@@ -1367,6 +1369,9 @@ function checkAllowanceReservation(value: unknown, where: string): void {
     if (value.releases !== undefined) {
       fail(`${where}.releasedAt`, "contradicts the separately released shares");
     }
+  }
+  if (value.activityUnverified !== undefined && value.activityUnverified !== true) {
+    fail(`${where}.activityUnverified`, "must be true when present");
   }
   if (value.inferred !== undefined && value.inferred !== true) {
     fail(`${where}.inferred`, "must be true when present");
@@ -3706,8 +3711,9 @@ export function recordHandoffOutcome(
   assignment.status = decided.status;
   if (decided.status === "dispatched") assignment.worker.sessionRef = evidence.sessionRef;
   saveWorkerNotice(next, assignment, handoff, `handoff:${handoffId}`, evidence, now);
-  if (decided.status === "failed") assignment.endedReason = decided.reason;
-  if (decided.status === "failed" || evidence.turnStatus !== undefined) {
+  if (decided.status === "failed") {
+    // The entire assignment is retired. A still-owned turn needs the owner's share check.
+    assignment.endedReason = decided.reason;
     releaseEndedReservation(handoff.allowanceReservation, now);
   }
   return next;
@@ -4188,7 +4194,6 @@ export function observeContinuation(
     continuation.outcome.turnStatus = evidence.notStarted
       ? continuation.priorTurnStatus
       : evidence.turnStatus;
-    releaseEndedReservation(continuation.allowanceReservation, now);
   }
   return next;
 }
@@ -4289,7 +4294,6 @@ export function recordContinuationRecovery(
       observedEffort: continuation.outcome?.observedEffort ?? "unknown",
       observedUltracode: continuation.outcome?.observedUltracode ?? "unknown",
     };
-    releaseEndedReservation(continuation.allowanceReservation, input.now);
     if (input.clearHold) {
       next.recoveryHolds = next.recoveryHolds?.filter((item) =>
         item.toLowerCase() !== input.key.toLowerCase()
@@ -4321,7 +4325,6 @@ export function recordContinuationRecovery(
       observedUltracode: input.finished.observedUltracode,
       reason: `Verified delivered continuation result: ${input.reason.trim()}`,
     };
-    releaseEndedReservation(continuation.allowanceReservation, input.now);
     next = setAssignmentProgress(next, input.key, assignment.handoffs.at(-1)!.id, {
       worktree: assignment.worktree,
       worktreeDigest: input.finished.worktreeDigest,
@@ -4809,10 +4812,15 @@ export function releaseAllowanceShares(
       ...(request.authorization !== undefined ? { authorization: request.authorization } : {}),
     });
   }
+  delete reservation.activityUnverified;
   (original ? handoff : settled ?? continuation!).allowanceReservation = {
     ...reservation,
     releases,
   };
+  if (settled) {
+    const archived = assignment.previousContinuations?.find((item) => item.id === settled.id);
+    if (archived) archived.allowanceReservation = settled.allowanceReservation;
+  }
   try {
     return parseRunRecord(next, next.runId);
   } catch (error) {

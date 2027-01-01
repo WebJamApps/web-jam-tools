@@ -38,6 +38,7 @@ import { newRunId, publishRecord, readRun, runPaths, saveRecord } from "../src/d
 import {
   ASTRA_AUTHOR,
   ASTRA_MODEL,
+  codexReviewBudget,
   EPIC_SCOPE,
   SESSION_A,
   SESSION_B,
@@ -95,8 +96,7 @@ for (
         allowanceMinimums: { codex: 0.1 },
       };
       const balances: Record<string, number[]> = { codex: [0.9], "agy-gemini": [0.9, 0.9] };
-      let late = 0, saves = 0;
-      let saving: () => unknown = () => {};
+      let late = 0;
       const options = fx.options(
         SESSION_A,
         mode === "preparation"
@@ -104,10 +104,6 @@ for (
             now: () => new Date(Date.now() + late),
             readAllowanceBalances: () => Promise.resolve(balances),
             allowanceMinimums: { codex: 0.1, "agy-gemini": 0.1 },
-            beforeRename: async () => {
-              saves++;
-              await saving();
-            },
           }
           : fixtures,
       );
@@ -300,18 +296,36 @@ for (
           [() => contents = "d".repeat(64), "checkout changed during preparation"],
         ];
         for (const [happen, reason] of during) {
-          saves = 0;
-          // The claim is saved first, and the notice second.
-          saving = () => saves === 2 && happen();
+          // Reconciliation can save the previous attempt before the new claim.
+          // Follow the new continuation through its claim, notice and refusal.
+          const saves: string[] = [];
+          let claimedId: string | undefined;
+          const beforeRename = async () => {
+            const pending: RunRecord = JSON.parse(
+              await Deno.readTextFile(runPaths(run.runId, options).temp),
+            );
+            const attempt = pending.assignments[0].continuation;
+            if (!attempt) return;
+            if (!attempt.native && !attempt.outcome) claimedId = attempt.id;
+            if (attempt.id !== claimedId) return;
+            if (attempt.native?.noticeDigest) {
+              saves.push("notice");
+              await happen();
+            } else saves.push(attempt.outcome ? "refusal" : "claim");
+          };
           const saved = { ...deps, fingerprint: () => Promise.resolve(contents) };
           await assertRejects(
-            () => prepareNativeContinuation(run.runId, claim.key, "Too late.", options, saved),
+            () =>
+              prepareNativeContinuation(run.runId, claim.key, "Too late.", {
+                ...options,
+                beforeRename,
+              }, saved),
             Error,
             reason,
           );
-          [late, contents, saving] = [0, digest, () => {}];
+          [late, contents] = [0, digest];
           await list();
-          assertEquals(saves, 3);
+          assertEquals(saves, ["claim", "notice", "refusal"]);
           const left = await readRun(run.runId, options);
           assert("record" in left);
           const { native, outcome } = left.record.assignments[0].continuation!;
@@ -750,9 +764,8 @@ async function setupRepairWorkerRead(
 ): Promise<RepairReadFixture> {
   await fx.session(parentSession);
   await fx.invocation(parentSession, "prs web-jam-tools");
-  const coordinatorOptions = fx.options(parentSession, {
-    readAllowanceBalances: () => Promise.resolve({ codex: [0.9] }),
-  });
+  // Repair and review share Codex. Allow room for the indivisible earlier estimate.
+  const coordinatorOptions = fx.options(parentSession, codexReviewBudget());
   const repo = "WebJamApps/web-jam-tools";
   const checkoutPath = `/tmp/fix-pr-${number}`;
   const head = "a".repeat(40);

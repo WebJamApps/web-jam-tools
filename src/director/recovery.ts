@@ -47,6 +47,7 @@ import {
   type DirectorOptions,
   finishRecovery,
   type ReadUnder,
+  reconcileWorkerAllowances,
   recoverFailedPrLaunch,
   refuseAgyTransfer,
   releaseRecoveryHold,
@@ -267,7 +268,7 @@ export async function reconcileHeldAssignment(
       handoff.id,
       JSON.stringify(saved.record),
       prestartRefusalReason(latest)!,
-      options,
+      { ...options, inspectAllowanceWorker: sources.inspect },
       obsolete
         ? async (record) => {
           const refreshed = record.assignments.findLast((item) =>
@@ -360,11 +361,17 @@ export async function resumeAndReconcile(
   const id = resumed.record.runId;
   // Everything read and saved from here on belongs to the owner that this resume made.
   const readUnder = resumed.record.coordinator;
-  const recoveryOptions = { ...options, markRecovery: true, readUnder };
   const currentSources = typeof sources === "function" ? sources(id, readUnder) : sources;
   if (!currentSources.queue || !currentSources.inspect) {
     throw new Error("Fresh queue and worker evidence are required for recovery");
   }
+  const recoveryOptions = {
+    ...options,
+    markRecovery: true,
+    readUnder,
+    inspectAllowanceWorker: currentSources.inspect,
+  };
+  await reconcileWorkerAllowances(id, recoveryOptions);
   if (resumed.record.scope.kind !== "prs") {
     if (!currentSources.discover || !currentSources.plan) {
       throw new Error("Fresh discovery and planning evidence are required for recovery");

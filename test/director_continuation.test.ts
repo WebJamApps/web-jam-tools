@@ -1,3 +1,4 @@
+import { reconcileAllowances } from "../src/director/automatic_release.ts";
 import { assertEquals } from "@std/assert";
 import { type ContinuationObservation, decideContinuation } from "../src/director/continuation.ts";
 import {
@@ -55,7 +56,7 @@ Deno.test("malformed observations cannot authorize continuation", () => {
   }
 });
 
-Deno.test("recordContinuationRecovery preserves original attempt, saved answers, and reserves one successor on refusal", () => {
+Deno.test("recordContinuationRecovery preserves original attempt, saved answers, and reserves one successor on refusal", async () => {
   const now = "2026-12-21T00:00:00.000Z";
   const key = "WebJamApps/web-jam-tools#2438";
   const handoffId = "11111111-1111-4111-8111-111111111111";
@@ -190,14 +191,26 @@ Deno.test("recordContinuationRecovery preserves original attempt, saved answers,
       allowanceReservation: { allowances: ["agy-gemini", "codex"], reservedAt: now },
     },
   });
-  const assignment = activeAssignment(retried, key)!;
+  const reconciled = await reconcileAllowances(retried, {
+    inspectAllowanceWorker: () => Promise.resolve({ worker: "stopped", worktree: "changed" }),
+    readExternalJobs: () => Promise.resolve([]),
+    readTerminalOrigin: () => Promise.resolve(undefined),
+  }, now);
+  const assignment = activeAssignment(reconciled, key)!;
   assertEquals(assignment.continuation?.id, "cont-2");
   assertEquals(assignment.continuation?.predecessorId, "cont-1");
   assertEquals(assignment.previousContinuations?.length, 1);
   assertEquals(assignment.previousContinuations?.[0].id, "cont-1");
   assertEquals(assignment.previousContinuations?.[0].recovery?.decision, "refused-before-delivery");
   assertEquals(assignment.previousContinuations?.[0].recovery?.successorContinuationId, "cont-2");
-  assertEquals(assignment.previousContinuations?.[0].allowanceReservation?.releasedAt, now);
+  const decision = assignment.previousContinuations?.[0].allowanceReservation?.releases;
+  assertEquals(decision?.map((r) => [r.allowance, r.basis, r.releasedAt]), [[
+    "agy-gemini",
+    "launch-refused",
+    now,
+  ]]);
+  assertEquals(assignment.settledContinuations?.[0].allowanceReservation.releases, decision);
+  assertEquals(assignment.continuation?.allowanceReservation?.releases, undefined);
   assertEquals(retried.pendingQuestions[0].answer?.text, "Yes, continue.");
   assertEquals(retried.continuationRecoveryDecisions?.length, 1);
 });
