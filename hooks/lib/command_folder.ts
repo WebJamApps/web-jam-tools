@@ -82,6 +82,20 @@ export type WriteOrder = "before" | "perhaps" | "after" | "anytime";
 /** Whether `text` can run its commands in another order than it gives them. */
 export const anyOrder = (text: string): boolean => ANY_ORDER.test(text) || BACKGROUND.test(text);
 
+/**
+ * Whether `path` lies inside every folder that `list` enters, so that it is missing when one of them
+ * is. `cd a && cd ..` and `../b.sh` both lead to files that are there without the folder.
+ */
+function insideEach(list: string, path: string): boolean {
+  const up = /(?:^|\/)\.\.(?:\/|$)/;
+  if (/^[/~$`{]/.test(path) || up.test(path)) return false;
+  return [...list.matchAll(/\bcd\s+([^\s;&|]+)/g)].every(([, folder], index) =>
+    // The first folder can start from anywhere. Its `..` are there if they come before any name.
+    !up.test(index ? folder : folder.replace(/^(?:\.\.?(?:\/|$))+/, "")) &&
+    (!index || !/^[/~$`{-]/.test(folder))
+  );
+}
+
 /** When `text` writes `path` at `write`, next to its command at `run` or to its own end. */
 export function writeOrder(text: string, write: number, path: string, run?: number): WriteOrder {
   const plain = (from: number, to?: number) =>
@@ -100,8 +114,8 @@ export function writeOrder(text: string, write: number, path: string, run?: numb
   if (run !== undefined && run < write) return "after";
   const before = plain(0, write);
   let list = before.split(/[;\n]/).pop()!;
-  // If a folder is not there to enter, neither is a file that is named from inside it.
-  if (run === undefined && !/^[/~$`{]/.test(path)) {
+  // If a folder is not there to enter, neither is a file inside it.
+  if (run === undefined && insideEach(list, path)) {
     list = list.replace(/\bcd\s+[^\s;&|]+\s*&&\s*/g, "");
   }
   let open = before;

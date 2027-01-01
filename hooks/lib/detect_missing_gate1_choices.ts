@@ -32,18 +32,14 @@ import {
 } from "./command_folder.ts";
 import { stripCode } from "./detect_bare_issue_refs.ts";
 import { findQuestionPositions, stripNonProse } from "./detect_clear_communication_violations.ts";
+import { mayReplace, savedValues, showsOptions } from "./script_values.ts";
 import {
   isHumanPrompt,
   parseTranscriptJsonl,
   selectSessionModel,
   type TranscriptEntry,
 } from "./select_transcript_entry.ts";
-import {
-  expressionAt,
-  splitScript,
-  type SplitText,
-  splitWrittenText,
-} from "./split_written_text.ts";
+import { splitScript, type SplitText, splitWrittenText } from "./split_written_text.ts";
 
 // Where a shell command can start: a new line, after an operator or keyword, or at the opening of a
 // string that a Codex script passes on. A command that is only searched for follows a space instead.
@@ -199,27 +195,6 @@ function callText(name: unknown, input: unknown): { text: string; script: boolea
   return { text: `${name}\n${flatten(values)}`, script };
 }
 
-/** A `store("name", value)` in a Codex script, and whether the script always reaches it. */
-interface SavedValue {
-  key: string;
-  value: string;
-  sure: boolean;
-}
-
-/** What each one saves, with the variables the value uses. */
-function savedValues(script: string): SavedValue[] {
-  const declared = [...script.matchAll(/\b(?:const|let|var)\s+(\w+)\s*=/g)].reverse();
-  return [...script.matchAll(/\bstore\(\s*(["'`])(.+?)\1\s*,/g)].map((match) => {
-    let value = expressionAt(script, match.index + match[0].length, ")");
-    for (const item of declared) {
-      if (new RegExp(`\\b${item[1]}\\b`).test(value)) {
-        value += `\n${expressionAt(script, item.index + item[0].length, ";\n")}`;
-      }
-    }
-    return { key: match[2], value, sure: writeOrder(script, match.index, "/") === "before" };
-  });
-}
-
 /** A path in some text, and where it stands there. */
 interface PathAt {
   path: string;
@@ -308,6 +283,15 @@ interface Change {
   text?: { parts: Runnable["parts"]; unknown: boolean; added: boolean };
 }
 
+/** What a call changed. None of it is certain if the call then fails or never runs. */
+interface Effects {
+  changes: Change[];
+  /** The values that Codex saved, each with what it held before. */
+  values: Map<string, Runnable | undefined>;
+  /** The logs that it wrote, each with what it held before. */
+  logs: Map<string, Origin | undefined>;
+}
+
 /** Something that this transcript does not show. */
 const UNSEEN: Origin = {
   presents: false,
@@ -316,15 +300,23 @@ const UNSEEN: Origin = {
   unknown: true,
   changes: [],
 };
-/** What is left of `origin` once its text may have changed: it never counts as an approval. */
-const changed = (origin: Origin): Origin => ({
+/** What is left of `origin` when its text may be another one: it never counts as an approval. */
+const doubtful = (origin: Origin): Origin => ({
   ...origin,
   approves: false,
-  unknown: true,
   changes: origin.changes.map((one) => ({ ...one, sure: false })),
 });
+/** The same for a text that this transcript does not show. */
+const changed = (origin: Origin): Origin => ({ ...doubtful(origin), unknown: true });
 /** The presenting command in part, as when `xargs deno task` is given the rest. */
 const NAMES_PRESENT = /\bdesign:(?:gate1|cli)(?![\w-])|\bdesign-issue\/cli\.ts/;
+
+/** How a result says that its call, or a command in it, failed. */
+const FAILED =
+  /^Script (?:failed|error)\b|\bexit(?:_code"?| code)\W{1,3}[1-9]|\bexited with code [1-9]|\bcd: .*: No such file/im;
+
+/** The approving command, however it is started. */
+const NAMES_APPROVE = /\bgate1-approve\b/;
 
 /** How many pieces one file is followed through before its text counts as unseen. */
 const MOST_PARTS = 50;
@@ -373,6 +365,8 @@ interface Runnable {
   unknown: boolean;
   /** Its text is a Codex script. */
   script: boolean;
+  /** It may hold something else, so it approves nothing and names no folder. */
+  doubted?: boolean;
 }
 
 /** A change to a file, and where the text that makes it stands. */
@@ -409,6 +403,8 @@ const MOST_READS = 500;
  */
 class CommandTrace {
   #calls = new Map<string, Origin>();
+  /** What each call changed, until its result tells whether it ran. */
+  #effects = new Map<string, Effects>();
   #saved = new Map<string, Runnable>();
   #scripts = new Map<string, Runnable>();
   #logs = new Map<string, Origin>();
@@ -497,8 +493,9 @@ class CommandTrace {
   call(id: unknown, name: unknown, input: unknown) {
     const { text: own, script } = callText(name, input);
     this.#readsLeft = MOST_READS;
-    const stored = script ? savedValues(own) : [];
-    for (const { key, value, sure } of stored) {
+    const stored = script ? savedValues(own) : [], logs = new Map(this.#logs);
+    const values = new Map(stored.map(({ key }) => [key, this.#saved.get(key)]));
+    for (const { key, value, sure, changed } of stored) {
       // A script that perhaps skips this leaves the older value, if there is one.
       const before = sure ? undefined : this.#saved.get(key);
       this.#saved.set(key, {
@@ -506,8 +503,10 @@ class CommandTrace {
           ...before?.parts.map(({ text }) => ({ text, altered: true })) ?? [],
           { text: value, altered: !!before },
         ],
-        unknown: !!before,
+        // The script shows every command that the value could have been changed to.
+        unknown: !!before || (changed && NAMES_PRESENT.test(own)),
         script: true,
+        doubted: changed,
       });
       this.#reads.clear();
     }
@@ -568,8 +567,20 @@ class CommandTrace {
     }
     if (
       isRecord(input) && typeof input.file_path === "string" && typeof input.content === "string"
-    ) this.#save(from, input.file_path, [{ text: input.content, altered: false }]);
+    ) {
+      this.#save(from, input.file_path, [{ text: input.content, altered: false }]);
+      writes.push({ folder: from, path: input.file_path, at: NaN, sure: true });
+    }
     this.#calls.set(String(id), origin);
+    this.#effects.set(String(id), {
+      changes: [...writes, ...origins[0].changes],
+      values,
+      logs: new Map(
+        [...new Set([...logs.keys(), ...this.#logs.keys()])]
+          .filter((log) => logs.get(log) !== this.#logs.get(log))
+          .map((log) => [log, logs.get(log)]),
+      ),
+    });
     // Claude Code keeps one shell, and its next row gives the folder that this leaves it in.
     if (name === "Bash" && moves(text)) {
       this.#moving.add(String(id));
@@ -577,9 +588,34 @@ class CommandTrace {
     }
   }
 
+  /** Notes that a call may have changed nothing, or stopped before all of its changes. */
+  #doubt({ changes, values, logs }: Effects) {
+    for (const { folder, path } of changes) {
+      // A path that the shell fills in was in doubt from the start.
+      if (!REPLACED.test(path)) this.#alter(folder, path);
+    }
+    for (const [key, before] of values) {
+      const saved = this.#saved.get(key)!;
+      this.#saved.set(key, {
+        ...saved,
+        parts: [...before?.parts ?? [], ...saved.parts].slice(-MOST_PARTS),
+        unknown: saved.unknown || !!before?.unknown,
+        doubted: true,
+      });
+    }
+    for (const [log, before] of logs) {
+      const held = [before, this.#logs.get(log)].filter((one) => one !== undefined);
+      this.#logs.set(log, changed(combine(held)));
+    }
+    this.#reads.clear();
+  }
+
   /** Whether this result left a design waiting, or nothing when it says neither. */
-  result(id: unknown, output: string): boolean | undefined {
+  result(id: unknown, output: string, failed = false): boolean | undefined {
     this.#moving.delete(String(id));
+    const effects = this.#effects.get(String(id));
+    this.#effects.delete(String(id));
+    if (effects && (failed || FAILED.test(output))) this.#doubt(effects);
     const origin = this.#calls.get(String(id)) ?? UNSEEN;
     const last = (pattern: RegExp) => [...output.matchAll(pattern)].at(-1)?.index ?? -1;
     // A source that cannot be seen may have presented a design, and never counts as an approval.
@@ -608,13 +644,18 @@ class CommandTrace {
       /(\.\.\.\s*)?\bload\(\s*(["'`])(.+?)\2\s*\)/g,
       (all, copied, _, key) => {
         const saved = this.#saved.get(key);
-        if (!saved || saved.unknown || again.has(key)) return all;
+        if (!saved || saved.unknown || saved.doubted || again.has(key)) return all;
         const value = saved.parts.map((one) => one.text).join("\n");
         loaded.push(value);
         // Only an object written out in full shows every option that it holds.
         return copied && /^\s*(?:\w+\s*\n\s*)?(?![^]*[{,]\s*\[)\{/.test(value) ? "" : all;
       },
     );
+    const known = (key: string) => {
+      const saved = this.#saved.get(key);
+      return !!saved && !saved.unknown && !saved.doubted && !again.has(key);
+    };
+    if (!showsOptions(input, known)) return undefined;
     return callFolder([text, ...loaded].join("\n"), from, true);
   }
 
@@ -722,6 +763,7 @@ class CommandTrace {
         }),
         ...saved.unknown ? [UNSEEN] : [],
       ]);
+      if (saved.doubted) origin = doubtful(origin);
       this.#reading.delete(key);
       this.#reads.set(id, origin);
     }
@@ -754,7 +796,7 @@ class CommandTrace {
     });
     const origins: Origin[] = [{
       presents: RUNS_PRESENT.test(text),
-      approves: RUNS_APPROVE.test(text),
+      approves: RUNS_APPROVE.test(text) && !mayReplace(source, NAMES_APPROVE),
       waits: /\b(?:write_stdin|wait|TaskOutput|BashOutput)\b/.test(text),
       unknown: unknown || mightPresent || [...source.matchAll(/\bload\(\s*(["'`])(.+?)\1\s*\)/g)]
         .some((match) => !this.#saved.has(match[2])),
@@ -795,7 +837,11 @@ export function presentedSincePrompt(entries: readonly TranscriptEntry[]): boole
     for (const block of entry.message.content) {
       if (block.type === "tool_use") trace.call(block.id, block.name, block.input);
       else if (block.type === "tool_result") {
-        open = trace.result(block.tool_use_id, outputText(block.content)) ?? open;
+        open = trace.result(
+          block.tool_use_id,
+          outputText(block.content),
+          block.is_error === true,
+        ) ?? open;
       }
     }
   }

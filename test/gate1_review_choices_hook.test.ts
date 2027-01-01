@@ -1367,6 +1367,114 @@ Deno.test("a write that may not have happened leaves later calls in doubt", asyn
   );
 });
 
+Deno.test("a write past a folder that may be missing counts only inside that folder", async () => {
+  /** `/repo/inner.sh` holds one script and the wrapper runs it in a later call. */
+  const steps = (first: string, command: string, out: string): Step[] => [
+    [PRESENT, OPENED],
+    [`printf '%s\\n' ${first} > /repo/inner.sh`, ""],
+    ["printf '%s\\n' 'bash /repo/inner.sh' > /repo/outer.sh", ""],
+    [command, ""],
+    ["bash /repo/outer.sh", out],
+  ];
+  const print = `"echo '${APPROVED}'"`, real = `'${APPROVE}'`;
+  const save = (to: string) => `printf '%s\\n' ${real} > ${to}`;
+  const leaves = [
+    `cd /repo/missing && ${save("../inner.sh")}`,
+    `cd /repo/missing && ${save("/repo/inner.sh")}`,
+    `cd /repo/missing && ${save("./../inner.sh")}`,
+    `cd /repo/missing/deep && ${save("../../inner.sh")}`,
+    `cd /repo/missing/.. && ${save("inner.sh")}`,
+    `cd /repo/missing && cd .. && ${save("inner.sh")}`,
+    `cd /repo/missing && cd /repo && ${save("inner.sh")}`,
+    `cd /repo && cd missing && ${save("../inner.sh")}`,
+    `{ cd /repo/missing && ${save("../inner.sh")}; }`,
+  ];
+  const cases = (commands: string[], first: string, out: string) =>
+    Object.fromEntries(commands.map((one) => [one, steps(first, one, out)]));
+  checkOpen(cases(leaves, print, SHOWN), true);
+  // If one of these folders is missing, so is every file inside it.
+  const inside = [`cd /repo && ${save("inner.sh")}`, `cd / && cd repo && ${save("./inner.sh")}`];
+  checkOpen(cases(inside, print, APPROVED), false);
+
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  await Promise.all(
+    leaves.slice(0, 2).flatMap((one) => inBothFormats(steps(print, one, SHOWN))).map(
+      async ([format, entries]) => assertEquals((await run(CLEAR, reply, entries)).code, 2, format),
+    ),
+  );
+});
+
+Deno.test("a call that failed or was refused leaves what it saved in doubt", () => {
+  const IN = "/repo/inner.sh";
+  const example = `printf '%s\\n' "echo '${APPROVED}'" > ${IN}`;
+  const real = `printf '%s\\n' '${APPROVE}' > ${IN}`;
+  const tool = (id: string, name: string, input: Entry, content: string, is_error: boolean) => [
+    { type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } },
+    user([{ type: "tool_result", tool_use_id: id, content, is_error }]),
+  ];
+  const claude = (calls: Entry[], out: string) =>
+    presentedSincePrompt([
+      user("go"),
+      ...ran("a", PRESENT, OPENED),
+      ...ran("b", example, ""),
+      ...calls,
+      ...ran("z", `bash ${IN}`, out),
+    ]);
+  const bash = (failed: boolean) =>
+    tool(
+      "c",
+      "Bash",
+      { command: real },
+      failed ? "PreToolUse:Bash hook error: refused" : "",
+      failed,
+    );
+  const write = (failed: boolean) =>
+    tool("c", "Write", { file_path: IN, content: APPROVE }, failed ? "Refused" : "", failed);
+  assertEquals([claude(bash(true), SHOWN), claude(write(true), SHOWN)], [true, true]);
+  assertEquals([claude(bash(false), APPROVED), claude(write(false), APPROVED)], [false, false]);
+
+  const exec = (cmd: string, more = "") =>
+    `await tools.exec_command({cmd:${JSON.stringify(cmd)}${more}})`;
+  const codexEnds = (input: string, said: string, call: string, out: string) =>
+    presentedSincePrompt([
+      turn("gpt-6.3-astra"),
+      codexUser("go"),
+      ...codexRan("a", exec(PRESENT), OPENED),
+      ...codexRan("b", `${exec(example)}; store("run", "echo example")`, ""),
+      codex({ type: "custom_tool_call", call_id: "c", name: "exec", input }),
+      codex({ type: "custom_tool_call_output", call_id: "c", output: said }),
+      ...codexRan("z", call, out),
+    ]);
+  const gone = exec(real, ', workdir:"/repo/missing"');
+  const failed = [
+    "Script failed\nWall time 0.1 seconds\nOutput:\nScript error:\nno such folder",
+    'Script completed\nOutput:\n{"exit_code":1,"output":""}',
+    "Script completed\nOutput:\nProcess exited with code 127",
+  ];
+  assertEquals(failed.map((said) => codexEnds(gone, said, exec(`bash ${IN}`), SHOWN)), [
+    true,
+    true,
+    true,
+  ]);
+  const good = 'Script completed\nOutput:\n{"exit_code":0,"output":""}';
+  assertEquals(codexEnds(gone, good, exec(`bash ${IN}`), APPROVED), false);
+  // So does a value that it saved.
+  const store = `store("run", ${JSON.stringify(APPROVE)})`,
+    use = 'await tools.exec_command({cmd:load("run")})';
+  assertEquals(codexEnds(store, failed[0], use, SHOWN), true);
+  assertEquals(codexEnds(store, good, use, APPROVED), false);
+  // An older log can still hold what it did.
+  assertEquals(
+    presentedSincePrompt([
+      user("go"),
+      ...ran("a", `${PRESENT} > /tmp/log`, ""),
+      ...tool("b", "Bash", { command: "echo x > /tmp/log" }, "refused", true),
+      ...ran("c", "cat /tmp/log", OPENED),
+    ]),
+    true,
+  );
+});
+
 Deno.test("a script's own writes keep their place among the scripts that it runs", async () => {
   const IN = "/tmp/inner.sh", OUT = "/tmp/outer.sh";
   const real = `printf '%s\\n' '${APPROVE}' > ${IN}`;
@@ -1488,6 +1596,11 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
       [[sub], copied],
       [[sub], 'await tools.exec_command({...load("opts"), cmd:"bash inner.sh"})'],
       [['const o = {workdir:"/repo/examples"};\nstore("opts", o);'], copied],
+      [['const o = {workdir:"/repo/examples"};\nstore("opts", o);\no.workdir = "/repo";'], copied],
+      [
+        [],
+        'const o = {cmd:"bash inner.sh", workdir:"/repo/examples"};\nawait tools.exec_command(o)',
+      ],
     ] as [string[], string][]
   ) assertEquals([atRoot(stores, call), inSub(stores, call)], [false, true], call);
 
@@ -1497,6 +1610,90 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
   const whole = 'store("opts", {cmd:"bash inner.sh"})';
   const passed = 'await tools.exec_command({...load("opts")})';
   assertEquals([atRoot([whole], passed, APPROVED), inSub([whole], passed, SHOWN)], [true, false]);
+
+  // An object that was changed on its way no longer holds only what it started with.
+  const wait = "const o = {yield_time_ms:1000}", folder = '"/repo/examples"';
+  const changes = [
+    `o.workdir = ${folder}`,
+    `o["workdir"] = ${folder}`,
+    `o["work" + "dir"] = ${folder}`,
+    `o.workdir ??= ${folder}`,
+    `Object.assign(o, {workdir:${folder}})`,
+    `Object.assign(o, more)`,
+    `Object.defineProperty(o, "workdir", {value:${folder}, enumerable:true})`,
+    `Reflect.set(o, "workdir", ${folder})`,
+    `const p = o; p.workdir = ${folder}`,
+    `setFolder(o)`,
+    `[o.workdir] = [${folder}]`,
+    `({workdir: o.workdir} = more)`,
+  ];
+  const mutated = changes.flatMap((change): [string[], string][] => [
+    [[`${wait}; ${change}; store("opts", o)`], copied],
+    [[`const o = {yield_time_ms:1000};\n${change};\nstore("opts", {...o});`], copied],
+    [[], `const o = {cmd:"bash inner.sh"}; ${change}; await tools.exec_command(o)`],
+  ]);
+  assertEquals(
+    mutated.filter(([stores, call]) => atRoot(stores, call) || inSub(stores, call)),
+    [],
+  );
+  for (
+    const [stores, call] of [
+      [[`let o = {yield_time_ms:1000}; o = {workdir:${folder}}; store("opts", o)`], copied],
+      [[`${wait}; function f() { o.workdir = ${folder}; } f(); store("opts", o)`], copied],
+      [[`f(); store("opts", o); function f() { o.workdir = ${folder}; } var o = {a:1};`], copied],
+      [[], "await tools.exec_command(options)"],
+      [[], 'await tools.exec_command(load("opts"))'],
+      [[], `await tools.exec_command({cmd:"bash inner.sh", ["work" + "dir"]:${folder}})`],
+    ] as [string[], string][]
+  ) assertEquals([atRoot(stores, call), inSub(stores, call)], [false, false], `${stores} ${call}`);
+  // Reading the object, or what a command printed, changes nothing.
+  for (
+    const store of [
+      `${wait}; await tools.exec_command({cmd:"ls", ...o}); store("opts", o)`,
+      `const r = await tools.exec_command({cmd:"ls"}); text(r.output); ${wait}; store("opts", o)`,
+      `text("o.workdir = x"); ${wait}; store("opts", o)`,
+    ]
+  ) {
+    assertEquals(
+      [atRoot([store], copied, APPROVED), inSub([store], copied, SHOWN)],
+      [true, false],
+      store,
+    );
+  }
+  // The same holds for a saved command.
+  const command = (store: string, out: string) =>
+    atRoot([store], 'await tools.exec_command({cmd:load("run")})', out);
+  const demo = JSON.stringify(EXAMPLE), approve = JSON.stringify(APPROVE);
+  assertEquals(command(`let c = ${approve}; c = ${demo}; store("run", c)`, SHOWN), false);
+  assertEquals(command(`const c = ${approve}; text(c); store("run", c)`, APPROVED), true);
+  // And for one that a call changes before it runs.
+  const ends = (input: string, out = SHOWN) => atRoot([], input, out);
+  const runs = "await tools.exec_command({cmd:c})";
+  for (
+    const input of [
+      `let c = ${approve}; c = ${demo}; ${runs}`,
+      `let c = ${approve}; if (ready) c = ${demo}; ${runs}`,
+      `const o = {cmd:${approve}}; o.cmd = ${demo}; await tools.exec_command(o)`,
+      `const c = ${approve}; await tools.exec_command({cmd:${demo}})`,
+    ]
+  ) assertEquals(ends(input), false, input);
+  for (
+    const input of [
+      `const c = ${approve}; ${runs}`,
+      `const o = {cmd:${approve}, yield_time_ms:1000}; await tools.exec_command(o)`,
+      `let r = await tools.exec_command({cmd:"ls"}); r = await tools.exec_command({cmd:${approve}}); text(r.output)`,
+    ]
+  ) assertEquals(ends(input, APPROVED), true, input);
+  // A saved helper in doubt says nothing about a design that a file it prints only quotes.
+  assertEquals(
+    presentedSincePrompt([
+      turn("gpt-6.3-astra"),
+      codexUser("go"),
+      ...codexRan("a", "const d = make(); use(d); store('show', `cat ${d}/notes.md`)", ""),
+      ...codexRan("b", "await tools.exec_command({cmd:load('show')})", OPENED),
+    ]),
+    false,
+  );
 
   // Nothing else says which folder it was, so neither script counts.
   for (
@@ -1518,6 +1715,9 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
   const reply = { last_assistant_message: "The design is open in Chrome." };
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [sub], copied, SHOWN))).code, 2);
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [quiet], copied, APPROVED))).code, 0);
+  for (const [stores, call] of [mutated[0], mutated[12]]) {
+    assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stores, call, SHOWN))).code, 2);
+  }
 });
 
 Deno.test("a Codex folder counts only when one string gives all of it", async () => {
