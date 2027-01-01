@@ -31,6 +31,21 @@ import {
   getPrivateDropboxFolders,
 } from "../hooks/lib/check_private_folder_read.ts";
 
+// The guard reads inherited variables, so the ones that these tests expect to be unset are removed
+// first. A value from the caller's environment would otherwise change what the guard decides.
+for (
+  const name of [
+    "D",
+    "NOT_SET_ANYWHERE",
+    "STEP",
+    "UNKNOWN_DIRECTORY",
+    "UNRESOLVED",
+    "UNSET",
+    "UNSET_VAR",
+    "VDropboxDropbox",
+  ]
+) Deno.env.delete(name);
+
 const SCRIPT_PATH = new URL(
   "../hooks/block-private-folder-read.sh",
   import.meta.url,
@@ -1843,7 +1858,11 @@ for (const entry of REVISION_227_CASES) {
 interface Revision110Case {
   name: string;
   buildCommand: (dir: string) => string;
-  outcome: "allow" | "refuse-dropbox" | "cannot-tell";
+  /** Run the hook with the case's own directory as the home folder. */
+  homeInDir?: boolean;
+  /** The command's directory inside the case's own directory, instead of this repository. */
+  commandDir?: string;
+  outcome: "allow" | "refuse-dropbox" | "cannot-tell" | "unreadable-script";
   expectedText?: string;
 }
 
@@ -2034,16 +2053,155 @@ const REVISION_110_CASES: Revision110Case[] = [
   },
 ];
 
-for (const entry of REVISION_110_CASES) {
-  Deno.test(`private-folder revision 1.1.0 (${entry.outcome}): ${entry.name}`, async () => {
+// --- Revision 1.3.0 (dropbox-guards-design.md): escaped backticks and `$` outside single quotes ---
+
+const REVISION_130_CASES: Revision110Case[] = [
+  ...[
+    'sed -i "s/\\`old\\`/\\`new\\`/" /tmp/x.md',
+    "sed -i \"s/\\`old\\`'s/\\`new\\`'s/\" /tmp/x.md",
+    "sed -i -e '4s/`a`/`b`/' -e \"9s/\\`c\\`'s/\\`d\\`'s/\" /tmp/x.md",
+    'sed -i "s/\\$(cmd)/x/" /tmp/x.md',
+    'sed -i "s/\\$UNSET_VAR/x/" /tmp/x.md',
+    "sed -i s/\\`old\\`/\\`new\\`/ /tmp/x.md",
+    "sed -i s/\\$UNSET_VAR/x/ /tmp/x.md",
+    'ls "\\$UNSET_VAR/a"',
+    // A redirect's target is read the way an argument is.
+    ...[
+      '"\\$UNSET_VAR/a"',
+      "\\$UNSET_VAR/a",
+      '"\\`UNSET_VAR\\`/a"',
+      "\\`UNSET_VAR\\`/a",
+    ].flatMap((target) => [`cat ${target}`, `cat < ${target}`]),
+    'sed -i "s/`echo hi`/x/" /tmp/x.md',
+    'sed -i "s/\\\\`echo hi`/x/" /tmp/x.md',
+  ].map((command): Revision110Case => ({
+    name: command,
+    buildCommand: () => command,
+    outcome: "allow",
+  })),
+  ...[
+    'sed -i "s/`cat /home/joshua/Dropbox/financial/a.txt`/x/" /tmp/x.md',
+    'sed -i "s/\\\\`cat /home/joshua/Dropbox/financial/a.txt`/x/" /tmp/x.md',
+    'sed -i "s/\\`a\\`/x/; r /home/joshua/Dropbox/financial/a.txt" /tmp/x.md',
+    // Only the inner command's own variables reveal the folder.
+    'bash -c "D=Dropbox; V=financial; cat /home/joshua/\\$D/\\$V/a.txt"',
+  ].map((command): Revision110Case => ({
+    name: command,
+    buildCommand: () => command,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  })),
+  {
+    name: 'bash -c "V=financial; cat /home/joshua/Dropbox/\\$V/a.txt"',
+    buildCommand: () => 'bash -c "V=financial; cat /home/joshua/Dropbox/\\$V/a.txt"',
+    outcome: "refuse-dropbox",
+    // The outer text is checked first, and names the literal characters under Dropbox.
+    expectedText: "'$V'",
+  },
+  ...['cat "$UNSET_VAR/a"', 'cat < "$UNSET_VAR/a"', "cat < $UNSET_VAR/a"].map((
+    command,
+  ): Revision110Case => ({
+    name: command,
+    buildCommand: () => command,
+    outcome: "cannot-tell",
+    expectedText: "unresolved path variable",
+  })),
+  ...['cat "/home/joshua/$D/$V/a.txt"', 'cat < "/home/joshua/$D/$V/a.txt"'].map((
+    command,
+  ): Revision110Case => ({
+    name: `D=Dropbox; V=financial; ${command}`,
+    buildCommand: () => `D=Dropbox; V=financial; ${command}`,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  })),
+  {
+    name: "a real substitution in a sed pattern runs a script that does not exist",
+    buildCommand: (dir) => 'sed -i "s/`' + dir + '/zz-missing-cmd.sh`/x/" /tmp/x.md',
+    outcome: "unreadable-script",
+    expectedText: "zz-missing-cmd.sh yet, so it cannot be checked",
+  },
+  {
+    name: "an escaped backslash leaves an unterminated real backtick",
+    buildCommand: () => 'sed -i "s/\\\\`/x/" /tmp/x.md',
+    outcome: "cannot-tell",
+    expectedText: "unterminated backtick",
+  },
+  {
+    name: "a symlink really named $link leads to a private folder",
+    buildCommand: (dir) => {
+      const allowed = path.join(dir, "Dropbox/web-jam-llms");
+      const secret = path.join(dir, "Dropbox/financial/a.txt");
+      fixtureIO("mkdir", [allowed]);
+      fixtureIO("mkdir", [path.dirname(secret)]);
+      writeFixture(secret, "synthetic fixture");
+      fixtureIO("symlink", [secret, path.join(allowed, "$link")]);
+      return `cat "${allowed}/\\$link"`;
+    },
+    homeInDir: true,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  },
+  {
+    name: "a relative symlink really named $link is found in the command's own directory",
+    buildCommand: (dir) => {
+      const secret = path.join(dir, "Dropbox/financial/a.txt");
+      fixtureIO("mkdir", [path.dirname(secret)]);
+      fixtureIO("mkdir", [path.join(dir, "work")]);
+      writeFixture(secret, "synthetic fixture");
+      fixtureIO("symlink", [secret, path.join(dir, "work/$link")]);
+      return 'cat "./\\$link"';
+    },
+    commandDir: "work",
+    homeInDir: true,
+    outcome: "refuse-dropbox",
+    expectedText: "'financial'",
+  },
+  {
+    name: "an escape for half a character is not the $ in a symlink's name",
+    buildCommand: (dir) => {
+      const secret = path.join(dir, "Dropbox/financial/a.txt");
+      fixtureIO("mkdir", [path.dirname(secret)]);
+      fixtureIO("mkdir", [path.join(dir, "work")]);
+      writeFixture(secret, "synthetic fixture");
+      fixtureIO("symlink", [secret, path.join(dir, "work/$link")]);
+      return "cat ./$'\\udc00link'";
+    },
+    commandDir: "work",
+    homeInDir: true,
+    outcome: "allow",
+  },
+  {
+    name: "a trim pattern that is one character outside the basic plane leaves the script's name",
+    buildCommand: (dir) => {
+      fixtureIO("mkdir", [path.join(dir, "work")]);
+      writeFixture(path.join(dir, "work/ok.sh"), "");
+      return 'V=\u{1f400}ok.sh; bash "${V#\u{1f400}}"';
+    },
+    commandDir: "work",
+    outcome: "allow",
+  },
+];
+
+for (
+  const { revision, entry } of [
+    ...REVISION_110_CASES.map((entry) => ({ revision: "1.1.0", entry })),
+    ...REVISION_130_CASES.map((entry) => ({ revision: "1.3.0", entry })),
+  ]
+) {
+  Deno.test(`private-folder revision ${revision} (${entry.outcome}): ${entry.name}`, async () => {
     const tempDir = createFixtureDir({ prefix: "pfr-110-" });
     try {
       const command = entry.buildCommand(tempDir);
-      const cwd = path.resolve(new URL("..", import.meta.url).pathname);
+      const cwd = entry.commandDir
+        ? path.join(tempDir, entry.commandDir)
+        : path.resolve(new URL("..", import.meta.url).pathname);
 
       for (const surface of ["claude", "agy", "codex"] as const) {
         const payload = surface === "agy"
           ? { toolCall: { name: "run_command", args: { CommandLine: command, Cwd: cwd } } }
+          : surface === "codex"
+          // The session's directory differs from the command's, which is the one that counts.
+          ? { tool_name: "Bash", cwd: tempDir, tool_input: { command, workdir: cwd } }
           : { tool_name: "Bash", cwd, tool_input: { command } };
         const child = new Deno.Command("bash", {
           args: surface === "agy"
@@ -2056,7 +2214,7 @@ for (const entry of REVISION_110_CASES) {
             : [SCRIPT_PATH],
           env: {
             AGY_HOOK_RECORD_PATH: "off",
-            HOME: FIXTURE_DIR,
+            HOME: entry.homeInDir ? tempDir : FIXTURE_DIR,
             DENO_DIR: Deno.env.get("DENO_DIR") ??
               path.join(Deno.env.get("HOME") || "/home/joshua", ".cache/deno"),
             CLAUDE_SETTINGS_PATH: FIXTURE_SETTINGS_PATH,
@@ -2093,6 +2251,9 @@ for (const entry of REVISION_110_CASES) {
         } else if (entry.outcome === "refuse-dropbox") {
           assertStringIncludes(reason, "Private Dropbox folders are protected", surface);
           if (entry.expectedText) assertStringIncludes(reason, entry.expectedText, surface);
+        } else if (entry.outcome === "unreadable-script") {
+          assertStringIncludes(reason, "Cannot read the script", surface);
+          if (entry.expectedText) assertStringIncludes(reason, entry.expectedText, surface);
         } else {
           assertEquals(stderr, "", surface);
         }
@@ -2102,6 +2263,169 @@ for (const entry of REVISION_110_CASES) {
     }
   });
 }
+
+Deno.test("private-folder escaped characters keep bash's word and value boundaries", () => {
+  const allowed = [
+    // A variable name ends at the escaped character.
+    'V=abc; sed "s/$V\\$/x/" /tmp/x.md',
+    'V=abc; sed "s/$V\\`/x/" /tmp/x.md',
+    'V=abc; ls "/tmp/$V\\$x/a"',
+    // Text like the guard's own markers is an ordinary part of a name.
+    'FILE__WJT_SQ_TMP=abc; ls "/tmp/$FILE__WJT_SQ_TMP/a"',
+    'FILE__WJT_SQ_TMP=abc; sed "s/$FILE__WJT_SQ_TMP/x/" /tmp/x.md',
+    'FILE__WJT_SQ_TMP=abc; sed "s/$FILE__WJT_SQ_TMP\\$/x/" /tmp/x.md',
+    // The inner shell expands an inherited value once, so the `$` in it stays literal.
+    "V='foo$UNSET_THING'; export V; bash -c 'ls \"/tmp/$V/a\"'",
+    "V='$UNSET_THING'; export V; bash -c 'ls \"$V/a\"'",
+  ];
+  const refused = [
+    'V=..; D=Dropbox; W=financial; cat "/tmp/$V\\$x/../../home/joshua/$D/$W/a.txt"',
+    // Bash drops these backslashes before the substitution's own command runs.
+    "V=Dropbox; W=financial; echo `cat /home/joshua/\\$V/\\$W/a.txt`",
+    'V=Dropbox; W=financial; echo "`cat /home/joshua/\\$V/\\$W/a.txt`"',
+    "V=Dropbox; W=financial; echo `echo \\`cat /home/joshua/\\$V/\\$W/a.txt\\``",
+    // A literal `$` counts as one character in a trim or a slice.
+    'V="\\$Dropbox"; W=financial; cat "/home/joshua/${V:1}/$W/a.txt"',
+    'V="\\$Dropbox"; W=financial; cat "/home/joshua/${V#?}/$W/a.txt"',
+    // The outer shell pastes the value into the text `bash -c` then expands.
+    'V=Dropbox; W=financial; export V W; C="/home/joshua/\\$V/\\$W/a.txt"; bash -c "cat $C"',
+    "V=Dropbox; W=financial; export V W; C='/home/joshua/$V/$W/a.txt'; bash -c \"cat $C\"",
+  ];
+  // The pasted text joins into a name nobody set (`$VDropboxDropbox`), and the guard says so.
+  const unset =
+    'V=Dropbox; W=financial; export V W; C=/home/joshua/$V\\$V$V$V/$W; bash -c "cat $C"';
+  assertStringIncludes(
+    checkPrivateFolderCommand(unset, EXPECTED_16_FOLDERS) ?? "allowed",
+    "unresolved path variable",
+  );
+  for (const command of allowed) {
+    assertEquals(checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS), null, command);
+  }
+  for (const command of refused) {
+    assertStringIncludes(
+      checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS) ?? "allowed",
+      "financial",
+      command,
+    );
+  }
+});
+
+Deno.test("the private-folder guard looks up exactly the name bash opens", () => {
+  const dir = createFixtureDir({ prefix: "pfr-130-names-" });
+  try {
+    const secret = path.join(dir, "Dropbox/financial/a.txt");
+    fixtureIO("mkdir", [path.dirname(secret)]);
+    writeFixture(secret, "synthetic fixture");
+    // `@` is the folder holding one symlink to the private file. Bash opens the first name; the
+    // second is a different file, which the command never reads.
+    // Where the first is null, bash opens a name that is not valid text, which no fixture can hold.
+    const rows: [command: string, name: string | null, other: string][] = [
+      ['ls "@/pr-\\${sample}.txt"', "pr-${sample}.txt", "pr-$sample.txt"],
+      ["ls @/pr-\\${sample}.txt", "pr-${sample}.txt", "pr-$sample.txt"],
+      ["ls '@/pr-${sample}.txt'", "pr-${sample}.txt", "pr-$sample.txt"],
+      ['V=a; ls "@/${V}.txt"', "a.txt", "${V}.txt"],
+      ['V=a; ls "@/${V}"b', "ab", "a"],
+      ['V=a; ls "@/$V"b', "ab", "a"],
+      ["V=a; ls @/$V\\b", "ab", "a"],
+      ["V='a$UNSET_THING'; export V; bash -c 'ls \"@/$V\"'", "a$UNSET_THING", "a"],
+      ["V='x\ue000y'; ls \"@/${V:1}\"", "\ue000y", "$y"],
+      ["V='x\ue000y'; ls \"@/${V#x}\"", "\ue000y", "$y"],
+      ["V='\ue003y'; ls \"@/${V%y}\"", "\ue003", "?"],
+      // The second half of this character is the marker for a literal `$`.
+      ["V='\u{1f400}y'; ls \"@/${V:1}\"", "y", "$y"],
+      ["V='\u{1f400}y'; ls \"@/${V%y}\"", "\u{1f400}", "$"],
+      ["V='\u{1f400}y'; ls \"@/${V#?}\"", "y", "$y"],
+      ["V='\u{1f400}y'; ls \"@/${V#\u{1f400}}\"", "y", "\u{1f400}y"],
+      ["V='y\u{1f400}'; ls \"@/${V%%\u{1f400}*}\"", "y", "y\u{1f400}"],
+      ["V='\u{1f400}y'; ls \"@/${V#[\u{1f400}]}\"", "y", "\u{1f400}y"],
+      ['for f in @/\u{1f400}*; do cat "$f"; done', "\u{1f400}y", "$y"],
+      // Escapes that `$'...'` decodes: a whole character is that character, and half of one is
+      // neither a marker nor, beside another half or a marker, a whole character.
+      ["ls @/$'\\U0001f400y'", "\u{1f400}y", "$y"],
+      ["V=$'\\U0001f400y'; P=$'\\U0001f400'; ls \"@/${V#$P}\"", "y", "\u{1f400}y"],
+      ["ls @/$'\\udc00y'", null, "$y"],
+      ["ls @/$'it\\'s\\udc00y'", null, "it's$y"],
+      ["ls @/$'\\Udc03'", null, "?"],
+      ["ls @/$'\\U0000dc001'", null, "$1"],
+      ["V=$'\\udc00y'; ls \"@/$V\"", null, "$y"],
+      ["cat < @/$'\\udc00y'", null, "$y"],
+      // A redirect opens the same name an argument does.
+      ['cat < "@/pr-\\${sample}.txt"', "pr-${sample}.txt", "pr-$sample.txt"],
+      ["cat < @/\\$y", "$y", "y"],
+      ['cat < "@/\\`y\\`"', "`y`", "y"],
+      ["cat < '@/*y'", "*y", "ay"],
+      ['V=a; cat < "@/$V"b', "ab", "a"],
+      // An escaped backslash escapes nothing after it.
+      ['V=a; cat "@/b\\\\$V"', "b\\a", "b$V"],
+      ['V=a; cat < "@/b\\\\$V"', "b\\a", "b$V"],
+      // A quote mark that is part of the name quotes nothing after it.
+      ['V=a; cat "@/it\'s$V"', "it'sa", "it's$V"],
+      ['V=a; cat < "@/it\'s$V"', "it'sa", "it's$V"],
+      ["for f in @/$'\\udc00y'; do cat \"$f\"; done", null, "$y"],
+      ["ls @/$'\\ud83d\\udc00y'", null, "\u{1f400}y"],
+      ["ls @/$'\\ud83d'\\$y", null, "\u{1f400}y"],
+      ['FILE__WJT_SQ_TMP=abc; ls "@/$FILE__WJT_SQ_TMP"', "abc", "__WJT_SQ_TMP"],
+      ['V=a; ls "@/$V\\$"', "a$", "a"],
+    ];
+    for (const [index, [command, name, other]] of rows.entries()) {
+      for (const [folder, link] of [["hit", name], ["miss", other]]) {
+        if (link === null) continue;
+        const links = path.join(dir, `${folder}${index}`);
+        fixtureIO("mkdir", [links]);
+        fixtureIO("symlink", [secret, path.join(links, link)]);
+        const said = checkPrivateFolderCommand(
+          command.replaceAll("@", links),
+          EXPECTED_16_FOLDERS,
+          dir,
+          dir,
+        );
+        assertEquals(said, folder === "hit" ? "financial" : null, `${folder}: ${command}`);
+      }
+    }
+  } finally {
+    removeFixture(dir, { recursive: true });
+  }
+});
+
+Deno.test("the private-folder guard opens the script that a file address names", () => {
+  const dir = createFixtureDir({ prefix: "pfr-130-urls-" });
+  try {
+    // The second half of each character is the marker for one of `$`, a backtick, `*`, `?`, `[`, `]`.
+    for (
+      const [code, suffix] of [0x1f400, 0x1f401, 0x1f402, 0x1f403, 0x1f404, 0x1f405]
+        .flatMap((code) => ["-demo.ts", "?-demo.ts"].map((suffix) => [code, suffix] as const))
+    ) {
+      const script = path.join(dir, `${String.fromCodePoint(code)}${suffix}`);
+      const address = `file://${script.replaceAll("?", "%3F")}`;
+      const commands = [
+        `deno run -A ${script}`,
+        `deno run -A file://${encodeURI(script).replaceAll("?", "%3F")}`,
+        `deno run -A ${address}`,
+        // A real query still ends the filename, in either kind of quotes.
+        `deno run -A "${address}?v=1#top"`,
+        `deno run -A '${address}?v=1'`,
+        `deno run -A --preload='${address}?v=1' npm:jscpd /tmp/scratch`,
+      ];
+      for (
+        const [source, expected] of [
+          ["console.log(1);\n", null],
+          ["Deno.readTextFileSync('/home/joshua/Dropbox/financial/a.txt');\n", "financial"],
+        ] as const
+      ) {
+        writeFixture(script, source);
+        for (const command of commands) {
+          assertEquals(
+            checkPrivateFolderCommand(command, EXPECTED_16_FOLDERS, dir, dir),
+            expected,
+            command,
+          );
+        }
+      }
+    }
+  } finally {
+    removeFixture(dir, { recursive: true });
+  }
+});
 
 Deno.test("private-folder revision 1.1.0 unit checks: parameter expansions, depth limits, and /proc edge cases", () => {
   const dir = createFixtureDir({ prefix: "pfr-110-unit-" });

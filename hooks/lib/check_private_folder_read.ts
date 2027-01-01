@@ -184,6 +184,12 @@ function protectSingleQuotedMetachars(text: string): string {
   let quote = "";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
+    // Bash never expands a `$` or a backtick that a backslash escapes outside single quotes. The
+    // branches below consume `\\` as a pair, so only an odd backslash reaches one here.
+    if (quote !== "'" && ch === "\\" && (text[i + 1] === "$" || text[i + 1] === "`")) {
+      out += protectLiteral(text[++i]);
+      continue;
+    }
     if (quote === '"' && ch === "\\" && i + 1 < text.length) {
       const next = text[i + 1];
       // In double quotes, bash preserves '\' unless escaping '"', '\', '$', '`', or newline.
@@ -209,39 +215,61 @@ function protectSingleQuotedMetachars(text: string): string {
     if (ch === "'") {
       quote = "";
       out += ch;
-    } else if (ch === "$") out += "__WJT_SQ_DOLLAR__";
-    else if (ch === "`") out += "__WJT_SQ_BACKTICK__";
-    else if (ch === "*") out += "__WJT_SQ_STAR__";
-    else if (ch === "?") out += "__WJT_SQ_QMARK__";
-    else if (ch === "[") out += "__WJT_SQ_LBRACK__";
-    else if (ch === "]") out += "__WJT_SQ_RBRACK__";
-    else out += ch;
+    } else out += protectLiteral(ch);
   }
   return out;
 }
 
-// Each literal shell character and the placeholder that keeps it from being expanded or globbed.
-const QUOTED_LITERALS: [placeholder: string, literal: string][] = [
-  ["__WJT_SQ_DOLLAR__", "$"],
-  ["__WJT_SQ_BACKTICK__", "`"],
-  ["__WJT_SQ_STAR__", "*"],
-  ["__WJT_SQ_QMARK__", "?"],
-  ["__WJT_SQ_LBRACK__", "["],
-  ["__WJT_SQ_RBRACK__", "]"],
-];
+// Literal shell characters. Each has a placeholder that keeps it from being expanded or globbed: one
+// lone surrogate, which no valid text contains (the guard's inputs are made well formed first). So a
+// placeholder is never mistaken for a character or a name in the command, and counts as one
+// character. The u flag keeps the pattern off the halves of a real surrogate pair.
+const LITERAL_CHARACTERS = "$`*?[]";
+const FIRST_PLACEHOLDER = 0xdc00;
+const PLACEHOLDER = /[\uDC00-\uDC05]/gu;
 
 function unprotectSingleQuotedMetachars(text: string): string {
-  return QUOTED_LITERALS.reduce(
-    (out, [placeholder, literal]) => out.replaceAll(placeholder, literal),
-    text,
+  return text.replace(
+    PLACEHOLDER,
+    (placeholder) => LITERAL_CHARACTERS[placeholder.charCodeAt(0) - FIRST_PLACEHOLDER],
   );
 }
 
 // A name read from disk is literal text, so it carries the same placeholders as quoted text.
 function protectLiteral(text: string): string {
-  return QUOTED_LITERALS.reduce(
-    (out, [placeholder, literal]) => out.replaceAll(literal, placeholder),
-    text,
+  return text.replace(
+    /[$`*?[\]]/g,
+    (literal) => String.fromCharCode(FIRST_PLACEHOLDER + LITERAL_CHARACTERS.indexOf(literal)),
+  );
+}
+
+// One backslash escape, with the digits of the two kinds that name a character by its number.
+const ANSI_C_ESCAPE = /\\(?:u([0-9A-Fa-f]{1,4})|U([0-9A-Fa-f]{1,8})|[\s\S])/g;
+
+// The words of protected text. In `$'...'` the shared reader decodes an escape such as `\udc00` to
+// half of a surrogate pair, which would read as a placeholder. Bash writes bytes no filename read as
+// text can hold, so each such escape becomes the replacement character first.
+function shellWords(text: string): string[] {
+  return splitShellTokens(text.replace(
+    /\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'/g,
+    (part) =>
+      part.startsWith("$'")
+        ? part.replace(ANSI_C_ESCAPE, (escape, short?: string, long?: string) => {
+          const code = parseInt(short ?? long ?? "", 16);
+          return code >= 0xd800 && code <= 0xdfff ? "\\ufffd" : escape;
+        })
+        : part,
+  ));
+}
+
+// Each variable as `$NAME`, the form the path patterns read, or as `${NAME}` where the name would run
+// into the next characters once the quoting between them is gone (`"$V"x`, `$V\x`). It takes protected
+// text, where a `$` that is still there is one the shell expands.
+function normalizeVariables(text: string): string {
+  return text.replace(
+    /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?=["'\\]*([A-Za-z0-9_])?)/g,
+    (_, braced: string | undefined, bare: string, joined: string | undefined) =>
+      joined ? `\${${braced ?? bare}}` : `$${braced ?? bare}`,
   );
 }
 
@@ -286,26 +314,28 @@ function localFileAddresses(text: string): string {
   return text.replace(FILE_ADDRESS, localFileAddress);
 }
 
-// Characters the path checks would expand or glob, as the placeholders single quotes give them, so
-// one that percent-decoding produces stays literal.
-const DECODED_LITERAL: Record<string, string> = {
-  "24": "__WJT_SQ_DOLLAR__",
-  "60": "__WJT_SQ_BACKTICK__",
-  "2A": "__WJT_SQ_STAR__",
-  "3F": "__WJT_SQ_QMARK__",
-  "5B": "__WJT_SQ_LBRACK__",
-  "5D": "__WJT_SQ_RBRACK__",
-};
+// Stands for a placeholder while an address is parsed as a URL, which would replace the placeholder
+// itself. It is random, so no command can hold it.
+const URL_STAND_IN = crypto.randomUUID();
 
 // The path Deno and curl open for one file:// address. A single-quoted `?` is still a placeholder
 // in shell arguments, so it is read as the `?` that starts the query. A character the address
 // carries percent-encoded is a literal one in the filename, never a shell expansion.
 function localFileAddress(address: string): string {
-  const url = address.replaceAll("__WJT_SQ_QMARK__", "?").replace(
+  const url = address.replace(
+    PLACEHOLDER,
+    (found) => found === protectLiteral("?") ? "?" : found,
+  ).replace(
     /%(24|60|2A|3F|5B|5D)/gi,
-    (_, hex: string) => DECODED_LITERAL[hex.toUpperCase()],
+    (_, hex: string) => protectLiteral(String.fromCharCode(parseInt(hex, 16))),
   );
-  return fileUrlPath(url) ?? address.slice("file://".length);
+  const parsed = fileUrlPath(
+    url.replace(PLACEHOLDER, (found) => URL_STAND_IN + (found.charCodeAt(0) - FIRST_PLACEHOLDER)),
+  );
+  return parsed?.replace(
+    new RegExp(URL_STAND_IN + "([0-5])", "g"),
+    (_, index: string) => String.fromCharCode(FIRST_PLACEHOLDER + Number(index)),
+  ) ?? address.slice("file://".length);
 }
 
 // One shell argument's file:// addresses as local paths. An argument that is an address, or an
@@ -330,30 +360,37 @@ function namedSocket(text: string): boolean {
 function lookupPathVariable(name: string, context: InspectionContext): string | undefined {
   if (name === "HOME") return context.home;
   if (context.variables.has(name)) return context.variables.get(name);
-  return Deno.env.get(name) || undefined;
+  // The shell expands an inherited value once, so a `$` or a backtick in it is literal.
+  return Deno.env.get(name)?.replace(/[$`]/g, protectLiteral) || undefined;
 }
 
-function globToPatternSource(glob: string): string {
+/** A glob as the expression for the text it matches. A placeholder matches only its character. */
+function globToRegExp(glob: string): RegExp {
   let out = "";
   for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i];
+    // A whole character: the second half of a surrogate pair alone would read as a placeholder.
+    const ch = String.fromCodePoint(glob.codePointAt(i)!);
+    i += ch.length - 1;
+    const close = ch === "[" ? glob.indexOf("]", i + 1) : -1;
     if (ch === "*") out += "[\\s\\S]*";
     else if (ch === "?") out += "[\\s\\S]";
-    else if (ch === "[") {
-      const close = glob.indexOf("]", i + 1);
-      if (close > i + 1) {
-        let cls = glob.slice(i + 1, close);
-        if (cls.startsWith("!")) cls = "^" + cls.slice(1);
-        out += `[${cls}]`;
-        i = close;
-        continue;
-      }
-      out += "\\[";
+    else if (close > i + 1) {
+      const [, negated, members] = /^([!^]?)([\s\S]*)$/.exec(glob.slice(i + 1, close))!;
+      out += `[${negated && "^"}${members.replace(/\\?([\s\S])/gu, globClassMember)}]`;
+      i = close;
     } else {
-      out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      out += unprotectSingleQuotedMetachars(ch).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
   }
-  return out;
+  return new RegExp(`^${out}$`, "u");
+}
+
+// One member of a bracket expression. An unquoted `-` still makes a range.
+function globClassMember(member: string, character: string): string {
+  const literal = unprotectSingleQuotedMetachars(character);
+  return /[\\\]^[]/.test(literal) || (literal === "-" && member !== character)
+    ? `\\${literal}`
+    : literal;
 }
 
 function stripAffixGlob(
@@ -361,43 +398,33 @@ function stripAffixGlob(
   op: "%" | "%%" | "#" | "##",
   pat: string,
 ): string {
-  const regex = new RegExp(`^${globToPatternSource(pat)}$`);
-  if (op === "%") {
-    for (let i = val.length; i >= 0; i--) {
-      if (regex.test(val.slice(i))) return val.slice(0, i);
-    }
-    return val;
-  }
-  if (op === "%%") {
-    for (let i = 0; i <= val.length; i++) {
-      if (regex.test(val.slice(i))) return val.slice(0, i);
-    }
-    return val;
-  }
-  if (op === "#") {
-    for (let i = 0; i <= val.length; i++) {
-      if (regex.test(val.slice(0, i))) return val.slice(i);
-    }
-    return val;
-  }
-  for (let i = val.length; i >= 0; i--) {
-    if (regex.test(val.slice(0, i))) return val.slice(i);
-  }
-  return val;
+  const regex = globToRegExp(pat);
+  // A placeholder is as long as its character, so a position means the same in both strings.
+  const plain = unprotectSingleQuotedMetachars(val);
+  const suffix = op.startsWith("%");
+  const shortest = op.length === 1;
+  // Bash counts whole characters, so none is cut in half.
+  const cuts = [0];
+  for (const ch of plain) cuts.push(cuts.at(-1)! + ch.length);
+  if (suffix === shortest) cuts.reverse();
+  const cut = cuts.find((at) => regex.test(suffix ? plain.slice(at) : plain.slice(0, at)));
+  if (cut === undefined) return val;
+  return suffix ? val.slice(0, cut) : val.slice(cut);
 }
 
-function sliceBashSubstring(val: string, offsetRaw: string, lenRaw?: string): string | null {
+function sliceBashSubstring(value: string, offsetRaw: string, lenRaw?: string): string | null {
+  const val = Array.from(value);
   const offTrim = offsetRaw.trim();
   const offset = Number(offTrim);
   if (!offTrim || !Number.isInteger(offset)) return null;
   const start = offset < 0 ? Math.max(val.length + offset, 0) : offset;
-  if (lenRaw === undefined) return val.slice(start);
+  if (lenRaw === undefined) return val.slice(start).join("");
   const lenTrim = lenRaw.trim();
   const len = Number(lenTrim);
   if (!lenTrim || !Number.isInteger(len)) return null;
-  if (len >= 0) return val.slice(start, start + len);
+  if (len >= 0) return val.slice(start, start + len).join("");
   const end = Math.max(val.length + len, 0);
-  return start <= end ? val.slice(start, end) : "";
+  return start <= end ? val.slice(start, end).join("") : "";
 }
 
 function findClosingBrace(text: string, openBraceIdx: number): number {
@@ -772,7 +799,7 @@ function privatePath(value: string, context: InspectionContext, allowRoot = fals
       if (folder.includes(CMD_VALUE)) {
         throw new Error("cannot resolve Dropbox folder from command output");
       }
-      if (!ALLOWED_FOLDERS.has(folder)) return folder;
+      if (!ALLOWED_FOLDERS.has(folder)) return unprotectSingleQuotedMetachars(folder);
     }
     if (hasCmdValue) {
       for (const home of homes) {
@@ -963,9 +990,7 @@ function pathOperands(argv: string[], context: InspectionContext): string[] {
       // Only an unresolved variable is unsafe; an end-of-line regex anchor is literal.
       try {
         pattern = pattern.replace(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/g, (_, name: string) => {
-          const value = name === "HOME"
-            ? context.home
-            : context.variables.get(name) ?? Deno.env.get(name);
+          const value = lookupPathVariable(name, context);
           if (!value) throw new Error("unresolved sed pattern variable");
           return value;
         });
@@ -1027,36 +1052,6 @@ function inspectFile(
   );
 }
 
-function globSegmentToRegExp(segment: string): RegExp {
-  let pattern = "^";
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i];
-    // A quoted or percent-decoded character matches only itself.
-    const quoted = QUOTED_LITERALS.find(([placeholder]) => segment.startsWith(placeholder, i));
-    if (quoted) {
-      pattern += quoted[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      i += quoted[0].length - 1;
-      continue;
-    }
-    if (ch === "*") pattern += ".*";
-    else if (ch === "?") pattern += ".";
-    else if (ch === "[") {
-      const close = segment.indexOf("]", i + 1);
-      if (close > i + 1) {
-        let cls = segment.slice(i + 1, close);
-        if (cls.startsWith("!")) cls = "^" + cls.slice(1);
-        pattern += `[${cls}]`;
-        i = close;
-        continue;
-      }
-      pattern += "\\[";
-    } else {
-      pattern += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    }
-  }
-  return new RegExp(pattern + "$");
-}
-
 function isDirEntry(dir: string, entry: Deno.DirEntry): boolean {
   if (entry.isDirectory) return true;
   if (!entry.isSymlink) return false;
@@ -1090,7 +1085,7 @@ function expandWildcardWord(rawWord: string, context: InspectionContext): string
       prefixes = next;
       continue;
     }
-    const regex = globSegmentToRegExp(seg);
+    const regex = globToRegExp(seg);
     const includeHidden = seg.startsWith(".");
     for (const prefix of prefixes) {
       // The directory on disk has the quoted characters themselves, not their placeholders.
@@ -1258,7 +1253,7 @@ function inspectLiteralLoop(
     .replaceAll(/__WJT_SUBSTITUTION_\d+__/g, "");
 
   const words: string[] = [];
-  for (const token of splitShellTokens(normalizedList)) {
+  for (const token of shellWords(normalizedList)) {
     let candidate = token;
     if (token.includes("$")) {
       try {
@@ -1284,7 +1279,7 @@ function inspectLiteralLoop(
           words.push(...expandWildcardWord(word, context));
         }
       } else {
-        words.push(unprotectSingleQuotedMetachars(word));
+        words.push(word);
       }
     }
   }
@@ -1357,7 +1352,10 @@ function shellSubstitutions(text: string): { text: string; commands: string[] } 
         else if (text[end] === "`") break;
       }
       if (end === text.length) throw new Error("unterminated backtick");
-      commands.push(text.slice(i + 1, end));
+      // Bash removes these backslashes before it runs the command, so `\$V` in it is expanded.
+      commands.push(
+        text.slice(i + 1, end).replace(quote ? /\\([$`\\"])/g : /\\([$`\\])/g, "$1"),
+      );
       result += `$?__WJT_SUBSTITUTION_${commands.length - 1}__`;
       i = end;
       continue;
@@ -1589,7 +1587,10 @@ function shellSyntax(text: string): { text: string; patterns: string[]; redirect
         else if (/[\s;&|()<>]/.test(c)) break;
       }
       if (targetQuote || start === i) throw new Error("unreadable redirection target");
-      const target = splitShellTokens(text.slice(start, i))[0];
+      // Protected while its quotes and backslashes are still there, exactly as an argument is.
+      const target = shellWords(
+        normalizeVariables(protectSingleQuotedMetachars(text.slice(start, i))),
+      )[0];
       // Here-strings are data; >&file still opens a path, whereas >&1 copies a descriptor.
       if (redirect[0] === "<<<") result += keepPattern(text.slice(start, i));
       else if (
@@ -1678,10 +1679,7 @@ function inspectShell(
     if (denied) return denied;
   }
 
-  const text = withoutWebAddresses(shellLines.join("\n"), false).replace(
-    /\$\{([A-Za-z_][A-Za-z0-9_]*)\}(?![A-Za-z0-9_])/g,
-    (_, name) => `$${name}`,
-  );
+  const text = withoutWebAddresses(shellLines.join("\n"), false);
   const loop = inspectLiteralLoop(text, context, depths);
   if (loop.found) return loop.denied;
   const substitutions = shellSubstitutions(text);
@@ -1708,7 +1706,7 @@ function inspectShell(
     context = { ...parentContext, variables: new Map(parentContext.variables) };
     const named = checkCommandForPrivateFolder(segment, context.folders);
     if (named) return named;
-    const rawTokens = splitShellTokens(protectSingleQuotedMetachars(segment));
+    const rawTokens = shellWords(normalizeVariables(protectSingleQuotedMetachars(segment)));
     // Each argument's file:// addresses become the paths Deno and curl open, once the shell's
     // argument boundaries are fixed.
     const tokens = rawTokens.map(replaceSubstitutions).map(localFileArgument)
@@ -1739,9 +1737,7 @@ function inspectShell(
     for (const token of rawTokens) {
       const redirect = /^__WJT_REDIRECT_(\d+)__$/.exec(token);
       if (!redirect) continue;
-      const target = replaceSubstitutions(
-        protectSingleQuotedMetachars(syntax.redirects[Number(redirect[1])]),
-      );
+      const target = replaceSubstitutions(syntax.redirects[Number(redirect[1])]);
       const denied = privatePath(target, context);
       if (denied) return denied;
     }
@@ -1790,7 +1786,7 @@ function inspectShell(
     if (resolved.kind === "cap-exceeded") throw new Error("wrapper nesting limit");
     if (resolved.kind === "nested") {
       const denied = inspectShell(
-        unprotectSingleQuotedMetachars(resolved.command),
+        nestedShellText(resolved.command, context),
         { ...context },
         { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
       );
@@ -1816,7 +1812,7 @@ function inspectShell(
       const inline = argv.findIndex((arg) => /^-[a-z]*c[a-z]*$/.test(arg));
       if (inline >= 0 && argv[inline + 1]) {
         const denied = inspectShell(
-          unprotectSingleQuotedMetachars(argv[inline + 1]),
+          nestedShellText(argv[inline + 1], context),
           { ...context },
           { scriptDepth: depths.scriptDepth, shellDepth: depths.shellDepth + 1 },
         );
@@ -1927,6 +1923,21 @@ function inspectShell(
   return null;
 }
 
+/**
+ * The text `bash -c` runs. The outer shell first pastes its variables' values into it, and the inner
+ * shell then expands a literal `$` in them. A variable the inner shell expands itself keeps its
+ * placeholders in the context, because the shell never expands a value twice.
+ */
+function nestedShellText(argument: string, context: InspectionContext): string {
+  let pasted = argument;
+  try {
+    pasted = expandVariablesText(argument, context, new Set(), false);
+  } catch {
+    // A value built from itself stays as written, and is refused where a path uses it.
+  }
+  return unprotectSingleQuotedMetachars(pasted);
+}
+
 /** Every argument, at any depth, whose whole string value is a path (dropbox-guards-design.md). */
 export function collectWholeStringPaths(val: unknown, out: string[]): void {
   if (typeof val === "string") {
@@ -2011,13 +2022,14 @@ export function checkUntranslatedAgyCall(
   }
   let paths: string[];
   try {
-    paths = collectUntranslatedArgumentPaths(toolInput as Record<string, unknown>, sourceTool);
+    paths = collectUntranslatedArgumentPaths(toolInput as Record<string, unknown>, sourceTool)
+      .map((value) => value.toWellFormed());
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     return `${COULD_NOT_READ_REFUSAL} (${msg})`;
   }
   const context: InspectionContext = {
-    cwd,
+    cwd: cwd.toWellFormed(),
     home,
     folders: [],
     variables: new Map(),
@@ -2066,8 +2078,8 @@ export function checkPrivateFolderCommand(
 ): string | null {
   try {
     return inspectShell(
-      command,
-      { cwd, home, folders, variables: new Map(), scripts: new Set() },
+      command.toWellFormed(),
+      { cwd: cwd.toWellFormed(), home, folders, variables: new Map(), scripts: new Set() },
       { scriptDepth: 0, shellDepth: 0 },
     );
   } catch (error) {
