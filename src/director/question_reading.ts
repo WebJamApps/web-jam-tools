@@ -86,12 +86,63 @@ const targetOf = ({ pullRequest, assignment }: PendingQuestion): string | undefi
     ? `pr:${pullRequest.repository}#${pullRequest.number}`.toLowerCase()
     : assignment?.toLowerCase();
 
+/** One number or a range, as in "1 to 2", "1-2" or "between 1 and 2". */
+const AMOUNTS = String.raw`\d+(?:\s*(?:to|or|through|[-–—/]|(?<=\bbetween\s+\d+\s+)and)\s*` +
+  String.raw`(?:\d+|two|three|four|five|more|so)\b)*(?:\s+and\s+a\s+half\b)?`;
+/** Words that can stand between a number and what it counts. */
+const COUNT_GAP = String.raw`(?:\s*-\s*|\s+)(?:(?:more|extra|additional|full|whole|single|small|` +
+  String.raw`short|quick|new|last|final|clean|fresh|business|working|failed|separate|different)` +
+  String.raw`[\s-]+){0,2}`;
+/** What only a number counts. Pull requests and issues are left out, because they are work. */
+const UNITS = `(?:(?:${
+  [
+    "min(?:ute)?|hour|hr|day|night|week|weekend|month|year|percent|dollar|token",
+    "commit|file|line|change|comment|question|thing|reason|step|round|turn",
+    "worker|helper|agent|model|reviewer|person|session|terminal|tab",
+    "error|failure|warning|bug|conflict|finding|suggestion",
+  ].join("|")
+})s?|secs?|seconds|h|am|pm|a\\.m|p\\.m|o['’]clock)`;
+/** What a number counts or a pull request does, as in "with 1 retry" and "let 1 retry". */
+const ACTS = "(?:run|test|review|fix|build|check|push|pass|merge|attempt)";
+const MONTHS = "(?:(?:jan|febr?)(?:uary)?|mar(?:ch)?|apr(?:il)?|june?|july?|aug(?:ust)?|" +
+  "(?:sept?|octo?|nov|dec)(?:(?:em)?ber)?)";
+const UNIT_COUNT = String.raw`${AMOUNTS}${COUNT_GAP}${UNITS}\b`;
+const ACT_COUNT = String.raw`1${COUNT_GAP}(?:${ACTS}|(?:re)?try)\b`;
+/** What makes the number after it the work itself, as in "let 1 run" or "give 1 more time". */
+const ACTS_ON = String.raw`\b(?:let|have|make|give|assign|send|hand|do|does|can|could|should|` +
+  String.raw`will|would|must|may|allow(?=\s+\d+\s+more\s+time\b))\s+`;
+const CLAUSE_START = String.raw`(?:^|[.,;:!?()/|\n–—]|\b(?:and|but|or|then|so))\s*`;
+/** An amount, a time or a numbered thing other than work, as in "1 to 2 hours" or "tab 1". */
+const AMOUNT = new RegExp(
+  String.raw`(?<![\w.:#-])(?:${
+    [
+      // "Move 1 to 2 days from now" is about pull request 1.
+      String.raw`(?<!\b(?:move|delay|shift|push|bump)\s+(?=\d+\s+to\b))${UNIT_COUNT}`,
+      `(?<!${ACTS_ON})${ACT_COUNT}`,
+      String.raw`(?<!${ACTS_ON})(?:\d+\s+(?:more|of)|1\s+time|\d+\s+times(?!\s+out\b))\b`,
+      // "2 first and 1 second" puts them in order.
+      String.raw`(?<=\b(?:in|within|wait|another)\s+)1\s+(?:second|go)\b`,
+      // "2 runs on Terra" can start a clause about pull request 2, and so can any "1 runs".
+      `(?<!${CLAUSE_START})${AMOUNTS}` +
+      String.raw`(?<!\b1)${COUNT_GAP}(?:${ACTS}e?s|(?:re)?tries)\b`,
+      String.raw`\d+\s+${MONTHS}\b`,
+      String.raw`\d+/\d+/\d{2,4}\b`,
+    ].join("|")
+  })|` +
+    String.raw`\b(?:tab|window|pane|step|phase|part|round|version|tier|level|priority|effort|` +
+    String.raw`line|section|may|${MONTHS})\.?\s+\d+\b`,
+  "gi",
+);
+
 /**
  * Pull requests and issues that a text names, with any more numbers listed after one. A link counts
  * whole, from any label or scheme in front of it to the page or comment at its end.
  */
-const NAMED =
-  /(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[(?<label>[^[\]\n]{0,300})\]\()?(?:https?:\/\/)?(?:www\.)?github\.com\/(?<url>[\w.-]+\/[\w.-]+)\/(?<path>pull|issues)\/(?<a>\d+)(?:\/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?(?:\s+"[^"\n]*"(?=\)))?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)\s*(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:\/[\w.-]+)?)#(?<b>\d+)/gi;
+const NAMED = new RegExp(
+  String
+    .raw`(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[(?<label>[^[\]\n]{0,300})\]\()?(?:https?://)?(?:www\.)?github\.com/(?<url>[\w.-]+/[\w.-]+)/(?<path>pull|issues)/(?<a>\d+)(?:/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?(?:\s+"[^"\n]*"(?=\)))?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)(?:\s*|(?<=(?:^|[^\w./-])(?:PRs?|issues?))-)(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?(?!${UNIT_COUNT}|${ACT_COUNT})\d+)*)|(?<repo>\w[\w.-]*(?:/[\w.-]+)?)#(?<b>\d+)`,
+  "gi",
+);
 
 /** His words without the marks that only change how they look, such as bold or code. */
 const unformatted = (text: string): string =>
@@ -108,7 +159,7 @@ interface Span {
   repo?: string;
   kind?: "pr" | "issue";
   link: boolean;
-  /** Its number and its link, or the link's own label, name different work. */
+  /** Its number and its link name different work. */
   conflict: boolean;
   /** It leaves a choice between its numbers, as in "PRs 1 or 2". */
   choice: boolean;
@@ -220,7 +271,7 @@ const BARE_LABEL =
 function spans(text: string): Span[] {
   const found: Span[] = [];
   for (const match of text.matchAll(NAMED)) {
-    const { url, path, a, label, repo, b, kind, c, more } = match.groups!;
+    const { url, path, a, repo, b, kind, c, more } = match.groups!;
     const word = (path ?? kind)?.toLowerCase(), name = (url ?? repo)?.toLowerCase();
     const item: Span = {
       start: match.index,
@@ -233,11 +284,6 @@ function spans(text: string): Span[] {
       conflict: false,
       choice: OR.test(more ?? ""),
     };
-    const labels: (Work & { choice?: boolean })[] = label ? spans(label) : [];
-    if (/^\W*\d+\W*$/.test(label ?? "")) labels.push({ numbers: [Number(label!.match(/\d+/))] });
-    // The link can only be one of the numbers that its label leaves a choice between.
-    item.conflict = labels.some((named) => named.choice || !sameWork(named, item)) ||
-      /^\W*\d+\W+n?or\W+\d+\W*$/i.test(label ?? "");
     const last = found.at(-1), gap = text.slice(last?.end ?? 0, item.start);
     const bare = item.link && BARE_LABEL.exec(gap);
     if (bare) {
@@ -273,6 +319,7 @@ function spans(text: string): Span[] {
   return found;
 }
 
+const blank = (words: string): string => "_".repeat(words.length);
 /** His words with every mention blanked out, so that nothing inside a link is read as a word. */
 const masked = (text: string): string =>
   spans(text).reduce(
@@ -446,9 +493,48 @@ const listedIn = (question: string): number[] =>
 const withoutChoices = (text: string, question: string): string =>
   text.replace(OPTION, (label, number) => listedIn(question).includes(Number(number)) ? "" : label);
 
-/** A plain number that is no time, amount, version or list marker, as in "hold 2" or "1 or 2". */
-const PLAIN_NUMBER =
-  /(?<![\w.:#-])(?<!^\s*(?=\d+[.)]\s))\d+\b(?!\s*(?:[%:]\s*\d|%|(?:more|of|hours?|hrs?|h|minutes?|mins?|days?|weeks?|times?|am|pm|commits?|files?|tests?)\b)|\.\d)/gim;
+/** A plain number that is no clock time, percentage, version or list marker, as in "hold 2". */
+const PLAIN_NUMBER = /(?<![\w.:#$]|\w-)(?<!^\s*(?=\d+[.)]\s))\d+\b(?!\s*(?:[%:]\s*\d|%)|\.\d)/gim;
+
+/** The numbers that can name work on their own, and where they stand. */
+function plainNumbers(text: string): { number: number; start: number; end: number }[] {
+  const words = text.replace(NAMED, blank).replace(AMOUNT, blank);
+  const named = spans(text).map(({ start }) => start);
+  return [...words.matchAll(PLAIN_NUMBER)].filter(({ index }) => {
+    const before = words.slice(0, index);
+    return !named.includes(index) && !EXCLUDED.test(before) && !ASIDE.test(before);
+  }).map(({ 0: digits, index }) => ({
+    number: Number(digits),
+    start: index,
+    end: index + digits.length,
+  }));
+}
+
+/**
+ * A reply as its checks read it: without formatting or the question's own choices. A link whose
+ * label names more or other work than the link becomes plain text, with the link after its own
+ * number. Its label then means what the same words mean anywhere else.
+ */
+function wordsOf({ text }: JoshMessage, { question, open }: ReplyEvidence): string {
+  const targets = [targetOf(question), ...open.map(({ target }) => target)];
+  return withoutChoices(unformatted(text), question.text).replace(NAMED, (...match) => {
+    const [name] = match, { label, url } = match.at(-1) as Record<string, string | undefined>;
+    if (!label || !url) return name;
+    const at = name.indexOf("["), [link] = /[^\s)]+/.exec(name.slice(at + label.length + 3))!;
+    const [work] = spans(link), named = spans(label), numbers = plainNumbers(label);
+    const same = (item: Work) => item.numbers.length === 1 && sameWork(item, work);
+    const others = numbers.filter(({ number }) => !same({ numbers: [number] }));
+    const more = named.some((item) => !same(item)) || /^\W*\d+\W*$/.test(label) && others.length ||
+      others.some(({ number }) =>
+        targets.some((target) => target && about({ numbers: [number] }, target))
+      );
+    if (!more) return name;
+    const own = named.find((item) => sameWork(item, work)) ??
+      numbers.find(({ number }) => same({ numbers: [number] }));
+    const end = own?.end ?? label.length;
+    return `${name.slice(0, at)}${label.slice(0, end)} (${link})${label.slice(end)}`;
+  });
+}
 
 /** The pull requests and issues that the other open questions are about. */
 const otherTargets = ({ question, open }: ReplyEvidence): string[] =>
@@ -457,11 +543,9 @@ const otherTargets = ({ question, open }: ReplyEvidence): string[] =>
 /** Whether a plain number that is no choice here is another open question's work. */
 function numbersOther(text: string, evidence: ReplyEvidence): boolean {
   const choices = listedIn(evidence.question.text), others = otherTargets(evidence);
-  return [...masked(text).matchAll(PLAIN_NUMBER)].some(({ 0: digits, index }) => {
-    const before = text.slice(0, index), number = Number(digits);
-    return !choices.includes(number) && !EXCLUDED.test(before) && !ASIDE.test(before) &&
-      others.some((target) => about({ numbers: [number] }, target));
-  });
+  return plainNumbers(text).some(({ number }) =>
+    !choices.includes(number) && others.some((target) => about({ numbers: [number] }, target))
+  );
 }
 
 /**
@@ -500,7 +584,7 @@ function directsOther(text: string, mine: Mention[], all: Mention[], evidence: R
  */
 function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
   const { question } = evidence;
-  const text = withoutChoices(unformatted(reply.text), question.text), all = mentions(text);
+  const text = wordsOf(reply, evidence), all = mentions(text);
   // A number and a link that disagree leave it open which work he means.
   if (all.some(({ conflict }) => conflict) || numbersOther(text, evidence)) return true;
   const own = [targetOf(question), question.assignment?.toLowerCase()].filter((target) =>
@@ -551,8 +635,8 @@ function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
  * though he was shown another question since. A comparison or a condition is not enough. Anything
  * that could also fit another open question leaves doubt, and work that he rules out does not.
  */
-function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvidence): boolean {
-  const text = withoutChoices(unformatted(reply.text), question.text);
+function namesTarget(reply: JoshMessage, evidence: ReplyEvidence): boolean {
+  const { question, open, messages } = evidence, text = wordsOf(reply, evidence);
   const target = targetOf(question), all = mentions(text);
   const said = all.filter(({ excluded, aside }) => !excluded && !aside);
   if (
@@ -566,11 +650,7 @@ function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvid
   ) return false;
   const number = Number(target.split("#")[1]);
   // Numbers on their own, as in "hold 2", can name the other work too.
-  const mentioned = [...masked(text).matchAll(/\b\d+\b/g)]
-    .filter(({ index }) => {
-      const before = text.slice(0, index);
-      return !EXCLUDED.test(before) && !ASIDE.test(before);
-    }).map(([digits]) => Number(digits));
+  const mentioned = plainNumbers(text).map((one) => one.number);
   const doubt = open.some((other) => {
     if (other.id === question.id) return false;
     if (mentions(other.text).some(({ numbers }) => numbers.includes(number))) return true;

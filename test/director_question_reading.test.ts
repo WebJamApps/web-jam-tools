@@ -5,13 +5,16 @@ import { judgeReply, type ReplyEvidence } from "../src/director/question_reading
 const REPO = "WebJamApps/web-jam-tools";
 const AT = "2027-01-01T12:00:00.000Z";
 
-/** Josh is asked about pull request 1, then about 2, and replies just after the second. */
-function evidence(number: 1 | 2, text: string): ReplyEvidence {
+/**
+ * Josh is asked about one pull request, then about another, and replies just after the second. They
+ * are 1 and 2 unless `numbers` says otherwise.
+ */
+function evidence(number: 1 | 2, text: string, numbers: number[]): ReplyEvidence {
   const question = (item: number) => ({
     id: `q${item}`,
     runId: "run",
-    text: `Who fixes PR ${item}?`,
-    target: `pr:${REPO}#${item}`.toLowerCase(),
+    text: `Who fixes PR ${numbers[item - 1]}?`,
+    target: `pr:${REPO}#${numbers[item - 1]}`.toLowerCase(),
   });
   return {
     runId: "run",
@@ -19,7 +22,7 @@ function evidence(number: 1 | 2, text: string): ReplyEvidence {
       id: `q${number}`,
       text: question(number).text,
       askedAt: AT,
-      pullRequest: { repository: REPO, number },
+      pullRequest: { repository: REPO, number: numbers[number - 1] },
     } as unknown as ReplyEvidence["question"],
     holds: "pull request",
     open: [question(1), question(2)],
@@ -34,11 +37,11 @@ function evidence(number: 1 | 2, text: string): ReplyEvidence {
 }
 
 /** The questions that the reply can settle. */
-function settles(text: string): number[] {
+function settles(text: string, numbers: number[]): number[] {
   return ([1, 2] as const).filter((number) => {
     const judgment = { digest: "d", reply: "codex/s/2", fits: [`q${number}`], reading: "Terra." };
     try {
-      return judgeReply(evidence(number, text), judgment, AT)?.answer?.text === text;
+      return judgeReply(evidence(number, text, numbers), judgment, AT)?.answer?.text === text;
     } catch {
       return false;
     }
@@ -46,8 +49,8 @@ function settles(text: string): number[] {
 }
 
 /** Checks every reply and names each one that settles something else. */
-function check(expected: number[], replies: string[]) {
-  const wrong = replies.map((text) => ({ text, settles: settles(text) }))
+function check(expected: number[], replies: string[], numbers = [1, 2]) {
+  const wrong = replies.map((text) => ({ text, settles: settles(text, numbers) }))
     .filter((item) => item.settles.join() !== expected.join());
   assertEquals(wrong, []);
 }
@@ -556,6 +559,168 @@ Deno.test("formatting and links never change what a reply about two pull request
     ...all(linked("and")),
     ...all([`[PR 2: wait 2 or 3 minutes](${TWO})`]),
   ]);
+});
+
+Deno.test("a link's label is read like the same words without the link", () => {
+  const TWO = URL_OF(2);
+  /** The same words on their own, and as the label of a link to pull request 2. */
+  const both = (label: string) =>
+    ["Use Terra for =", "For = use Terra", "Hold =", "=: Terra"].flatMap((order) =>
+      [label, `[${label}](${TWO})`, `[**${label}**](<${TWO}>)`, `**[${label}](${TWO})**`]
+        .map((words) => order.replace("=", words))
+    );
+  check([], [
+    ...[
+      "PRs 2 (or 1)",
+      "PR 2 (or 1)",
+      "PRs 2 vs 1",
+      "PRs 2 versus 1",
+      "PRs 2 or else 1",
+      "PRs 2, alternatively 1",
+      "PRs 2 | 1",
+      "#2 (or 1)",
+      "#2 vs 1",
+      "web-jam-tools#2 (or 1)",
+      "2 (or 1)",
+      "1 vs 2",
+      "PR 2 and hold 1",
+      "PR 2, then hold 1",
+    ].flatMap(both),
+    `Use Terra for PR 2 (or 1, see ${TWO})`,
+    `Use Terra for PR 2 ([PRs 2 (or 1)](${TWO}))`,
+    `[Use Terra for PR 2 and hold 1](${TWO})`,
+    `Use Terra for the first of [PRs 1 and 2](${TWO})`,
+    `For [PRs 1 and 2](${TWO}), use Terra for the first`,
+    `Use Terra for [#2 (or 1)](https://github.com/WebJamApps/other/pull/2)`,
+  ]);
+  // A label can also rule out other work, and a title can hold any words.
+  check([2], [
+    `Use Terra for [PRs 1 and 2](${TWO})`,
+    `Use Terra for [PR 2, not PR 1](${TWO})`,
+    `Use Terra for [PR 2 instead of PR 1](${TWO})`,
+    `Use Terra for [Stop retrying once the 3 logins fail](${TWO})`,
+  ]);
+  check([2], [
+    ...[
+      "PR 2",
+      "PR 2: wait 2 or 3 minutes",
+      "PR 2: wait 1 or 2 minutes",
+      "PR 2: add 1 retry",
+      "PR 2 (1 to 2 hours)",
+      "PR 2, not 1",
+      "PR 2: step 1",
+    ].map((label) => `Use Terra for [${label}](${TWO})`),
+    `Use Terra for PR 2. 1 (${URL_OF(1)}) is merged`,
+  ]);
+  // The first question, which he was shown before, is no different.
+  check([], [`Use Terra for [PR 1 (or 2)](${URL_OF(1)})`, `Use Terra for PR 1 (or 2)`]);
+});
+
+Deno.test("an amount, a time or a numbered thing is no other pull request", () => {
+  const amounts = [
+    "in 1 to 2 hours",
+    "in 1-2 hours",
+    "in 1–2 hours",
+    "in 1 or 2 hours",
+    "in between 1 and 2 hours",
+    "within 1 hour",
+    "in 1 more hour",
+    "in 1 or more hours",
+    "after a 1-hour break",
+    "for 1 full day",
+    "at 1 pm",
+    "at 1 o'clock",
+    "at 1:30",
+    "with 1 retry",
+    "with 1 more try",
+    "with 1 to 2 retries",
+    "with up to 1 retry",
+    "with at most 1 helper",
+    "and allow 1 retry",
+    "and give 1 hour",
+    "and give it 1 more hour",
+    "and push 1 commit",
+    "and delay 1 hour",
+    "and try 1 more time",
+    "and wait 1 second",
+    "after 1 test run",
+    "with 1 extra review",
+    "with 1 reviewer",
+    "in 1 go",
+    "in 1 and a half hours",
+    "on 1 January",
+    "on 1/2/2027",
+    "in tab 1",
+    "on January 1",
+    "on Jan. 1",
+    "starting with step 1",
+    "for $1",
+  ];
+  check([2], [
+    ...amounts.flatMap((amount) => [
+      `Use Terra for PR 2 ${amount}`,
+      `Use Terra for PR 2, ${amount}`,
+      `Use Terra for [PR 2](${URL_OF(2)}) ${amount}`,
+      `Use Terra ${amount}`,
+    ]),
+    "Use Terra for PR 2, 1 retry",
+    "Use Terra for PR-2, not PR-1",
+    "Use Terra for PR 2, the worktree is fix-pr-1",
+    "Use Terra for PR 2 - 1 to 2 hours",
+    "Use Terra for PR 2 (1 retry)",
+    "Hold PR 2 for 1 week",
+  ]);
+  // The same number still names the other pull request when it counts nothing.
+  check([], [
+    "Use Terra for PR 2 and hold 1",
+    "Use Terra for PR 2 or 1",
+    "Use Terra for PR 2 and hold 1 for 2 hours",
+    "Use Terra for PR 2 and hold 1 for an hour",
+    "Use Terra for PR 2 in 1 hour and hold 1",
+    "Use Terra for PR 2 with 1 retry or 1",
+    "Use Terra for PR 2 and let 1 run",
+    "Use Terra for PR 2 and move 1 to 2 days from now",
+    "Use Terra for PR 2 and let 1 retry",
+    "Use Terra for PR 2 and give 1 more time",
+    "Use Terra for PR 2 and allow 1 more time",
+    "Use Terra for PR 2 first and 1 second",
+    "Use Terra for PR 2, 1 runs on Luna",
+    "Use Terra for 2 or 1 runs on Luna",
+    "Use Terra for PR 2/1 runs on Luna",
+    "Use Terra for PR 2 and 1 goes to Luna",
+    "Use Terra for PR 2 and 1 should wait",
+    "Use Terra for PR 2, hold PR-1",
+    "Use Terra for PR 2 and 1 PR",
+    "Hold 1 and use Terra for PR 2 in 2 hours",
+  ]);
+  // A direct answer for the earlier question can hold an amount too.
+  check([1], [
+    "Use Terra for PR 1 in 2 hours",
+    "Use Terra for PR 1 in 1 to 2 hours",
+    "Use Terra for PR 1 with 2 retries",
+    "Use Terra for PR 1 at 2:30",
+  ]);
+  check([], [
+    "Use Terra for PR 1 and hold 2",
+    "Use Terra for PR 1, hold PR-2",
+    "Use Terra for PR 1/2 runs on Luna",
+  ]);
+});
+
+Deno.test("numbers with four digits are read the same way", () => {
+  const link = (label: string) => `[${label}](https://github.com/${REPO}/pull/2692)`;
+  check([2], [
+    "Use Terra for PR 2692 in 1 to 2 hours",
+    "Use Terra for PR 2692 with 1 retry",
+    `Use Terra for ${link("PR 2692: wait 2 or 3 minutes")}`,
+  ], [2681, 2692]);
+  check([], [
+    "Use Terra for PRs 2692 (or 2681)",
+    `Use Terra for ${link("PRs 2692 (or 2681)")}`,
+    `Use Terra for ${link("PRs 2692 vs 2681")}`,
+    "Use Terra for PR 2692 and hold 2681",
+    "Use Terra for PR 2692, 2681 runs on Luna",
+  ], [2681, 2692]);
 });
 
 Deno.test("one direction for both, or a passing mention, still settles the one shown", () => {

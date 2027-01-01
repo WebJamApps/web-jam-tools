@@ -2889,6 +2889,8 @@ for (const tool of QUESTION_HOSTS) {
         "Use Terra for **PR 1** or **PR 2**",
         // The number and the link name different pull requests.
         `Use Terra for [PR 2](https://github.com/${ORDERED_REPO}/pull/1)`,
+        // The link's label leaves a choice.
+        `Use Terra for [PRs 2 (or 1)](https://github.com/${ORDERED_REPO}/pull/2)`,
       ]
     ) {
       const reply = await run.say(text), reading = "Terra fixes it.";
@@ -2906,6 +2908,8 @@ for (const tool of QUESTION_HOSTS) {
     for (
       const text of [
         "For PR 2 use Terra",
+        "Use Terra for PR 2 in 1 to 2 hours",
+        "Use Terra for PR 2 with 1 retry",
         "web-jam-tools#2 goes to Terra",
         "Terra, same as PR 1",
         "use Terra once PR 1 is merged",
