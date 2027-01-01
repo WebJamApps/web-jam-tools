@@ -15,6 +15,7 @@ import {
   targetShares,
 } from "../src/backlog-groom/rank.ts";
 import { type CommandRunner } from "../src/shared/repos.ts";
+import { urgentEpicLimit } from "../src/shared/priority_settings.ts";
 
 function issue(number: number, changes: Partial<IssueFacts> = {}): IssueFacts {
   return {
@@ -533,6 +534,22 @@ function cliOptions(data = apiData(), input: unknown = judgments([issue(1)])) {
 }
 
 const cliArgs = ["--repo", "web-jam-tools", "--judgments", "judgments.json"];
+
+Deno.test("CLI rejects an invalid Urgent Epic limit before reading GitHub", async () => {
+  const options = cliOptions();
+  let reads = 0;
+  const code = await runRankCli(cliArgs, {
+    ...options,
+    urgentEpicLimit: () => urgentEpicLimit(() => "0"),
+    runner: () => {
+      reads++;
+      throw new Error("Unexpected GitHub read");
+    },
+  });
+  assertEquals(code, 1);
+  assertStringIncludes(options.errors[0], "WJT_MAX_URGENT_EPICS must be a positive safe integer");
+  assertEquals(reads, 0);
+});
 
 Deno.test("registered task reads its scoped input and executes the CLI with a local gh fixture", async () => {
   await Deno.mkdir("/tmp/backlog-groom", { recursive: true });

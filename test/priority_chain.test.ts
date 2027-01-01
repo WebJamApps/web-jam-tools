@@ -105,6 +105,24 @@ Deno.test("Priority: each repository admits three open Urgent Epics and refuses 
   for (const { id } of changes) assertStringIncludes(refused.conflicts[0], id);
 });
 
+Deno.test("Priority: a refused promotion names the edited Epic once and lists the incumbents", () => {
+  const holders = urgentEpics(1, 2, 3);
+  const candidate = issue(4, "High", { type: "Epic" });
+  const plan = checkPriorityChain(
+    [...holders, candidate],
+    [{ id: candidate.id, priority: "Urgent" }],
+    false,
+    3,
+  );
+  assertEquals(plan.steps, []);
+  assertEquals(plan.conflicts.length, 1);
+  assertStringIncludes(plan.conflicts[0], `${candidate.id} cannot be Urgent`);
+  assertStringIncludes(
+    plan.conflicts[0],
+    `reached by ${holders.map((epic) => epic.id).join(", ")}`,
+  );
+});
+
 Deno.test("Priority: switch releases the outgoing branch from leaves up before advancing the new branch", () => {
   const outgoing = issue(1, "Urgent", { type: "Epic" });
   const incoming = issue(2, "High", { type: "Epic" });

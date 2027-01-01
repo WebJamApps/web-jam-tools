@@ -64,6 +64,7 @@ function inspect(graph: Graph, limitPerRepo: number) {
   const order: PriorityIssue[] = [];
   const visiting = new Set<string>();
   const epics = new Map<string, PriorityIssue[]>();
+  const capacityLimited = new Set<string>();
   for (const issue of graph.values()) {
     if (counted(issue)) {
       const name = key(repo(issue.id));
@@ -111,7 +112,10 @@ function inspect(graph: Graph, limitPerRepo: number) {
     }
     if (issue.type === "Epic" && countsTowardEpicLimit(issue.labels)) {
       const conflict = fullRepository(issue);
-      if (conflict) cap("High", conflict);
+      if (conflict) {
+        cap("High", conflict);
+        if (limit.limitedBy === conflict && counted(issue)) capacityLimited.add(issue.id);
+      }
     }
     limits.set(issue.id, limit);
     order.push(issue);
@@ -131,7 +135,7 @@ function inspect(graph: Graph, limitPerRepo: number) {
       }
     }
   }
-  return { limits, order };
+  return { limits, order, capacityLimited };
 }
 
 interface Conflict {
@@ -237,8 +241,21 @@ export function checkPriorityChain(
   }
   let previous = conflicts(before, inspect(before, limitPerRepo).limits);
   const final = inspect(proposed, limitPerRepo);
+  // A promotion can put every incumbent over the same limit. Report that
+  // conflict on the new entrant, whose message already lists the incumbents.
+  // Keep every constraint in the graph for the write-order checks below.
+  const promotions = new Set(
+    [...final.capacityLimited]
+      .filter((id) => selected.has(key(id)) && !counted(get(before, id)))
+      .map((id) => key(repo(id))),
+  );
   const errors: string[] = [];
   for (const [id, error] of conflicts(proposed, final.limits)) {
+    if (
+      final.capacityLimited.has(id) && promotions.has(key(repo(id))) && counted(get(before, id))
+    ) {
+      continue;
+    }
     const worse = worsenedConflict(previous.get(id), error);
     if (worse) errors.push(worse);
     else if (selected.has(key(id)) || reachable.has(key(id))) errors.push(error.message);

@@ -1173,7 +1173,16 @@ export async function createIssueAndVerify(
 
     const prioMutation = priorityMutation(childNodeId, spec.node_id);
 
-    await checkCapacity();
+    try {
+      await checkCapacity();
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      throw new Error(
+        `Created ${outputUrl} and set its type to Epic. Priority and remaining links were not set. ` +
+          `Update the existing issue instead of filing it again. ${reason}`,
+        { cause },
+      );
+    }
     const pRes = await deps.runCmd(["gh", "api", "graphql", "-f", `query=${prioMutation}`]);
     if (pRes.code !== 0) {
       throw new Error(`Failed to set Priority field via GraphQL: ${pRes.stderr || pRes.stdout}`);

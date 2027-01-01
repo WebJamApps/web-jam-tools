@@ -2029,10 +2029,8 @@ function probeDeps(
   };
 }
 
-Deno.test("create-issue: a fourth counted Urgent Epic is refused before creation and in preview", async () => {
-  const { deps } = probeDeps("## What this builds\nBody", { code: 0, stderr: "" });
-  const run = deps.runCmd;
-  const rows = [1, 2, 3].map((number) => ({
+function urgentEpicRows(...numbers: number[]) {
+  return numbers.map((number) => ({
     number,
     state: "open",
     type: { name: "Epic" },
@@ -2043,6 +2041,28 @@ Deno.test("create-issue: a fourth counted Urgent Epic is refused before creation
       single_select_option: { name: "Urgent" },
     }],
   }));
+}
+
+function createUrgentEpic(deps: ExecDeps, dryRun = false) {
+  return realCreateIssueAndVerify(
+    {
+      title: "Epic capacity fixture",
+      type: "Epic",
+      priority: "Urgent",
+      author: TEST_AUTHOR,
+      labels: ["Terra"],
+      bodyFile: "/fixture.md",
+      dryRun,
+    },
+    deps,
+    APPROVE_ALL,
+  );
+}
+
+Deno.test("create-issue: a fourth counted Urgent Epic is refused before creation and in preview", async () => {
+  const { deps } = probeDeps("## What this builds\nBody", { code: 0, stderr: "" });
+  const run = deps.runCmd;
+  const rows = urgentEpicRows(1, 2, 3);
   deps.urgentEpicLimit = () => 3;
   deps.runCmd = (args) => {
     if (args[2]?.includes("?state=open&type=Epic")) {
@@ -2058,25 +2078,51 @@ Deno.test("create-issue: a fourth counted Urgent Epic is refused before creation
     }
     return run(args);
   };
-  const create = (dryRun: boolean) =>
-    realCreateIssueAndVerify(
-      {
-        title: "Epic capacity fixture",
-        type: "Epic",
-        priority: "Urgent",
-        author: TEST_AUTHOR,
-        labels: ["Terra"],
-        bodyFile: "/fixture.md",
-        dryRun,
-      },
-      deps,
-      APPROVE_ALL,
-    );
   for (const dryRun of [true, false]) {
-    await assertRejects(() => create(dryRun), Error, "limit of 3");
+    await assertRejects(() => createUrgentEpic(deps, dryRun), Error, "limit of 3");
   }
   rows.pop();
-  assertStringIncludes(await create(true), "dry run");
+  assertStringIncludes(await createUrgentEpic(deps, true), "dry run");
+});
+
+Deno.test("create-issue: a failed capacity recheck identifies the Epic that already exists", async () => {
+  for (const failure of ["limit of 1", "Cannot establish Priority facts"]) {
+    const { deps } = probeDeps("## What this builds\nBody", { code: 0, stderr: "" });
+    const run = deps.runCmd;
+    const events: string[] = [];
+    const url = "https://github.com/WebJamApps/web-jam-tools/issues/515";
+    const result = (stdout: string, code = 0) => Promise.resolve({ code, stdout, stderr: "" });
+    deps.urgentEpicLimit = () => 1;
+    deps.runCmd = (args) => {
+      const command = args.join(" ");
+      if (args[2]?.includes("?state=open&type=Epic")) {
+        events.push("check");
+        if (events.length === 1) return result("[[]]");
+        return failure === "limit of 1"
+          ? result(JSON.stringify([urgentEpicRows(1)]))
+          : result("", 1);
+      }
+      if (command.startsWith("gh issue create")) {
+        events.push("create");
+        return result(url);
+      }
+      if (command.includes("GetChildAndTypes") || command.includes("GetChildNodeId")) {
+        const repository = {
+          issue: { id: "child" },
+          issueTypes: { nodes: [{ id: "epic", name: "Epic" }] },
+        };
+        return result(JSON.stringify({ data: { repository } }));
+      }
+      if (command.includes("mutation")) {
+        events.push(command.includes("SetIssueType") ? "type" : "unexpected write");
+      }
+      return run(args);
+    };
+    const error = await assertRejects(() => createUrgentEpic(deps), Error, failure);
+    assertStringIncludes(error.message, `Created ${url}`);
+    assertStringIncludes(error.message, "Priority and remaining links were not set");
+    assertEquals(events, ["check", "create", "type", "check"]);
+  }
 });
 
 Deno.test("createIssueAndVerify writes the Authored-by footer as the last line, after ## Duplicate check", async () => {

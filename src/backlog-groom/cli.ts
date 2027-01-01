@@ -7,6 +7,7 @@ import { readSnapshot, repositoryFacts } from "./snapshot.ts";
 
 interface CliOptions {
   runner?: CommandRunner;
+  urgentEpicLimit?: () => number;
   readTextFile?: (path: string) => Promise<string>;
   log?: (line: string) => void;
   errorLog?: (line: string) => void;
@@ -67,6 +68,7 @@ snapshots must be complete, match the active repos, and be under one hour old.`,
     }
     const input = await (options.readTextFile ?? Deno.readTextFile)(flags.judgments);
     const judgments = parseJudgments(JSON.parse(input));
+    const limit = (options.urgentEpicLimit ?? urgentEpicLimit)();
     const { issues, milestones } = flags.snapshot
       ? repositoryFacts(await readSnapshot(flags.snapshot, options.readTextFile), flags.repo)
       : await readRepository(flags.repo, options.runner);
@@ -76,7 +78,7 @@ snapshots must be complete, match the active repos, and be under one hour old.`,
       judgments,
       milestones,
       flags.focus,
-      urgentEpicLimit(),
+      limit,
     );
     log(flags.json ? JSON.stringify(result, null, 2) : formatReport(result));
     return 0;
