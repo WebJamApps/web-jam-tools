@@ -336,20 +336,42 @@ const NAMED_REVIEW = new RegExp(
 /** Commits that an earlier review covers, or that a rebase carried over. */
 const EARLIER_WORK =
   /\b(?:earlier|prior|previous(?:ly)?|preceding|original|older|replay\w*|rebas\w*)\b/iu;
-/** The reviewer read a number of commits, as in "I read one commit since the earlier review." */
+/** The reviewer read some commits, as in "I read the last commit since the earlier review." */
 const READ_COMMITS = new RegExp(
-  `(?:${ACT})${WAS_READ} (?:(?:only|just|all|the|these|those) )*${SOME_COMMITS}`,
+  String.raw`(?:(?:${ACT})${WAS_READ}|${THIS_REVIEW}) ` +
+    String
+      .raw`(?:(?!(?:that|whether|how|if|why|for|against|with|in|on|at)\b)[\w'’-]+ ){0,6}?${COMMITS}`,
   "iu",
 );
 const OUTSIDE = new RegExp(
   String.raw`\b(?:outside|beyond|no part of|not (?:part of|in|within|covered by)) (?:it\b|` +
-    String
-      .raw`(?:this|the|my|our) (?:review|range|round|pass)\b)|\bleav(?:es|ing) [^.]*${COMMITS}[\s.)]*$`,
+    String.raw`(?:this|the|my|our) (?:[\w-]+ )?(?:review|re-review|range|round|pass)\b)|` +
+    String.raw`^(?!.*\b(?:no|none|neither)\b).*\bout of scope\b(?! (?:for|of) )`,
+  "iu",
+);
+const LEAVING = new RegExp(String.raw`\bleav(?:es|ing) [^.]*${COMMITS}[\s.)]*$`, "iu");
+/** Commits before the range. "The earlier of the two" and "the older commit" can lie inside it. */
+const EARLIER_COMMITS =
+  String.raw`(?:(?:the|all|${NUMBER}) )*(?:earlier|prior|previous|preceding) ` +
+  String.raw`(?:PR )?(?:commits|commit \x60[^\x60]*\x60)(?: through \x60[^\x60]*\x60)?`;
+const EARLIER_FIRST = new RegExp(String.raw`^(?:(?:and|but|so|while) )?${EARLIER_COMMITS} `, "iu");
+/** Words that take something away from what stands before them. */
+const EXCEPT = String
+  .raw`(?:minus|less|except(?:ing|ed)?|excluding|without|save|bar|barring|other than|apart from|aside from)`;
+const EXCEPT_COMMITS = new RegExp(
+  String.raw`(?:^(?:(?:and|but|so|all|everything|both),? )*${EXCEPT}\b.*|` +
+    String.raw`\b${EXCEPT} (?:the|this|that|${NUMBER}|[\w-]+['’]s) (?:[\w-]+ ){0,2}?)${COMMITS}`,
+  "iu",
+);
+/** The same beside a range, where nothing else can be meant. */
+const TAKES_AWAY = new RegExp(
+  String.raw`\b(?:${EXCEPT}|rather than|instead of|short of|out of (?:scope|bounds)|off limits|` +
+    String.raw`outside|beyond|left|leav(?:e|es|ing)|dropp(?:ed|ing)|on trust)\b`,
   "iu",
 );
 /** Words for a reading that was partial or is in doubt, whether or not "read" stands beside them. */
 const HALF_READ =
-  /\b(?:skimm\w*|glanc\w*|sampled|spot-checked|in passing|unsure|uncertain|unverified|unconfirmed|(?:someone|somebody) else|(?:another|a second|a different|the next) (?:reader|reviewer)|(?:not|n['’]t) (?:sure|certain))\b/iu;
+  /\b(?:skimm\w*|glanc\w*|sampled|spot-checked|in passing|on trust|unsure|uncertain|unverified|unconfirmed|(?:someone|somebody) else|(?:another|a second|a different|the next) (?:reader|reviewer)|(?:not|n['’]t) (?:sure|certain))\b/iu;
 /** Why a range was read, as in "because the rebase replaced `b3b2c57b`, the commit Neon approved". */
 const REASON = /\bbecause\b[^;()[\]—–]*/giu;
 const AT_HEAD =
@@ -760,7 +782,9 @@ const unquoted = (sentence: string) =>
 /** Whether the whole sentence plainly says that the commits were read, as in "I read both commits." */
 const affirms = (sentence: string): boolean =>
   !DOUBT.test(sentence) && !NARROWED.test(sentence) &&
-  (!!(sentence.match(RATIO) ?? sentence.match(PORTION)) && !isPartial(sentence, "commits") ||
+  (!!(sentence.match(RATIO) ?? sentence.match(PORTION)) &&
+      shareReadings(sentence).some((text) => sharesIn(text, "commits").length) &&
+      !isPartial(sentence, "commits") ||
     COVERS_ALL.test(sentence) ||
     [...sentence.matchAll(COMMITS_READ_COUNT), READS_ALL.exec(sentence)].some((claim) =>
       // The match can hold the "I" itself.
@@ -773,7 +797,8 @@ const affirms = (sentence: string): boolean =>
  * Whether a sentence leaves it open that some of the commits were not read. It counts the same in
  * every section. A sentence about a review of commits has to say plainly that they were read, so new
  * wording can never pass for that. Sentences about what an earlier review covers, and about what a
- * commit holds, take nothing away.
+ * commit holds, take nothing away. A mention of an earlier review or a rebase never excuses words
+ * that leave out a commit, or that say which ones the reviewer read.
  */
 function leavesCommits(sentence: string, topic?: Topic): boolean {
   const text = unquoted(sentence);
@@ -781,7 +806,7 @@ function leavesCommits(sentence: string, topic?: Topic): boolean {
     return READ_SOME.test(text) || TO_REVIEW_IT.test(text) && !/\bnow\b/i.test(text) &&
         (!!topic || SOME_OF_THEM.test(text)) ||
       !!topic && SOME_OF_THEM.test(text) &&
-        [UNFINISHED, HALF_READ, NEEDS_MORE].some((about) => about.test(text)) ||
+        [UNFINISHED, HALF_READ, NEEDS_MORE, OUTSIDE].some((about) => about.test(text)) ||
       (!!topic || READS_ALL.test(text)) && UNSURE_READ.test(text);
   }
   // "Edited reviews need a commit" is about reviews in general.
@@ -789,17 +814,19 @@ function leavesCommits(sentence: string, topic?: Topic): boolean {
     REVIEW_NAMED.test(text.replace(/\breviews\b(?! (?:both|all|the)\b)/gi, ""));
   if (
     TO_REVIEW.test(text) || COMMITS_NEED.test(text) || UNFINISHED.test(text) ||
-    HALF_READ.test(text) ||
+    HALF_READ.test(text) || EXCEPT_COMMITS.test(text) ||
+    OUTSIDE.test(text) && !EARLIER_FIRST.test(text) ||
     (reviewed || COMMITS_READ.test(text)) && DOUBT.test(text) ||
     COMMITS_READ.test(text) && /\b(?:almost|nearly|partly)\b/i.test(text)
   ) return true;
   const read = READ_COMMITS.exec(text);
   if (
-    (!read || EARLIER_WORK.test(read[0])) && (EARLIER_WORK.test(text) || NAMED_REVIEW.test(text))
+    (!read || EARLIER_WORK.test(read[0]) || READS_ALL.test(text)) &&
+    (EARLIER_WORK.test(text) || NAMED_REVIEW.test(text))
   ) {
     return false;
   }
-  return OUTSIDE.test(text) ||
+  return LEAVING.test(text) ||
     reviewed && !/\balso\b/i.test(text) && !affirms(text) && !text.match(RANGE);
 }
 
@@ -838,12 +865,70 @@ const ALL_READ = new RegExp(
     String.raw`(?:in|for|during) (?:this|the) (?:review|round|range|pass|update|PR))[\s.]*$`,
   "iu",
 );
+/** Where an earlier review of commits is found, as in "through Astra review `6586221150`". */
+const AT_REVIEW = String.raw`(?: (?:through|by|at|from|in|of) ` +
+  String.raw`(?:(?:${NAME} ){0,3}review (?:${NAME}|\d+)|${NAME}|\x60?agy)){0,2}`;
+/** A whole clause about commits before the range, as in "earlier commits keep their prior review". */
+const PRIOR_COVERAGE = new RegExp(
+  String.raw`^(?:(?:${EARLIER_COMMITS} )?(?:still )?(?:retain|keep)s? (?:their|its) ` +
+    String
+      .raw`(?:(?:earlier|prior|previous|own|full|independent) )*(?:reviews?|coverage)${AT_REVIEW}|` +
+    String
+      .raw`${EARLIER_COMMITS} (?:(?:is|are|stay|remain)s? (?:still )?(?:covered|reviewed)${AT_REVIEW}|` +
+    String.raw`replayed exactly))[\s.]*$`,
+  "iu",
+);
+/** A whole clause that only says when or why, as in "after the rebase onto `dev`". */
+const REBASED = new RegExp(
+  String.raw`^(?:(?:after|following) (?:the|a|this) (?:rebase|merge)|(?:(?:it|the branch) )?` +
+    String.raw`(?:was|has been) (?:rebased|updated))(?: (?:onto|on|of|from|to) ${NAME})?[\s.]*$`,
+  "u",
+);
+/** The start of a reason. Only what happened to the branch can explain which range was read. */
+const BRANCH_MOVED = new RegExp(
+  String.raw`^because (?:(?:the|a|an|this|its|${NUMBER}) )?(?:${ADJECTIVE} )?` +
+    String
+      .raw`(?:(?:it|\x60[^\x60]*\x60|rebases?|branch|head|base|history|merges?|conflicts?|tip)(?![\w-])` +
+    String
+      .raw`(?!.*\b(?:${ORDINAL}|others?|another|rest|latter|former|some|one) (?:[\w-]+ ){0,2}?${COMMITS})|` +
+    String.raw`${COMMITS} (?:was|were) (?:replaced|rewritten|rebased|amended)[\s.]*$)`,
+  "iu",
+);
+/** Another name for the commit that a reason gave, as in "the head covered by Astra's review". */
+const SAME_COMMIT = new RegExp(
+  String
+    .raw`^(?:\x60[^\x60]*\x60|the (?:head|tip|base|commit)(?: (?:that|which|was|had|been|last|I|${NAME}))*` +
+    String
+      .raw`(?: (?:covered|reviewed|approved|read)(?: (?:by|in|at)(?: (?:the|review|\d+|${NAME}))+)?)?)[\s.]*$`,
+  "u",
+);
+/**
+ * A share with what it counts and how that went, as in "with 2/2 tests passing", or a number that
+ * belongs to the code, as in "the 80% threshold". A comma can end it before the noun.
+ */
+const WHOLE_COUNT = new RegExp(
+  String
+    .raw`^(?:(?:(?:with|now|all|reviewed|read) )*#(?:(?: (?:of|all|the|these|those))*(?: ${ADJECTIVE}){0,3}? ` +
+    String
+      .raw`(?:${OTHER_THING}|${SHARED}|them|these)| of the(?: ${ADJECTIVE}){1,2})?(?: ${HELPERS})*(?: (?:pass(?:ed|es|ing)?|green|` +
+    String
+      .raw`succeed(?:ed|s)?|done|completed?|fixed|resolved|${WAS_COVERED}))?(?: ${IN_TOTAL})?|` +
+    String.raw`(?:with )?(?:the )?${OTHER_THING}(?: (?:is|at|of|stays|now))* #|` +
+    String
+      .raw`the \x60?#\x60? (?:[\w-]+ )?(?:threshold|gate|floor|minimum|limit|rule)(?: (?:holds|passes|is met))?)[\s.]*$`,
+  "iu",
+);
+const onlyCounts = (part: string) => {
+  const rest = part.replace(RATIO, "#").replace(PORTION, "#");
+  return rest !== part && WHOLE_COUNT.test(rest);
+};
 
 /**
  * Whether the words beside a range leave some of its commits unread. Before the claim, a statement
  * counts as it would in a sentence of its own. After the range, each part has to describe the
  * range, give the reason for it or say plainly that it was read, so new wording can never pass for
- * that. `isPartial` and the counts judge a share.
+ * that. The whole part has to say so. A word such as "rebase" or a count inside it proves nothing.
+ * `isPartial` and the counts judge a share.
  */
 function limitsRange(sentence: string, topic?: Topic): boolean {
   const [before, ...rest] = unquoted(sentence).replace(RANGE, "\n").split("\n");
@@ -857,15 +942,22 @@ function limitsRange(sentence: string, topic?: Topic): boolean {
       leavesCommits(part, topic) || REVIEWER.test(part) && doubtful(part)
     )
   ) return true;
+  const explains = (part: string) =>
+    !REVIEWER.test(part) && describes(part) || REBASED.test(part) || onlyCounts(part) ||
+    affirms(part) || ALL_READ.test(part);
+  const leaves = (part: string) =>
+    doubtful(part) || UNFINISHED.test(part) || TAKES_AWAY.test(part) ||
+    leavesCommits(part, "commits");
   // A reason runs to the end of its clause, commas included.
-  const reasons = after.match(REASON) ?? [];
+  const reasons = (after.match(REASON) ?? []).map(clausesOf);
   const stated = clausesOf(after.replace(REASON, ";"));
-  return [...reasons.flatMap(clausesOf), ...stated].some((part) =>
-    doubtful(part) || UNFINISHED.test(part) || leavesCommits(part, "commits")
+  return reasons.some(([first, ...more]) =>
+    leaves(first) || !BRANCH_MOVED.test(first) ||
+    more.some((part) =>
+      /[^\s.]/.test(part) && !SAME_COMMIT.test(part) && (leaves(part) || !explains(part))
+    )
   ) || stated.some((part) =>
-    /[^\s.]/.test(part) && (REVIEWER.test(part) || !describes(part)) &&
-    !EARLIER_WORK.test(part) && !affirms(part) && !ALL_READ.test(part) && !part.match(RATIO) &&
-    !part.match(PORTION)
+    /[^\s.]/.test(part) && !PRIOR_COVERAGE.test(part) && (leaves(part) || !explains(part))
   );
 }
 

@@ -745,6 +745,25 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       return item;
     };
     const whole = range(T1), fits = "The files match the issue.";
+    // The reviewer excludes B. A rebase, a count or a reason beside that gives B no credit.
+    for (
+      const [words, covered] of [
+        ["the first commit is out of scope", false],
+        ["the first commit is out of scope after the rebase", false],
+        ["the earlier of the two commits is out of scope", false],
+        ["because the branch moved, minus the last commit", false],
+        ["minus the last commit with 2/2 tests passing", false],
+        ["earlier commits retain their prior review", true],
+        ["2/2 tests passing", true],
+      ] as const
+    ) {
+      const claim = `Reviewed ${range(A)}, 2 commits, ${words}.`;
+      for (const item of [scoped(claim), scoped(fits, `- ✅ ${claim}`)]) {
+        const result = await check([review(A), item]);
+        if (covered) assertEquals(result.scope.awaitingCommits, [D], item.body);
+        else assertFull(result, "review-range-unproven", commits, authors, item.body);
+      }
+    }
     const crossedOut = (text: string) => [
       `~~${text}~~`,
       `~${text}~`,
@@ -1919,12 +1938,76 @@ Deno.test("words about unread commits count the same in every section", () => {
     "I have carefully read 3 commits.",
     "In this round, I read all three commits.",
   ]);
+  // A rebase, an earlier review, a reason or a count never excuses an exclusion beside it.
+  const leftOut = [
+    "the first commit is out of scope",
+    "the last commit is outside this review",
+    "the first of them is out of scope",
+    "minus the last commit",
+    "the older commit is out of scope",
+    "the earlier of the three commits is out of scope",
+    "I read the second commit",
+    "I took the last commit on trust",
+  ];
+  const alongside = [
+    "",
+    " after the rebase",
+    " since the earlier review",
+    " as in the previous review",
+    " with 2/2 tests passing",
+    ", with 2/2 tests passing",
+    " and 100% of tests passing",
+    " because the branch moved",
+  ];
+  check(
+    false,
+    leftOut.flatMap((words) => alongside.map((more) => first(`${words}${more}.`))),
+    [...besideRange, "after a dash", "the Scope row's own brackets", "before the claim"],
+  );
+  check(
+    false,
+    leftOut.filter((words) => !words.includes("of them")).flatMap((words) =>
+      alongside.map((more) => first(`${words}${more}.`))
+    ),
+    ["after the range", "a bullet of its own", "a fixed finding", "the Scope row", "another row"],
+  );
+  check(false, [
+    "because the branch moved, minus the last commit",
+    "because the branch moved, the first commit is out of scope",
+    "because the rebase moved it and Terra has the first commit",
+    "because the rebase left the first commit to Terra",
+    "because Terra took the first commit",
+    "because I read the first commit before the rebase",
+    "after the rebase, minus the last commit",
+    "the first commit was for Terra after the rebase",
+    "2/2 tests passing on the first commit",
+    "2/2 tests passing minus the last commit",
+    "one fix by Opus minus Terra's commit",
+    "earlier commits retain their prior review, minus the last commit",
+    "earlier commits and the first one retain their prior review",
+  ], [...besideRange, "after a dash"]);
+  check(true, [
+    "2/2 tests passing",
+    "with 12/12 tests passed",
+    "100% of tests passing",
+    "3/3 commits reviewed",
+    "after the rebase onto `dev`",
+    "because the branch moved",
+    "because the branch moved, with 2/2 tests passing",
+    "because the branch was rebased onto `dev` after the `f6110d55` review",
+    "because the rebase replaced `20b6d241`, the head covered by Astra’s December 28 review",
+    "because two rebases replaced `dc97c99b`, the commit Neon approved",
+    "earlier commits keep their previous review through Astra review `6586221150`",
+    "earlier commits through `676a147b` retain their prior review",
+  ], [...besideRange, "after a dash"]);
   // None of this says how much was read.
   check(true, [
     "I ran 1 test.",
     "One commit adds a guard.",
     "Neon wrote the first commit.",
     "Earlier commits retain their prior review.",
+    "Earlier commits are outside it and keep their previous review.",
+    "The rebase replaced the first commit, so its review no longer covers the head.",
     "All seven earlier commits replayed exactly.",
     "The last commit merges `dev`.",
     "“One commit still needs review” now requires full review.",
