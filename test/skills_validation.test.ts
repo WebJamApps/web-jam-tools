@@ -1938,44 +1938,77 @@ Deno.test("skills/design-issue/SKILL.md pins the Gate 1 record's stored premise 
 
 Deno.test("skills/memory-cleanup/SKILL.md scan helper hands Josh back to main session (web-jam-tools#1220)", async () => {
   const text = await Deno.readTextFile(`${SKILLS_DIR}memory-cleanup/SKILL.md`);
+  const phase1 = text.indexOf("## Phase 1");
+  const step2 = text.indexOf("**Step 2", phase1);
+  const phase2 = text.indexOf("## Phase 2");
+  assert(phase1 >= 0 && phase1 < step2 && step2 < phase2, "Expected Phase 1 scan step");
+  const scanStep = text.slice(step2, phase2);
 
   // Exact reply sentence
   assertStringIncludes(
-    text,
+    scanStep,
     "I'm the memory-cleanup scan helper and I can't edit files. Go back to the main session. It can write, and it will apply the fixes.",
     "skills/memory-cleanup/SKILL.md must contain the exact reply sentence",
   );
 
   // Messages from Josh rule in Phase 1 Step 2
   assertStringIncludes(
-    text,
+    scanStep,
     "Messages from Josh (include word for word in scan subagent prompt on Claude Code and agy/Antigravity)",
   );
 
   // Prohibitions:
   // 1. saying or implying the session is read-only
   assertStringIncludes(
-    text,
+    scanStep,
     "saying or implying that the session is read-only",
   );
 
   // 2. telling Josh to start a new session
   assertStringIncludes(
-    text,
+    scanStep,
     "telling Josh to start a new session",
   );
 
   // 3. telling Josh to apply the edits by hand
   assertStringIncludes(
-    text,
+    scanStep,
     "telling Josh to apply the edits by hand",
   );
+});
 
-  // Hard rules section contains matching rule
-  assertStringIncludes(
-    text,
-    "Scan helper hands Josh back to main session.",
-  );
+Deno.test("memory-cleanup points to its design and procedural reference within the size cap", async () => {
+  const text = await Deno.readTextFile(`${SKILLS_DIR}memory-cleanup/SKILL.md`);
+  assert(new TextEncoder().encode(text).length <= 23_000);
+  for (
+    const required of [
+      "~/Dropbox/web-jam-llms/Token_Savings/standing-preamble-design-2026-08-08.md",
+      "If it cannot be read, STOP and name that path",
+      '"What `/memory-cleanup` does"',
+      '"The rules files"',
+      "~/WebJamApps/web-jam-tools/docs/skills/memory-cleanup.md",
+      "memoryIndex.lowMark",
+      "ask Josh to approve enough removal rows",
+      "Then **STOP and wait for explicit approval.**",
+      "memory-cleanup:rules-cuts --dry-run",
+      "\ndeno task --config ~/WebJamApps/web-jam-tools/deno.json memory-cleanup:scan\n",
+      "`area-rule`: moves an area-specific rule verbatim",
+      "`backstory`: removed (worked examples,",
+    ]
+  ) assertStringIncludes(text, required);
+  // These run from the home folder, where a task without its config is not found.
+  assertEquals(text.match(/deno task memory-(?:index|cleanup:(?:scan|run))\b.*/g), null);
+
+  for (
+    const file of [
+      "src/session-load/limits.json",
+      "skills/memory-cleanup/README.md",
+      "scripts/backup-claude-memory.sh",
+    ]
+  ) {
+    assertStringIncludes(text, `~/WebJamApps/web-jam-tools/${file}`);
+    assertFalse(text.includes(`\`${file}\``), `Relative reference to ${file}`);
+  }
 });
 
 Deno.test("skills/memory-cleanup/SKILL.md opens with session-load report and ends audit with part-size list (web-jam-tools#1828)", async () => {
