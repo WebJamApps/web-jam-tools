@@ -33,12 +33,21 @@ import { extractDesignHeadings, validateIssueBodyCriteria } from "../design-issu
 import { checkIssueCitations } from "../../scripts/gh-write/guard.ts";
 import { datedRunbookMessage, findDatedRunbookNames } from "../shared/dated_runbook_names.ts";
 import { checkIssueTestCommands } from "../shared/test_commands.ts";
+import { checkNewUrgentEpic } from "../shared/priority_chain.ts";
+import {
+  countsTowardEpicLimit,
+  PRIORITY_FIELD_ID,
+  PRIORITY_MAP,
+  urgentEpicLimit,
+} from "../shared/priority_settings.ts";
 import {
   checkJoshBodyRunbookHtmlPages,
   parseRunbookBlockerView,
   type RunbookBlocker,
   type RunbookStatResult,
 } from "../shared/runbook_html_page.ts";
+
+export { PRIORITY_FIELD_ID, PRIORITY_MAP };
 
 export interface CreateIssueOptions {
   /** Supplies the blockers the runbook HTML page check reads in place of `blockedBy`, for a caller
@@ -95,6 +104,7 @@ export interface IssueData {
 }
 
 export interface ExecDeps {
+  urgentEpicLimit?: () => number;
   signing?: RunningModelOptions;
   /** Optional env lookup for approval-token checks (tests only; defaults to `Deno.env.get`). */
   approvalEnv?: (name: string) => string | undefined;
@@ -108,13 +118,6 @@ export interface ExecDeps {
   /** Overrides the roster probe script path (tests only). */
   probeScriptPath?: string;
 }
-
-export const PRIORITY_MAP: Record<string, { id: number; node_id: string; name: string }> = {
-  urgent: { id: 6835640, node_id: "IFSSO_kgDOAGhNuA", name: "Urgent" },
-  high: { id: 6835641, node_id: "IFSSO_kgDOAGhNuQ", name: "High" },
-  medium: { id: 6835642, node_id: "IFSSO_kgDOAGhNug", name: "Medium" },
-  low: { id: 6835643, node_id: "IFSSO_kgDOAGhNuw", name: "Low" },
-};
 
 export const VALID_ISSUE_TYPES = ["Task", "Bug", "Feature", "Epic"] as const;
 export type IssueTypeName = (typeof VALID_ISSUE_TYPES)[number];
@@ -134,7 +137,6 @@ export function isValidIssueNodeId(nodeId: string): boolean {
   }
 }
 
-export const PRIORITY_FIELD_ID = 3909188;
 export const PRIORITY_FIELD_NODE_ID = "IFSS_kgDOADumRA";
 
 /** Shared native Priority mutation used by creation and guarded edits. */
@@ -978,7 +980,20 @@ export async function createIssueAndVerify(
   bodyText = withFooter(bodyText, options.author!);
   await checkDesignBody(bodyText);
 
+  const checkCapacity = async () => {
+    if (
+      options.type?.toLowerCase() === "epic" && options.priority?.toLowerCase() === "urgent" &&
+      countsTowardEpicLimit(options.labels ?? [])
+    ) {
+      await checkNewUrgentEpic(
+        deps.runCmd,
+        repoInfo.full,
+        (deps.urgentEpicLimit ?? urgentEpicLimit)(),
+      );
+    }
+  };
   if (options.dryRun) {
+    await checkCapacity();
     return `dry run: would create issue "${options.title}" in ${repoInfo.full} with body:\n${bodyText}`;
   }
 
@@ -1065,6 +1080,7 @@ export async function createIssueAndVerify(
     }
   }
 
+  await checkCapacity();
   const createRes = await deps.runCmd(ghArgs);
   if (createRes.code !== 0) {
     throw new Error(`Failed to create issue: ${createRes.stderr || createRes.stdout}`);
@@ -1157,6 +1173,16 @@ export async function createIssueAndVerify(
 
     const prioMutation = priorityMutation(childNodeId, spec.node_id);
 
+    try {
+      await checkCapacity();
+    } catch (cause) {
+      const reason = cause instanceof Error ? cause.message : String(cause);
+      throw new Error(
+        `Created ${outputUrl} and set its type to Epic. Priority and remaining links were not set. ` +
+          `Update the existing issue instead of filing it again. ${reason}`,
+        { cause },
+      );
+    }
     const pRes = await deps.runCmd(["gh", "api", "graphql", "-f", `query=${prioMutation}`]);
     if (pRes.code !== 0) {
       throw new Error(`Failed to set Priority field via GraphQL: ${pRes.stderr || pRes.stdout}`);

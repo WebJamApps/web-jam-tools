@@ -50,6 +50,7 @@ import {
   type PriorityChange,
   readPriorityFacts,
 } from "../src/shared/priority_chain.ts";
+import { urgentEpicLimit } from "../src/shared/priority_settings.ts";
 import { checkIssueCitations, checkNoCredentialLiteral, checkNotEmpty } from "./gh-write/guard.ts";
 import { type RunCmd, runWithRetry } from "./gh-write/gh_runner.ts";
 import { resolveStepAfterMergeLabelFlags } from "../hooks/lib/check_model_label_on_issue_create.ts";
@@ -183,6 +184,7 @@ export function findBodyFlags(rest: string[]): BodyFlag[] {
 }
 
 export interface Deps {
+  urgentEpicLimit?: () => number;
   signing?: RunningModelOptions;
   readFileText: (path: string) => Promise<string>;
   runCmd: RunCmd;
@@ -958,7 +960,12 @@ export async function run(args: string[], deps: Deps): Promise<number> {
           );
         }
       }
-      const plan = checkPriorityChain(facts, [request], true);
+      const plan = checkPriorityChain(
+        facts,
+        [request],
+        true,
+        (deps.urgentEpicLimit ?? urgentEpicLimit)(),
+      );
       if (plan.conflicts.length) throw new Error(plan.conflicts.join("\n"));
       return { facts, pending: plan.steps };
     };

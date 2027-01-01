@@ -1981,21 +1981,31 @@ sleep 120`,
       throw new Error("Intentional fixture interruption");
     }
 
-    // Only the initial positive controls can take a fresh two-pass observation.
-    // A changed observation must first prove it released no capacity. All deliberate
-    // mismatches below (including a reconnect between passes) remain single probes.
+    // Only stable positive controls may repeat an observation. For a shared pane the
+    // fixture must still own both writer locks. Deliberate mismatches stay single probes.
+    const probeConnected = (thread: string, pane: typeof p1, sibling?: string) =>
+      recheckHeldPositive(
+        () =>
+          probeFromServer({
+            CODEX_THREAD_ID: thread,
+            TMUX: `${pane.socketPath},${pane.serverPid},0`,
+            TMUX_PANE: pane.paneId,
+          }),
+        async (result) => {
+          assertNoPrivateLeak(result.failureReason);
+          await assertCountsAllSix(result);
+        },
+        async () => {
+          for (const id of sibling ? [thread, sibling] : [thread]) {
+            if (!await holdsFixtureWriterLock(fixtureServerPid, join(locksDir, `${id}.lock`))) {
+              return false;
+            }
+          }
+          return true;
+        },
+      );
     for (const [thread, pane] of [[thread1, p1], [thread2, p2]] as const) {
-      const request = {
-        CODEX_THREAD_ID: thread,
-        TMUX: `${pane.socketPath},${pane.serverPid},0`,
-        TMUX_PANE: pane.paneId,
-      };
-      let result = await probeFromServer(request);
-      if (result.failureReason === "interactive Codex client verification changed during check") {
-        assertNoPrivateLeak(result.failureReason);
-        await assertCountsAllSix(result);
-        result = await probeFromServer(request);
-      }
+      const result = await probeConnected(thread, pane);
       assertEquals(
         result.origin?.id,
         `tmux:${pane.socketPath}:${pane.serverPid}:${pane.paneId}`,
@@ -2059,7 +2069,11 @@ sleep 120`,
       for (const thread of [thread1, threadAmbiguous, thread1]) {
         await writeListing(thread1, []);
         await writeListing(threadAmbiguous, []);
-        const result = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread });
+        const result = await probeConnected(
+          thread,
+          p1,
+          thread === thread1 ? threadAmbiguous : thread1,
+        );
         assertEquals(
           result.origin?.id,
           `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
@@ -2084,7 +2098,12 @@ sleep 120`,
         assertEquals([full.elsewhereCount, full.occupied, full.remaining], [5, 3, 0]);
       }
       await writeListing(threadAmbiguous, ["/root/unrecorded"]);
-      const withHelper = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
+      const withHelper = await probeConnected(thread1, p1, threadAmbiguous);
+      assertEquals(
+        withHelper.origin?.id,
+        `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
+        withHelper.failureReason,
+      );
       const siblingJobs =
         (withHelper as typeof withHelper & { siblingJobs: ExternalLocalJob[] }).siblingJobs;
       const report = await countTerminalLiveJobs({
@@ -2796,16 +2815,7 @@ printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
       await Deno.remove(freshAfterRestartSnap).catch(() => {});
     }
 
-    const stillP1 = await recheckHeldPositive(
-      () =>
-        probeFromServer({
-          CODEX_THREAD_ID: thread1,
-          TMUX: `${p1.socketPath},${p1.serverPid},0`,
-          TMUX_PANE: p1.paneId,
-        }),
-      assertCountsAllSix,
-      () => holdsFixtureWriterLock(fixtureServerPid, join(locksDir, `${thread1}.lock`)),
-    );
+    const stillP1 = await probeConnected(thread1, p1);
     assertEquals(
       stillP1.origin?.id,
       `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,

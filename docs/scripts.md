@@ -135,6 +135,26 @@ adding, an absent link when removing, failed or unreadable lookups, and GitHub r
 non-zero; GitHub's error message is retained. Both tasks run through the existing authenticated `gh`
 CLI and grant Deno only `--allow-run=gh`.
 
+### Local Urgent Epic limit
+
+Set the maximum number of open Urgent Epics per repository in
+`~/.config/web-jam-tools/priority.env`. All worktrees for the same user read this file.
+To set the limit to three, run
+
+```sh
+mkdir -p ~/.config/web-jam-tools
+printf '%s\n' 'WJT_MAX_URGENT_EPICS=3' > ~/.config/web-jam-tools/priority.env
+```
+
+Change the number for the next command. A process variable overrides the file for one run,
+for example `WJT_MAX_URGENT_EPICS=4 deno task edit-issue --repo WebJamApps/web-jam-tools --issue 2531 --priority Urgent --dry-run`.
+The file takes one assignment and optional comment lines. Use a positive integer. Missing settings
+keep the original limit of one. Invalid settings stop the check.
+
+The issue editor, new Epic filing and backlog ranking use this limit. Each repository has its own
+count. Closed Epics and those labelled `Needs Design` are excluded. Lowering the setting leaves
+existing GitHub priorities intact. Ranking flags competing promotions that exceed available space.
+
 ### `edit-issue.ts`
 
 Guarded edits to an existing issue. Ordinary `gh issue edit` flags pass through; native Priority
@@ -147,7 +167,7 @@ deno task edit-issue --repo WebJamApps/web-jam-tools --issue 1329 --priority Hig
 
 `--priority` accepts exactly `Urgent`, `High`, `Medium` or `Low`; invalid or missing values refuse
 before any command runs. A Priority-only edit needs no `--author`. Body replacements retain their
-author-footer, empty-body and credential guards. `--dry-run` previews the edit without GitHub calls.
+author-footer, empty-body and credential guards. `--dry-run` can read GitHub to validate priorities and writes nothing.
 Combined edits run the pass-through edit first, then set and verify Priority, reporting both. If
 Priority fails after the other edit succeeded, the command exits nonzero; the earlier edit remains
 applied. Failed or unreadable verification also exits nonzero and does not claim a verified level.

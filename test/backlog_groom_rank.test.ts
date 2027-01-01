@@ -15,6 +15,7 @@ import {
   targetShares,
 } from "../src/backlog-groom/rank.ts";
 import { type CommandRunner } from "../src/shared/repos.ts";
+import { urgentEpicLimit } from "../src/shared/priority_settings.ts";
 
 function issue(number: number, changes: Partial<IssueFacts> = {}): IssueFacts {
   return {
@@ -55,6 +56,26 @@ function judgments(
 function rank(rows: IssueFacts[], changes: Record<string, Partial<Judgment>> = {}) {
   return rankIssues("web-jam-tools", rows, judgments(rows, changes));
 }
+
+Deno.test("Epic promotions respect local capacity without choosing winners by input order", () => {
+  const rows = [1, 2, 3, 4, 5].map((n) =>
+    issue(n, {
+      epic: true,
+      priority: n < 3 ? "Urgent" : "High",
+      labels: n === 5 ? ["Needs Design"] : [],
+      children: [{ number: 100 + n, priority: "Urgent" }],
+    })
+  );
+  rows[2].title = "Fix\ncalendar";
+  rows[3].title = "Update\rmenu";
+  const limited = rankIssues("web-jam-tools", rows, {}, [], undefined, 3);
+  assertEquals(limited.moves.map((m) => m.number), [5]);
+  assertEquals(limited.notices, [
+    'Urgent Epic limit in web-jam-tools: 2 of 3 occupied. Choose among web-jam-tools#3 "Fix calendar", web-jam-tools#4 "Update menu" before promotion.',
+  ]);
+  const allowed = rankIssues("web-jam-tools", rows, {}, [], undefined, 4);
+  assertEquals(allowed.moves.map((m) => m.number), [3, 4, 5]);
+});
 
 Deno.test("19 non-Epics use caller level tests without shares or focus-based promotion", () => {
   const rows = issues(19);
@@ -513,6 +534,22 @@ function cliOptions(data = apiData(), input: unknown = judgments([issue(1)])) {
 }
 
 const cliArgs = ["--repo", "web-jam-tools", "--judgments", "judgments.json"];
+
+Deno.test("CLI rejects an invalid Urgent Epic limit before reading GitHub", async () => {
+  const options = cliOptions();
+  let reads = 0;
+  const code = await runRankCli(cliArgs, {
+    ...options,
+    urgentEpicLimit: () => urgentEpicLimit(() => "0"),
+    runner: () => {
+      reads++;
+      throw new Error("Unexpected GitHub read");
+    },
+  });
+  assertEquals(code, 1);
+  assertStringIncludes(options.errors[0], "WJT_MAX_URGENT_EPICS must be a positive safe integer");
+  assertEquals(reads, 0);
+});
 
 Deno.test("registered task reads its scoped input and executes the CLI with a local gh fixture", async () => {
   await Deno.mkdir("/tmp/backlog-groom", { recursive: true });

@@ -1,6 +1,11 @@
 /** Native Priority facts and the proposed edits. IDs include the repository, e.g. owner/repo#42.
  * A caller can include planned rows with temporary IDs and replace links in the proposal. */
-import { PRIORITY_FIELD_ID, PRIORITY_MAP } from "../create-issue/lib.ts";
+import {
+  countsTowardEpicLimit,
+  DEFAULT_URGENT_EPIC_LIMIT,
+  PRIORITY_FIELD_ID,
+  PRIORITY_MAP,
+} from "./priority_settings.ts";
 
 export interface PriorityIssue {
   id: string;
@@ -27,7 +32,7 @@ const rank = (level: string | null) => {
 };
 const labeled = (issue: PriorityIssue, label: string) => issue.labels.some((l) => key(l) === label);
 const counted = (i: PriorityIssue) =>
-  i.open && i.type === "Epic" && i.priority === "Urgent" && !labeled(i, "needs design");
+  i.open && i.type === "Epic" && i.priority === "Urgent" && countsTowardEpicLimit(i.labels);
 
 function get(graph: Graph, id: string) {
   const issue = graph.get(key(id));
@@ -54,16 +59,25 @@ interface Limit {
 
 /** Visit prerequisites first. Reverse order then passes the strongest demand through
  * even a low or unassigned intermediate issue, without revisiting shared branches. */
-function inspect(graph: Graph) {
+function inspect(graph: Graph, limitPerRepo: number) {
   const limits = new Map<string, Limit>();
   const order: PriorityIssue[] = [];
   const visiting = new Set<string>();
   const epics = new Map<string, PriorityIssue[]>();
+  const capacityLimited = new Set<string>();
   for (const issue of graph.values()) {
     if (counted(issue)) {
       const name = key(repo(issue.id));
-      epics.set(name, [...(epics.get(name) ?? []), issue]);
+      const group = epics.get(name) ?? [];
+      group.push(issue);
+      epics.set(name, group);
     }
+  }
+  // A counted Epic already occupies one position. Only other Epics can block it.
+  function fullRepository(issue: PriorityIssue) {
+    const group = epics.get(key(repo(issue.id))) ?? [];
+    if (group.length < limitPerRepo) return;
+    return capacityConflict(repo(issue.id), group.filter((epic) => epic !== issue), limitPerRepo);
   }
   function visit(issue: PriorityIssue) {
     if (!issue.open || limits.has(issue.id)) return;
@@ -91,14 +105,17 @@ function inspect(graph: Graph) {
       path.add(parent.id);
       if (parent.type === "Epic") {
         cap(parent.priority, `parent Epic ${id}`);
-        const rival = counted(parent) && epics.get(key(repo(id)))?.find((i) => i !== parent);
-        if (rival) cap("High", `parent Epic ${id} competing with Urgent Epic ${rival.id}`);
+        const conflict = counted(parent) && fullRepository(parent);
+        if (conflict) cap("High", `parent Epic ${id}: ${conflict}`);
       }
       id = parent.parent;
     }
-    if (issue.type === "Epic" && !labeled(issue, "needs design")) {
-      const rival = epics.get(key(repo(issue.id)))?.find((i) => i !== issue);
-      if (rival) cap("High", `Urgent Epic ${rival.id}`);
+    if (issue.type === "Epic" && countsTowardEpicLimit(issue.labels)) {
+      const conflict = fullRepository(issue);
+      if (conflict) {
+        cap("High", conflict);
+        if (limit.limitedBy === conflict && counted(issue)) capacityLimited.add(issue.id);
+      }
     }
     limits.set(issue.id, limit);
     order.push(issue);
@@ -118,7 +135,7 @@ function inspect(graph: Graph) {
       }
     }
   }
-  return { limits, order };
+  return { limits, order, capacityLimited };
 }
 
 interface Conflict {
@@ -203,10 +220,11 @@ export function checkPriorityChain(
   facts: PriorityIssue[],
   changes: PriorityChange[],
   autoRaise = false,
+  limitPerRepo = DEFAULT_URGENT_EPIC_LIMIT,
 ) {
   const before = new Map(facts.map((i) => [key(i.id), i]));
   const proposed = project(before, changes);
-  const { limits, order } = inspect(proposed);
+  const { limits, order } = inspect(proposed, limitPerRepo);
   const selected = new Set(changes.map((c) => key(c.id)));
   const reachable = affectedChain(before, proposed, changes);
   const raises: Array<{ id: string; priority: string; requiredBy: string }> = [];
@@ -221,10 +239,23 @@ export function checkPriorityChain(
       }
     }
   }
-  let previous = conflicts(before, inspect(before).limits);
-  const final = inspect(proposed);
+  let previous = conflicts(before, inspect(before, limitPerRepo).limits);
+  const final = inspect(proposed, limitPerRepo);
+  // A promotion can put every incumbent over the same limit. Report that
+  // conflict on the new entrant, whose message already lists the incumbents.
+  // Keep every constraint in the graph for the write-order checks below.
+  const promotions = new Set(
+    [...final.capacityLimited]
+      .filter((id) => selected.has(key(id)) && !counted(get(before, id)))
+      .map((id) => key(repo(id))),
+  );
   const errors: string[] = [];
   for (const [id, error] of conflicts(proposed, final.limits)) {
+    if (
+      final.capacityLimited.has(id) && promotions.has(key(repo(id))) && counted(get(before, id))
+    ) {
+      continue;
+    }
     const worse = worsenedConflict(previous.get(id), error);
     if (worse) errors.push(worse);
     else if (selected.has(key(id)) || reachable.has(key(id))) errors.push(error.message);
@@ -247,7 +278,7 @@ export function checkPriorityChain(
     while (pending.length) {
       const index = pending.findIndex((step) => {
         const interim = project(current, [step]);
-        const interimErrors = conflicts(interim, inspect(interim).limits);
+        const interimErrors = conflicts(interim, inspect(interim, limitPerRepo).limits);
         if ([...interimErrors].some(([id, error]) => worsenedConflict(previous.get(id), error))) {
           return false;
         }
@@ -320,6 +351,21 @@ export function nativePriority(fields: unknown): string | null {
 
 type Read = (cmd: string[]) => Promise<{ code: number; stdout: string }>;
 
+function capacityConflict(name: string, others: PriorityIssue[], limit: number) {
+  if (others.length < limit) return;
+  return `limit of ${limit} Urgent Epics in ${name} reached by ${
+    others.map((i) => i.id).join(", ")
+  }`;
+}
+
+/** A new Epic has no GitHub number yet. Include only its own repository in the count. */
+export async function checkNewUrgentEpic(call: Read, name: string, limit: number) {
+  const facts = await readPriorityFacts(call, [], [name]);
+  const others = facts.filter((i) => key(repo(i.id)) === key(name) && counted(i));
+  const reason = capacityConflict(name, others, limit);
+  if (reason) throw new Error(`Refused Urgent Epic: ${reason}`);
+}
+
 // GitHub omits parent_issue_url on a root. Project it to JSON null, keeping
 // unavailable fields (notably issue_field_values) distinct from empty lists.
 const issueFields =
@@ -378,13 +424,17 @@ function shouldExpandChildren(issue: PriorityIssue, change: PriorityChange): boo
 
 /** Collect a fresh snapshot per check. Expand only the relations needed for the
  * requested edits so unrelated Epics and sibling chains are not crawled. */
-export async function readPriorityFacts(call: Read, changes: PriorityChange[]) {
+export async function readPriorityFacts(
+  call: Read,
+  changes: PriorityChange[],
+  scanRepos: string[] = [],
+) {
   const graph: Graph = new Map();
   const checkedBlockers = new Set<string>();
   const expandedBlockers = new Set<string>();
   const expandedWaiters = new Set<string>();
   const expandedChildren = new Set<string>();
-  const scans = new Set<string>();
+  const scans = new Set(scanRepos);
   // Reuse full issue records from paginated responses within this snapshot.
   // A list of 100 competing Epics should not need 100 more issue requests.
   const records = new Map<string, Record<string, unknown>>();
