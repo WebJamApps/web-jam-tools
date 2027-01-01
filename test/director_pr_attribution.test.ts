@@ -1233,9 +1233,13 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       const [words, covered] of [
         ["I read 1 commit.", false],
         ["One commit still needs review.", false],
+        ["One commit still needs an independent code review.", false],
+        ["I can't confirm that I reviewed both commits.", false],
+        ["I can’t confirm that I read both commits.", false],
         ["One commit was read.", false],
         ["The other is still pending.", false],
         ["I read both commits.", true],
+        ["I reviewed both commits.", true],
         ["I read 2 commits.", true],
         ["I ran 1 test.", true],
       ] as const
@@ -1790,6 +1794,10 @@ Deno.test("words about unread commits count the same in every section", () => {
         "was read",
         "still needs review",
         "needs another look",
+        "still needs an independent code review",
+        "awaits a second model's security review",
+        "has no independent code review",
+        "is awaiting somebody else's approval",
         "awaits review",
         "is pending",
         "is left",
@@ -1811,6 +1819,35 @@ Deno.test("words about unread commits count the same in every section", () => {
     "I read the first.",
     "I read some of them.",
     "The last one awaits review.",
+    "One still needs an independent code review.",
+    "I read one commit since the earlier review.",
+    "An independent code review of one commit is still needed.",
+    "The review stopped before one commit.",
+  ]);
+  // A complete count inside a doubtful sentence proves nothing.
+  const complete = [
+    "I reviewed all three commits",
+    "I read 3 commits",
+    "all three commits were read",
+  ];
+  check(
+    false,
+    [
+      "I can't confirm that #.",
+      "I can’t confirm that #.",
+      "I'm not sure that #.",
+      "It is unclear whether #.",
+      "I think #.",
+      "Perhaps #.",
+      "#, as far as I can tell.",
+      "Nobody can say that #.",
+      "Terra says #.",
+    ].flatMap((text) => complete.map((words) => first(text.replace("#", words)))),
+  );
+  check(false, [
+    "I partly read all three commits.",
+    "I hardly read 3 commits.",
+    "All three commits were never read.",
   ]);
   // Without the noun, other bullets and rows can mean their own tests or findings.
   check(false, ["The second is pending.", "I read one.", "Two are left.", "I read both."], [
@@ -1824,6 +1861,9 @@ Deno.test("words about unread commits count the same in every section", () => {
     "I read all the commits.",
     "Three commits were read.",
     "I read 3 commits in this range.",
+    "I reviewed all three commits.",
+    "I have carefully read 3 commits.",
+    "In this round, I read all three commits.",
   ]);
   // None of this says how much was read.
   check(true, [
@@ -1835,10 +1875,14 @@ Deno.test("words about unread commits count the same in every section", () => {
     "The last commit merges `dev`.",
     "“One commit still needs review” now requires full review.",
     "The previous examples now require full review.",
+    "I checked that the guard does not delete files.",
+    "Edited reviews require matching text, commit and signer evidence.",
+    "Astra review `6583508560` covered Terra's commits.",
   ], ["after the range", "a bullet of its own"]);
   check(true, [
     "It is blocked because a draft is pending review.",
     "The suite passed at the PR head commit.",
+    "First review, so it covers all three commits.",
     "All jobs passed (checked last, after the content).",
     "Two commits fall outside the issue.",
     "The rebase resolved it, leaving one clean commit.",

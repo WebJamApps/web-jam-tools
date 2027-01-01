@@ -240,14 +240,21 @@ const PORTION = new RegExp(
 );
 const REVIEWING = String
   .raw`(?:re-?)?(?:review|read|check|look|inspect|examin|audit)(?:e?d|ing|s)?\b`;
+const NEEDS = String
+  .raw`(?:needs?|needing|requires?|requiring|awaits?|awaiting|lacks?|lacking|wants?|deserves?|` +
+  String
+    .raw`warrants?|merits?|pending|due|waiting|waits?|without|(?:has|have|had|got|gets?) (?:no|zero))`;
+/** The review itself, whatever words describe it, as in "an independent code review". */
+const A_REVIEW = String
+  .raw`(?:(?:(?:for|to|be|an?|the|its|their|my|more|another|further|own|next|still|\w+ly) )*` +
+  String.raw`${REVIEWING}|(?:[\w'’/-]+,? ){0,8}?(?:(?:re-?)?review|reviewer|look|audit|` +
+  String.raw`inspection|examination)\b)`;
 /** Words that say a review is still to come, whatever they are about. */
 const TO_REVIEW = new RegExp(
-  String
-    .raw`\b(?:needs?|needing|requires?|requiring|awaits?|awaiting|lacks?|wants?|deserves?|warrants?|` +
+  String.raw`\b${NEEDS} ${A_REVIEW}|` +
     String
-      .raw`merits?|pending|due|waiting|waits?)(?: (?:for|to|be|an?|the|its|their|my|full|more|` +
-    String.raw`separate|another|further|independent|own|proper|closer|second|next|still|\w+ly))* ` +
-    String.raw`${REVIEWING}|` +
+      .raw`\breview (?:(?:is|are|was|remains?|still|now|\w+ly) )*(?:needed|required|necessary|` +
+    String.raw`missing|outstanding|pending|owed|due)\b|` +
     String
       .raw`\b(?:left|remains?|remaining|still|yet|open|ready|commits?) to (?:be )?(?:\w+ly )?${REVIEWING}|` +
     String
@@ -277,9 +284,58 @@ const UNFINISHED = new RegExp(
     String.raw`(?:done|finished|completed?|seen|opened|included|part|got|reached|gone)\b`,
   "iu",
 );
+/** Commits that need something, whatever it is, have not had all of their review. */
+const COMMITS_NEED = new RegExp(
+  String.raw`\b${COMMITS}(?: (?:is|are|was|were|still|also|now|\w+ly))* ${NEEDS}\b`,
+  "iu",
+);
+/** Words that deny a statement, guess at it or put it off. */
+const DOUBT = new RegExp(
+  String
+    .raw`\b(?:not|never|cannot|unable|fail(?:s|ed)? to|unsure|uncertain|unclear|unknown|unlikely|false|untrue|` +
+    String.raw`un(?:verified|confirmed|proven)|doubt\w*|may|might|could|should|would|perhaps|` +
+    String.raw`maybe|possibly|probably|presumably|supposedly|allegedly|apparently|seemingly|` +
+    String.raw`hardly|barely|scarcely|roughly|loosely|think|believe|guess|assum\w*|suppose|hope|` +
+    String.raw`suspect|expect|intend\w*|plan|seems?|appears?|claim(?:s|ed)?|whether|if|unless|` +
+    String.raw`as far as|best of|memory|recall|remember|tried|attempted|started|began)\b|n['’]t\b`,
+  "iu",
+);
+/** Doubt about the reading itself. "I checked that it does not stop" has none. */
+const UNSURE_READ = new RegExp(
+  String.raw`(?:${DOUBT.source})(?: [\w'’-]+){0,4}? (?:I|we) (?:[\w'’]+ ){0,3}?${WAS_READ}|` +
+    String.raw`\b(?:I|we) (?:may|might|could|should|would) (?:not )?have (?:\w+ )?${WAS_READ}`,
+  "iu",
+);
+/** A plain start for "I read both commits." Any other words before the verb can change its meaning. */
+const PLAIN_START = new RegExp(
+  String.raw`^(?:(?:and|so|then|first),? )*` +
+    String.raw`(?:(?:in|for|during) (?:this|the) (?:review|round|range|pass|update|PR),? )?` +
+    String.raw`(?:(?:I|we) confirm(?:ed)? (?:that )?)?` +
+    String.raw`(?:(?:I|we) (?:(?:have|just|also|then|now|again|fully|carefully|completely|` +
+    String.raw`thoroughly|independently|personally|separately|individually|directly|closely) )*)?$`,
+  "iu",
+);
+/** A first review that says it covers all of the commits, as in "First review, so it covers both." */
+const COVERS_ALL = new RegExp(
+  String
+    .raw`^(?:this is )?(?:(?:an?|the|this|first|initial|full|complete|automated|independent) )*` +
+    String.raw`review(?:,? (?:so|and) it|,? which| [—–-])? cover(?:s|ed|ing) ${ALL_WORK}`,
+  "iu",
+);
+/** Another review, named by its ID, that covers commits. */
+const NAMED_REVIEW = new RegExp(
+  String
+    .raw`\breviews? (?:\((?:GitHub )?(?:review )?ID )?(?:\x60[\w-]+\x60|\d{7,}).*\bcover(?:s|ed)?\b`,
+  "iu",
+);
 /** Commits that an earlier review covers, or that a rebase carried over. */
 const EARLIER_WORK =
-  /\b(?:earlier|prior|previous(?:ly)?|preceding|original|older|before|replay\w*|rebas\w*)\b/iu;
+  /\b(?:earlier|prior|previous(?:ly)?|preceding|original|older|replay\w*|rebas\w*)\b/iu;
+/** The reviewer read a number of commits, as in "I read one commit since the earlier review." */
+const READ_COMMITS = new RegExp(
+  `(?:${ACT})${WAS_READ} (?:(?:only|just|all|the|these|those) )*${SOME_COMMITS}`,
+  "iu",
+);
 const OUTSIDE = new RegExp(
   String.raw`\b(?:outside|beyond|no part of|not (?:part of|in|within|covered by)) (?:it\b|` +
     String
@@ -691,23 +747,48 @@ const withTopics = (sentences: string[], start?: Topic) => {
 const unquoted = (sentence: string) =>
   sentence.replace(/“[^”]*”|"[^"]*"/g, "quote").replace(AT_HEAD, "here");
 
+/** Whether the whole sentence plainly says that the commits were read, as in "I read both commits." */
+const affirms = (sentence: string): boolean =>
+  !DOUBT.test(sentence) && !NARROWED.test(sentence) &&
+  (!!(sentence.match(RATIO) ?? sentence.match(PORTION)) && !isPartial(sentence, "commits") ||
+    COVERS_ALL.test(sentence) ||
+    [...sentence.matchAll(COMMITS_READ_COUNT), READS_ALL.exec(sentence)].some((claim) =>
+      // The match can hold the "I" itself.
+      claim && PLAIN_START.test(
+        sentence.slice(0, claim.index) + (/^(?:I|we) /i.exec(claim[0])?.[0] ?? ""),
+      )
+    ));
+
 /**
- * Whether a sentence says that some of the commits were not read, or that only some were. It counts
- * the same in every section. Sentences about what an earlier review covers, and about what a commit
- * holds, take nothing away.
+ * Whether a sentence leaves it open that some of the commits were not read. It counts the same in
+ * every section. A sentence about a review of commits has to say plainly that they were read, so new
+ * wording can never pass for that. Sentences about what an earlier review covers, and about what a
+ * commit holds, take nothing away.
  */
 function leavesCommits(sentence: string, topic?: Topic): boolean {
   const text = unquoted(sentence);
   if (!NAMES_COMMITS.test(text)) {
     return READ_SOME.test(text) || TO_REVIEW_IT.test(text) && !/\bnow\b/i.test(text) &&
         (!!topic || SOME_OF_THEM.test(text)) ||
-      !!topic && SOME_OF_THEM.test(text) && UNFINISHED.test(text);
+      !!topic && SOME_OF_THEM.test(text) && UNFINISHED.test(text) ||
+      (!!topic || READS_ALL.test(text)) && UNSURE_READ.test(text);
   }
-  if (TO_REVIEW.test(text) || UNFINISHED.test(text)) return true;
-  if (EARLIER_WORK.test(text)) return false;
+  // "Edited reviews need a commit" is about reviews in general.
+  const reviewed = READS.test(text) ||
+    REVIEW_NAMED.test(text.replace(/\breviews\b(?! (?:both|all|the)\b)/gi, ""));
+  if (
+    TO_REVIEW.test(text) || COMMITS_NEED.test(text) || UNFINISHED.test(text) ||
+    (reviewed || COMMITS_READ.test(text)) && DOUBT.test(text) ||
+    COMMITS_READ.test(text) && /\b(?:almost|nearly|partly)\b/i.test(text)
+  ) return true;
+  const read = READ_COMMITS.exec(text);
+  if (
+    (!read || EARLIER_WORK.test(read[0])) && (EARLIER_WORK.test(text) || NAMED_REVIEW.test(text))
+  ) {
+    return false;
+  }
   return OUTSIDE.test(text) ||
-    READS.test(text) && !/\balso\b/i.test(text) && !READS_ALL.test(text) && !text.match(RANGE) &&
-      !numbersOf(text, COMMITS_READ_COUNT).length;
+    reviewed && !/\balso\b/i.test(text) && !affirms(text) && !text.match(RANGE);
 }
 
 /** Whether a block about the review leaves some of the work out. */
@@ -835,7 +916,7 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
         );
       for (const item of sentences) {
         if (
-          ranged.includes(item) || numbersOf(item, COMMITS_READ_COUNT).length ||
+          ranged.includes(item) || affirms(item) && numbersOf(item, COMMITS_READ_COUNT).length ||
           // Beside a range, "I checked the earlier fixes" in the changes is extra work.
           (!scope.includes(block) && !REVIEW_EXTENT.test(item) &&
             !/\breviewed\b|\breview,? (?:of|covering)\b/i.test(item))
