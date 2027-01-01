@@ -117,6 +117,7 @@ import {
   type TerminalOrigin,
   type TransferIntent,
   transitionStale,
+  unclearUntil,
   type UsageLimit,
   type VerifiedRepairTarget,
   verifiedWorktreeTurn,
@@ -2152,11 +2153,12 @@ export async function requestDecision(
       : question.holds === target.holds &&
         samePullRequest(question.pullRequest, target.pullRequest));
   const owned = await readOwned(runId, await verifyCoordinator(options), options);
-  const elsewhere = async () =>
-    (await listRuns(options)).flatMap((run) =>
-      "record" in run && run.runId !== runId ? run.record.pendingQuestions : []
-    );
-  const replied = alreadyReplied(owned, target, text, await elsewhere());
+  // Only a repeat can have a follow-up in another run, so an unreadable run stops no new question.
+  const elsewhere = async (record: RunRecord) =>
+    record.pendingQuestions.some((question) => repeatsQuestion(question.text, text))
+      ? (await otherRuns(runId, options)).flatMap((run) => run.pendingQuestions)
+      : [];
+  const replied = alreadyReplied(owned, target, text, await elsewhere(owned));
   if (replied) return { question: replied, created: false };
   const question = { id, ...target, from: "coordinator", text, askedAt: nowIso(options) };
   // A question that is already saved needs no new check of its pull request.
@@ -2167,7 +2169,7 @@ export async function requestDecision(
     runId,
     async (record) => {
       // Josh can have replied in another run while GitHub was read.
-      if (alreadyReplied(record, target, text, await elsewhere())) {
+      if (alreadyReplied(record, target, text, await elsewhere(record))) {
         throw new DirectorRefusal("conflict", "Josh has just replied to this question; read it");
       }
       if (record.pendingQuestions.some(matches)) return;
@@ -2472,7 +2474,7 @@ async function otherRuns(runId: string, options: DirectorOptions): Promise<RunRe
   if (unreadable) {
     throw new DirectorRefusal(
       "unreadable",
-      `Run ${unreadable.runId} cannot be read, so whether Josh answered its question is unknown`,
+      `Run ${unreadable.runId} cannot be read, so whether Josh has already replied there is unknown`,
     );
   }
   return others.flatMap((run) => "record" in run ? [run.record] : []);
@@ -2731,6 +2733,14 @@ export function recordAnswer(
       ) throw unverified();
       const ref = { tool, sessionId, messageId, timestamp: reply.timestamp };
       const questions = [record, ...others].flatMap((run) => run.pendingQuestions);
+      // His words before a follow-up left this unclear, even when they now look like a choice.
+      const asked = unclearUntil(questions, id);
+      if (asked && !(Date.parse(ref.timestamp) > Date.parse(asked))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "Josh was asked to clear this up; wait for what he sends after that",
+        );
+      }
       const { settled, unclear } = repliedElsewhere(questions, id, ref);
       const [used] = [...settled, ...unclear];
       if (used) {

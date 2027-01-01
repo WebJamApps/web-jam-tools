@@ -603,6 +603,20 @@ export interface PendingQuestion {
 export const clarifying = <Q extends PendingQuestion>(questions: readonly Q[], id: string): Q[] =>
   questions.filter(({ followUp }) => followUp?.about.includes(id));
 
+/**
+ * When Josh was last asked to clear this question up, or last left it unclear. Only what he sends
+ * after that can settle it, whichever question the follow-up was saved under.
+ */
+export const unclearUntil = (
+  questions: readonly PendingQuestion[],
+  id: string,
+): string | undefined =>
+  clarifying(questions, id)
+    .flatMap((
+      { followUp, missing },
+    ) => [followUp!.askedAt, ...missing ? [missing.reply.timestamp] : []])
+    .sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
+
 /** The other questions that one message from Josh already replied to, in any run. */
 export function repliedElsewhere<Q extends PendingQuestion>(
   questions: readonly Q[],

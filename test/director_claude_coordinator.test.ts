@@ -2929,6 +2929,81 @@ for (const tool of QUESTION_HOSTS) {
     assertEquals(await snapshot(run.stateDir), after);
   });
 
+  for (const owner of ["this run", "another run"]) {
+    reads(`a choice sent before a follow-up in ${owner} settles nothing`, async (run) => {
+      const pr = `${ORDERED_REPO}#1`;
+      const { question } = await run.ask("--pr", pr, PR_QUESTION);
+      const other = await run.secondRun("Who fixes the old branch?", question.askedAt);
+      await run.show(question.text);
+      const early = await run.say("1");
+      const judged = {
+        fits: [question.id, other.id],
+        followUp: "Is that about pull request 1 or the old branch?",
+      };
+      if (owner === "this run") await run.attest(question.id, early, judged);
+      else await other.settle(early, judged);
+      const answer = (reply: string) => run.command("answer", "--pr", pr, question.id, reply);
+      const refused = async (reply: string) => {
+        const before = await snapshot(run.stateDir);
+        await assertRejects(() => answer(reply), DirectorRefusal, "asked to clear this up");
+        assertEquals(await snapshot(run.stateDir), before);
+      };
+      await refused(early);
+      await run.show(judged.followUp);
+      await refused(early);
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+
+      // Only what he sends after the follow-up counts, and saving that again changes nothing.
+      await run.say("pull request 1, show me its choices");
+      await run.show(question.text);
+      // Antigravity cannot tell two identical messages apart when they come seconds apart.
+      const fresh = await run.say("option 1");
+      const answered = await answer(fresh);
+      assertObjectMatch(answered as PendingQuestion, { answer: { text: "option 1" } });
+      const after = await snapshot(run.stateDir);
+      assertEquals(await answer(fresh), answered);
+      assertEquals(await snapshot(run.stateDir), after);
+      assertEquals(await run.actions(), moving);
+    });
+  }
+
+  for (const when of ["before the question", "while the question is checked"]) {
+    reads(`a run that becomes unreadable ${when} stops a repeat`, async (run) => {
+      const pr = `${ORDERED_REPO}#1`;
+      const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");
+      const text = "Who fixes the old branch?\n1. Haiku\n2. Hold";
+      const other = await run.secondRun(text, question.askedAt);
+      await run.show(`${question.text}\n\n${text}`);
+      const reply = await run.say("use terra for that one");
+      let after: unknown;
+      const lose = async () => {
+        const fits = [question.id, other.id];
+        await other.settle(reply, { fits, followUp: "Pull request 1 or the old branch?" });
+        await Deno.writeTextFile(runPaths(other.runId, run.using()).state, "{");
+        after = await snapshot(run.stateDir);
+      };
+      const readPullRequest = run.options.readPullRequest!;
+      if (when === "before the question") await lose();
+      else {
+        run.options.readPullRequest = async (...args) => {
+          await lose();
+          return await readPullRequest(...args);
+        };
+      }
+      await assertRejects(
+        () => run.ask("--pr", pr, "Which one fixes it?\n1. Luna\n2. Hold"),
+        DirectorRefusal,
+        `Run ${other.runId} cannot be read`,
+      );
+      assert(after);
+      assertEquals(await snapshot(run.stateDir), after);
+      // A new question repeats nothing, so the lost run does not hold it back.
+      run.options.readPullRequest = readPullRequest;
+      const { created } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Close this one?");
+      assert(created);
+    });
+  }
+
   reads("only one of a competing question and follow-up is saved", async (run) => {
     const pr = `${ORDERED_REPO}#1`;
     const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");

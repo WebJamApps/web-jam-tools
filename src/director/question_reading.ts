@@ -22,6 +22,7 @@ import {
   repliedElsewhere,
   type ReplyRef,
   type RunRecord,
+  unclearUntil,
 } from "./record.ts";
 
 /** One message from Josh, with the questions he was shown just before he sent it. */
@@ -179,10 +180,7 @@ export async function replyEvidence(
 
   const clarifications = clarifying(questions, questionId)
     .map(({ followUp, missing }) => ({ followUp, ...(missing ? { missing } : {}) }));
-  const unclearUntil = clarifications
-    .flatMap(({ followUp, missing }) => [followUp!.askedAt, missing?.reply.timestamp ?? ""])
-    .filter((time) => time)
-    .sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
+  const unclear = unclearUntil(questions, questionId);
 
   const terms = termsOf(record);
   const gaps: { session: string; until: number }[] = [];
@@ -235,7 +233,7 @@ export async function replyEvidence(
     unreadable: gaps.map(({ session }) => session),
     ...(Number.isFinite(gapEnd) ? { unreadableUntil: new Date(gapEnd).toISOString() } : {}),
     clarifications,
-    ...(unclearUntil ? { unclearUntil } : {}),
+    ...(unclear ? { unclearUntil: unclear } : {}),
   };
   return { ...evidence, digest: await invocationDigest(JSON.stringify(evidence)) };
 }
@@ -418,8 +416,8 @@ export function judgeReply(
   }
 
   const reply = given.reply === undefined ? undefined : find(given.reply);
-  const { unclearUntil } = evidence;
-  if (unclearUntil && !(Date.parse(reply?.timestamp ?? "") > Date.parse(unclearUntil))) {
+  const unclear = evidence.unclearUntil;
+  if (unclear && !(Date.parse(reply?.timestamp ?? "") > Date.parse(unclear))) {
     throw refuse("Josh was asked to clear this up; wait for what he sends after that");
   }
   if (!reply) {
@@ -476,7 +474,7 @@ export function judgeReply(
   // A reply to the follow-up counts once nothing in a lost session can be later than it.
   if (evidence.unreadable.length) {
     const lost = evidence.unreadable.join(", ");
-    if (!unclearUntil) {
+    if (!unclear) {
       throw new DirectorRefusal(
         "unreadable",
         `Josh's reply may be in a session that cannot be read (${lost}); say so and ask him once with a follow-up`,
