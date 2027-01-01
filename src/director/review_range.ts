@@ -165,7 +165,7 @@ const COUNTED = new RegExp(
   "giu",
 );
 /** A number of commits, with up to three words that describe them, as in "one small fix commit". */
-const SOME_COMMITS = String.raw`\b(${NUMBER}(?:[ -]${NUMBER})*)(?: \(\d+\))?(?: of)?` +
+const SOME_COMMITS = String.raw`\b(${NUMBER}(?:[ -]${NUMBER})*)(?: \(${NUMBER}\))?(?: of)?` +
   String
     .raw`(?:[ -](?!(?:${NUMBER}|and|or|in|of|to|for|from|by|with|per|on|at|since|after|across)\b)` +
   String.raw`[\w-]+?){0,3}[ -]${COMMITS}`;
@@ -201,9 +201,11 @@ const numbersIn = (words: string): number[] =>
     const number = QUANTITIES[word] ?? NUMBERS.indexOf(word);
     return number < 0 ? [] : [number];
   });
+/** Put one plain word in place of code, so that code between two words never separates them. */
+const maskCode = (text: string) => text.replace(/`[^`]*`/g, "code");
 /** Every number that a pattern finds. "The commit" gives none, and means one. */
 const numbersOf = (text: string, pattern: RegExp): number[] =>
-  [...text.replace(/`[^`]*`/g, "``").matchAll(pattern)].flatMap((match) => {
+  [...maskCode(text).matchAll(pattern)].flatMap((match) => {
     const words = match.slice(1).find((group) => group !== undefined);
     return words === undefined ? [1] : numbersIn(words);
   });
@@ -225,9 +227,39 @@ function countsOf(sentence: string, end = sentence.length): number[] {
 
 /** How many commits a sentence without a range gives as the size of the review. */
 const sizeOf = (sentence: string): number[] => [
-  ...numbersOf(SIZE.exec(sentence)?.[0] ?? "", COMMITS_COUNTED),
+  ...numbersOf(SIZE.exec(maskCode(sentence))?.[0] ?? "", COMMITS_COUNTED),
   ...numbersOf(sentence, TOTALED),
 ];
+
+/** A word that can be part of a count. Seven digits or more can be a commit ID. */
+const COUNT_WORD = String.raw`(?:${NUMBER.replace(String.raw`\d+`, String.raw`\d{1,6}`)}|` +
+  String.raw`commits?|changes?|fix(?:es)?|corrections?|new|reviewed|read|covered|total|in|all|of)`;
+/** A count written as code: a number alone, or with the words beside it, as in "1 commit". */
+const COUNT_AS_CODE = new RegExp(
+  String.raw`\x60 ?(?=[^\x60]*\b${NUMBER}\b)(${COUNT_WORD}(?:[ :-]+${COUNT_WORD})*) ?\x60`,
+  "giu",
+);
+/** The word "commit" written as code after a number. */
+const COMMIT_AS_CODE = new RegExp(
+  String.raw`(?<=\b${NUMBER}(?: (?:[\w-]+|\x60[^\x60]*\x60)){0,3}[ -])\x60 ?(commits?) ?\x60`,
+  "giu",
+);
+
+/**
+ * The text that a reader sees, with single spaces and every code mark written the same way. Markup
+ * and spacing never change what a review says. `plain` removes emphasis and the marks on a count.
+ */
+const shown = (text: string) =>
+  text.replace(/<\/?code>/gi, "`")
+    .replace(/(?<!`)(`{2,})(?!`)([^`]+)\1(?!`)/g, "`$2`")
+    .replace(/\[([^\]]*)\]\([^()\s]*(?:\s+"[^"]*")?\)/g, "$1")
+    .replace(
+      /(`[^`]*`)|<!--.*?-->|<\/?[a-z][^<>]*>|~~|[\u00ad\u200b-\u200d\u2060\ufeff]/giu,
+      (_match, code) => code ?? "",
+    )
+    .replace(/&(?:nbsp|ensp|emsp|thinsp|#160|#xa0);/gi, " ")
+    .replace(/[\u2010\u2011]/g, "-")
+    .replace(/\s+/g, " ");
 
 /** The bullets and paragraphs of one section, each on one line. */
 function sectionBlocks(body: string, heading: string): string[] {
@@ -236,7 +268,7 @@ function sectionBlocks(body: string, heading: string): string[] {
     if (!blocks.length || /^[-*+]\s/.test(line)) blocks.push(line);
     else blocks.push(`${blocks.pop()} ${line}`);
   }
-  return blocks;
+  return blocks.map(shown);
 }
 
 /** Strip Markdown emphasis (* and boundary _) outside inline code spans, preserving identifiers. */
@@ -254,12 +286,15 @@ function stripEmphasis(text: string): string {
   return out;
 }
 
-/** Drop the bullet, the Scope label, the icon and any emphasis around a sentence. */
+/**
+ * Drop the bullet, the Scope label, the icon and any emphasis around a sentence, then the code marks
+ * on a count. Commit IDs and other code keep theirs.
+ */
 const plain = (text: string) =>
   stripEmphasis(
     text.replace(/^[-*+]\s+/, "").replace(/^(\*\*|__)\s*Scope\b[^*]*?\1:?\s*/i, "")
       .replace(/^[✅🛑🟡]\s*/u, ""),
-  );
+  ).replace(COUNT_AS_CODE, "$1").replace(COMMIT_AS_CODE, "$1");
 
 /**
  * The plain sentences of a block, without the title that follows an issue's number. Emphasis can
