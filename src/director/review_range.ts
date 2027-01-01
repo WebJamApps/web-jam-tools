@@ -215,14 +215,14 @@ const ORDINAL = "(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|t
 /** One number out of another, as in "1 of 3", "1/3" or "1 commit out of 3". */
 const RATIO = new RegExp(
   String
-    .raw`(?<![\w./#])(?:(${NUMBER}(?:[ -]${NUMBER})*)(?: (?!(?:and|or|reviews?)\b)[\w-]+){0,4}?|` +
+    .raw`(?<![\w./#+])(?:(${NUMBER}(?:[ -]${NUMBER})*)(?: (?!(?:and|or|reviews?)\b)[\w-]+){0,4}?|` +
     String.raw`${ORDINAL}(?:[ -]${NUMBER})?(?: commits?)?)` +
     String.raw`[ -]?(?:/|\b(?:out[ -])?of\b)[ -]?(?:(?:a|all|the|these|those|total|of) )*` +
     String.raw`(${NUMBER}(?:[ -]${NUMBER})*)(?:rds?|ths?)?(?![\w/]|\.\d)`,
   "giu",
 );
 /** Words that can stand between a share and the verb, as in "were all carefully read". */
-const HELPERS = String.raw`(?:is|are|was|were|has|have|been|all|both|now|\w+ly)`;
+const HELPERS = String.raw`(?:is|are|was|were|has|have|been|got|all|both|now|\w+ly)`;
 const PARTS = "(?:hal(?:f|ves)|(?:third|quarter|fifth|sixth|seventh|eighth|ninth|tenth)s?)";
 /** A share that gives one number or none, as in "33%", "0.3 of", "two thirds" or "a few". */
 const PORTION = new RegExp(
@@ -230,7 +230,7 @@ const PORTION = new RegExp(
     String.raw`\b(?:${NUMBER}|[a-z]+ty(?:-[a-z]+)?) per ?cent\b|(?<![\w.])0?\.\d+(?= of\b)|` +
     String.raw`\b(?:${NUMBER})[ -]${PARTS}(?![\w-])|\b(?:an? )?${PARTS}(?= of\b)|` +
     String
-      .raw`\ban? ${PARTS}(?= ?(?:$|[.,;:)]|(?:${HELPERS} )*${WAS_COVERED}))|` +
+      .raw`\ban? ${PARTS}(?= ?(?:$|[.,;:)]|(?:${HELPERS} )*(?:so far\b|${WAS_COVERED})))|` +
     String.raw`\b(?:part|portion|fraction|subset|majority|minority|bulk|few|handful|sample|` +
     String.raw`selection)(?= (?:of (?:(?:all|the|these|those|${NUMBER}) )*${COMMITS}|` +
     String.raw`(?:(?:is|are|was|were) )?${WAS_COVERED}))|` +
@@ -303,6 +303,43 @@ const countsOther = (ratio: string, before: string, after: string): boolean =>
   !/\bcommits?\b/i.test(ratio) && !COMMITS_AFTER.test(after) &&
   (OTHER_COUNTED.test(ratio) || OTHER_AFTER.test(after) || LINES_AFTER.test(after) ||
     OTHER_LABEL.test(before));
+/**
+ * What an earlier sentence, or this one, was about. A later "33% of them" refers back to it. Only the
+ * word "commits" makes it certain, since a review can turn from its range to its tests.
+ */
+type Topic = "commits" | "range" | undefined;
+const NAMES_COMMITS = new RegExp(String.raw`(?<!\b(?:this|that) )\b${COMMITS}`, "iu");
+const topicOf = (sentence: string, earlier: Topic): Topic =>
+  NAMES_COMMITS.test(sentence)
+    ? "commits"
+    : earlier ?? (sentence.match(RANGE) ? "range" : undefined);
+/** Words that stand for the work named earlier, as in "of these" or "of the three". */
+const OF_THEM = String.raw`(?: of (?:(?:all|the|these|those) )*(?:them|these|those|this|that|it|` +
+  String.raw`which|lot|total|whole|set|above|same|work|range|diff|changes|${NUMBER}|${COMMITS})\b)`;
+const READ_IT = String.raw`(?:reviewed|read|checked|inspected|examined|audited)(?![\w-])`;
+const TO_END =
+  String.raw`(?:,? (?:${HELPERS}|so far|done|completed?|finished|here|yet|today|then|` +
+  String.raw`only|in total|overall|altogether))*\s*(?:$|[^\w\s-]|\s[^\w\s])`;
+/** A share that ends there or says it was read, so that only an earlier sentence can name the work. */
+const REFERS_BACK = new RegExp(`^${OF_THEM}?(?:${TO_END}|(?: ${HELPERS})* ${WAS_COVERED})`, "iu");
+const THEM_AFTER = new RegExp(`^${OF_THEM}(?:${TO_END}|(?: ${HELPERS})* ${WAS_COVERED})`, "iu");
+const VERB_AFTER = new RegExp(String.raw`^(?: ${HELPERS})* ${READ_IT}(?! from\b)`, "iu");
+/** "33% of the files were read" is about the review. "95% of the lines covered" is about the tests. */
+const READ_AFTER = new RegExp(String.raw`^${WORK_WORDS}(?:[ -]${HELPERS})*[ -]${READ_IT}`, "iu");
+const TEST_COVERAGE = /^ covered\b/i;
+/** A bare share after a longer clause belongs to that clause, as in "the new check refuses 1 of 70". */
+const LONG_CLAUSE = /(?:[^\s.,;:(—–]+ ){7}$/u;
+/** A share without a number, and a plain number. Each needs "of them" or a verb right after it. */
+const VAGUE = new RegExp(
+  String.raw`\b(?:most|some|several|many|few|parts?|half|much|none|neither|either|any|` +
+    String.raw`not (?:all|every(?: one)?|each)|${ORDINAL}(?: ${NUMBER}|(?! ${READ_IT})))(?![\w-])`,
+  "giu",
+);
+const TALLY = new RegExp(
+  String
+    .raw`(?<![\w./#-])(${NUMBER})(?![\w/%.-]*[\w/%]| of (?:(?:all|the|these|those) )*${NUMBER}\b)`,
+  "giu",
+);
 /** Words that can stand beside a share that is a sentence of its own, as in "1/3 done." */
 const BESIDE_SHARE =
   /\b(?:done|completed?|finished|progress|coverage|total|all|so far)\b|[\s().,:]/giu;
@@ -343,24 +380,47 @@ const shareReadings = (sentence: string) => [
 /**
  * Every share of the reviewed work that a text gives: whether it is less than all of it, and the
  * total when that can be a number of commits. The notation is read first, whatever words stand around
- * it. Those only settle what the share was taken of.
+ * it. Those only settle what the share was taken of. With a topic, a share that names nothing else is
+ * taken of that.
  */
-function sharesIn(text: string): { partial: boolean; commits?: number }[] {
+function sharesIn(text: string, topic?: Topic): { partial: boolean; commits?: number }[] {
   const about = [/\bcommits?\b/i, READS, REVIEW_NAMED].some((words) => words.test(text)) ||
     text.match(RANGE) ||
     !text.replace(RATIO, "").replace(PORTION, "").replace(BESIDE_SHARE, "");
-  const found = (pattern: RegExp) =>
+  const all = (pattern: RegExp) =>
     [...text.matchAll(pattern)].map((match) => ({
       match,
       before: text.slice(0, match.index),
       after: text.slice(match.index + match[0].length),
-    })).filter(({ match, before, after }) =>
-      (about || OF_RANGE.test(after) || ALONE_AFTER.test(after) ||
-        (pattern === RATIO || !match[1] || WORK_AFTER.test(after)) && COVERED_AFTER.test(after) &&
-          !countsOther(match[0], before, after)) &&
-      (COVERED_AFTER.test(after) ||
-        SHARE_AFTER.test(after) && !OTHER_AFTER.test(after) &&
-          (WORK_AFTER.test(after) || !OTHER_BEFORE.test(before)))
+    }));
+  const refersBack = (
+    pattern: RegExp,
+    { match, before, after }: ReturnType<typeof all>[number],
+  ) => {
+    if (!topic) return false;
+    if (READ_AFTER.test(after)) {
+      return LINES_AFTER.test(after) || !countsOther(match[0], before, after);
+    }
+    if (pattern === PORTION && topic === "range" && TEST_COVERAGE.test(after)) return false;
+    return REFERS_BACK.test(after) && (THEM_AFTER.test(after) || !LONG_CLAUSE.test(before)) &&
+      !OTHER_COUNTED.test(before) && !/\bcoverage\b/i.test(before);
+  };
+  const found = (pattern: RegExp) =>
+    all(pattern).filter((share) => {
+      const { match, before, after } = share;
+      return refersBack(pattern, share) ||
+        (about || OF_RANGE.test(after) || ALONE_AFTER.test(after) ||
+            (pattern === RATIO || !match[1] || WORK_AFTER.test(after)) &&
+              COVERED_AFTER.test(after) &&
+              !countsOther(match[0], before, after)) &&
+          (COVERED_AFTER.test(after) ||
+            SHARE_AFTER.test(after) && !OTHER_AFTER.test(after) &&
+              (WORK_AFTER.test(after) || !OTHER_BEFORE.test(before)));
+    });
+  const ofThem = (pattern: RegExp) =>
+    all(pattern).filter(({ before, after }) =>
+      topic && (VERB_AFTER.test(after) ||
+        THEM_AFTER.test(after) && !OTHER_COUNTED.test(before))
     );
   return [
     ...found(RATIO).map(({ match: [ratio, share, total], before, after }) => {
@@ -371,15 +431,21 @@ function sharesIn(text: string): { partial: boolean; commits?: number }[] {
       };
     }),
     ...found(PORTION).map(({ match: [, percent] }) => ({ partial: Number(percent) !== 100 })),
+    ...ofThem(VAGUE).map(() => ({ partial: true })),
+    ...ofThem(TALLY).map(({ match: [, number] }) => ({
+      partial: false,
+      commits: numbersIn(number)[0],
+    })),
   ];
 }
 
 /** Whether a sentence about the work that was read says that it was only a share of it. */
-const isPartial = (sentence: string) =>
-  shareReadings(sentence).some((text) => sharesIn(text).some(({ partial }) => partial));
+const isPartial = (sentence: string, topic?: Topic) =>
+  shareReadings(sentence).some((text) => sharesIn(text, topic).some(({ partial }) => partial));
 /** The totals of the shares that cover everything, as in "3/3 reviewed". */
-const shareTotals = (sentence: string) =>
-  shareReadings(sentence).flatMap(sharesIn).flatMap(({ commits }) => commits ?? []);
+const shareTotals = (sentence: string, topic?: Topic) =>
+  shareReadings(sentence).flatMap((text) => sharesIn(text, topic))
+    .flatMap(({ commits }) => commits ?? []);
 
 /**
  * How many commits a claim says it covers, leaving out the reason that it gives unless that holds a
@@ -394,16 +460,16 @@ function countsOf(sentence: string, end = sentence.length): number[] {
     ...numbersOf(sentence.slice(end), TOTALED),
     ...numbersOf(sentence.slice(reason), TOTALED),
     ...numbersOf(sentence.slice(end), READ_COUNT),
-    ...shareTotals(sentence),
+    ...shareTotals(sentence, topicOf(sentence, undefined)),
   ];
 }
 
 /** How many commits a sentence without a range gives as the size of the review. */
-const sizeOf = (sentence: string): number[] => [
+const sizeOf = (sentence: string, topic: Topic): number[] => [
   ...readings(sentence).flatMap((text) => numbersOf(SIZE.exec(text)?.[0] ?? "", COMMITS_COUNTED)),
   ...numbersOf(sentence, TOTALED),
   ...(/\bcommits?\b/i.test(sentence) ? numbersOf(sentence, READ_COUNT) : []),
-  ...shareTotals(sentence),
+  ...shareTotals(sentence, topic),
 ];
 
 /** A word that can be part of a count. Seven digits or more can be a commit ID. */
@@ -523,6 +589,23 @@ const leavesOut = (sentence: string) =>
   NARROWED.test(sentence) &&
     [REVIEWER, COMMIT, READS, DID].some((about) => about.test(sentence));
 
+/** The same without "I" or "was", right after a claim, as in "Only the guard read." */
+const NARROWS_READ = new RegExp(
+  String.raw`${NARROWED.source}.*(?<!\b(?:an?|the|this|that|each|every|${ORDINAL}|next|to|per)) ` +
+    String.raw`${READ_IT}\s*(?:$|[.,;:)])`,
+  "iu",
+);
+
+/** Each sentence with what it and the sentences before it are about. */
+const withTopics = (sentences: string[], start?: Topic) => {
+  let topic = start;
+  return sentences.map((item) => {
+    const earlier = topic;
+    topic = topicOf(item, earlier);
+    return { item, topic, earlier };
+  });
+};
+
 /** Whether a block about the review leaves some of the work out. */
 const limits = (block: string) =>
   sentencesOf(block).some((item) => LEFT_OUT.test(item) || leavesOut(item));
@@ -614,18 +697,29 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
   let limited = scopes > 1 ||
     rows.some((row) =>
       plain(row).match(RANGE) || limitsAside(row, COMMIT) ||
-      sentencesOf(row).some((item) => COMMITS_READ.test(item) && isPartial(item))
+      withTopics(sentencesOf(row)).some(({ item, topic, earlier }) =>
+        (earlier || COMMITS_READ.test(item)) && isPartial(item, topic)
+      )
     );
   for (const block of [...changes, ...scope]) {
     const sentences = sentencesOf(block);
     const ranged = sentences.filter((sentence) => sentence.match(RANGE));
-    sizes.push(...sentences.filter((item) => !ranged.includes(item)).flatMap(sizeOf));
-    if (FIXED.test(block) && !ranged.length) {
+    const fixed = FIXED.test(block) && !ranged.length;
+    // Words about a fix describe the code until they name the commits.
+    const read = withTopics(sentences, fixed ? undefined : "range");
+    sizes.push(
+      ...read.filter(({ item }) => !ranged.includes(item))
+        .flatMap(({ item, topic }) => sizeOf(item, topic)),
+    );
+    if (fixed) {
       // The first sentence is the fix. A later one can turn to the review without saying "I".
       limited ||= limitsAside(block, ABOUT_REVIEW) || sentences.slice(1).some(leavesOut) ||
-        sentences.some((item) => READS.test(item) && isPartial(item));
+        read.some(({ item, topic, earlier }) =>
+          (earlier || READS.test(item)) && isPartial(item, topic)
+        );
     } else {
-      limited ||= limits(block) || sentences.some(isPartial);
+      limited ||= limits(block) ||
+        read.some(({ item, topic }) => isPartial(item, topic) || NARROWS_READ.test(item));
       for (const item of sentences) {
         if (
           ranged.includes(item) ||

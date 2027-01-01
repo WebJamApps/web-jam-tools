@@ -680,6 +680,25 @@ Deno.test("a follow-up review covers what no earlier independent review has cove
     );
   }));
 
+/** Sentences after "3 commits." that refer back to them, and whether all three were read. */
+const backRefs: [string, boolean][] = [
+  ["Only 33% of them read.", false],
+  ["Only 33% of them were read.", false],
+  ["Only 1/3 of them read.", false],
+  ["2/2 of these.", false],
+  ["2/2 of those.", false],
+  ["2/2 of them.", false],
+  ["Two of these were read.", false],
+  ["Most of them read.", false],
+  ["100% of them read.", true],
+  ["3/3 of these.", true],
+  ["3/3 of those.", true],
+  ["3/3 of them read.", true],
+  ["12/12 tests passed.", true],
+  ["Test coverage is 95%.", true],
+  ["95% of the lines covered.", true],
+];
+
 Deno.test("a review gets credit only for the commits that it clearly says it read", () =>
   withDirectorFixture(async ({ root }) => {
     const repo = await disposableRepo(join(root, "repo"));
@@ -784,6 +803,7 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           ", 100% of the commits.",
           ", 3/3 of the commits reviewed.",
           ", 3 commits, 100% reviewed.",
+          ...backRefs.filter(([, covered]) => covered).map(([tail]) => `, 3 commits. ${tail}`),
           ", tests: 12/14.",
           ": the `50%` width rule.",
           ". 12 of 14 tests passed.",
@@ -905,6 +925,11 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           ", 1 small, tested `commit`.",
           ", `33% of the commits`.",
         ].map((tail) => scoped(fits, `- ✅ Reviewed ${whole}${tail}`)),
+        // A later sentence can refer back to the commits, in the changes or in the Scope row.
+        ...backRefs.filter(([, covered]) => !covered).flatMap(([tail]) => [
+          scoped(fits, `- ✅ Reviewed ${whole}, 3 commits. ${tail}`),
+          scoped(`Reviewed ${whole}, 3 commits. ${tail}`),
+        ]),
         scoped("1 commit total.", `- ✅ Reviewed ${whole}.`),
         scoped("1/3 of the commits reviewed.", `- ✅ Reviewed ${whole}.`),
         scoped(`Reviewed ${whole}.\n- **Architecture**: ✅ 1/3 of the commits reviewed.`),
@@ -1193,6 +1218,9 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         [`Reviewed ${whole}, 3 commits, 100% reviewed.`, true],
         [`Reviewed ${whole}, \`1 small fix commit\` by Terra.`, false],
         [`~~Reviewed ${whole}.~~`, false],
+        ...backRefs.map(([tail, covered]) =>
+          [`Reviewed ${whole}, 3 commits. ${tail}`, covered] as const
+        ),
         [`Incremental review: \`${short(B)}\`..\`${short(C)}\`.`, false],
       ] as const
     ) {
@@ -1315,6 +1343,53 @@ Deno.test("a share of the work is read the same way however it is written", () =
       ". All 2/2.",
     ]
   ) assertEquals(credited(tail), false, tail);
+  // A sentence that leaves out the noun is about the commits named before it, in the same bullet or
+  // the next one. The words around the share never change that.
+  for (const before of [". ", ", 3 commits. ", ", 3 commits. All changes fit. ", ".\n- ✅ "]) {
+    for (const lead of ["", "Only ", "So far, "]) {
+      for (const noun of ["", " of them", " of these", " of those", " of the three"]) {
+        for (const verb of [" read.", " got reviewed.", " were all checked.", " so far."]) {
+          for (const part of ["33%", "1/3", "a third", "2/2", "two of three"]) {
+            const tail = before + lead + part + noun + verb;
+            assertEquals(credited(tail), false, tail);
+          }
+          for (const all of ["3/3", "100%", "three of three"]) {
+            const tail = before + all + noun + verb;
+            assertEquals(credited(tail), true, tail);
+          }
+        }
+      }
+    }
+    for (
+      const tail of [
+        "Two of them.",
+        "Only two read.",
+        "Some of these were read.",
+        "Not all of them read.",
+        "The first of these was read.",
+        "Only the guard read.",
+        "33% of the files read.",
+      ]
+    ) assertEquals(credited(before + tail), false, before + tail);
+    for (
+      const tail of [
+        "12 tests ran. 12/12 of them passed.",
+        "Coverage rose to 95%.",
+        "95% of the branches are covered by tests.",
+        "Two of them change tests.",
+        "Most of the tests are new.",
+        "The new check refuses 1 of 70 scripts.",
+        "The change is small (+10/-1).",
+        "A missing link is found during the final read.",
+      ]
+    ) assertEquals(credited(before + tail), true, before + tail);
+  }
+  assertEquals(credited(", 3 commits. 33% covered."), false);
+  // Another row can name the commits and then say how much of them was read.
+  const row = (words: string) =>
+    `.\n\n### Checklist Verification\n\n- **Architecture**: ✅ ${words}`;
+  assertEquals(credited(row("It spans 3 commits. Only 33% of them read.")), false);
+  assertEquals(credited(row("It spans 3 commits. All three of them were read.")), true);
   // A count of something else says nothing about how many commits were read.
   for (
     const tail of [
