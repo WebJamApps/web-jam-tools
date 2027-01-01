@@ -1,4 +1,5 @@
 import { assertCallerLoss } from "./support/director_caller_loss.ts";
+import { runClaudeTurn } from "../src/director/claude.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { directorCommand } from "../scripts/director.ts";
 import { observeWait } from "../src/director/monitor.ts";
@@ -23,8 +24,11 @@ import {
   activeAssignment,
   addHandoffIntent,
   approvalApplies,
+  beginContinuation,
   type HandoffRequest,
+  observeContinuation,
   recordHandoffOutcome,
+  reportedTurn,
   type RunRecord,
   type RunScope,
 } from "../src/director/record.ts";
@@ -1171,6 +1175,171 @@ Deno.test("dispatch records the worker's session; an outcome is checked, not ass
     assertEquals(done.assignments[0].status, "completed");
     assertEquals(await recordOf(fx, epic.runId), done);
   }));
+
+for (const skill of ["work-issue", "pr-review", "fix-pr"] as const) {
+  Deno.test(`a ${skill} worker starts and resumes in auto mode or holds its work`, () =>
+    withDirectorFixture(async (fx) => {
+      const home = `${fx.root}/home`, bin = `${fx.root}/stand-in`, id = "mode-worker";
+      const projects = `${home}/.claude/projects/work`;
+      await Deno.mkdir(bin);
+      await Deno.mkdir(projects, { recursive: true });
+      const worker = { ...OPUS.worker, ultracode: false };
+      const { model, effort } = worker;
+      const rows = (values: unknown[]) =>
+        values.map((row) => JSON.stringify(row)).join("\n") + "\n";
+      await Deno.writeTextFile(
+        `${projects}/${id}.jsonl`,
+        rows([
+          { type: "user", sessionId: id, message: { role: "user", content: "work" } },
+          {
+            type: "assistant",
+            sessionId: id,
+            effort,
+            perTurnEffort: effort,
+            message: { role: "assistant", model },
+          },
+        ]),
+      );
+      // Outside auto mode the stand-in waits, so it reaches its work only if nothing stops it.
+      await Deno.writeTextFile(
+        `${bin}/claude`,
+        `#!/bin/sh
+printf '%s\\n' "$@" > args
+cat init
+[ -s init ] || exit 0
+grep -q '"permissionMode":"auto"' init || exec sleep 20
+touch worked
+cat rest
+`,
+        { mode: 0o700 },
+      );
+      await Deno.writeTextFile(
+        `${fx.root}/rest`,
+        rows([
+          { type: "assistant", session_id: id, message: { model } },
+          { type: "result", subtype: "success", is_error: false, session_id: id },
+        ]),
+      );
+      // A launch can also fail to report any mode at all.
+      const openings: Record<string, string> = {
+        "no opening": rows([{ type: "assistant", session_id: id, message: { model } }]),
+        malformed: "not json\n",
+        "no subtype": rows([
+          { type: "system", session_id: id, model, permissionMode: "acceptEdits" },
+        ]),
+        nothing: "",
+      };
+      const turn = async (mode: string | undefined, sessionRef?: string) => {
+        await Deno.writeTextFile(
+          `${fx.root}/init`,
+          openings[mode!] ??
+            rows([{
+              type: "system",
+              subtype: "init",
+              session_id: id,
+              model,
+              permissionMode: mode,
+            }]),
+        );
+        await Deno.remove(`${fx.root}/worked`).catch(() => {});
+        const outcome = await runClaudeTurn({
+          cwd: fx.root,
+          prompt: "work",
+          model,
+          effort: effort!,
+          ultracode: false,
+          sessionRef,
+        });
+        const args = (await Deno.readTextFile(`${fx.root}/args`)).split("\n");
+        assertEquals(args[args.indexOf("--permission-mode") + 1], "auto");
+        assertEquals(args.includes("--resume"), sessionRef !== undefined);
+        const worked = await Deno.stat(`${fx.root}/worked`).then(() => true, () => false);
+        assertEquals(worked, mode === "auto");
+        return { evidence: { ...outcome.evidence, ...reportedTurn(outcome) }, turn: outcome.turn };
+      };
+      const run = await started(fx), now = run.createdAt;
+      const pr = skill !== "work-issue";
+      const key = pr ? `pr:${OPUS.repository}#${OPUS.number}` : KEY;
+      const request: HandoffRequest = { ...OPUS, worker, skill };
+      if (pr) {
+        request.targetKind = "pr";
+        request.pullRequest = { number: OPUS.number };
+        request.prAction = {
+          head: "a".repeat(40),
+          baseBranch: "dev",
+          baseTip: "b".repeat(40),
+          promptDigest: await invocationDigest("work"),
+          worktreeDigest: "d".repeat(64),
+          action: skill === "pr-review" ? "review" : "fix-implementer",
+          reviewer: "Astra",
+          worktree: fx.root,
+        };
+      }
+      const intended = addHandoffIntent(run, request, "start", now);
+      const previous = ["PATH", "HOME"].map((name) => [name, Deno.env.get(name)] as const);
+      Deno.env.set("PATH", `${bin}:${Deno.env.get("PATH")}`);
+      Deno.env.set("HOME", home);
+      try {
+        const held = [
+          [undefined, "unknown", "did not report"],
+          ["acceptEdits", "acceptEdits", "acceptEdits mode"],
+          ...Object.keys(openings).map((name) => [name, "unknown", "did not report"] as const),
+        ] as const;
+        for (const [mode, reported, reason] of held) {
+          const { evidence } = await turn(mode);
+          const saved = recordHandoffOutcome(intended, key, "start", evidence, now);
+          // Later evidence that names no mode cannot release the hold.
+          const again = recordHandoffOutcome(saved, key, "start", {
+            reportedModel: model,
+            sessionRef: id,
+            observedEffort: effort,
+          }, now);
+          for (const record of [saved, again]) {
+            const outcome = activeAssignment(record, key)!.handoffs[0].outcome!;
+            assertEquals(outcome.status, "uncertain", mode);
+            assertEquals(outcome.observedPermissionMode, reported);
+            assertStringIncludes(outcome.reason, reason);
+          }
+        }
+        const first = await turn("auto");
+        assertEquals(first.turn, "finished");
+        const dispatched = recordHandoffOutcome(intended, key, "start", first.evidence, now);
+        const outcome = activeAssignment(dispatched, key)!.handoffs[0].outcome!;
+        assertEquals([outcome.status, outcome.observedPermissionMode], ["dispatched", "auto"]);
+        const resumed = beginContinuation(dispatched, key, "next", now);
+        for (const [mode, reported, reason] of [...held, ["auto", "auto", undefined]] as const) {
+          const next = await turn(mode, id);
+          const ended = next.turn !== "unknown";
+          const saved = observeContinuation(resumed, key, "next", next.evidence, ended, true, now);
+          const outcome = activeAssignment(saved, key)!.continuation!.outcome!;
+          assertEquals(outcome.status, reason ? "uncertain" : "observed", mode);
+          assertEquals(outcome.observedPermissionMode, reported);
+          if (reason) {
+            assertStringIncludes(outcome.reason, reason);
+            // A later receipt with everything except the mode cannot release the hold.
+            const receipt = {
+              sessionRef: id,
+              reportedModel: model,
+              observedEffort: effort,
+              turnStatus: "finished",
+            } as const;
+            const again = observeContinuation(saved, key, "next", receipt, true, true, now);
+            const held = activeAssignment(again, key)!.continuation!.outcome!;
+            assertEquals([held.status, held.observedPermissionMode], ["uncertain", reported]);
+            assertStringIncludes(held.reason, reason);
+          }
+          await saveRecord(saved, fx.options(SESSION_A));
+          const read = await recordOf(fx, run.runId);
+          assertEquals(activeAssignment(read, key)!.continuation!.outcome, outcome);
+        }
+      } finally {
+        for (const [name, value] of previous) {
+          if (value === undefined) Deno.env.delete(name);
+          else Deno.env.set(name, value);
+        }
+      }
+    }));
+}
 
 Deno.test("blank or conflicting session reports cannot erase saved observation", () =>
   withDirectorFixture(async (fx) => {

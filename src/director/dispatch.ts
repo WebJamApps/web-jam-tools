@@ -1057,8 +1057,10 @@ async function deliverClaudeContinuation(
         );
       }
     } catch {
-      outcome = { evidence: {}, turn: "unknown" };
-      evidence = {};
+      // The stream already named the mode. Only the delivery is unverified.
+      const { observedPermissionMode } = outcome.evidence;
+      evidence = observedPermissionMode ? { observedPermissionMode } : {};
+      outcome = { evidence, turn: "unknown" };
       observableChange = undefined;
       after = undefined;
     }
