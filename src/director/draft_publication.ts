@@ -909,33 +909,113 @@ export const stillRepairing = (
   commands.some(({ text, folder, end }) => end === undefined && worksOn(text, folder, repair)) ||
   pending.some((text) => worksOn(text, null, repair));
 
-/** Git commands that write commits. All but `commit` can write some and then stop on a conflict. */
-const WRITES_COMMITS = ["commit", "rebase", "cherry-pick", "merge", "revert", "am"];
+/** Each Git command that can write commits, with the options that make it write none. */
+const WRITES_COMMITS: Readonly<Record<string, readonly string[]>> = {
+  commit: ["--dry-run", "--short", "--porcelain", "--long", "--null", "-z"],
+  rebase: ["--abort", "--quit", "--edit-todo", "--show-current-patch"],
+  "cherry-pick": ["--abort", "--quit", "--no-commit"],
+  merge: ["--abort", "--quit", "--no-commit", "--squash", "--ff-only"],
+  revert: ["--abort", "--quit", "--no-commit"],
+  am: ["--abort", "--quit", "--show-current-patch"],
+};
 
-/**
- * Whether this session wrote commits that Git dated at these whole seconds. Each one has to fall
- * within a command of its own that writes commits for this repair, so a command that only reads, or
- * work on an earlier update in the same folder, is no evidence for this one.
- */
-export function wroteCommit(
-  commands: readonly SessionCommand[],
-  times: readonly number[],
+/** What Git prints when one of these commands succeeded and had no commit to write. */
+const WROTE_NONE = /^(?:Current branch .+ is up to date\.|Already up to date\.|Fast-forward)$/m;
+
+/** A commit that an update published, and when Git wrote it, in whole seconds. */
+export interface WrittenCommit {
+  sha: string;
+  at: number;
+}
+
+/** The Git steps in a command that can write a commit for this repair. */
+function writingSteps(
+  command: SessionCommand,
   home: string,
   repair: RepairTarget,
-  how: "some" | "every" = "every",
+): Array<{ name: string; words: readonly string[] }> {
+  return programs(command.text, command.folder, home).flatMap(({ argv, folder }) => {
+    const index = gitSubcommandIndex(argv), name = index === undefined ? "" : argv[index];
+    if (!Object.hasOwn(WRITES_COMMITS, name) || !worksOn(command.text, folder, repair)) return [];
+    const rest = argv.slice(index! + 1), end = rest.indexOf("--");
+    const words = end < 0 ? rest : rest.slice(0, end);
+    const idle = words.some((word) => {
+      if (/^(?:-h|--help)$/.test(word) || WRITES_COMMITS[name].includes(word)) return true;
+      // Git also takes the start of a long option. In these two, "-n" means "--no-commit".
+      if (!word.startsWith("--")) {
+        return ["cherry-pick", "revert"].includes(name) && /^-[^XSm]*n/.test(word);
+      }
+      const [option] = word.split("=");
+      return option !== "--ff" && WRITES_COMMITS[name].some((none) => none.startsWith(option));
+    });
+    if (idle || (["rebase", "merge"].includes(name) && WROTE_NONE.test(command.output))) return [];
+    return [{ name, words }];
+  });
+}
+
+/** Whether a command's own result shows that one of its steps wrote this commit. */
+function showsCommit(
+  command: SessionCommand,
+  steps: ReturnType<typeof writingSteps>,
+  sha: string,
 ): boolean {
-  const writing = commands.filter((command) =>
-    command.end !== undefined &&
-    programs(command.text, command.folder, home).some(({ argv, folder }) => {
-      const subcommand = gitSubcommand(argv) ?? "";
-      return WRITES_COMMITS.includes(subcommand) && !commitPreview(argv) &&
-        (command.succeeded || subcommand !== "commit") && worksOn(command.text, folder, repair);
-    })
+  if (!steps.length) return false;
+  const { output } = command;
+  // Git names each commit that it makes by hand: "[fix-pr/7 1234567] The message".
+  const named = output.split(/[\r\n]+/).some((line) => {
+    const [, id] = /^\[[^\]]* ([0-9a-f]{4,40})\] /.exec(line) ?? [];
+    return id !== undefined && sha.startsWith(id);
+  });
+  if (named || (command.succeeded && runsEverything(command.text))) return true;
+  // The others count their steps, and stop at the first one that failed.
+  const passed = (step: RegExp) =>
+    Number([...output.matchAll(step)].at(-1)?.[1] ?? 0) > 1 &&
+    !steps.some(({ words }) => words.includes("--skip"));
+  return steps.some(({ name }) =>
+    name === "rebase"
+      ? output.includes("Successfully rebased and updated ") || passed(/Rebasing \((\d+)\/\d+\)/g)
+      : name === "merge"
+      ? /^Merge made by the /m.test(output)
+      : name === "am" && ((command.succeeded && /^Applying: /m.test(output)) ||
+        passed(/^Patch failed at (\d+)/gm))
   );
-  return times.length > 0 &&
-    times[how]((time) =>
-      writing.some(({ start, end }) =>
-        Math.floor(start / 1000) <= time && time <= Math.floor(end! / 1000)
+}
+
+const ranDuring = ({ start, end }: SessionCommand, at: number): boolean =>
+  end !== undefined && Math.floor(start / 1000) <= at && at <= Math.floor(end / 1000);
+
+/**
+ * Whether this session wrote every one of these commits. Git has to have dated each one within a
+ * command of the session's own, and that command's result has to show that it wrote a commit. So a
+ * command that only reads, stops or fails is no evidence, and neither is work on an earlier update.
+ */
+export function wroteCommits(
+  commands: readonly SessionCommand[],
+  written: readonly WrittenCommit[],
+  home: string,
+  repair: RepairTarget,
+): boolean {
+  return written.length > 0 &&
+    written.every(({ sha, at }) =>
+      commands.some((command) =>
+        ranDuring(command, at) && showsCommit(command, writingSteps(command, home, repair), sha)
       )
     );
+}
+
+/** Whether this session could have written one of these commits, even when nothing shows that. */
+export function mayHaveWritten(
+  commands: readonly SessionCommand[],
+  written: readonly WrittenCommit[],
+  home: string,
+  repair: RepairTarget,
+): boolean {
+  return written.some(({ sha, at }) =>
+    commands.some((command) => {
+      if (!ranDuring(command, at)) return false;
+      const steps = writingSteps(command, home, repair);
+      return showsCommit(command, steps, sha) ||
+        steps.some(({ name }) => command.succeeded || name !== "commit");
+    })
+  );
 }

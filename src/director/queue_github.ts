@@ -564,11 +564,23 @@ export function githubRepairSource(run: QueueRead = runRead): RepairSource {
         ], "baseCompareUnavailable");
         compareBaseToTip(compare, base, tip.sha);
       }
+      const { state: branch, mergeBase } = compareTipToHead(
+        await json(run, [
+          "api",
+          `repos/${pr.repository}/compare/${tip.sha}...${head}`,
+          "--method",
+          "GET",
+        ], "tipCompareUnavailable"),
+        tip.sha,
+        head,
+      );
       return {
         head,
         headBranch,
         baseBranch,
         baseTip: tip.sha,
+        branch,
+        mergeBase,
         updates: await branchUpdates(run, pr.repository, headBranch),
         comments: details.comments.map(repairComment),
       };

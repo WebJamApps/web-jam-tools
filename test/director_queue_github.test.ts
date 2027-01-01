@@ -422,6 +422,7 @@ for (const [tool, newAuthor] of Object.entries(REPAIR_AUTHORS)) {
       // The pull request still reports the base that it was opened on, and the target has moved.
       assertNotEquals(await git("rev-parse", "dev"), pr.base);
       const result = await check();
+      assertEquals(result.verified && result.branch, "current");
       assertEquals(
         result.verified && result.repairs.map(({ after, author, label }) => [after, author, label]),
         [pushed, moved].map(({ after }) => [
@@ -472,16 +473,47 @@ for (const [tool, newAuthor] of Object.entries(REPAIR_AUTHORS)) {
       ) assertEquals(await held(damaged), "github unreadable");
 
       // "Checking the target branch": every tool holds on the same answers about the target.
-      const compare = (stdout: string, code = 0) => () =>
-        github.respond = (path) => path.includes("/compare/") ? { code, stdout } : undefined;
-      const tip = await git("rev-parse", "dev");
-      const ahead = await fixture.compare(pr.repository, pr.base, tip);
-      assertEquals(await held(compare(JSON.stringify(ahead))), "verified");
-      assertEquals(await held(compare("", 1)), "target-branch unreadable");
-      assertEquals(
-        await held(compare(JSON.stringify({ ...ahead, status: "diverged" }))),
-        "target-branch conflict",
+      const tip = await git("rev-parse", "dev"), opened = pr.base;
+      const compare = (start: string, end: string, stdout: string, code = 0) => () =>
+        github.respond = (path) =>
+          path.endsWith(`/compare/${start}...${end}`) ? { code, stdout } : undefined;
+      for (const [start, end] of [[opened, tip], [tip, pr.head]]) {
+        const ahead = await fixture.compare(pr.repository, start, end);
+        const answers: Array<[Record<string, unknown>, string]> = [
+          [{}, "verified"],
+          [{ status: "diverged" }, "target-branch conflict"],
+          [{ status: "identical" }, "target-branch conflict"],
+          [{ status: undefined }, "target-branch unreadable"],
+          [{ base_commit: { sha: from } }, "target-branch unreadable"],
+          [{ merge_base_commit: {} }, "target-branch unreadable"],
+        ];
+        for (const [change, expected] of answers) {
+          const text = JSON.stringify({ ...ahead, ...change });
+          // An ancestor of the tip cannot be "identical" to it, whichever check says so.
+          const actual = await held(compare(start, end, text));
+          assertEquals(actual, expected, JSON.stringify([start === tip, change]));
+        }
+        assertEquals(await held(compare(start, end, "", 1)), "target-branch unreadable");
+      }
+      // The answer is possible by itself, and Git has another common ancestor.
+      const other = { status: "diverged", merge_base_commit: { sha: opened } };
+      const apart = JSON.stringify({
+        ...await fixture.compare(pr.repository, tip, pr.head),
+        ...other,
+      });
+      assertEquals(await held(compare(tip, pr.head, apart)), "target-branch conflict");
+      // The head is compared with the live tip even when the reported base is that tip.
+      pr.base = tip;
+      assertEquals(await held(() => {}), "verified");
+      const compared = requests.map(([, path]) => path).filter((path) =>
+        path.includes("/compare/")
       );
+      assertEquals(
+        new Set(compared),
+        new Set([`repos/${pr.repository}/compare/${tip}...${pr.head}`]),
+      );
+      assertEquals(await held(compare(tip, pr.head, "", 1)), "target-branch unreadable");
+      pr.base = opened;
       assertEquals(
         await held(() =>
           github.respond = (path) =>
@@ -513,5 +545,11 @@ for (const [tool, newAuthor] of Object.entries(REPAIR_AUTHORS)) {
         { runs: () => Promise.resolve([]) },
       );
       assertEquals(!stale.verified && [stale.gap.check, stale.gap.kind], ["github", "changed"]);
+
+      // A branch that lacks target commits keeps its verified authors, and the answer says so.
+      await git("checkout", "-q", "dev");
+      await fixture.commit("later.txt", "later\n");
+      const behind = await check();
+      assertEquals(behind.verified && [behind.branch, behind.repairs.length], ["behind", 2]);
     }));
 }

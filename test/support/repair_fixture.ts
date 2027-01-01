@@ -183,7 +183,14 @@ export async function repairFixture(fx: DirectorFixture, author: RepairAuthor) {
     async publish(
       route: RepairRoute,
       change: (repo: Repo) => Promise<unknown>,
-      { signature = author.signature, action = "update by push", model, output }: {
+      {
+        by = author,
+        signature = by.signature,
+        action = "update by push",
+        model,
+        output,
+      }: {
+        by?: Pick<RepairAuthor, "signature" | "ran">;
         signature?: string;
         action?: string;
         model?: string;
@@ -235,26 +242,26 @@ export async function repairFixture(fx: DirectorFixture, author: RepairAuthor) {
       const push = `${task} push --repo-dir ${REPAIR_FOLDER} --fix-comment /tmp/fix-7.md` +
         (forced ? " --force-with-lease" : "");
       if (route === "helper") {
-        await author.ran(
+        await by.ran(
           `git -C ~/WebJamApps/web-jam-tools worktree add ${REPAIR_FOLDER} -b fix-pr/7 origin/${REPAIR_BRANCH}`,
           { start: at * 1000 - 30_000, model },
         );
-        await author.ran("~/.local/bin/webjam-fix-pr-pane 7", {
+        await by.ran("~/.local/bin/webjam-fix-pr-pane 7", {
           ...span,
           output: output ??
             "PR #7 approval pane %3 in agents:2. Waiting for the push task to finish.\n" +
               "PR #7 push task exited 0. Verify GitHub before cleanup.",
         });
       } else if (route === "direct") {
-        await author.ran(push, { ...span, cwd: REPAIR_FOLDER, output: result });
+        await by.ran(push, { ...span, cwd: REPAIR_FOLDER, output: result });
       } else {
-        await author.ran(push, {
+        await by.ran(push, {
           ...span,
           cwd: REPAIR_FOLDER,
           failed: true,
           output: `${result}\nPush landed, but the fix comment was not posted.`,
         });
-        await author.ran(
+        await by.ran(
           `${task} post-pr-comment --repo ${DRAFT_REPO} --pr 7 --body-file /tmp/fix-7.md`,
           {
             start: at * 1000 + 30_000,

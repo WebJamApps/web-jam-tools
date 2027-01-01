@@ -20,11 +20,13 @@ import {
   codexPending,
   DraftHold,
   isGithubRemote,
+  mayHaveWritten,
   namesRepair,
   repairPushedBy,
   type SessionCommand,
   stillRepairing,
-  wroteCommit,
+  type WrittenCommit,
+  wroteCommits,
 } from "./draft_publication.ts";
 import { checkReviewForm } from "../../scripts/gh-write/guard.ts";
 import { isoTimestampMs, stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
@@ -55,6 +57,7 @@ import {
 } from "./issue_pr_links.ts";
 import { openPrHistory, type PrHistoryReader, referencesIssue } from "./pr_history.ts";
 import { type Assignment, assignmentKey, isActive, type RunRecord } from "./record.ts";
+import { pushReceipts } from "./repair_receipt.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
 import { signedReviewer } from "./review_decision.ts";
 import { statedRange } from "./review_range.ts";
@@ -1407,6 +1410,10 @@ export interface RepairFacts {
   baseBranch: string;
   /** The live tip of the target branch, which the reported base has to lead to. */
   baseTip: string;
+  /** How the head stands to that tip. A branch that is behind can still be verified. */
+  branch: "current" | "behind";
+  /** GitHub's common ancestor of the live tip and the head. */
+  mergeBase: string;
   /** Every recorded move of the source branch, newest first. */
   updates: BranchUpdate[];
   comments: RepairComment[];
@@ -1462,7 +1469,15 @@ export interface VerifiedRepair {
 }
 
 export type RepairSequence =
-  | { verified: true; from: string; head: string; repairs: VerifiedRepair[]; digest: string }
+  | {
+    verified: true;
+    from: string;
+    head: string;
+    /** Whether the head has every commit of the live target. */
+    branch: RepairFacts["branch"];
+    repairs: VerifiedRepair[];
+    digest: string;
+  }
   | { verified: false; from: string; head: string; gap: RepairGap };
 
 /** Test seams for evidence that a fixture cannot hold. */
@@ -1682,10 +1697,10 @@ async function losesChange(
 
 interface UpdateChanges extends Pick<VerifiedRepair, "kind" | "added" | "replayed" | "adjusted"> {
   /**
-   * When Git wrote the commits that hold this repair's own work, in seconds. An update that only
-   * moved earlier commits has none of its own, so these are the moved ones.
+   * The commits that hold this repair's own work. An update that only moved earlier commits has
+   * none of its own, so these are the moved ones.
    */
-  written: number[];
+  written: WrittenCommit[];
 }
 
 /** Find a commit again after a rewrite. */
@@ -1731,7 +1746,8 @@ async function updateChanges(
   ]);
   if (ancestry.code > 1) throw new FullReview("missing-git-object");
   const writtenAt = (ids: readonly string[]) =>
-    now.commits.filter(({ sha }) => ids.includes(sha)).map(({ written }) => written);
+    now.commits.filter(({ sha }) => ids.includes(sha))
+      .map(({ sha, written }) => ({ sha, at: written }));
   if (ancestry.code === 0) {
     const known = new Set(old.commits.map(({ sha }) => sha));
     const added = now.commits.map(({ sha }) => sha).filter((sha) => !known.has(sha));
@@ -2108,7 +2124,7 @@ async function guardedRepair(
   pr: PullRequest,
   update: BranchUpdate,
   { comment, author }: { comment: RepairComment; author: string },
-  written: readonly number[],
+  written: readonly WrittenCommit[],
   { gitDir, assigned, sessions: read }: GuardedEvidence,
   options: DirectorOptions,
 ): Promise<{ evidence: string; publisher: string }> {
@@ -2173,9 +2189,11 @@ async function guardedRepair(
       throw unreadable();
     });
     const home = readEnv(options)("HOME") ?? "";
-    const wrote = helpers.filter((item) => wroteCommit(item.commands!, written, home, repair));
+    const wrote = helpers.filter((item) => wroteCommits(item.commands!, written, home, repair));
+    // Another session that could have written one of them leaves the author open.
+    const others = [session, ...helpers].filter((item) => item !== wrote[0]);
     if (
-      wrote.length > 1 || (wrote.length && wroteCommit(commands, written, home, repair, "some"))
+      wrote.length && others.some((item) => mayHaveWritten(item.commands!, written, home, repair))
     ) {
       throw new Gap("session", "conflict", "more than one session could have made this repair");
     }
@@ -2217,19 +2235,109 @@ async function guardedRepair(
 }
 
 interface DelegatedRepair {
-  run: string;
+  run: RunRecord;
   assignment: Assignment;
+}
+
+const TOOL_SURFACE = { "codex": "Codex", "claude-code": "Claude Code", "agy": "agy" } as const;
+
+/**
+ * Who pushed a repair that Director gave to a worker. The coordinator pushes it and saves a receipt,
+ * and its own session shows the model that it ran on. Without a receipt, the worker's session has to
+ * show its own guarded push. The comment can repeat the name, and it never proves one.
+ */
+async function delegatedPublisher(
+  pr: PullRequest,
+  update: BranchUpdate,
+  signed: { comment: RepairComment; author: string },
+  written: readonly WrittenCommit[],
+  { run, assignment }: DelegatedRepair,
+  guarded: GuardedEvidence,
+  options: DirectorOptions,
+): Promise<string> {
+  const { worker } = assignment;
+  const saved = await pushReceipts(run.runId, options).catch(() => {
+    throw new Gap("repair-result", "unreadable", "Director's record of a push cannot be read");
+  });
+  const [receipt, ...others] = saved.filter(({ snapshot }) =>
+    snapshot.localCommit === update.after
+  );
+  if (!receipt) {
+    const own = {
+      ...guarded,
+      assigned: new Set<string>(),
+      sessions: async (surface: Surface) =>
+        (await guarded.sessions(surface)).filter(({ id }) => id === worker.sessionRef),
+    };
+    return (await guardedRepair(pr, update, signed, written, own, options)).publisher;
+  }
+  const { snapshot, status } = receipt;
+  const coordinator = [run.coordinator, ...run.previousCoordinators].find((item) =>
+    item.sessionId === snapshot.coordinatorSession &&
+    item.generation === snapshot.coordinatorGeneration
+  );
+  if (
+    others.length || !coordinator || snapshot.runId !== run.runId ||
+    snapshot.assignmentKey !== assignment.key ||
+    snapshot.handoffId !== assignment.handoffs.at(-1)?.id ||
+    snapshot.workerSession !== worker.sessionRef || snapshot.workerAuthor !== signed.author ||
+    snapshot.repository.toLowerCase() !== pr.repository.toLowerCase() ||
+    snapshot.pullRequest !== pr.number || snapshot.targetBranch !== pr.headBranch ||
+    snapshot.remoteCommit !== update.before
+  ) {
+    throw new Gap(
+      "repair-result",
+      "conflict",
+      "Director's record of its push does not match this update",
+    );
+  }
+  if (status === "pending") {
+    throw new Gap("repair-result", "conflict", "Director's push of this update is not settled");
+  }
+  const pushedAt = await recordedPush(guarded.gitDir, pr.headBranch!, update);
+  const surface = TOOL_SURFACE[coordinator.tool ?? "codex"];
+  const session = (await guarded.sessions(surface).catch(() => []))
+    .find(({ id }) => id === coordinator.sessionId);
+  if (!session?.commands) {
+    throw new Gap(
+      "session",
+      session ? "unreadable" : "missing",
+      "the record of the coordinator that pushed cannot be found or read",
+    );
+  }
+  // A session can change its model, so the last command that began by then decides.
+  const model = session.commands.filter(({ start }) => Math.floor(start / 1000) <= pushedAt)
+    .reduce<SessionCommand | undefined>(
+      (last, item) => last && last.start > item.start ? last : item,
+      undefined,
+    )?.model;
+  const publisher = model && await commandAuthor(surface, model, options);
+  if (!publisher) {
+    throw new Gap(
+      "session",
+      "missing",
+      "the coordinator's session does not show which model pushed this commit",
+    );
+  }
+  const stated = statedPublisher(signed.comment.body);
+  if (stated && !await ranAs(surface, stated, model, options)) {
+    throw new Gap("comment", "conflict", "the fix comment names another publisher");
+  }
+  return publisher;
 }
 
 /** Match one saved Director result to an update, or nothing when no assignment published it. */
 async function delegatedRepair(
   pr: PullRequest,
   update: BranchUpdate,
-  author: string,
+  signed: { comment: RepairComment; author: string },
+  written: readonly WrittenCommit[],
   repairs: readonly DelegatedRepair[],
+  guarded: GuardedEvidence,
   options: DirectorOptions,
   { workerAuthor }: RepairDependencies,
-): Promise<string | undefined> {
+): Promise<{ evidence: string; publisher: string } | undefined> {
+  const { author } = signed;
   const found = repairs.filter(({ assignment }) =>
     assignment.pullRequest?.verifiedHead === update.after
   );
@@ -2267,7 +2375,10 @@ async function delegatedRepair(
   if (verified !== author || (target && target.workerAuthor !== author)) {
     throw new Gap("repair-result", "conflict", "the signed comment names another model's repair");
   }
-  return `${run} ${assignment.key} ${handoff.id}`;
+  return {
+    evidence: `${run.runId} ${assignment.key} ${handoff.id}`,
+    publisher: await delegatedPublisher(pr, update, signed, written, found[0], guarded, options),
+  };
 }
 
 /** Refuse work on this computer that belongs to the branch and that no update published. */
@@ -2332,10 +2443,10 @@ async function readRepairs(pr: PullRequest, source: RepairSource): Promise<Repai
       throw new Gap("github", "changed", "the pull request changed while it was being read");
     }
     const code = error instanceof BranchCheckError ? error.code : undefined;
-    const target = code?.startsWith("base");
+    const target = code !== undefined && /^(?:base|tip)/.test(code);
     throw new Gap(
       target ? "target-branch" : "github",
-      code === "baseUnrelatedHistory" || code === "baseCompareInconsistent"
+      code !== undefined && /^(?:baseUnrelatedHistory|(?:base|tip)CompareInconsistent)$/.test(code)
         ? "conflict"
         : "unreadable",
       target
@@ -2375,7 +2486,8 @@ export async function verifyRepairs(
       const read = JSON.stringify([from, facts, local, repairs]);
       if (read === previous) {
         const digest = await invocationDigest(read);
-        return { verified: true, from, head: facts.head, repairs, digest };
+        const { head, branch } = facts;
+        return { verified: true, from, head, branch, repairs, digest };
       }
       previous = read;
     }
@@ -2418,6 +2530,13 @@ export async function verifyRepairs(
       await requireObjects(gitDir, [facts.baseTip, ...tips]);
       for (const tip of tips) {
         const { base, commits } = await readSeries(gitDir, facts.baseTip, tip);
+        if (tip === facts.head && base !== facts.mergeBase) {
+          throw new Gap(
+            "target-branch",
+            "conflict",
+            "GitHub and Git disagree about where this branch left its target",
+          );
+        }
         for (const id of [base, tip, ...commits.map(({ sha }) => sha)]) history.add(id);
       }
     });
@@ -2430,7 +2549,7 @@ export async function verifyRepairs(
       "record" in run
         ? run.record.assignments.filter((item) =>
           item.key.toLowerCase() === key && item.skill === "fix-pr"
-        ).map((assignment) => ({ run: run.record.runId, assignment }))
+        ).map((assignment) => ({ run: run.record, assignment }))
         : []
     );
     if (tracked.some(({ assignment }) => isActive(assignment))) {
@@ -2473,10 +2592,17 @@ export async function verifyRepairs(
       const label = await source.label(author).catch(() => {
         throw new Gap("comment", "conflict", "the signature names no model on the author roster");
       });
-      const delegated = await delegatedRepair(pr, next, author, tracked, options, dependencies);
-      const proof = delegated
-        ? { evidence: delegated, publisher: statedPublisher(comment.body) ?? author }
-        : await guardedRepair(pr, next, signed, written, guarded, options);
+      const delegated = await delegatedRepair(
+        pr,
+        next,
+        signed,
+        written,
+        tracked,
+        guarded,
+        options,
+        dependencies,
+      );
+      const proof = delegated ?? await guardedRepair(pr, next, signed, written, guarded, options);
       repairs.push({
         before: next.before,
         after: next.after,
