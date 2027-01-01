@@ -5,9 +5,13 @@
 import { join } from "@std/path";
 import { AGY_MODEL_FAMILIES } from "../../hooks/lib/check_agy_model.ts";
 import { parseTranscriptJsonl } from "../../hooks/lib/select_transcript_entry.ts";
-import { agyLaunchAuthor } from "../../scripts/running-model.ts";
-import { findSessionFiles, readAuthorRoster } from "../shared/codex_running_model.ts";
-import { claudeCommands, readClaudeRecord } from "./claude_session.ts";
+import {
+  agyLaunchAuthor,
+  claudeSessionRecord,
+  matchesClaudeModel,
+} from "../../scripts/running-model.ts";
+import { codexAuthor, findSessionFiles, readAuthorRoster } from "../shared/codex_running_model.ts";
+import { claudeCommands } from "./claude_session.ts";
 import { completedAgyEvidence } from "./completed_agy.ts";
 import { readEnv, signedBy, verifyDraftAuthor } from "./draft_author.ts";
 import {
@@ -17,10 +21,10 @@ import {
   DraftHold,
   isGithubRemote,
   namesRepair,
-  repairedBefore,
   repairPushedBy,
   type SessionCommand,
   stillRepairing,
+  wroteCommit,
 } from "./draft_publication.ts";
 import { checkReviewForm } from "../../scripts/gh-write/guard.ts";
 import { isoTimestampMs, stripFencedCodeBlocks } from "../fix-pr/review_findings.ts";
@@ -371,6 +375,10 @@ interface SeriesCommit {
   tree: string;
   /** When Git says that the change was first made. A rebase keeps it. */
   date: string;
+  /** When Git wrote this commit object, in seconds. */
+  written: number;
+  /** Without the comment lines in which Git lists the files of a settled conflict. */
+  message: string;
   /** The author and co-authors that Git records. */
   authors: string;
 }
@@ -394,12 +402,20 @@ async function readSeries(
     "--no-show-signature",
     "--reverse",
     "--topo-order",
-    "--format=%H%x1f%P%x1f%T%x1f%at%x1f%an%x1f%ae%x1f%(trailers:key=Co-authored-by,separator=%x1e)",
+    "--format=%H%x1f%P%x1f%T%x1f%at%x1f%ct%x1f%B%x1f%an%x1f%ae%x1f%(trailers:key=Co-authored-by,separator=%x1e)",
     `${base}..${tip}`,
   ]);
   const commits = log.stdout.split("\0").filter(Boolean).map((row) => {
-    const [sha, parents, tree, date, ...authors] = row.split("\x1f");
-    return { sha, parents: parents?.split(" "), tree, date, authors: authors.join("\x1f") };
+    const [sha, parents, tree, date, written, message, ...authors] = row.split("\x1f");
+    return {
+      sha,
+      parents: parents?.split(" "),
+      tree,
+      date,
+      written: Number(written),
+      message: (message ?? "").replace(/^#.*$/gm, "").trim(),
+      authors: authors.join("\x1f"),
+    };
   });
   if (
     log.code !== 0 ||
@@ -421,10 +437,11 @@ async function changedObjects(gitDir: string, commits: string[]): Promise<string
 
 /** Replays commits and compares trees without writing to the repository. */
 interface Replayer {
-  /** The tree that a three-way merge gives, and whether Git had to leave a conflict in it. */
+  /** The tree that a three-way merge gives, and the files in which Git had to leave a conflict. */
   merge(base: string | undefined, onto: string, commit: string): Promise<
-    { tree: string; conflict: boolean }
+    { tree: string; conflict: boolean; conflicts: string[] }
   >;
+  /** Every changed file in full, so each line can be followed from one tree to the other. */
   diff(from: string, to: string): Promise<string>;
 }
 
@@ -432,7 +449,7 @@ interface Replayer {
 async function withReplayer<T>(gitDir: string, use: (replay: Replayer) => Promise<T>): Promise<T> {
   const scratch = await Deno.makeTempDir({ prefix: "review-replay-" });
   const run = (args: string[]) =>
-    runGit(["-c", "core.attributesFile=/dev/null", ...args], {
+    runGit(["-c", "core.attributesFile=/dev/null", "-c", "merge.conflictStyle=diff3", ...args], {
       cwd: scratch,
       env: {
         GIT_DIR: gitDir,
@@ -447,20 +464,21 @@ async function withReplayer<T>(gitDir: string, use: (replay: Replayer) => Promis
           "merge-tree",
           "--write-tree",
           "--no-messages",
+          "--name-only",
           ...(base ? [`--merge-base=${base}`] : []),
           onto,
           commit,
         ]);
-        const tree = stdout.split("\n")[0];
+        const [tree, ...conflicts] = stdout.split("\n").filter(Boolean);
         if (code > 1 || !isCommitSha(tree)) throw new FullReview("missing-git-object");
-        return { tree, conflict: code === 1 };
+        return { tree, conflict: code === 1, conflicts };
       },
       async diff(from, to) {
         const { code, stdout } = await run([
           "diff-tree",
           "-r",
           "-p",
-          "-U0",
+          "-U99999999",
           "--no-renames",
           "--no-ext-diff",
           "--no-textconv",
@@ -1420,7 +1438,7 @@ export interface RepairGap {
   update?: { before: string; after: string };
 }
 
-/** One update of the branch with the author who published it. */
+/** One update of the branch with the model that made it and the one that pushed it. */
 export interface VerifiedRepair {
   before: string;
   after: string;
@@ -1428,6 +1446,8 @@ export interface VerifiedRepair {
   kind: "push" | "rewrite";
   author: string;
   label: string;
+  /** Who pushed it. A session can push for its helper, and then both count as contributors. */
+  publisher: string;
   comment: string;
   /** A Director assignment, or a session's own guarded push. */
   route: "delegated" | "guarded";
@@ -1496,40 +1516,197 @@ function updatesSince(from: string, { head, updates }: RepairFacts): BranchUpdat
   return since;
 }
 
-interface PathChange {
+interface FileChange {
   mode?: string;
-  /** Line ranges of the older file, or nothing when the whole file changed as one. */
-  ranges?: Array<[number, number]>;
+  /** The whole file, line by line. Nothing when Git compares it as one piece. */
+  lines: Array<{ mark: string; text: string }>;
 }
 
-/** Where a zero-context diff changed each file, in the lines of its older side. */
-function changedRanges(diff: string): Map<string, PathChange> {
-  const files = new Map<string, PathChange>();
-  let file: PathChange = {};
+/** Read a diff with full context. A line of a file's own text always has a mark before it. */
+function fileChanges(diff: string): Map<string, FileChange> {
+  const files = new Map<string, FileChange>();
+  let file: FileChange = { lines: [] }, inText = false;
   for (const line of diff.split("\n")) {
-    // Every line of a file's own text begins with a sign, so these can only be Git's headers.
-    if (line.startsWith("diff --git ")) files.set(line, file = {});
-    else if (/^(?:new|deleted)(?: file)? mode /.test(line)) file.mode = line;
-    const [, first, count = "1"] = /^@@ -(\d+)(?:,(\d+))? \+/.exec(line) ?? [];
-    if (first === undefined) continue;
-    const start = Number(first), length = Number(count);
-    // An addition replaces no line. It sits between the line that it names and the next one.
-    (file.ranges ??= []).push(length ? [start, start + length - 1] : [start + 0.5, start + 0.5]);
+    if (line.startsWith("diff --git ")) {
+      files.set(line.slice("diff --git ".length), file = { lines: [] });
+      inText = false;
+    } else if (line.startsWith("@@ ")) inText = true;
+    else if (!inText && /^(?:new|deleted)(?: file)? mode /.test(line)) file.mode = line;
+    else if (inText && /^[-+ ]/.test(line)) {
+      file.lines.push({ mark: line[0], text: line.slice(1) });
+    } else if (inText && line.startsWith("\\ ")) {
+      // The last line has no line ending, which is a difference of its own.
+      file.lines.at(-1)!.text += "\0";
+    }
   }
   return files;
 }
 
-/** Whether some place that `expected` changes was left exactly as it was before. */
-function losesChange(expected: string, actual: string): boolean {
-  const kept = changedRanges(actual);
-  return [...changedRanges(expected)].some(([path, change]) => {
-    const other = kept.get(path);
-    if (!other || (change.mode && change.mode !== other.mode)) return true;
-    return other.ranges !== undefined &&
-      change.ranges?.some(([start, end]) =>
-        !other.ranges!.some(([from, to]) => from <= end + 1 && to >= start - 1)
-      );
+/** One place that a diff changed. `start` and `end` count lines of the file chosen by `side`. */
+interface Edit {
+  start: number;
+  end: number;
+  removed: string[];
+  added: string[];
+}
+
+function editsOf({ lines }: FileChange, side: "old" | "new"): Edit[] {
+  const edits: Edit[] = [];
+  let at = 0, edit: Edit | undefined;
+  for (const { mark, text } of lines) {
+    if (mark === " ") edit = undefined;
+    else {
+      if (!edit) edits.push(edit = { start: at, end: at, removed: [], added: [] });
+      (mark === "-" ? edit.removed : edit.added).push(text);
+    }
+    if (mark === " " || mark === (side === "old" ? "-" : "+")) at++;
+    if (edit) edit.end = at;
+  }
+  return edits;
+}
+
+/** The lines left after each of `others` takes away one line with the same text. */
+function without(lines: readonly string[], ...others: Array<readonly string[]>): string[] {
+  const left = [...lines];
+  for (const text of others.flat()) {
+    const at = left.indexOf(text);
+    if (at >= 0) left.splice(at, 1);
+  }
+  return left;
+}
+
+/** One conflict that Git left in a file: the target's lines, the common ones and the commit's. */
+interface Conflict {
+  start: number;
+  end: number;
+  target: string[];
+  common: string[];
+  commit: string[];
+}
+
+function conflictsIn(lines: readonly string[]): Conflict[] {
+  const found: Conflict[] = [];
+  let open: Conflict | undefined, part: "target" | "common" | "commit" = "target";
+  for (const [index, text] of lines.entries()) {
+    if (!open) {
+      if (!text.startsWith("<<<<<<< ")) continue;
+      open = { start: index, end: index, target: [], common: [], commit: [] };
+      part = "target";
+    } else if (part === "target" && text.startsWith("||||||| ")) part = "common";
+    else if (part === "common" && text === "=======") part = "commit";
+    else if (part === "commit" && text.startsWith(">>>>>>> ")) {
+      found.push({ ...open, end: index + 1 });
+      open = undefined;
+    } else open[part].push(text);
+  }
+  return found;
+}
+
+/** Whether a changed line of the commit is gone with nothing new in its place, or taken back. */
+function losesInFile(
+  replayed: FileChange,
+  rewritten: FileChange,
+  conflicted: boolean,
+): boolean {
+  // The replayed file, with a note of each line that the commit itself added.
+  const expected = rewritten.lines.filter(({ mark }) => mark !== "+").map(({ text }) => text);
+  const own = replayed.lines.filter(({ mark }) => mark !== "-").map(({ mark }) => mark === "+");
+  const changes = editsOf(replayed, "new"), edits = editsOf(rewritten, "old");
+  const conflicts = conflicted ? conflictsIn(expected) : [];
+  const touches = (one: { start: number; end: number }, other: { start: number; end: number }) =>
+    one.start <= other.end && one.end >= other.start;
+  for (const conflict of conflicts) {
+    const around = edits.filter((edit) => touches(edit, conflict));
+    const inside = (index: number) => index >= conflict.start && index < conflict.end;
+    const edited = (index: number) =>
+      around.some(({ start, end }) => index >= start && index < end);
+    const beside = expected.filter((_, index) => edited(index) && !inside(index));
+    const result = [
+      ...expected.filter((_, index) => inside(index) && !edited(index)),
+      ...around.flatMap(({ added }) => added),
+    ];
+    const { target, common, commit } = conflict;
+    const missing = without([...commit, ...beside], common, target, result);
+    const fresh = without(result, target, common, commit, beside);
+    // A line that the commit deleted, and that only the target's side still has.
+    const restored = without(common, commit).some((text) =>
+      target.includes(text) && result.includes(text)
+    );
+    const tookTarget = result.join("\n") === [...target, ...beside].join("\n");
+    if (missing.length > fresh.length || restored || tookTarget) return true;
+  }
+  return edits.some((edit) => {
+    if (conflicts.some((conflict) => touches(edit, conflict))) return false;
+    const removed = without(edit.removed, edit.added), added = without(edit.added, edit.removed);
+    const takesOwn = Array.from(
+      { length: edit.end - edit.start },
+      (_, index) => own[edit.start + index] && removed.includes(expected[edit.start + index]),
+    ).some(Boolean);
+    if (takesOwn && removed.length > added.length) return true;
+    const gone = changes.filter((change) => touches(change, edit))
+      .flatMap((change) => without(change.removed, change.added));
+    return added.some((text) => gone.includes(text));
   });
+}
+
+/** The name that a diff gives a file which Git lists by its path alone. */
+const diffName = (path: string) =>
+  path.startsWith('"') ? `"a/${path.slice(1)} "b/${path.slice(1)}` : `a/${path} b/${path}`;
+
+/**
+ * Whether the rewrite lost something that this commit changed. `onto` is the tree before the
+ * commit, `expected` is what replaying it gives and `actual` is what the rewrite holds. A line that
+ * was written differently is a change by the repairer. One that is gone, or is back as it was, is
+ * a loss.
+ */
+async function losesChange(
+  replay: Replayer,
+  onto: string,
+  { tree: expected, conflicts }: { tree: string; conflicts: string[] },
+  actual: string,
+): Promise<boolean> {
+  const [replayed, kept, rewritten] = (await Promise.all([
+    replay.diff(onto, expected),
+    replay.diff(onto, actual),
+    replay.diff(expected, actual),
+  ])).map(fileChanges);
+  const conflicted = new Set(conflicts.map(diffName));
+  // A conflict that left the file as the target has it took nothing from the commit.
+  if ([...conflicted].some((name) => !kept.has(name))) return true;
+  return [...replayed].some(([name, change]) => {
+    const other = kept.get(name), edit = rewritten.get(name);
+    if (!other || (change.mode && change.mode !== other.mode)) return true;
+    return edit !== undefined && losesInFile(change, edit, conflicted.has(name));
+  });
+}
+
+interface UpdateChanges extends Pick<VerifiedRepair, "kind" | "added" | "replayed" | "adjusted"> {
+  /**
+   * When Git wrote the commits that hold this repair's own work, in seconds. An update that only
+   * moved earlier commits has none of its own, so these are the moved ones.
+   */
+  written: number[];
+}
+
+/** Find a commit again after a rewrite. */
+function movedCommit(
+  commit: SeriesCommit,
+  rest: readonly SeriesCommit[],
+  candidates: readonly SeriesCommit[],
+): number {
+  const alike = (one: SeriesCommit, other: SeriesCommit) =>
+    one.authors === other.authors && one.message === other.message && one.date === other.date;
+  const exact = candidates.findIndex((item) => alike(commit, item));
+  if (exact >= 0) return exact;
+  // Git gives a new date to a conflict that is settled with a plain commit, and an amended commit
+  // can have a new message. Either one alone finds the commit, unless it is plainly another one.
+  const free = (item: SeriesCommit) =>
+    item.parents.length === 1 && item.authors === commit.authors &&
+    !rest.some((other) => alike(other, item));
+  const named = candidates.findIndex((item) => free(item) && item.message === commit.message);
+  return named >= 0
+    ? named
+    : candidates.findIndex((item) => free(item) && item.date === commit.date);
 }
 
 /**
@@ -1541,7 +1718,7 @@ async function updateChanges(
   gitDir: string,
   baseTip: string,
   { before, after }: BranchUpdate,
-): Promise<Pick<VerifiedRepair, "kind" | "added" | "replayed" | "adjusted">> {
+): Promise<UpdateChanges> {
   const old = await readSeries(gitDir, baseTip, before);
   const now = await readSeries(gitDir, baseTip, after);
   const ancestry = await runGit([
@@ -1553,10 +1730,12 @@ async function updateChanges(
     after,
   ]);
   if (ancestry.code > 1) throw new FullReview("missing-git-object");
+  const writtenAt = (ids: readonly string[]) =>
+    now.commits.filter(({ sha }) => ids.includes(sha)).map(({ written }) => written);
   if (ancestry.code === 0) {
     const known = new Set(old.commits.map(({ sha }) => sha));
     const added = now.commits.map(({ sha }) => sha).filter((sha) => !known.has(sha));
-    return { kind: "push", added, replayed: [], adjusted: [] };
+    return { kind: "push", added, replayed: [], adjusted: [], written: writtenAt(added) };
   }
   // The target's own commit in each merge that brought the target into the branch.
   const merged = new Map<string, string>();
@@ -1574,7 +1753,7 @@ async function updateChanges(
     const replayed: VerifiedRepair["replayed"] = [], adjusted: string[] = [];
     const remaining = [...now.commits], kept = new Set<string>();
     let tip = now.base;
-    for (const commit of old.commits) {
+    for (const [index, commit] of old.commits.entries()) {
       const same = remaining.findIndex(({ sha }) => sha === commit.sha);
       if (same >= 0) {
         // A rewrite can begin after this commit and leave it as it was.
@@ -1591,12 +1770,9 @@ async function updateChanges(
         );
       // A merge is compared with the target that it merged, which covers its own resolutions.
       const parent = commit.parents.length > 1 ? merged.get(commit.sha) : commit.parents[0];
-      const at = remaining.findIndex((item) =>
-        commit.parents.length > 1
-          ? parent !== undefined && merged.has(item.sha)
-          : item.parents.length === 1 && item.date === commit.date &&
-            item.authors === commit.authors
-      );
+      const at = commit.parents.length > 1
+        ? remaining.findIndex((item) => parent !== undefined && merged.has(item.sha))
+        : movedCommit(commit, old.commits.slice(index + 1), remaining);
       if (at < 0) {
         const [first, second, ...others] = commit.parents;
         if (others.length) throw lost();
@@ -1614,12 +1790,9 @@ async function updateChanges(
       const moved = remaining[at];
       const onto = merged.get(moved.sha) ?? moved.parents[0];
       remaining.splice(0, at + 1);
-      const { tree } = await replay.merge(parent, onto, commit.sha);
-      if (tree !== moved.tree) {
-        const [expected, actual] = await Promise.all(
-          [tree, moved.tree].map((result) => replay.diff(onto, result)),
-        );
-        if (losesChange(expected, actual)) throw lost();
+      const result = await replay.merge(parent, onto, commit.sha);
+      if (result.conflict || result.tree !== moved.tree) {
+        if (await losesChange(replay, onto, result, moved.tree)) throw lost();
         adjusted.push(moved.sha);
       }
       replayed.push({ from: commit.sha, to: moved.sha });
@@ -1627,7 +1800,9 @@ async function updateChanges(
       tip = moved.sha;
     }
     const added = now.commits.map(({ sha }) => sha).filter((sha) => !kept.has(sha));
-    return { kind: "rewrite", added, replayed, adjusted };
+    const own = [...added, ...adjusted];
+    const written = writtenAt(own.length ? own : replayed.map(({ to }) => to));
+    return { kind: "rewrite", added, replayed, adjusted, written };
   });
 }
 
@@ -1781,13 +1956,22 @@ async function repairSessions(
   [since, until]: readonly [number, number],
   pr: PullRequest,
   options: DirectorOptions,
+  known: Map<string, { stamp: string; session?: RepairSession }>,
 ): Promise<RepairSession[]> {
   const target = { repository: pr.repository, branch: pr.headBranch!, number: pr.number };
   const sessions: RepairSession[] = [];
   for (const path of await sessionRecords(surface, until, options)) {
-    const { mtime } = await Deno.stat(path);
+    const { mtime, size } = await Deno.stat(path);
     if (mtime && mtime.getTime() < since * 1000) continue;
+    // A record that has not grown since the first read says the same thing on the second one.
+    const stamp = `${mtime?.getTime()} ${size}`, earlier = known.get(path);
+    if (earlier?.stamp === stamp) {
+      if (earlier.session) sessions.push(earlier.session);
+      continue;
+    }
     const text = await recordText(path);
+    const entry: { stamp: string; session?: RepairSession } = { stamp };
+    known.set(path, entry);
     if (!namesRepair(text, target)) continue;
     const id = surface === "agy"
       ? path.slice(0, path.indexOf("/.system_generated/")).split("/").at(-1)!
@@ -1799,16 +1983,18 @@ async function repairSessions(
         ? codexCommands(text, id)
         : surface === "agy"
         ? agyCommands(text, id)
-        : claudeCommands(await readClaudeRecord(id, readEnv(options)));
-      sessions.push({
-        id,
-        path,
-        commands,
-        pending: surface === "Codex" ? codexPending(text) : [],
-      });
+        : claudeCommands({
+          sessionId: id,
+          path: await claudeSessionRecord(id, readEnv(options)("HOME")),
+          // A computer that stops leaves an unfinished last line, which holds no result.
+          rows: parseTranscriptJsonl(text, true),
+        });
+      const pending = surface === "Codex" ? codexPending(text) : [];
+      entry.session = { id, path, commands, pending };
     } catch {
-      sessions.push({ id, path, pending: [] });
+      entry.session = { id, path, pending: [] };
     }
+    sessions.push(entry.session);
   }
   return sessions;
 }
@@ -1884,6 +2070,27 @@ async function ranAs(
   }
 }
 
+/** The signature of the model that a command ran on, in the roster's spelling. */
+async function commandAuthor(
+  surface: Surface,
+  model: string,
+  options: DirectorOptions,
+): Promise<string | undefined> {
+  if (surface === "Codex") return await codexAuthor(model, options).catch(() => undefined);
+  const roster = await (options.readRoster ?? readAuthorRoster)();
+  const [name, ...others] = roster.filter((entry) => matchesClaudeModel(model, entry));
+  return name && !others.length ? `${surface} — ${name}` : undefined;
+}
+
+/** The separate line that names who pushed a helper's repair. */
+function statedPublisher(body: string): string | undefined {
+  const [stated, ...others] = [
+    ...stripFencedCodeBlocks(body).matchAll(/^Published by: (.+?)[ \t]*$/gm),
+  ].map(([, name]) => name);
+  if (others.length) throw new Gap("comment", "conflict", "the fix comment names two publishers");
+  return stated;
+}
+
 interface GuardedEvidence {
   gitDir: string;
   /** Sessions that Director gave a repair of this pull request. */
@@ -1894,16 +2101,17 @@ interface GuardedEvidence {
 
 /**
  * Verify that one session's own guarded push published this update and its comment. A session can
- * sign for a helper that made the fix. Then the helper has to be one that it started, whose own
- * record shows work on this repair before the push, on the signed model alone.
+ * sign for a helper that made the fix. Then exactly one helper that it started has to show, in its
+ * own record, the commands that wrote this update's commits, and it ran on the signed model alone.
  */
 async function guardedRepair(
   pr: PullRequest,
   update: BranchUpdate,
   { comment, author }: { comment: RepairComment; author: string },
+  written: readonly number[],
   { gitDir, assigned, sessions: read }: GuardedEvidence,
   options: DirectorOptions,
-): Promise<string> {
+): Promise<{ evidence: string; publisher: string }> {
   const pushedAt = await recordedPush(gitDir, pr.headBranch!, update);
   const surface = SURFACES.find((name) => author.startsWith(`${name} — `));
   if (!surface) throw new Gap("comment", "conflict", "the signature names no known tool");
@@ -1955,24 +2163,36 @@ async function guardedRepair(
   if (!command.model) {
     throw new Gap("session", "missing", "the session does not show which model pushed this commit");
   }
-  let helper: RepairSession | undefined;
+  const stated = statedPublisher(comment.body);
+  if (stated && !await ranAs(surface, stated, command.model, options)) {
+    throw new Gap("comment", "conflict", "the fix comment names another publisher");
+  }
+  let helper: RepairSession | undefined, publisher: string | undefined = author;
   if (!await ranAs(surface, author, command.model, options)) {
     const helpers = await sessionHelpers(surface, session, pushedAt, options).catch(() => {
       throw unreadable();
     });
-    for (const item of helpers) {
-      if (!repairedBefore(item.commands!, pushedAt, repair)) continue;
-      const signed = await Promise.all(
-        item.models.map((model) => ranAs(surface, author, model, options)),
-      );
-      if (signed.every(Boolean)) helper = item;
+    const home = readEnv(options)("HOME") ?? "";
+    const wrote = helpers.filter((item) => wroteCommit(item.commands!, written, home, repair));
+    if (
+      wrote.length > 1 || (wrote.length && wroteCommit(commands, written, home, repair, "some"))
+    ) {
+      throw new Gap("session", "conflict", "more than one session could have made this repair");
     }
+    const signed = await Promise.all(
+      wrote.flatMap(({ models }) => models).map((model) => ranAs(surface, author, model, options)),
+    );
+    if (signed.every(Boolean)) helper = wrote[0];
     if (!helper) {
       throw new Gap(
         "session",
         "conflict",
         `neither the session that pushed nor its helper for this repair ran as ${author}`,
       );
+    }
+    publisher = stated ?? await commandAuthor(surface, command.model, options);
+    if (!publisher) {
+      throw new Gap("session", "conflict", "the model that pushed is not on the author roster");
     }
   }
   const created = Math.floor(Date.parse(comment.createdAt) / 1000);
@@ -1993,7 +2213,7 @@ async function guardedRepair(
     throw new Gap("session", "conflict", "the session that pushed is still working on this repair");
   }
   const by = helper ? ` for helper ${helper.id}` : "";
-  return `${surface} ${session.id} ${command.id} ${posted[0].id}${by}`;
+  return { evidence: `${surface} ${session.id} ${command.id} ${posted[0].id}${by}`, publisher };
 }
 
 interface DelegatedRepair {
@@ -2127,9 +2347,9 @@ async function readRepairs(pr: PullRequest, source: RepairSource): Promise<Repai
 
 /**
  * Say who published each update of a pull request after a saved commit ("A finished draft with
- * later repairs" in `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`). The
- * answer is the complete sequence, or the first check that failed. It reads GitHub, Git, Director's
- * runs and the sessions on this computer, and it changes none of them.
+ * later repairs" in `skills/director/design.md`). The answer is the complete sequence, or the first
+ * check that failed. It reads GitHub, Git, Director's runs and the sessions on this computer, and
+ * it changes none of them.
  *
  * A verified sequence says who published what. It is not an approval, and the caller still checks
  * the saved commit's own author.
@@ -2142,26 +2362,24 @@ export async function verifyRepairs(
   dependencies: RepairDependencies = {},
 ): Promise<RepairSequence> {
   let update: BranchUpdate | undefined;
+  const records = new Map<string, { stamp: string; session?: RepairSession }>();
+  const compared = new Map<string, UpdateChanges>();
   try {
-    for (let attempt = 0;; attempt++) {
+    // Two complete reads in a row have to agree. Each one reads GitHub, Director's runs, the sessions
+    // and the local work again, so a repair that starts or resumes in between is seen.
+    let previous: string | undefined;
+    for (let attempt = 0; attempt < 3; attempt++) {
       update = undefined;
       const facts = await readRepairs(pr, source);
-      const read = await repairsIn(facts);
-      const again = await readRepairs(pr, source);
-      update = undefined;
-      const local = await settledLocally(read.gitDir, pr, [
-        from,
-        ...read.repairs.map(({ after }) => after),
-      ]);
-      if (JSON.stringify(again) === JSON.stringify(facts) && local === read.local) {
-        const { repairs } = read;
-        const digest = await invocationDigest(JSON.stringify([from, facts, local, repairs]));
+      const { repairs, local } = await repairsIn(facts);
+      const read = JSON.stringify([from, facts, local, repairs]);
+      if (read === previous) {
+        const digest = await invocationDigest(read);
         return { verified: true, from, head: facts.head, repairs, digest };
       }
-      if (attempt) {
-        throw new Gap("github", "changed", "the evidence changed while it was being read");
-      }
+      previous = read;
     }
+    throw new Gap("github", "changed", "the evidence changed while it was being read");
   } catch (error) {
     if (!(error instanceof Gap)) throw error;
     const { check, kind, message: reason } = error;
@@ -2236,7 +2454,7 @@ export async function verifyRepairs(
           seconds(updates[0].at) - CLOCK_SECONDS,
           seconds(updates.at(-1)!.at) + CLOCK_SECONDS,
         ] as const;
-        const read = cache.get(surface) ?? repairSessions(surface, span, pr, options);
+        const read = cache.get(surface) ?? repairSessions(surface, span, pr, options, records);
         cache.set(surface, read);
         return read;
       },
@@ -2244,7 +2462,10 @@ export async function verifyRepairs(
     const repairs: VerifiedRepair[] = [];
     for (const [index, next] of updates.entries()) {
       update = next;
-      const changes = await objects(() => updateChanges(gitDir, facts.baseTip, next));
+      const compare = [facts.baseTip, next.before, next.after].join();
+      const { written, ...changes } = compared.get(compare) ??
+        await objects(() => updateChanges(gitDir, facts.baseTip, next));
+      compared.set(compare, { written, ...changes });
       if (next.kind === "push" && changes.kind === "rewrite") {
         throw new Gap("history", "conflict", "GitHub calls a rewritten branch an ordinary push");
       }
@@ -2253,6 +2474,9 @@ export async function verifyRepairs(
         throw new Gap("comment", "conflict", "the signature names no model on the author roster");
       });
       const delegated = await delegatedRepair(pr, next, author, tracked, options, dependencies);
+      const proof = delegated
+        ? { evidence: delegated, publisher: statedPublisher(comment.body) ?? author }
+        : await guardedRepair(pr, next, signed, written, guarded, options);
       repairs.push({
         before: next.before,
         after: next.after,
@@ -2261,12 +2485,12 @@ export async function verifyRepairs(
         label,
         comment: comment.id,
         route: delegated ? "delegated" : "guarded",
-        evidence: delegated ?? await guardedRepair(pr, next, signed, guarded, options),
+        ...proof,
         ...changes,
       });
     }
     update = undefined;
     const published = [from, ...updates.map(({ after }) => after)];
-    return { gitDir, repairs, local: await settledLocally(gitDir, pr, published) };
+    return { repairs, local: await settledLocally(gitDir, pr, published) };
   }
 }

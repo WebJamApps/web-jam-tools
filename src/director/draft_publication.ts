@@ -909,10 +909,33 @@ export const stillRepairing = (
   commands.some(({ text, folder, end }) => end === undefined && worksOn(text, folder, repair)) ||
   pending.some((text) => worksOn(text, null, repair));
 
-/** Whether a session worked on this repair before one of Git's times. */
-export const repairedBefore = (
+/** Git commands that write commits. All but `commit` can write some and then stop on a conflict. */
+const WRITES_COMMITS = ["commit", "rebase", "cherry-pick", "merge", "revert", "am"];
+
+/**
+ * Whether this session wrote commits that Git dated at these whole seconds. Each one has to fall
+ * within a command of its own that writes commits for this repair, so a command that only reads, or
+ * work on an earlier update in the same folder, is no evidence for this one.
+ */
+export function wroteCommit(
   commands: readonly SessionCommand[],
-  time: number,
+  times: readonly number[],
+  home: string,
   repair: RepairTarget,
-): boolean =>
-  commands.some(({ text, folder, start }) => start <= time * 1000 && worksOn(text, folder, repair));
+  how: "some" | "every" = "every",
+): boolean {
+  const writing = commands.filter((command) =>
+    command.end !== undefined &&
+    programs(command.text, command.folder, home).some(({ argv, folder }) => {
+      const subcommand = gitSubcommand(argv) ?? "";
+      return WRITES_COMMITS.includes(subcommand) && !commitPreview(argv) &&
+        (command.succeeded || subcommand !== "commit") && worksOn(command.text, folder, repair);
+    })
+  );
+  return times.length > 0 &&
+    times[how]((time) =>
+      writing.some(({ start, end }) =>
+        Math.floor(start / 1000) <= time && time <= Math.floor(end! / 1000)
+      )
+    );
+}

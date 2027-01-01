@@ -5,7 +5,7 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { createHash } from "node:crypto";
 import { directorCommand } from "../scripts/director.ts";
 import { checkReviewForm } from "../scripts/gh-write/guard.ts";
@@ -2504,22 +2504,141 @@ Deno.test("evidence that moves while it is read is read again, then held", () =>
     };
     const check = async () => verdict(await verify(fixture));
     assertEquals(await fixture.trial(arrivesOn(2), check), [`${author.signature}, guarded`]);
-    assertEquals(reads, 4, "one change is read again");
+    assertEquals(reads, 3, "one change is read again");
     assertEquals(
-      await fixture.trial(arrivesOn(2, 4), check),
+      await fixture.trial(arrivesOn(2, 3), check),
       "github changed at no update: the evidence changed while it was being read",
     );
   }));
+
+for (const tool of Object.keys(REPAIR_AUTHORS)) {
+  Deno.test(`${tool}: a repair that starts again between the two reads is held`, () =>
+    withRepairs(async (fixture, _fx, author) => {
+      await fixture.publish("direct", addsLine("second.txt"));
+      const own = [`${author.signature}, guarded`];
+      /** Do something while GitHub answers one of the reads. */
+      const during = (read: number, change: () => void) => () => {
+        let reads = 0;
+        fixture.github.respond = (path) => {
+          if (path === "pr view" && ++reads === read) change();
+          return undefined;
+        };
+      };
+      const check = async () => verdict(await verify(fixture));
+      const resumes = () =>
+        Deno.writeTextFileSync(author.path, unfinished[tool](`cd ${REPAIR_FOLDER} && deno test`), {
+          append: true,
+        });
+      const held = /^session conflict at \w+: the session that pushed is still working/;
+      for (const read of [1, 2]) {
+        assertMatch(
+          String(await fixture.trial(during(read, resumes), check)),
+          held,
+          `a session that resumes during read ${read}`,
+        );
+      }
+      assertEquals(await check(), own, "the session is settled again");
+
+      const claim = {
+        key: assignmentKey(fixture.pr.repository, fixture.pr.number, "pr"),
+        skill: "fix-pr",
+        status: "dispatched",
+        worker: { tool: "codex", model: "gpt-6.1-terra" },
+        handoffs: [],
+      };
+      for (const first of [1, 2]) {
+        let reads = 0;
+        const runs = () =>
+          Promise.resolve(
+            (++reads < first
+              ? []
+              : [{ record: { runId: "run-1", assignments: [claim] } }]) as unknown as Awaited<
+                ReturnType<typeof listRuns>
+              >,
+          );
+        assertEquals(
+          verdict(await verify(fixture, { runs })),
+          "repair-result conflict at no update: a Director repair of this pull request is active",
+          `a claim that appears by read ${first}`,
+        );
+      }
+      assertEquals(await check(), own);
+    }, tool));
+}
+
+for (const tool of Object.keys(REPAIR_AUTHORS)) {
+  Deno.test(`${tool}: a session that the computer cut off holds no other session's repair`, () =>
+    withRepairs(async (fixture, _fx, author) => {
+      const { after } = await fixture.publish("direct", addsLine("second.txt"));
+      const check = async () => verdict(await verify(fixture));
+      // Another session that names this repair, such as an earlier one that never published it.
+      const path = author.path.replaceAll(SESSION_B, SESSION_C);
+      const open = unfinished[tool](`cd ${REPAIR_FOLDER} && deno test`)
+        .replaceAll(SESSION_B, SESSION_C);
+      await Deno.mkdir(dirname(path), { recursive: true });
+      await Deno.writeTextFile(path, open + "\0".repeat(3000));
+      assertEquals(await check(), [`${author.signature}, guarded`]);
+      // Damage before the last line can hide a command, so that still holds.
+      await Deno.writeTextFile(path, open + "\0".repeat(3000) + "\n" + open);
+      assertEquals(
+        await check(),
+        `session unreadable at ${
+          after.slice(0, 8)
+        }: a ${tool} session for this repair cannot be read`,
+      );
+    }, tool));
+}
+
+/** What the installed `director` command may read and run, from its own task. */
+const installed = (flag: string) => {
+  const task = (JSON.parse(Deno.readTextFileSync(new URL("../deno.json", import.meta.url))) as {
+    tasks: Record<string, string>;
+  }).tasks.director;
+  const [, names] = new RegExp(`--allow-${flag}=([^ "]+)`).exec(task)!;
+  return names.split(",");
+};
+
+for (const tool of Object.keys(REPAIR_AUTHORS)) {
+  Deno.test({
+    name: `${tool}: the repair check runs with the installed command's permissions`,
+    permissions: { env: installed("env"), read: true, run: installed("run"), write: true },
+    fn: () =>
+      withRepairs(async (fixture, _fx, author) => {
+        assertEquals(Deno.permissions.querySync({ name: "env" }).state === "granted", false);
+        await fixture.publish("direct", addsLine("second.txt"));
+        await fixture.publish("helper", rebase);
+        const own = `${author.signature}, guarded`;
+        assertEquals(verdict(await verify(fixture)), [own, own]);
+      }, tool),
+  });
+}
 
 Deno.test("a rewrite has to keep every earlier change", async (t) => {
   const line = (number: number, text: string) => async ({ commit, dir }: RepairFixture) => {
     const lines = (await Deno.readTextFile(join(dir, "shared.txt"))).split("\n");
     return await commit("shared.txt", lines.with(number - 1, text).join("\n"));
   };
+  /** Rebase onto a target that changed the draft's own line, and settle it with these lines. */
+  const conflict = (settled: string[]) => async (fixture: RepairFixture) => {
+    const { git, dir } = fixture;
+    await git("checkout", "-q", "dev");
+    await line(5, "the target's own words")(fixture);
+    await git("checkout", "-q", fixture.pr.headBranch);
+    await git("rebase", "-q", "dev").catch(() => {});
+    const text = await Deno.readTextFile(join(dir, "shared.txt"));
+    await Deno.writeTextFile(
+      join(dir, "shared.txt"),
+      text.replace(/<{7}[^]*?>{7}[^\n]*\n/, settled.join("\n") + "\n"),
+    );
+    // Git dates a commit that settles a conflict anew, so its date no longer finds it.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await git("-c", "core.editor=true", "commit", "-q", "-a", "--allow-empty", "--no-edit");
+    await git("-c", "core.editor=true", "rebase", "--continue");
+  };
   const cases: Array<[
     string,
     (fixture: RepairFixture) => Promise<unknown>,
-    { lost: true } | { added?: number; replayed: number; adjusted?: number },
+    { lost: true; from?: true } | { added?: number; replayed: number; adjusted?: number },
   ]> = [
     ["leaves out a commit", async ({ git, commit }) => {
       await git("reset", "-q", "--hard", "HEAD~1");
@@ -2532,6 +2651,35 @@ Deno.test("a rewrite has to keep every earlier change", async (t) => {
       );
       await git("commit", "-q", "-a", "--amend", "--no-edit");
     }, { lost: true }],
+    ["takes back one of two lines next to each other", async ({ git, dir }) => {
+      await Deno.writeTextFile(
+        join(dir, "shared.txt"),
+        (await Deno.readTextFile(join(dir, "shared.txt"))).replace("the line below", "line 16"),
+      );
+      await git("commit", "-q", "-a", "--amend", "--no-edit");
+    }, { lost: true }],
+    ["leaves out one of two new lines", async ({ git, dir }) => {
+      await Deno.writeTextFile(
+        join(dir, "shared.txt"),
+        (await Deno.readTextFile(join(dir, "shared.txt"))).replace("one new line\n", ""),
+      );
+      await git("commit", "-q", "-a", "--amend", "--no-edit");
+    }, { lost: true }],
+    ["brings back a deleted line", async ({ git, dir }) => {
+      await Deno.writeTextFile(
+        join(dir, "shared.txt"),
+        (await Deno.readTextFile(join(dir, "shared.txt"))).replace("line 9\n", "line 9\nline 10\n"),
+      );
+      await git("commit", "-q", "-a", "--amend", "--no-edit");
+    }, { lost: true }],
+    ["writes one line in place of two that it joins", async ({ git, dir }) => {
+      await Deno.writeTextFile(
+        join(dir, "shared.txt"),
+        (await Deno.readTextFile(join(dir, "shared.txt")))
+          .replace("one new line\nanother new line\n", "another new line, longer\n"),
+      );
+      await git("commit", "-q", "-a", "--amend", "--no-edit");
+    }, { lost: true }],
     ["changes a moved commit further", async ({ git, dir }) => {
       await Deno.writeTextFile(
         join(dir, "shared.txt"),
@@ -2539,61 +2687,77 @@ Deno.test("a rewrite has to keep every earlier change", async (t) => {
       );
       await git("commit", "-q", "-a", "--amend", "--no-edit");
     }, { replayed: 1, adjusted: 1 }],
-    ["resolves a conflict with the target", async (fixture) => {
-      const { git, dir } = fixture;
-      await git("checkout", "-q", "dev");
-      await line(5, "the target's own words")(fixture);
-      await git("checkout", "-q", fixture.pr.headBranch);
-      await git("rebase", "-q", "dev").catch(() => {});
-      const text = await Deno.readTextFile(join(dir, "shared.txt"));
-      await Deno.writeTextFile(
-        join(dir, "shared.txt"),
-        text.replace(/<{7}[^]*?>{7}[^\n]*\n/, "both of them\n"),
-      );
-      await git("-c", "core.editor=true", "commit", "-q", "-a", "--no-edit");
-      await git("-c", "core.editor=true", "rebase", "--continue");
-    }, { replayed: 3, adjusted: 1 }],
+    ["resolves a conflict with the target", conflict(["both of them"]), {
+      replayed: 3,
+      adjusted: 1,
+    }],
+    [
+      "resolves a conflict with both sides",
+      conflict(["the target's own words", "the finished draft"]),
+      {
+        replayed: 3,
+        adjusted: 1,
+      },
+    ],
+    ["settles a conflict with the target's side alone", conflict(["the target's own words"]), {
+      lost: true,
+      from: true,
+    }],
+    ["settles a conflict with the older text", conflict(["line 5"]), { lost: true, from: true }],
     ["rebases and leaves out a clean merge of the target", async (fixture) => {
       await fixture.git("reset", "-q", "--hard", "HEAD");
       await rebase(fixture);
       await fixture.commit("fourth.txt", "fourth\n");
     }, { added: 1, replayed: 3 }],
   ];
-  for (const [name, change, expected] of cases) {
-    await t.step(name, () =>
-      withRepairs(async (fixture, _fx, author) => {
-        const { git } = fixture;
-        const first = await fixture.publish("direct", async () => {
-          if (name.includes("clean merge")) {
-            await git("checkout", "-q", "dev");
-            await fixture.commit("target.txt", "target\n");
-            await git("checkout", "-q", fixture.pr.headBranch);
-            await git("merge", "-q", "--no-ff", "--no-edit", "dev");
+  // Each case has a repository of its own, so they can run side by side.
+  await Promise.all(cases.map(([name, change, expected]) =>
+    t.step({
+      name,
+      sanitizeOps: false,
+      sanitizeResources: false,
+      sanitizeExit: false,
+      fn: () =>
+        withRepairs(async (fixture, _fx, author) => {
+          const { git } = fixture;
+          const first = await fixture.publish("direct", async () => {
+            if (name.includes("clean merge")) {
+              await git("checkout", "-q", "dev");
+              await fixture.commit("target.txt", "target\n");
+              await git("checkout", "-q", fixture.pr.headBranch);
+              await git("merge", "-q", "--no-ff", "--no-edit", "dev");
+            }
+            await line(15, "a first place")(fixture);
+            await line(16, "the line below")(fixture);
+            await line(20, "line 20\none new line\nanother new line")(fixture);
+            await line(27, "a second place")(fixture);
+            const text = await Deno.readTextFile(join(fixture.dir, "shared.txt"));
+            await fixture.commit("shared.txt", text.replace("line 10\n", ""));
+            await git("reset", "-q", "--soft", "HEAD~5");
+            await git("commit", "-q", "-m", "Two places");
+          });
+          const second = await fixture.publish("direct", () => change(fixture));
+          const result = await verify(fixture);
+          if ("lost" in expected) {
+            assertEquals(
+              verdict(result),
+              `changes conflict at ${second.after.slice(0, 8)}: ` +
+                `the rewrite lost a change from commit ${
+                  (expected.from ? fixture.from : first.after).slice(0, 8)
+                }`,
+            );
+            return;
           }
-          await line(15, "a first place")(fixture);
-          await line(25, "a second place")(fixture);
-          await git("reset", "-q", "--soft", "HEAD~2");
-          await git("commit", "-q", "-m", "Two places");
-        });
-        const second = await fixture.publish("direct", () => change(fixture));
-        const result = await verify(fixture);
-        if ("lost" in expected) {
+          assertEquals(verdict(result), Array(2).fill(`${author.signature}, guarded`));
+          if (!result.verified) return;
+          const [, { kind, added, replayed, adjusted }] = result.repairs;
           assertEquals(
-            verdict(result),
-            `changes conflict at ${second.after.slice(0, 8)}: ` +
-              `the rewrite lost a change from commit ${first.after.slice(0, 8)}`,
+            [kind, added.length, replayed.length, adjusted.length],
+            ["rewrite", expected.added ?? 0, expected.replayed, expected.adjusted ?? 0],
           );
-          return;
-        }
-        assertEquals(verdict(result), Array(2).fill(`${author.signature}, guarded`));
-        if (!result.verified) return;
-        const [, { kind, added, replayed, adjusted }] = result.repairs;
-        assertEquals(
-          [kind, added.length, replayed.length, adjusted.length],
-          ["rewrite", expected.added ?? 0, expected.replayed, expected.adjusted ?? 0],
-        );
-      }));
-  }
+        }),
+    })
+  ));
 });
 
 Deno.test("a short ID that two commits of the history share names neither", () =>
@@ -2645,17 +2809,20 @@ for (const tool of ["Codex", "Claude Code"]) {
       const update = await fixture.publish("direct", addsLine("second.txt"), { signature });
       const held = `session conflict at ${update.after.slice(0, 8)}: ` +
         `neither the session that pushed nor its helper for this repair ran as ${signature}`;
-      const start = update.at * 1000 - 60_000;
+      // The helper's commands are placed around the second in which Git wrote the commit.
+      const start = Number(await fixture.git("log", "-1", "--format=%ct")) * 1000 - 300;
+      const commit = `cd ${REPAIR_FOLDER} && git commit -q -a -m "Fix the findings"`;
       const helper = async (
-        { parent = SESSION_B, command = `cd ${REPAIR_FOLDER} && deno test`, ran = model } = {},
-      ) => {
+        { parent = SESSION_B, command = commit, ran = model, at = start, failed = false, id = "" } =
+          {},
+      ): Promise<string> => {
         if (tool === "Claude Code") {
           const row = { sessionId: parent, isSidechain: true, parentUuid: null };
           const rows = [{
             ...row,
             type: "assistant",
             uuid: crypto.randomUUID(),
-            timestamp: new Date(start).toISOString(),
+            timestamp: new Date(at).toISOString(),
             message: {
               role: "assistant",
               model: ran,
@@ -2665,30 +2832,33 @@ for (const tool of ["Codex", "Claude Code"]) {
             ...row,
             type: "user",
             uuid: crypto.randomUUID(),
-            timestamp: new Date(start + 900).toISOString(),
-            toolUseResult: { stdout: "" },
+            timestamp: new Date(at + 900).toISOString(),
+            toolUseResult: failed ? "Error: Exit code 1" : { stdout: "" },
             message: {
               role: "user",
-              content: [{ type: "tool_result", tool_use_id: "toolu_help", content: "" }],
+              content: [{
+                type: "tool_result",
+                tool_use_id: "toolu_help",
+                content: failed ? "Exit code 1" : "",
+                ...(failed ? { is_error: true } : {}),
+              }],
             },
           }];
           const folder = join(author.path.slice(0, -".jsonl".length), "subagents");
           await Deno.mkdir(folder, { recursive: true });
-          await Deno.writeTextFile(
-            join(folder, "agent-a1.jsonl"),
-            rows.map((item) => JSON.stringify(item) + "\n").join(""),
-          );
-          return;
+          const path = join(folder, `agent-a1${id}.jsonl`);
+          await Deno.writeTextFile(path, rows.map((item) => JSON.stringify(item) + "\n").join(""));
+          return path;
         }
         const spawn = { depth: 1, parent_thread_id: parent };
         const meta = { source: { subagent: { thread_spawn: spawn } } };
-        const path = await fx.session(SESSION_C, { model: ran, meta });
+        const thread = id || SESSION_C, path = await fx.session(thread, { model: ran, meta });
         const item = {
           type: "CommandExecution",
           id: "help",
           command: ["/bin/bash", "-lc", command],
-          status: "completed",
-          exit_code: 0,
+          status: failed ? "failed" : "completed",
+          exit_code: failed ? 1 : 0,
           aggregated_output: "",
         };
         const turn = { turn_id: "turn-help" };
@@ -2700,9 +2870,9 @@ for (const tool of ["Codex", "Claude Code"]) {
             payload: {
               type: "item_completed",
               ...turn,
-              thread_id: SESSION_C,
-              started_at_ms: start,
-              completed_at_ms: start + 900,
+              thread_id: thread,
+              started_at_ms: at,
+              completed_at_ms: at + 900,
               item,
             },
           },
@@ -2711,16 +2881,62 @@ for (const tool of ["Codex", "Claude Code"]) {
         await Deno.writeTextFile(path, rows.map((row) => JSON.stringify(row) + "\n").join(""), {
           append: true,
         });
+        return path;
       };
-      assertEquals(verdict(await verify(fixture)), held, "no helper");
-      await helper();
-      assertEquals(verdict(await verify(fixture)), [`${signature}, guarded`]);
-      await helper({ command: "deno test" });
-      assertEquals(verdict(await verify(fixture)), held, "a helper with other work");
-      await helper({ ran: author.signature.includes("Codex") ? "gpt-6.2-sol" : OPUS_MODEL });
-      assertEquals(verdict(await verify(fixture)), held, "a helper on another model");
-      await helper({ parent: SESSION_A });
-      assertEquals(verdict(await verify(fixture)), held, "another session's helper");
+      const check = async () => verdict(await verify(fixture));
+      assertEquals(await check(), held, "no helper");
+      const path = await helper();
+      const result = await verify(fixture);
+      assertEquals(verdict(result), [`${signature}, guarded`]);
+      if (!result.verified) return;
+      // The model that pushed is named apart from the one that made the fix.
+      const publisher = tool === "Codex" ? author.signature : "Claude Code — Claude Opus";
+      assertEquals(result.repairs[0].publisher, publisher);
+      const stated = (name: string) => () =>
+        fixture.github.comments[0].body = fixture.github.comments[0].body.replace(
+          "🤖 Fixed by",
+          `Published by: ${name}\n🤖 Fixed by`,
+        );
+      assertEquals(await fixture.trial(stated(author.signature), check), [`${signature}, guarded`]);
+      assertEquals(
+        await fixture.trial(stated(signature), check),
+        `comment conflict at ${update.after.slice(0, 8)}: the fix comment names another publisher`,
+      );
+
+      const both = `session conflict at ${update.after.slice(0, 8)}: ` +
+        "more than one session could have made this repair";
+      assertEquals(
+        await fixture.trial(() => author.ran(commit, { start, end: start + 900 }), check),
+        both,
+        "the session that pushed wrote commits too",
+      );
+      const other = await helper({ id: crypto.randomUUID() });
+      assertEquals(await check(), both, "two helpers wrote commits at that time");
+      await Deno.remove(other);
+      assertEquals(await check(), [`${signature}, guarded`], "every trial was undone");
+
+      const unrelated: Array<[string, Parameters<typeof helper>[0]]> = [
+        ["a failed command that only reads", {
+          command: `cd ${REPAIR_FOLDER} && git status`,
+          failed: true,
+        }],
+        ["a finished command that only reads", { command: `cd ${REPAIR_FOLDER} && git status` }],
+        ["tests in the repair folder", { command: `cd ${REPAIR_FOLDER} && deno test` }],
+        ["a commit that failed", { failed: true }],
+        ["a commit that was only tried out", { command: `${commit} --dry-run` }],
+        ["an earlier commit in the same folder", { at: start - 3_600_000 }],
+        ["a later commit in the same folder", { at: start + 60_000 }],
+        ["a commit in another folder", { command: "cd /tmp/other && git commit -q -a -m Other" }],
+        ["a helper on another model", {
+          ran: author.signature.includes("Codex") ? "gpt-6.2-sol" : OPUS_MODEL,
+        }],
+        ["another session's helper", { parent: SESSION_A }],
+      ];
+      for (const [name, how] of unrelated) {
+        await Deno.remove(path);
+        assertEquals(await helper(how), path);
+        assertEquals(await check(), held, name);
+      }
     }, tool));
 }
 
