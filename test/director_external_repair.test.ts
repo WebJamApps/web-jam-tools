@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import { directorCommand } from "../scripts/director.ts";
 import { resumeAgy, resumeClaude } from "../src/director/dispatch.ts";
@@ -29,8 +29,10 @@ for (const tool of ["claude-code", "agy", "codex"] as const) {
       "delivered",
       "invalid-receipt",
       "takeover",
+      "wrong-permission-mode",
     ] as const
   ) {
+    if (mode === "wrong-permission-mode" && tool !== "claude-code") continue;
     Deno.test(`${tool} delivered repair continuation recovers through a hold (${mode})`, () =>
       withDirectorFixture(async (fx) => {
         const cli = await CodexCli.install(fx);
@@ -306,13 +308,16 @@ for (const tool of ["claude-code", "agy", "codex"] as const) {
             { append: true },
           );
           digest = afterDigest;
-          if (mode !== "live" && mode !== "pre-resume") throw new Error("simulated lost response");
+          if (!["live", "pre-resume", "wrong-permission-mode"].includes(mode)) {
+            throw new Error("simulated lost response");
+          }
         };
         const common = {
           director: options,
           repair,
           capacity: () => Promise.resolve("available" as const),
-          verifySession: () => Promise.resolve(true),
+          // A stopped turn leaves no finished session record to verify.
+          verifySession: () => Promise.resolve(mode !== "wrong-permission-mode" || launches === 0),
           isIdle: () => Promise.resolve(true),
           verifyWorktree: () => Promise.resolve(true),
           fingerprint: () => Promise.resolve(digest),
@@ -345,6 +350,16 @@ for (const tool of ["claude-code", "agy", "codex"] as const) {
               worktreeExists: () => Promise.resolve(true),
               launch: async (turn) => {
                 await deliverThenLoseResponse(turn.prompt);
+                if (mode === "wrong-permission-mode") {
+                  return {
+                    evidence: {
+                      exitCode: 137,
+                      sessionRef: session,
+                      observedPermissionMode: "acceptEdits",
+                    },
+                    turn: "unknown",
+                  };
+                }
                 return {
                   evidence: {
                     reportedModel: worker.model,
@@ -387,6 +402,31 @@ for (const tool of ["claude-code", "agy", "codex"] as const) {
           assert("record" in saved);
           assertEquals(saved.record.assignments[0].continuation?.outcome?.status, "observed");
           assertEquals(saved.record.assignments[0].worktreeDigest, afterDigest);
+          return;
+        }
+        if (mode === "wrong-permission-mode") {
+          const heldId = async () => {
+            const read = await readRun(run.runId, options);
+            assert("record" in read);
+            const { id, outcome } = read.record.assignments[0].continuation!;
+            assertEquals(outcome!.status, "uncertain");
+            assertEquals(outcome!.observedPermissionMode, "acceptEdits");
+            assertStringIncludes(outcome!.reason, "acceptEdits mode");
+            return id;
+          };
+          // A receipt proves delivery. It says nothing about the mode, so the work stays held.
+          await directorCommand(
+            ["observe-external-continuation", run.runId, handoff.key, await heldId()],
+            {
+              director: options,
+              fingerprint: () => Promise.resolve(digest),
+              stoppedRepairDependencies: repair,
+              externalObservationDependencies: {
+                claudeSettings: () => Promise.resolve({ effort: "high", ultracode: "unknown" }),
+              },
+            },
+          );
+          await heldId();
           return;
         }
         let currentOptions = options;

@@ -14,6 +14,7 @@ Deno.test("Claude launch and resume preserve independent effort and Ultracode", 
   assertEquals(args[args.indexOf("--effort") + 1], "high");
   assertEquals(args[args.indexOf("--settings") + 1], '{"ultracode":true}');
   assertEquals(args.includes("--dangerously-skip-permissions"), false);
+  assertEquals(args[args.indexOf("--permission-mode") + 1], "auto");
   assertThrows(() =>
     claudeArguments({
       cwd: "/tmp",
@@ -29,7 +30,13 @@ Deno.test("Claude launch and resume preserve independent effort and Ultracode", 
 Deno.test("Claude session identity requires matching main-stream evidence", () => {
   const evidence = new ClaudeEvidence();
   evidence.accept(
-    JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "model" }),
+    JSON.stringify({
+      type: "system",
+      subtype: "init",
+      session_id: "s",
+      model: "model",
+      permissionMode: "auto",
+    }),
   );
   evidence.accept(
     JSON.stringify({
@@ -42,18 +49,41 @@ Deno.test("Claude session identity requires matching main-stream evidence", () =
     JSON.stringify({ type: "assistant", parent_tool_use_id: null, message: { model: "model" } }),
   );
   evidence.accept(JSON.stringify({ type: "result", session_id: "s", modelUsage: { other: {} } }));
-  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s", reportedModel: "model" });
-  assertEquals(evidence.evidence(0, "different"), { exitCode: 0, sessionRef: "s" });
+  assertEquals(evidence.evidence(0), {
+    exitCode: 0,
+    observedPermissionMode: "auto",
+    sessionRef: "s",
+    reportedModel: "model",
+  });
+  assertEquals(evidence.evidence(0, "different"), {
+    exitCode: 0,
+    observedPermissionMode: "auto",
+    sessionRef: "s",
+  });
   evidence.accept("not json");
-  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s" });
+  assertEquals(evidence.evidence(0), {
+    exitCode: 0,
+    observedPermissionMode: "auto",
+    sessionRef: "s",
+  });
 });
 
 Deno.test("missing or conflicting main identity cannot verify a launch", () => {
   const evidence = new ClaudeEvidence();
   evidence.accept(
-    JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "expected" }),
+    JSON.stringify({
+      type: "system",
+      subtype: "init",
+      session_id: "s",
+      model: "expected",
+      permissionMode: "auto",
+    }),
   );
-  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s" });
+  assertEquals(evidence.evidence(0), {
+    exitCode: 0,
+    observedPermissionMode: "auto",
+    sessionRef: "s",
+  });
   evidence.accept(
     JSON.stringify({
       type: "assistant",
@@ -61,7 +91,11 @@ Deno.test("missing or conflicting main identity cannot verify a launch", () => {
       message: { model: "different" },
     }),
   );
-  assertEquals(evidence.evidence(0), { exitCode: 0, sessionRef: "s" });
+  assertEquals(evidence.evidence(0), {
+    exitCode: 0,
+    observedPermissionMode: "auto",
+    sessionRef: "s",
+  });
 });
 
 Deno.test("deferred and denied tools cannot be mistaken for a completed turn", () => {
@@ -74,7 +108,13 @@ Deno.test("deferred and denied tools cannot be mistaken for a completed turn", (
   ) {
     const evidence = new ClaudeEvidence();
     evidence.accept(
-      JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" }),
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        session_id: "s",
+        model: "m",
+        permissionMode: "auto",
+      }),
     );
     evidence.accept(JSON.stringify({ type: "assistant", message: { model: "m" } }));
     evidence.accept(
@@ -91,7 +131,13 @@ Deno.test("deferred and denied tools cannot be mistaken for a completed turn", (
 });
 
 Deno.test("conflicting, malformed or out-of-order events preserve only observed session", () => {
-  const init = { type: "system", subtype: "init", session_id: "s", model: "m" };
+  const init = {
+    type: "system",
+    subtype: "init",
+    session_id: "s",
+    model: "m",
+    permissionMode: "auto",
+  };
   const assistant = { type: "assistant", session_id: "s", message: { model: "m" } };
   const result = { type: "result", session_id: "s", subtype: "success", is_error: false };
   for (
@@ -106,7 +152,7 @@ Deno.test("conflicting, malformed or out-of-order events preserve only observed 
     const evidence = new ClaudeEvidence();
     for (const event of stream) evidence.accept(JSON.stringify(event));
     assertEquals(evidence.outcome(0), {
-      evidence: { exitCode: 0, sessionRef: "s" },
+      evidence: { exitCode: 0, observedPermissionMode: "auto", sessionRef: "s" },
       turn: "unknown",
     });
   }
@@ -115,7 +161,13 @@ Deno.test("conflicting, malformed or out-of-order events preserve only observed 
 Deno.test("oversized output stops the process and retains the observed session only", async () => {
   let signal: number | Deno.Signal | undefined;
   const encoder = new TextEncoder();
-  const init = JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" });
+  const init = JSON.stringify({
+    type: "system",
+    subtype: "init",
+    session_id: "s",
+    model: "m",
+    permissionMode: "auto",
+  });
   const stdout = new ReadableStream<Uint8Array>({
     start(controller) {
       controller.enqueue(encoder.encode(init + "\n" + "x".repeat(1024 * 1024 + 1)));
@@ -130,14 +182,69 @@ Deno.test("oversized output stops the process and retains the observed session o
     },
   });
   assertEquals(signal, "SIGKILL");
-  assertEquals(result, { evidence: { exitCode: 137, sessionRef: "s" }, turn: "unknown" });
+  assertEquals(result, {
+    evidence: { exitCode: 137, observedPermissionMode: "auto", sessionRef: "s" },
+    turn: "unknown",
+  });
+});
+
+Deno.test("a turn outside auto mode stops at once and keeps the reported mode", async () => {
+  const init = { type: "system", subtype: "init", session_id: "s", model: "m" };
+  const rest = [
+    { type: "assistant", session_id: "s", message: { model: "m" } },
+    { type: "result", session_id: "s", subtype: "success", is_error: false },
+  ];
+  for (
+    const [reported, saved] of [
+      [undefined, "unknown"],
+      [7, "unknown"],
+      ["", "unknown"],
+      ["two words", "unknown"],
+      ["acceptEdits", "acceptEdits"],
+      ["bypassPermissions", "bypassPermissions"],
+      ["auto", "auto"],
+    ] as const
+  ) {
+    // The second stream ends inside the opening event, before a newline.
+    for (const complete of [true, false]) {
+      const signals: unknown[] = [], starts: unknown[] = [];
+      const rows = [{ ...init, permissionMode: reported }, ...(complete ? rest : [])];
+      const text = rows.map((row) => JSON.stringify(row)).join("\n") + (complete ? "\n" : "");
+      const result = await collectClaudeTurn(
+        {
+          stdout: ReadableStream.from([new TextEncoder().encode(text)]),
+          status: Promise.resolve({ code: 0 }),
+          kill: (signal) => {
+            signals.push(signal);
+          },
+        },
+        undefined,
+        (event) => {
+          starts.push(event);
+          return Promise.resolve();
+        },
+      );
+      const finished = saved === "auto" && complete;
+      assertEquals(result.evidence.observedPermissionMode, saved);
+      assertEquals(signals, saved === "auto" ? [] : ["SIGKILL"]);
+      assertEquals(result.turn, finished ? "finished" : "unknown");
+      assertEquals(result.evidence.reportedModel, finished ? "m" : undefined);
+      assertEquals(starts.length, finished ? 1 : 0);
+    }
+  }
 });
 
 Deno.test("only a rejected structured rate event records a limit and reset", () => {
   const build = (status: string) => {
     const evidence = new ClaudeEvidence();
     evidence.accept(
-      JSON.stringify({ type: "system", subtype: "init", session_id: "s", model: "m" }),
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        session_id: "s",
+        model: "m",
+        permissionMode: "auto",
+      }),
     );
     evidence.accept(
       JSON.stringify({ type: "assistant", session_id: "s", message: { model: "m" } }),

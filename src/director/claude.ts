@@ -1,5 +1,5 @@
 /** Claude Code's stream is evidence of the main session, not proof that its task is complete. */
-import type { HandoffEvidence } from "./record.ts";
+import { CLAUDE_WORKER_MODE, type HandoffEvidence } from "./record.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import {
@@ -83,6 +83,9 @@ export function claudeArguments(turn: ClaudeTurn): string[] {
     turn.model,
     "--effort",
     turn.effort,
+    // Never rely on the laptop's default or on the mode of an earlier turn.
+    "--permission-mode",
+    CLAUDE_WORKER_MODE,
     "--settings",
     JSON.stringify({ ultracode: turn.ultracode }),
     "--output-format",
@@ -98,6 +101,7 @@ export class ClaudeEvidence {
   private session?: string;
   private model?: string;
   private mainModel?: string;
+  private mode?: string;
   private invalid = false;
   private turn: ClaudeOutcome["turn"] = "unknown";
   private resultSeen = false;
@@ -107,6 +111,11 @@ export class ClaudeEvidence {
     return !this.invalid && this.session && this.model && this.mainModel === this.model
       ? { sessionRef: this.session, model: this.model }
       : undefined;
+  }
+
+  /** The turn began in another permission mode, or in one that cannot be read. */
+  wrongMode(): boolean {
+    return this.mode !== undefined && this.mode !== CLAUDE_WORKER_MODE;
   }
 
   accept(line: string): void {
@@ -120,6 +129,10 @@ export class ClaudeEvidence {
       return;
     }
     if (value.type === "system" && value.subtype === "init") {
+      this.mode ??= typeof value.permissionMode === "string" &&
+          /^[A-Za-z]{1,40}$/.test(value.permissionMode)
+        ? value.permissionMode
+        : "unknown";
       if (
         typeof value.session_id !== "string" || !value.session_id.trim() ||
         typeof value.model !== "string" || !value.model.trim() || this.session || this.model
@@ -189,9 +202,9 @@ export class ClaudeEvidence {
       this.invalid || !this.session || !this.model || !this.mainModel ||
       this.model !== this.mainModel || (expectedSession && expectedSession !== this.session)
     ) {
-      return { exitCode, ...(this.session ? { sessionRef: this.session } : {}) };
+      return this.partialEvidence(exitCode);
     }
-    return { exitCode, sessionRef: this.session, reportedModel: this.mainModel };
+    return { ...this.partialEvidence(exitCode), reportedModel: this.mainModel };
   }
 
   outcome(exitCode: number, expectedSession?: string): ClaudeOutcome {
@@ -213,7 +226,11 @@ export class ClaudeEvidence {
   }
 
   partialEvidence(exitCode: number): HandoffEvidence {
-    return { exitCode, ...(this.session ? { sessionRef: this.session } : {}) };
+    return {
+      exitCode,
+      ...(this.session ? { sessionRef: this.session } : {}),
+      ...(this.mode ? { observedPermissionMode: this.mode } : {}),
+    };
   }
 }
 
@@ -264,6 +281,7 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
       evidence: {
         exitCode: result.evidence.exitCode,
         sessionRef: result.evidence.sessionRef,
+        observedPermissionMode: result.evidence.observedPermissionMode,
         observedEffort: "unknown",
         observedUltracode: "unknown",
       },
@@ -285,6 +303,10 @@ export async function collectClaudeTurn(
 ): Promise<ClaudeOutcome> {
   const observed = new ClaudeEvidence();
   let notified = false;
+  const read = (line: string) => {
+    observed.accept(line);
+    if (observed.wrongMode()) throw new Error("Claude did not start in the assigned mode");
+  };
   try {
     let pending = "";
     const decoder = new TextDecoder();
@@ -293,7 +315,7 @@ export async function collectClaudeTurn(
       let end: number;
       while ((end = pending.indexOf("\n")) !== -1) {
         if (end > 1024 * 1024) throw new Error("Claude stream line too large");
-        observed.accept(pending.slice(0, end));
+        read(pending.slice(0, end));
         const started = observed.started();
         if (!notified && started && onStart) {
           await onStart(started);
@@ -304,7 +326,7 @@ export async function collectClaudeTurn(
       if (pending.length > 1024 * 1024) throw new Error("Claude stream line too large");
     }
     pending += decoder.decode();
-    if (pending.trim()) observed.accept(pending);
+    if (pending.trim()) read(pending);
   } catch {
     try {
       child.kill("SIGKILL");

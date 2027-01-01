@@ -229,6 +229,7 @@ export interface Handoff {
     reportedModel?: string;
     observedEffort?: string | "unknown";
     observedUltracode?: "on" | "off" | "unknown";
+    observedPermissionMode?: string | "unknown";
     turnStatus?: "finished" | "blocked" | "failed";
     /** Observed even when the worker's identity could not be verified. */
     sessionRef?: string;
@@ -243,7 +244,7 @@ export function prestartRefusalReason(assignment: Assignment): string | undefine
     assignment.targetKind !== "pr" || !assignment.prAction ||
     assignment.prAction.launchConsumed === true || assignment.continuation ||
     assignment.worker.sessionRef || !handoff || handoff.started || outcome?.sessionRef ||
-    outcome?.reportedModel || outcome?.turnStatus ||
+    outcome?.reportedModel || outcome?.turnStatus || outcome?.observedPermissionMode ||
     (outcome?.observedEffort && outcome.observedEffort !== "unknown") ||
     (outcome?.observedUltracode && outcome.observedUltracode !== "unknown") ||
     (outcome && outcome.status !== "uncertain" &&
@@ -463,6 +464,7 @@ export interface ContinuationRecord {
     obstacleReviewed?: boolean;
     observedEffort?: string | "unknown";
     observedUltracode?: "on" | "off" | "unknown";
+    observedPermissionMode?: string | "unknown";
   };
 }
 
@@ -1668,6 +1670,7 @@ function checkHandoff(
   }
   optionalText(value.outcome.reportedModel, `${where}.outcome.reportedModel`);
   optionalText(value.outcome.observedEffort, `${where}.outcome.observedEffort`);
+  optionalText(value.outcome.observedPermissionMode, `${where}.outcome.observedPermissionMode`);
   if (value.outcome.observedUltracode !== undefined) {
     oneOf(
       value.outcome.observedUltracode,
@@ -1952,6 +1955,10 @@ function checkContinuation(
   if (continuation.outcome !== undefined) {
     if (!isObj(continuation.outcome)) fail(`${where}.outcome`, "must be an object");
     optionalText(continuation.outcome.observedEffort, `${where}.outcome.observedEffort`);
+    optionalText(
+      continuation.outcome.observedPermissionMode,
+      `${where}.outcome.observedPermissionMode`,
+    );
     if (continuation.outcome.observedUltracode !== undefined) {
       oneOf(
         continuation.outcome.observedUltracode,
@@ -3558,6 +3565,8 @@ export interface HandoffEvidence {
   reportedModel?: string;
   observedEffort?: string | "unknown";
   observedUltracode?: "on" | "off" | "unknown";
+  /** The mode Claude Code reported when the turn began. */
+  observedPermissionMode?: string | "unknown";
   sessionRef?: string;
   exitCode?: number;
   /** Verified that the worker never started (for example the CLI could not be launched). */
@@ -3593,6 +3602,7 @@ function saveWorkerNotice(
 ) {
   if (!evidence.noticeReason) return;
   const { sessionRef, reportedModel, observedEffort, observedUltracode, exitCode } = evidence;
+  const { observedPermissionMode } = evidence;
   (handoff.notices ??= []).push({
     id: crypto.randomUUID(),
     turn,
@@ -3604,6 +3614,7 @@ function saveWorkerNotice(
       ...(reportedModel ? { reportedModel } : {}),
       ...(observedEffort ? { observedEffort } : {}),
       ...(observedUltracode ? { observedUltracode } : {}),
+      ...(observedPermissionMode ? { observedPermissionMode } : {}),
       ...(exitCode !== undefined ? { exitCode } : {}),
       turnStatus: "blocked",
     },
@@ -3614,6 +3625,18 @@ function saveWorkerNotice(
 /** A tool refusal never supplies permission to repeat an action, even on a different worker. */
 export function workerRestriction(assignment: Assignment): WorkerNotice | undefined {
   return assignment.handoffs.at(-1)?.notices?.at(-1);
+}
+
+/** The mode of every Claude Code worker. Nobody is there to approve its commands. */
+export const CLAUDE_WORKER_MODE = "auto";
+
+/** Why a turn that began in `mode` holds its work. Evidence from other tools names no mode. */
+function permissionModeHold(mode: string | undefined): string | undefined {
+  if (mode === undefined || mode === CLAUDE_WORKER_MODE) return undefined;
+  const found = mode === "unknown"
+    ? "Claude Code did not report its permission mode"
+    : `Claude Code started in ${mode} mode`;
+  return `${found}; Director workers need ${CLAUDE_WORKER_MODE} mode, so the turn was stopped`;
 }
 
 function decideOutcome(
@@ -3638,6 +3661,8 @@ function decideOutcome(
       reason: `The worker reported ${evidence.reportedModel}, not ${worker.model}`,
     };
   }
+  const modeHold = permissionModeHold(evidence.observedPermissionMode);
+  if (modeHold) return { status: "uncertain", reason: modeHold };
   if (!evidence.reportedModel || !evidence.sessionRef) {
     const missing = [!evidence.reportedModel && "model", !evidence.sessionRef && "session"]
       .filter(Boolean).join(" and ");
@@ -3696,7 +3721,10 @@ export function recordHandoffOutcome(
   ) {
     throw new RecordRuleError("A reported worker session must not be blank");
   }
-  const decided = decideOutcome(assignment.worker, evidence);
+  // A later observation that names no mode cannot settle a turn that began in the wrong one.
+  const observedPermissionMode = evidence.observedPermissionMode ??
+    handoff.outcome?.observedPermissionMode;
+  const decided = decideOutcome(assignment.worker, { ...evidence, observedPermissionMode });
   if (
     handoff.launchRefusal &&
     (evidence.sessionRef || evidence.reportedModel ||
@@ -3719,6 +3747,7 @@ export function recordHandoffOutcome(
   if (evidence.reportedModel) handoff.outcome.reportedModel = evidence.reportedModel;
   handoff.outcome.observedEffort = evidence.observedEffort ?? "unknown";
   handoff.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
+  if (observedPermissionMode) handoff.outcome.observedPermissionMode = observedPermissionMode;
   if (observedSession) handoff.outcome.sessionRef = observedSession;
   if (evidence.turnStatus) handoff.outcome.turnStatus = evidence.turnStatus;
   if (evidence.turnStatus && evidence.verifiedTurn) handoff.verifiedTurn = evidence.verifiedTurn;
@@ -4172,7 +4201,10 @@ export function observeContinuation(
   ) {
     throw new RecordRuleError(`${key} has no unresolved continuation ${id}`);
   }
-  const verified = ended && (
+  const observedPermissionMode = evidence.observedPermissionMode ??
+    continuation.outcome?.observedPermissionMode;
+  const modeHold = permissionModeHold(observedPermissionMode);
+  const verified = ended && !modeHold && (
     (evidence.notStarted === true && !evidence.sessionRef && !evidence.reportedModel) ||
     (evidence.sessionRef === assignment.worker.sessionRef &&
       evidence.reportedModel === assignment.worker.model &&
@@ -4194,12 +4226,13 @@ export function observeContinuation(
     attempted: !evidence.notStarted && !refusalNote,
     reason: verified
       ? "The saved worker session reported its identity after the turn"
-      : refusalNote ?? "Continuation outcome needs verification",
+      : modeHold ?? refusalNote ?? "Continuation outcome needs verification",
   };
   continuation.outcome.observedEffort = evidence.observedEffort ?? "unknown";
   const handoff = assignment.handoffs.at(-1)!;
   saveWorkerNotice(next, assignment, handoff, `continuation:${id}`, evidence, now);
   continuation.outcome.observedUltracode = evidence.observedUltracode ?? "unknown";
+  if (observedPermissionMode) continuation.outcome.observedPermissionMode = observedPermissionMode;
   if (verified && !evidence.notStarted && observableChange !== undefined) {
     continuation.outcome.observableChange = observableChange;
   }
@@ -4329,6 +4362,9 @@ export function recordContinuationRecovery(
         "Finished continuation recovery requires verified turn and checkout",
       );
     }
+    const observedPermissionMode = continuation.outcome?.observedPermissionMode;
+    const modeHold = permissionModeHold(observedPermissionMode);
+    if (modeHold) throw new RecordRuleError(modeHold);
     continuation.outcome = {
       status: "observed",
       recordedAt: input.now,
@@ -4337,6 +4373,7 @@ export function recordContinuationRecovery(
       observableChange: input.finished.observableChange,
       observedEffort: input.finished.observedEffort,
       observedUltracode: input.finished.observedUltracode,
+      ...(observedPermissionMode ? { observedPermissionMode } : {}),
       reason: `Verified delivered continuation result: ${input.reason.trim()}`,
     };
     next = setAssignmentProgress(next, input.key, assignment.handoffs.at(-1)!.id, {

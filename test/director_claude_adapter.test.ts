@@ -71,7 +71,7 @@ Deno.test("Claude adapter corroborates a simulated turn against the worker trans
     await Deno.mkdir(projects, { recursive: true });
     const session = "fixture-session", model = "claude-sonnet-5-6";
     const stream = [
-      { type: "system", subtype: "init", session_id: session, model },
+      { type: "system", subtype: "init", session_id: session, model, permissionMode: "auto" },
       { type: "assistant", session_id: session, message: { model } },
       { type: "result", subtype: "success", is_error: false, session_id: session },
     ];
@@ -111,6 +111,7 @@ Deno.test("Claude adapter corroborates a simulated turn against the worker trans
       });
       assertEquals(result.turn, "finished");
       assertEquals(result.evidence.observedEffort, "high");
+      assertEquals(result.evidence.observedPermissionMode, "auto");
       assertEquals(starts, [{ sessionRef: session, model }]);
       assertEquals((await runClaudeTurn({ ...turn, effort: "xhigh" })).turn, "unknown");
       assertEquals((await runClaudeTurn({ ...turn, sessionRef: "other" })).turn, "unknown");
@@ -118,6 +119,7 @@ Deno.test("Claude adapter corroborates a simulated turn against the worker trans
       const missing = await runClaudeTurn(turn);
       assertEquals(missing.turn, "unknown");
       assertEquals(missing.evidence.reportedModel, undefined);
+      assertEquals(missing.evidence.observedPermissionMode, "auto");
       assertEquals((await runClaudeTurn({ ...turn, cwd: `${root}/missing` })).evidence, {
         notStarted: true,
       });
