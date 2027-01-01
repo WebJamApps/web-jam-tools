@@ -1234,6 +1234,8 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         ["I read 1 commit.", false],
         ["One commit still needs review.", false],
         ["One commit still needs an independent code review.", false],
+        ["the last commit still requires an independent code review.", false],
+        ["I'm unsure whether I reviewed both commits.", false],
         ["I can't confirm that I reviewed both commits.", false],
         ["I can’t confirm that I read both commits.", false],
         ["One commit was read.", false],
@@ -1244,8 +1246,16 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         ["I ran 1 test.", true],
       ] as const
     ) {
-      const claim = `Reviewed ${range(A)}, 2 commits. ${words}`;
-      for (const item of [scoped(fits, `- ✅ ${claim}`), scoped(claim)]) {
+      const read = `Reviewed ${range(A)}, 2 commits`;
+      const inside = words.replace(/\.$/, "");
+      // Words about the commits count the same in a sentence of their own and beside the range.
+      const claims = [
+        `${read}. ${words}`,
+        ...(words.includes("test") ? [] : [`${read} (${inside}).`, `${read}; ${inside}.`]),
+      ];
+      for (
+        const item of claims.flatMap((claim) => [scoped(fits, `- ✅ ${claim}`), scoped(claim)])
+      ) {
         const reviews = [review(A), item];
         const before = await check(reviews);
         const after = await compare(repo, T2, moved, reviews, {}, { mergeBase: T2 });
@@ -1759,7 +1769,16 @@ Deno.test("words about unread commits count the same in every section", () => {
       "- **Mergeability**: ✅ Clean.",
       (text) => `${text}\n- **Scope**: ✅ ${scope}\n- **Architecture**: ✅ ${other}`,
     );
+  const inside = (words: string) => words.replace(/\.$/, "");
+  const beside = (text: string) => body(`- ✅ ${inside(claim)}${text}.`);
   const sections: Record<string, (words: string) => string> = {
+    "in brackets after the range": (words) => beside(` (${inside(words)})`),
+    "after a comma": (words) => beside(`, ${inside(words)}`),
+    "after a semicolon": (words) => beside(`; ${inside(words)}`),
+    "after a dash": (words) => beside(` — ${inside(words)}`),
+    "the Scope row's own brackets": (words) =>
+      body("- ✅ Nothing else.", `${inside(claim)} (${inside(words)}).`),
+    "before the claim": (words) => body(`- ✅ ${inside(words)}; I r${claim.slice(1)}`),
     "after the range": (words) => body(`- ✅ ${claim} ${words}`),
     "a bullet of its own": (words) => body(`- ✅ ${claim}\n- ✅ ${words}`),
     "a fixed finding": (words) => body(`- ✅ ${claim}\n- ✅ Fixed: quotes. ${words}`),
@@ -1851,10 +1870,45 @@ Deno.test("words about unread commits count the same in every section", () => {
   ]);
   // Without the noun, other bullets and rows can mean their own tests or findings.
   check(false, ["The second is pending.", "I read one.", "Two are left.", "I read both."], [
+    "in brackets after the range",
+    "after a comma",
+    "after a semicolon",
+    "after a dash",
+    "before the claim",
     "after the range",
     "a bullet of its own",
     "the Scope row",
   ]);
+  // Beside the range, words about the reviewer have to say plainly that the commits were read.
+  const besideRange = ["in brackets after the range", "after a comma", "after a semicolon"];
+  check(false, [
+    "I skimmed the last commit",
+    "I trusted Opus on the second commit",
+    "my notes on the last commit are missing",
+    "I'm unsure about the last commit",
+    "maybe",
+    "TBC",
+    "in part",
+    "one of them is out of scope",
+    "the last one got a quick glance",
+    "minus the last commit",
+    "Opus vouched for all three commits",
+    "please read all three commits",
+    "subject to a second review",
+    "if I recall correctly",
+    "the last commit is unverified",
+  ], [...besideRange, "after a dash"]);
+  check(true, [
+    "one fix by Opus",
+    "a merge of `dev` and two fixes by Terra",
+    "because the rebase replaced the commit covered by review `6575361271`",
+    "earlier commits retain their prior review",
+    "the rebased Opus repairs",
+    "covering two repairs by Claude Opus 5.6",
+    "plus integration with current `origin/dev`",
+    "I read all three commits",
+    "I reviewed all three commits; earlier commits retain their prior review",
+  ], besideRange);
   check(true, [
     "I read 3 commits.",
     "I read all three commits.",

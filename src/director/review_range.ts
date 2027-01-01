@@ -289,6 +289,11 @@ const COMMITS_NEED = new RegExp(
   String.raw`\b${COMMITS}(?: (?:is|are|was|were|still|also|now|\w+ly))* ${NEEDS}\b`,
   "iu",
 );
+/** The same without the noun, as in "The last one has no review yet." */
+const NEEDS_MORE = new RegExp(
+  String.raw`^(?:[\w'’]+ ){1,4}(?:(?:is|are|was|were|still|also|now|\w+ly) )*${NEEDS}\b`,
+  "iu",
+);
 /** Words that deny a statement, guess at it or put it off. */
 const DOUBT = new RegExp(
   String
@@ -342,6 +347,11 @@ const OUTSIDE = new RegExp(
       .raw`(?:this|the|my|our) (?:review|range|round|pass)\b)|\bleav(?:es|ing) [^.]*${COMMITS}[\s.)]*$`,
   "iu",
 );
+/** Words for a reading that was partial or is in doubt, whether or not "read" stands beside them. */
+const HALF_READ =
+  /\b(?:skimm\w*|glanc\w*|sampled|spot-checked|in passing|unsure|uncertain|unverified|unconfirmed|(?:someone|somebody) else|(?:another|a second|a different|the next) (?:reader|reviewer)|(?:not|n['’]t) (?:sure|certain))\b/iu;
+/** Why a range was read, as in "because the rebase replaced `b3b2c57b`, the commit Neon approved". */
+const REASON = /\bbecause\b[^;()[\]—–]*/giu;
 const AT_HEAD =
   /\b(?:at|on|against) (?:the|this) (?:[\w-]+ ){0,2}(?:head|tip|latest|base|merge) commit\b/giu;
 /** A sentence about some of the commits that leaves out the noun, as in "The other is pending." */
@@ -352,7 +362,7 @@ const SOME_OF_THEM = new RegExp(
       .raw`(?:${NUMBER}|${ORDINAL}|others?|another|rest|remainder|latter|former|some|most|half|parts?)` +
     String.raw`(?: (?:ones?|half|part|more))?(?: of (?:it|them|these|those))?` +
     String
-      .raw`(?= ?[.,;:]| (?:is|are|was|were|has|have|still|needs?|awaits?|waits?|remains?|requires?|will|` +
+      .raw`(?= ?[.,;:]| (?:is|are|was|were|has|have|got|gets?|still|needs?|awaits?|waits?|remains?|requires?|will|` +
     String.raw`should|must|can|could|to|for|not|never|left|remaining|pending)\b)`,
   "iu",
 );
@@ -595,7 +605,7 @@ function countsOf(sentence: string, end = sentence.length): number[] {
     ...numbersOf(sentence.slice(end, Math.max(end, reason)), COMMITS_COUNTED),
     ...numbersOf(sentence.slice(end), TOTALED),
     ...numbersOf(sentence.slice(reason), TOTALED),
-    ...numbersOf(sentence.slice(end), READ_COUNT),
+    ...numbersOf(sentence, READ_COUNT),
     ...shareTotals(sentence, topicOf(sentence, undefined)),
   ];
 }
@@ -770,7 +780,8 @@ function leavesCommits(sentence: string, topic?: Topic): boolean {
   if (!NAMES_COMMITS.test(text)) {
     return READ_SOME.test(text) || TO_REVIEW_IT.test(text) && !/\bnow\b/i.test(text) &&
         (!!topic || SOME_OF_THEM.test(text)) ||
-      !!topic && SOME_OF_THEM.test(text) && UNFINISHED.test(text) ||
+      !!topic && SOME_OF_THEM.test(text) &&
+        [UNFINISHED, HALF_READ, NEEDS_MORE].some((about) => about.test(text)) ||
       (!!topic || READS_ALL.test(text)) && UNSURE_READ.test(text);
   }
   // "Edited reviews need a commit" is about reviews in general.
@@ -778,6 +789,7 @@ function leavesCommits(sentence: string, topic?: Topic): boolean {
     REVIEW_NAMED.test(text.replace(/\breviews\b(?! (?:both|all|the)\b)/gi, ""));
   if (
     TO_REVIEW.test(text) || COMMITS_NEED.test(text) || UNFINISHED.test(text) ||
+    HALF_READ.test(text) ||
     (reviewed || COMMITS_READ.test(text)) && DOUBT.test(text) ||
     COMMITS_READ.test(text) && /\b(?:almost|nearly|partly)\b/i.test(text)
   ) return true;
@@ -789,6 +801,72 @@ function leavesCommits(sentence: string, topic?: Topic): boolean {
   }
   return OUTSIDE.test(text) ||
     reviewed && !/\balso\b/i.test(text) && !affirms(text) && !text.match(RANGE);
+}
+
+/** Where the claim can start after other words, as in "The branch moved, so I reviewed …". */
+const CLAIM_START = /(?:\bso|;) (?=(?:I|we|this review) )/;
+/** Where a new statement can start inside a sentence. */
+const CLAUSE_START =
+  /[()[\],;:—–]+|\s-\s|\b(?:and|but|though|although|while|whereas|which|plus|including|so(?= (?:I|we|this|the)\b))\b/iu;
+const clausesOf = (text: string) => text.split(CLAUSE_START).map((part) => part.trim());
+
+const NAME = String.raw`(?:\x60[^\x60]*\x60|(?:[A-Z][\w-]*|v?\d+(?:\.\d+)+)(?:['’]s)?)`;
+/** A word that describes a thing. A verb, or a word that picks out a part, never does. */
+const DESCRIBING = String
+  .raw`(?!(?:${ORDINAL}(?! review)|[Oo]thers?|[Rr]est|[Gg][eo]ts?|[Hh]a[sd]|[Hh]ave|[Ii]s|[Aa]re|[Ww]as|[Ww]ere|[Tt]o|[Aa]s|[Aa]t|[Ll]ook(?:s|ed)?|[Ss]eem(?:s|ed)?|pass|start)(?![\w-]))` +
+  String.raw`(?:\x60[^\x60]*\x60|[\w.'’/-]+)`;
+/** The same inside one name for a thing, where a second article starts something else. */
+const ADJECTIVE = String
+  .raw`(?!(?:an?|the|this|that|all|both|each|every|no|by|from|of|for|with|on|in)(?![\w-]))${DESCRIBING}`;
+const WORK_NOUN = String
+  .raw`(?:commits?|changes?|fix(?:es)?|repairs?|corrections?|merges?|updates?|work|tests?|files?|findings?)`;
+/** What a range holds, as in "the rebased Opus fix", "a merge of `dev`" or "two by Terra". */
+const DESCRIPTION = new RegExp(
+  String.raw`^(?:(?:is|are|covering|covers|following|with) )*` +
+    String.raw`(?:(?:an?|the|this|all|both|current|${NUMBER})(?: ${ADJECTIVE}){0,2}?|` +
+    String.raw`${NAME}(?: ${ADJECTIVE}){1,2}?|` +
+    String
+      .raw`(?:(?:(?:an?|the|this|all|both|${NUMBER}|[A-Z][\w-]*['’]s) )+(?:${ADJECTIVE} ){0,6}?|(?:${ADJECTIVE} ){0,2}?)${WORK_NOUN}|` +
+    String.raw`integration|review \x60[^\x60]*\x60)` +
+    String.raw`(?: ${IN_TOTAL}| among them|(?: (?:by|from|of|to|for|with|after|since|in|on))+ ` +
+    String.raw`(?:an?|the|this|current|${NAME})(?: ${DESCRIBING}){0,8})?[\s.]*$`,
+  "u",
+);
+/** "3 commits, all reviewed" leaves out the noun, and "in this round, I read both" has an opening. */
+const ALL_READ = new RegExp(
+  String.raw`^(?:(?:all|both) (?:${HELPERS} )*${WAS_COVERED}|` +
+    String.raw`(?:in|for|during) (?:this|the) (?:review|round|range|pass|update|PR))[\s.]*$`,
+  "iu",
+);
+
+/**
+ * Whether the words beside a range leave some of its commits unread. Before the claim, a statement
+ * counts as it would in a sentence of its own. After the range, each part has to describe the
+ * range, give the reason for it or say plainly that it was read, so new wording can never pass for
+ * that. `isPartial` and the counts judge a share.
+ */
+function limitsRange(sentence: string, topic?: Topic): boolean {
+  const [before, ...rest] = unquoted(sentence).replace(RANGE, "\n").split("\n");
+  const after = rest.join(" ").replace(/^[\s.,;:]+/, "");
+  // A count can be written as code, as in "`3 small fix commits` by Terra".
+  const describes = (part: string) =>
+    [part, part.replaceAll("`", "")].some((text) => DESCRIPTION.test(text));
+  const doubtful = (part: string) => DOUBT.test(part) || HALF_READ.test(part);
+  if (
+    before.split(CLAIM_START).slice(0, -1).flatMap(clausesOf).some((part) =>
+      leavesCommits(part, topic) || REVIEWER.test(part) && doubtful(part)
+    )
+  ) return true;
+  // A reason runs to the end of its clause, commas included.
+  const reasons = after.match(REASON) ?? [];
+  const stated = clausesOf(after.replace(REASON, ";"));
+  return [...reasons.flatMap(clausesOf), ...stated].some((part) =>
+    doubtful(part) || UNFINISHED.test(part) || leavesCommits(part, "commits")
+  ) || stated.some((part) =>
+    /[^\s.]/.test(part) && (REVIEWER.test(part) || !describes(part)) &&
+    !EARLIER_WORK.test(part) && !affirms(part) && !ALL_READ.test(part) && !part.match(RATIO) &&
+    !part.match(PORTION)
+  );
 }
 
 /** Whether a block about the review leaves some of the work out. */
@@ -840,7 +918,7 @@ function readClaim(sentence: string, commit: string): StatedRange | undefined {
   if (ranges.length !== 1 || !commit.startsWith(ranges[0][2])) return undefined;
   const [{ 0: text, 1: start, index }] = ranges;
   const before = plain(sentence.slice(0, index))
-    .split(/(?:\bso|;) (?=(?:I|we|this review) )/).at(-1)!.trim();
+    .split(CLAIM_START).at(-1)!.trim();
   const after = sentence.slice(index + text.length);
   const claim = CLAIM.exec(before);
   if (!claim || !/range|review|check|read/i.test(before)) return undefined;
@@ -912,7 +990,7 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
       limited ||= limits(block) ||
         read.some(({ item, topic }) =>
           isPartial(item, topic) || NARROWS_READ.test(item) ||
-          !ranged.includes(item) && leavesCommits(item, topic)
+          (ranged.includes(item) ? limitsRange : leavesCommits)(item, topic)
         );
       for (const item of sentences) {
         if (
