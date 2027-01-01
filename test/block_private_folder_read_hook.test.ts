@@ -2391,12 +2391,15 @@ Deno.test("the private-folder guard opens the script that a file address names",
   const dir = createFixtureDir({ prefix: "pfr-130-urls-" });
   try {
     // The second half of each character is the marker for one of `$`, a backtick, `*`, `?`, `[`, `]`.
-    for (const code of [0x1f400, 0x1f401, 0x1f402, 0x1f403, 0x1f404, 0x1f405]) {
-      const script = path.join(dir, `${String.fromCodePoint(code)}-demo.ts`);
-      const address = `file://${script}`;
+    for (
+      const [code, suffix] of [0x1f400, 0x1f401, 0x1f402, 0x1f403, 0x1f404, 0x1f405]
+        .flatMap((code) => ["-demo.ts", "?-demo.ts"].map((suffix) => [code, suffix] as const))
+    ) {
+      const script = path.join(dir, `${String.fromCodePoint(code)}${suffix}`);
+      const address = `file://${script.replaceAll("?", "%3F")}`;
       const commands = [
         `deno run -A ${script}`,
-        `deno run -A ${encodeURI(address)}`,
+        `deno run -A file://${encodeURI(script).replaceAll("?", "%3F")}`,
         `deno run -A ${address}`,
         // A real query still ends the filename, in either kind of quotes.
         `deno run -A "${address}?v=1#top"`,
