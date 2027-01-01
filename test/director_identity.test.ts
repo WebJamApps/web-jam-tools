@@ -955,7 +955,7 @@ Deno.test("Starting Director with Neon: all 5 identity checks, efforts, helpers,
           makeOptions({}, { readCallerAncestry: () => Promise.resolve(["bash", "agy", "codex"]) }),
         ),
       "ineligible",
-      "direct Antigravity invocation",
+      "Check 1 (match the command) failed: The caller is not a direct Antigravity invocation",
     );
     await refusedAs(
       () =>

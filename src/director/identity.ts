@@ -26,6 +26,7 @@ import {
   agyCallByShell,
   agyCallShells,
   type AgyListedCall,
+  agyUnreadableCheck,
   newestAgyModel,
   readAgyRecord,
 } from "./agy_session.ts";
@@ -879,7 +880,17 @@ async function verifyAgyCoordinator(
     );
   }
   // Check 1a: launched directly by the Antigravity process in Josh's terminal.
-  await verifyCaller("agy", options);
+  try {
+    await verifyCaller("agy", options);
+  } catch (error) {
+    if (!(error instanceof DirectorRefusal)) throw error;
+    throw new DirectorRefusal(
+      error.kind,
+      error.kind === "missing"
+        ? agyUnreadableCheck("1 (match the command)", error.message)
+        : `Check 1 (match the command) failed: ${error.message}; type the request again as its own message`,
+    );
+  }
   // Check 2: verify the private conversation identity record (never the shared temp log) and Neon model.
   const identityResult = await verifyAgyIdentity({
     env,
@@ -911,7 +922,8 @@ async function verifyAgyCoordinator(
       entry === `Gemini ${label}`
     );
   } catch (error) {
-    throw classify(error);
+    const { kind, message } = classify(error);
+    throw new DirectorRefusal(kind, agyUnreadableCheck("2 (model)", message));
   }
   if (entries.length !== 1) {
     throw new DirectorRefusal(
@@ -941,12 +953,22 @@ async function verifyAgyCoordinator(
     );
   }
   // Check 5: exclude conversations belonging to any Director assignment.
-  const stored = await listRuns({ env, stateDir: options.stateDir });
-  if (stored.some((item) => "unreadable" in item)) {
-    throw new DirectorRefusal(
+  const unreadableRuns = (cause: string) =>
+    new DirectorRefusal(
       "unreadable",
-      "Check 5 (exclude workers and helpers) failed: saved Director runs cannot be read to verify this conversation is not an assigned worker",
+      agyUnreadableCheck(
+        "5 (exclude workers and helpers)",
+        `saved Director runs cannot be read to verify this conversation is not an assigned worker: ${cause}`,
+      ),
     );
+  let stored: Awaited<ReturnType<typeof listRuns>>;
+  try {
+    stored = await listRuns({ env, stateDir: options.stateDir });
+  } catch (error) {
+    throw unreadableRuns(error instanceof Error ? error.message : String(error));
+  }
+  for (const item of stored) {
+    if ("unreadable" in item) throw unreadableRuns(item.unreadable);
   }
   const runs = stored.flatMap((item) => "record" in item ? [item.record] : []);
   if (isDirectorAssignedAgyWorker(runs, conversationId)) {

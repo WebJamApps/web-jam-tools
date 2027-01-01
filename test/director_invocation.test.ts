@@ -1,6 +1,7 @@
 import { join } from "@std/path";
 import { publishAgyIdentity } from "../hooks/lib/agy_identity.ts";
 import { checkIn, emptyHistory, json, linkDelivery, offer } from "./fixtures/agent_messages.ts";
+import { AgyCoordinator } from "./support/agy_coordinator_fixture.ts";
 import { ClaudeSession } from "./support/claude_fixture.ts";
 import { replay } from "./support/director_delivery_fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -198,6 +199,90 @@ for (const tool of ["codex", "claude"] as const) {
       }),
   );
 }
+
+Deno.test("an unreadable Neon check names itself and its cause, asks for the request again and changes no run", () =>
+  withDirectorFixture(async (fx) => {
+    const session = new AgyCoordinator(fx, "conv-neon-unreadable");
+    const scope = { kind: "prs" as const, repository: "WebJamApps/web-jam-tools", goal: "PRs" };
+    await session.say("/director prs web-jam-tools");
+    const { runId } = await startRun(scope, session.options());
+    const state = join(fx.stateDir, "runs", runId, "state.json");
+    const saved = await Deno.readTextFile(state);
+    // Each request has its own words, because equal ones this close together are ambiguous.
+    await session.say("/director review all PRs in web-jam-tools");
+
+    const ledger = emptyHistory(join(fx.root, "home"));
+    const broken = join(fx.stateDir, "runs", "20261231T100000Z-00000000");
+    const runs = join(fx.stateDir, "runs");
+    const nothing = () => Promise.resolve();
+    const cases: Array<{
+      check: string;
+      cause: string;
+      damage?: () => Promise<void>;
+      repair?: () => Promise<void>;
+      extra?: Parameters<typeof session.options>[0];
+    }> = [{
+      check: "Check 1 (match the command) failed",
+      cause: "The calling process ancestry cannot be read",
+      extra: { readCallerAncestry: () => Promise.reject(new Error("unreadable")) },
+    }, {
+      check: "Check 2 (model) failed",
+      cause: "roster is unreadable",
+      extra: { readRoster: () => Promise.reject(new Error("roster is unreadable")) },
+    }, {
+      check: "Check 4 (messages from other agents) failed",
+      cause: `Cannot tell who sent the instruction. Cannot read or verify ${ledger}`,
+      damage: () => Deno.rename(ledger, `${ledger}.away`),
+      repair: () => Deno.rename(`${ledger}.away`, ledger),
+    }, {
+      check: "Check 5 (exclude workers and helpers) failed",
+      cause: "Published run 20261231T100000Z-00000000 has no state.json",
+      damage: () => Deno.mkdir(broken),
+      repair: () => Deno.remove(broken),
+    }, {
+      check: "Check 5 (exclude workers and helpers) failed",
+      cause: "Cannot list Director runs in",
+      damage: async () => {
+        await Deno.rename(runs, `${runs}.away`);
+        await Deno.writeTextFile(runs, "");
+      },
+      repair: async () => {
+        await Deno.remove(runs);
+        await Deno.rename(`${runs}.away`, runs);
+      },
+    }];
+    for (const { check, cause, damage = nothing, repair = nothing, extra } of cases) {
+      await damage();
+      const refused = await assertRejects(
+        () => startRun(scope, session.options(extra)),
+        DirectorRefusal,
+        check,
+      );
+      await repair();
+      assert(refused.message.includes(cause), refused.message);
+      assert(
+        refused.message.endsWith("once it can be read, type the request again as its own message"),
+        refused.message,
+      );
+      assertEquals(await Deno.readTextFile(state), saved);
+      assertEquals((await listRuns({ stateDir: fx.stateDir })).length, 1);
+    }
+
+    // One doubtful message keeps its own cause. Only a fresh request can replace it.
+    await session.say("[Message from someone else] /director prs web-jam-tools");
+    const doubtful = await assertRejects(
+      () => startRun(scope, session.options()),
+      DirectorRefusal,
+      "Check 4 (messages from other agents) failed",
+    );
+    assert(doubtful.message.includes("Labelled message without a verified delivery"));
+    assert(doubtful.message.endsWith("; type the request again as its own message"));
+    assertEquals(await Deno.readTextFile(state), saved);
+
+    // With the evidence readable again, a fresh request reaches the same run.
+    await session.say(`/director resume ${runId}`);
+    assertEquals((await resumeRun(runId, session.options())).kind, "resumed");
+  }));
 
 Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors first message without conversationId, and refuses invalid evidence before any write", () =>
   withDirectorFixture(async (fx) => {

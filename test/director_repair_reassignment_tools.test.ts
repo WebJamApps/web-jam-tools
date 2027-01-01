@@ -30,6 +30,7 @@ interface Host {
   tool: "claude-code" | "agy";
   ask(args: string): Promise<void>;
   say(text: string): Promise<void>;
+  transcript: string;
   options(extra: Partial<DirectorOptions>): DirectorOptions;
 }
 
@@ -44,6 +45,7 @@ function claude(fx: DirectorFixture): Host {
       await session.say(text);
       await session.call();
     },
+    transcript: session.path,
     options: (extra) => session.options(extra),
   };
 }
@@ -54,8 +56,26 @@ function neon(fx: DirectorFixture): Host {
     tool: "agy",
     ask: (args) => session.say(`/director ${args}`),
     say: (text) => session.say(text),
+    transcript: session.transcriptPath,
     options: (extra) => session.options(extra),
   };
+}
+
+/** Move the time of the request by one second. Its ID, words and everything else stay the same. */
+async function retime(path: string): Promise<() => Promise<void>> {
+  const original = await Deno.readTextFile(path);
+  let moved = 0;
+  const rows = original.split("\n").map((line) => {
+    if (!line.includes(request)) return line;
+    const row = JSON.parse(line);
+    const field = "created_at" in row ? "created_at" : "timestamp";
+    row[field] = new Date(Date.parse(row[field]) + 1_000).toISOString();
+    moved++;
+    return JSON.stringify(row);
+  });
+  assertEquals(moved, 1);
+  await Deno.writeTextFile(path, rows.join("\n"));
+  return () => Deno.writeTextFile(path, original);
 }
 
 /** Save a Luna repair that stopped with unpublished work. */
@@ -207,6 +227,16 @@ for (const [name, open] of [["Claude Code", claude], ["Antigravity", neon]] as c
       assert("record" in saved);
       assertEquals(saved.record.transferIntents?.[0].status, "verified");
       assertEquals(activeAssignment(saved.record, key)?.worker.model, "gpt-6.1-terra");
+      await run("reconcile-repair-reassignment", prepared.transferId);
+
+      // The saved request is bound to its original time, not only to its ID and words.
+      const restore = await retime(host.transcript);
+      await assertRejects(
+        () => run("reconcile-repair-reassignment", prepared.transferId),
+        Error,
+        "The operator request changed or was superseded",
+      );
+      await restore();
       await run("reconcile-repair-reassignment", prepared.transferId);
 
       // A later instruction still has to be settled first.

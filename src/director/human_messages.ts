@@ -1,5 +1,9 @@
 /** Provenance-checked direct human messages from the coordinator's own session. */
-import { humanTurns, readAgentMessages } from "../../hooks/lib/agent_messages.ts";
+import {
+  humanTurns,
+  readAgentMessages,
+  UncertainAuthorship,
+} from "../../hooks/lib/agent_messages.ts";
 import { parseAntigravityBrainRoot } from "../../hooks/lib/agy_session_reader.ts";
 import { agyModelLabel } from "../../hooks/lib/check_agy_model.ts";
 import {
@@ -17,6 +21,7 @@ import {
   agyHistoryCheck3Error,
   type AgyHistoryEntry,
   type AgyListedCall,
+  agyUnreadableCheck,
   matchAgyTurns,
   matchAgyTurnsSync,
   parseAgyHistory,
@@ -55,6 +60,22 @@ const isCoordinatorModel = (model: unknown) =>
 
 const sentByJosh = (messages: ConversationMessage[]): HumanMessage[] =>
   messages.flatMap((message) => "josh" in message ? [message.josh] : []);
+
+/** Neon's Check 4. The error keeps its type, which launch and recovery decisions depend on. */
+const agyHumanTurns: typeof humanTurns = (history, superseded) => {
+  try {
+    return humanTurns(history, superseded);
+  } catch (error) {
+    if (error instanceof UncertainAuthorship) {
+      const check = "4 (messages from other agents)";
+      // One doubtful message needs a fresh request. An unreadable record needs repair first.
+      error.message = history.kind === "uncertain"
+        ? agyUnreadableCheck(check, error.message)
+        : `Check ${check} failed: ${error.message}; type the request again as its own message`;
+    }
+    throw error;
+  }
+};
 
 /** The text of a reply, without its tool calls or reasoning. */
 const shownText = (content: unknown, type: "text" | "output_text"): string =>
@@ -222,7 +243,7 @@ export async function readConversation(
     history = readAgentMessages({ tool, session: sessionId }, raw, home);
   }
   const byId = new Map(sentByJosh(messages).map((m) => [m.messageId, m]));
-  const verified = humanTurns(history, (turn, later) => {
+  const verified = (tool === "agy" ? agyHumanTurns : humanTurns)(history, (turn, later) => {
     // Recording that no worker started grants nothing. A bare number cannot be an
     // invocation or stop. All other uncertainties still prevent even this write.
     if (options.recordingRefusal && turn.text.trim() === "1") return true;
@@ -511,7 +532,7 @@ export function readAgyConversation(
     ? matchAgyTurnsSync(historyRows, sessionId, collectAgyUserTurns(rows, agentIds))
     : undefined;
   const built = buildAgyConversation(rows, outcomes, { ...options, agentIds });
-  const verified = humanTurns(history);
+  const verified = agyHumanTurns(history);
   const ids = new Set(verified.map((turn) => turn.ref));
   return resolveAgyAmbiguity(built, ids, options.call);
 }

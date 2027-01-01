@@ -726,6 +726,30 @@ Deno.test("a delayed Neon handover covers only drafts and commits present when J
     assertEquals((await at.record()).draftHandovers?.[0].head, at.pr.head);
   }));
 
+Deno.test("a delayed Neon answer covers only a question shown before Josh typed it", () =>
+  withDirectorFixture(async (fx) => {
+    const at = await handoverFixture(fx);
+    const shownAt = Date.now();
+    const question = "Should I hand over web-jam-tools#7?";
+    await fx.shown(SESSION_A, question, new Date(shownAt));
+    const messageId = await fx.human(SESSION_A, "yes", new Date(shownAt + 30_000));
+    let typedAt = shownAt - 1_000;
+    at.director.readConversation = async (session, options) => {
+      const messages = await readConversation(session, options);
+      for (const item of messages) {
+        if ("josh" in item && item.josh.messageId === messageId) item.josh.typedAt = typedAt;
+      }
+      return messages;
+    };
+    const questions = async () =>
+      (await at.challenge() as unknown as { questions: Array<{ text: string }> })
+        .questions.map(({ text }) => text);
+    // Josh could not have been answering a question that appeared after he typed.
+    assertEquals(await questions(), []);
+    typedAt = shownAt + 1_000;
+    assertEquals(await questions(), [question]);
+  }));
+
 Deno.test("a draft whose checkout is gone continues from the commit on GitHub", () =>
   withDirectorFixture(async (fx) => {
     const at = await handoverFixture(fx);

@@ -169,6 +169,11 @@ export function agyHistoryCheck3Error(cause: string): Error {
   );
 }
 
+/** Name the Neon check whose evidence cannot be read, with its cause and recovery step. */
+export function agyUnreadableCheck(check: string, cause: string): string {
+  return `Check ${check} failed: ${cause}; once it can be read, type the request again as its own message`;
+}
+
 /** Parse Antigravity's typed terminal history (`history.jsonl`). Malformed entries fail closed. */
 export function parseAgyHistory(raw: string): AgyHistoryEntry[] {
   if (raw && !raw.endsWith("\n")) {
