@@ -341,6 +341,85 @@ Deno.test("an unreadable Neon check names itself and its cause, asks for the req
     assertEquals((await resumeRun(runId, session.options())).kind, "resumed");
   }));
 
+Deno.test("a stop whose type or source is damaged still prevents a start and a resume", () =>
+  withDirectorFixture(async (fx) => {
+    const scope = { kind: "prs" as const, repository: "WebJamApps/web-jam-tools", goal: "PRs" };
+    /** Change the last message that Josh typed. His typed history and Neon's command stay intact. */
+    const change = async (session: AgyCoordinator, fields: Record<string, unknown>) => {
+      const rows = (await Deno.readTextFile(session.transcriptPath)).trimEnd().split("\n")
+        .map((line) => JSON.parse(line));
+      const index = rows.findLastIndex((row) => row.type === "USER_INPUT");
+      rows[index] = { ...rows[index], ...fields };
+      await Deno.writeTextFile(
+        session.transcriptPath,
+        rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+      );
+      return index + 1;
+    };
+    const damages: [Record<string, unknown>, string][] = [
+      ...[undefined, null, "", " ", 7, ["USER_EXPLICIT"], "user_explicit", "USER"].map((
+        source,
+      ): [Record<string, unknown>, string] => [{ source }, "source"]),
+      [{ type: "USER_INPUTS" }, "type"],
+      [{ source: null, created_at: "" }, "source and created_at"],
+    ];
+    const refused = async (act: () => Promise<unknown>, entry: number, fields: string) => {
+      const { message } = await assertRejects(
+        act,
+        DirectorRefusal,
+        "Check 3 (typed history) failed",
+      );
+      assert(
+        message.endsWith(
+          `the user message in entry ${entry} of the Antigravity conversation record has a ` +
+            `missing or invalid ${fields}; once it can be read, type the request again as its own message`,
+        ),
+        message,
+      );
+    };
+
+    const fresh = new AgyCoordinator(fx, "conv-neon-start");
+    await fresh.say("/director prs web-jam-tools");
+    await fresh.say("stop");
+    const intact = await Deno.readTextFile(fresh.transcriptPath);
+    await assertRejects(() => startRun(scope, fresh.options()), Error);
+    for (const [fields, named] of damages) {
+      const entry = await change(fresh, fields);
+      await refused(() => startRun(scope, fresh.options()), entry, named);
+      assertEquals(await listRuns({ stateDir: fx.stateDir }), []);
+      await Deno.writeTextFile(fresh.transcriptPath, intact);
+    }
+
+    const session = new AgyCoordinator(fx, "conv-neon-resume");
+    await session.say("/director review all PRs in web-jam-tools");
+    const { runId } = await startRun(scope, session.options());
+    const state = join(fx.stateDir, "runs", runId, "state.json");
+    await session.say(`/director resume ${runId}`);
+
+    // Input that Antigravity marks as its own is no message from Josh, so it stops nothing.
+    const current = await Deno.readTextFile(session.transcriptPath);
+    for (const source of ["SYSTEM", "SYSTEM_SDK", "MODEL"]) {
+      const rows = current.trimEnd().split("\n");
+      const automated = { type: "USER_INPUT", source, status: "DONE", content: "stop" };
+      rows.splice(-1, 0, JSON.stringify(automated));
+      await Deno.writeTextFile(session.transcriptPath, rows.join("\n") + "\n");
+      assertEquals((await resumeRun(runId, session.options())).kind, "resumed", source);
+    }
+    await Deno.writeTextFile(session.transcriptPath, current);
+
+    const saved = await Deno.readTextFile(state);
+    await session.say("stop");
+    const stopped = await Deno.readTextFile(session.transcriptPath);
+    await assertRejects(() => resumeRun(runId, session.options()), Error);
+    for (const [fields, named] of damages) {
+      const entry = await change(session, fields);
+      await refused(() => resumeRun(runId, session.options()), entry, named);
+      assertEquals(await Deno.readTextFile(state), saved);
+      assertEquals((await listRuns({ stateDir: fx.stateDir })).length, 1);
+      await Deno.writeTextFile(session.transcriptPath, stopped);
+    }
+  }));
+
 Deno.test("Antigravity Neon accepts /director and /webjam-tasks:director, honors first message without conversationId, and refuses invalid evidence before any write", () =>
   withDirectorFixture(async (fx) => {
     const home = join(fx.root, "home");

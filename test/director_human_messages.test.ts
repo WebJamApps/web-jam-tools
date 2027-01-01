@@ -818,6 +818,22 @@ Deno.test("Antigravity Check 3 matches /director and /webjam-tasks:director acro
       Error,
       "Check 3 (typed history) failed",
     );
+
+    // The same first message in a recent sibling still counts when its source is missing.
+    const sibling = JSON.parse(await Deno.readTextFile(freshTranscript));
+    await Deno.writeTextFile(
+      brokenTranscript,
+      JSON.stringify({ ...sibling, source: undefined }) + "\n",
+    );
+    await assertRejects(
+      () =>
+        readConversation(
+          { tool: "agy", sessionId: "conv-fresh-main", transcriptPath: freshTranscript },
+          { env: siblingEnv },
+        ),
+      Error,
+      "Cannot read sibling Antigravity conversation conv-recent-broken",
+    );
   } finally {
     await Deno.remove(root, { recursive: true });
   }

@@ -350,6 +350,16 @@ export async function readAgyRecord(
   }
 }
 
+/** The sources that Antigravity gives to rows that nobody typed. */
+const AUTOMATED_SOURCES: readonly unknown[] = ["MODEL", "SYSTEM", "SYSTEM_SDK"];
+
+/**
+ * Whether a row is, or could be, a typed message. A damaged type or source still counts, so that a
+ * stop never disappears before its row is checked.
+ */
+export const isAgyUserRow = ({ type, source }: AgyTranscriptRow): boolean =>
+  source === "USER_EXPLICIT" || type === "USER_INPUT" && !AUTOMATED_SOURCES.includes(source);
+
 /** Extract the first explicit `USER_INPUT` prompt text and timestamp from a transcript. */
 export function firstAgyUserMessage(
   raw: string,
@@ -357,11 +367,12 @@ export function firstAgyUserMessage(
 ): { text: string; sentAtMs: number } | null {
   const rows = parseAgyTranscript(raw, sessionId);
   for (const row of rows) {
-    if (row.type !== "USER_INPUT" || row.source !== "USER_EXPLICIT") continue;
+    if (!isAgyUserRow(row)) continue;
     const match = typeof row.content === "string" &&
       /^<USER_REQUEST>\n([\s\S]*?)\n<\/USER_REQUEST>(?:\n|$)/.exec(row.content);
     const sentAtMs = Date.parse(String(row.created_at ?? ""));
-    if (!match || !Number.isFinite(sentAtMs)) {
+    const typed = row.type === "USER_INPUT" && row.source === "USER_EXPLICIT";
+    if (!typed || !match || !Number.isFinite(sentAtMs)) {
       throw new Error("Invalid Antigravity user input step");
     }
     return { text: match[1], sentAtMs };

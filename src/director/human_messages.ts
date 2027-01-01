@@ -22,6 +22,7 @@ import {
   type AgyHistoryEntry,
   type AgyListedCall,
   agyUnreadableCheck,
+  isAgyUserRow,
   matchAgyTurns,
   matchAgyTurnsSync,
   parseAgyHistory,
@@ -301,12 +302,14 @@ function parseAgyUserRow(row: ReturnType<typeof parseAgyTranscript>[number], row
   const timestamp = typeof row.created_at === "string" ? row.created_at : "";
   const sentAt = Date.parse(timestamp);
   const validStep = Number.isSafeInteger(step) && Number(step) >= 0;
-  if (!match || !validStep || !Number.isFinite(sentAt)) {
-    const damaged = [
-      ...(match ? [] : ["content"]),
-      ...(validStep ? [] : ["step_index"]),
-      ...(Number.isFinite(sentAt) ? [] : ["created_at"]),
-    ];
+  const damaged = [
+    ...(row.type === "USER_INPUT" ? [] : ["type"]),
+    ...(row.source === "USER_EXPLICIT" ? [] : ["source"]),
+    ...(match ? [] : ["content"]),
+    ...(validStep ? [] : ["step_index"]),
+    ...(Number.isFinite(sentAt) ? [] : ["created_at"]),
+  ];
+  if (!match || damaged.length) {
     throw new Error(agyUnreadableCheck(
       "3 (typed history)",
       `the user message in entry ${rowIndex + 1} of the Antigravity conversation record has a ` +
@@ -358,7 +361,7 @@ function buildAgyConversation(
       const coordinator = row.status === "DONE" &&
         typeof row.model === "string" && agyModelLabel(row.model) === "Neon";
       entries.push({ rowIndex, message: { shown: content, sentAt, coordinator } });
-    } else if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
+    } else if (isAgyUserRow(row)) {
       const { text, messageId, timestamp } = parseAgyUserRow(row, rowIndex);
       if (options.agentIds?.has(messageId)) continue;
       const beforeCall = options.call !== undefined ? rowIndex < options.call.rowIndex : undefined;
@@ -488,7 +491,7 @@ function collectAgyUserTurns(
   const turns: Array<{ text: string; sentAtMs: number; isFirstMessage: boolean }> = [];
   let rawUserIndex = 0;
   for (const [rowIndex, row] of rows.entries()) {
-    if (row.type === "USER_INPUT" && row.source === "USER_EXPLICIT") {
+    if (isAgyUserRow(row)) {
       const { text, messageId, sentAt } = parseAgyUserRow(row, rowIndex);
       const isFirstMessage = rawUserIndex++ === 0;
       if (agentIds?.has(messageId)) continue;
