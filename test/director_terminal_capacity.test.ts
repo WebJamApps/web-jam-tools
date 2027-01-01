@@ -2014,14 +2014,10 @@ exec sleep infinity`,
       assertEquals(report.elsewhereCount, 0);
     };
 
-    const isPidAlive = async (pid: number): Promise<boolean> => {
-      try {
-        await Deno.stat(`/proc/${pid}`);
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    // Deno refuses to read process files without every permission, which CI does not give, so a
+    // direct check would call every process stopped there.
+    const isPidAlive = async (pid: number) => !await fixtureProcessExited(pid);
+    assert(await isPidAlive(Deno.pid), "the process check cannot see a live process");
 
     let reqIndex = 0;
     const canarySecretArg = "--secret-arg=PRIVATE_CANARY_ARG_VALUE";
