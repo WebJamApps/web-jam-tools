@@ -221,13 +221,16 @@ const RATIO = new RegExp(
     String.raw`(${NUMBER}(?:[ -]${NUMBER})*)(?:rds?|ths?)?(?![\w/]|\.\d)`,
   "giu",
 );
+/** Words that can stand between a share and the verb, as in "were all carefully read". */
+const HELPERS = String.raw`(?:is|are|was|were|has|have|been|all|both|now|\w+ly)`;
 const PARTS = "(?:hal(?:f|ves)|(?:third|quarter|fifth|sixth|seventh|eighth|ninth|tenth)s?)";
 /** A share that gives one number or none, as in "33%", "0.3 of", "two thirds" or "a few". */
 const PORTION = new RegExp(
   String.raw`(?<![\w.])(\d+(?:\.\d+)?|\.\d+) ?(?:%|(?:percent|per cent|pct)\b)|` +
     String.raw`\b(?:${NUMBER}|[a-z]+ty(?:-[a-z]+)?) per ?cent\b|(?<![\w.])0?\.\d+(?= of\b)|` +
     String.raw`\b(?:${NUMBER})[ -]${PARTS}(?![\w-])|\b(?:an? )?${PARTS}(?= of\b)|` +
-    String.raw`\ban? ${PARTS}(?= ?(?:$|[.,;:)]|(?:(?:is|was) )?${WAS_COVERED}))|` +
+    String
+      .raw`\ban? ${PARTS}(?= ?(?:$|[.,;:)]|(?:${HELPERS} )*${WAS_COVERED}))|` +
     String.raw`\b(?:part|portion|fraction|subset|majority|minority|bulk|few|handful|sample|` +
     String.raw`selection)(?= (?:of (?:(?:all|the|these|those|${NUMBER}) )*${COMMITS}|` +
     String.raw`(?:(?:is|are|was|were) )?${WAS_COVERED}))|` +
@@ -255,13 +258,13 @@ const OTHER_AFTER = new RegExp(
   "iu",
 );
 const OTHER_BEFORE = new RegExp(String.raw`\b${OTHER_THING}:?(?: [\w-]+){0,3} ?$`, "iu");
-const COVERED_AFTER = new RegExp(
-  String
-    .raw`^${OF_WORDS}(?:[ -](?:is|are|was|were|has|have|been|\w+ly))*[ -](?:${WAS_COVERED}|${WAS_READ})`,
-  "iu",
-);
 /** Words that describe the work can have a comma, as in "1 of 3 small, tested commits". */
 const WORK_WORDS = OF_WORDS.replace("[ -]", ",?[ -]");
+const COVERED_AFTER = new RegExp(
+  String
+    .raw`^${WORK_WORDS}(?:[ -]${HELPERS})*[ -](?:${WAS_COVERED}|${WAS_READ})`,
+  "iu",
+);
 const WORK_AFTER = new RegExp(String.raw`^${WORK_WORDS}[ -]${SHARED}`, "iu");
 /**
  * A share of the work, or one whose sentence does not say what it was taken of. A noun that is
@@ -279,8 +282,30 @@ const OF_RANGE = new RegExp(
   String.raw`^${WORK_WORDS}[ -](?:${COMMITS}|(?:range|diff|PR|pull request)\b)`,
   "iu",
 );
+/** A short sentence of its own, as in "2/2 of them." or "1/3 of the new changes." */
+const ALONE_AFTER = new RegExp(
+  String.raw`^${WORK_WORDS}[ -](?:them|changes?|fix(?:es)?|corrections?)[ .)]*$`,
+  "iu",
+);
+const COMMITS_AFTER = new RegExp(String.raw`^${WORK_WORDS}[ -]${COMMITS}`, "iu");
+const LINES_AFTER = new RegExp(String.raw`^${WORK_WORDS}[ -](?:files?|lines?)\b`, "iu");
+/** A label such as "Tests:" right before a share, unless it names commits too. */
+const OTHER_LABEL = new RegExp(
+  String.raw`(?:^|[-*+.,;(—–] ?)(?:(?!commits?\b)[\w-]+ ){0,3}(?:${OTHER_THING}|files?|lines?): ?$`,
+  "iu",
+);
+const OTHER_COUNTED = new RegExp(String.raw`\b(?:${OTHER_THING}|(?:files?|lines?)\b)`, "iu");
+/**
+ * Whether a ratio certainly counts something besides commits, such as tests or files. Any other
+ * total has to match the range, so that a doubtful count leaves the claim unproven.
+ */
+const countsOther = (ratio: string, before: string, after: string): boolean =>
+  !/\bcommits?\b/i.test(ratio) && !COMMITS_AFTER.test(after) &&
+  (OTHER_COUNTED.test(ratio) || OTHER_AFTER.test(after) || LINES_AFTER.test(after) ||
+    OTHER_LABEL.test(before));
 /** Words that can stand beside a share that is a sentence of its own, as in "1/3 done." */
-const BESIDE_SHARE = /\b(?:done|completed?|finished|progress|coverage|total|so far)\b|[\s().,:]/giu;
+const BESIDE_SHARE =
+  /\b(?:done|completed?|finished|progress|coverage|total|all|so far)\b|[\s().,:]/giu;
 
 const numbersIn = (words: string): number[] =>
   words.toLowerCase().split(/[ -]/).flatMap((word) => {
@@ -317,7 +342,7 @@ const shareReadings = (sentence: string) => [
 
 /**
  * Every share of the reviewed work that a text gives: whether it is less than all of it, and the
- * total when that is a number of commits. The notation is read first, whatever words stand around
+ * total when that can be a number of commits. The notation is read first, whatever words stand around
  * it. Those only settle what the share was taken of.
  */
 function sharesIn(text: string): { partial: boolean; commits?: number }[] {
@@ -329,22 +354,20 @@ function sharesIn(text: string): { partial: boolean; commits?: number }[] {
       match,
       before: text.slice(0, match.index),
       after: text.slice(match.index + match[0].length),
-    })).filter(({ before, after }) =>
-      (about || OF_RANGE.test(after)) &&
+    })).filter(({ match, before, after }) =>
+      (about || OF_RANGE.test(after) || ALONE_AFTER.test(after) ||
+        (pattern === RATIO || !match[1] || WORK_AFTER.test(after)) && COVERED_AFTER.test(after) &&
+          !countsOther(match[0], before, after)) &&
       (COVERED_AFTER.test(after) ||
         SHARE_AFTER.test(after) && !OTHER_AFTER.test(after) &&
           (WORK_AFTER.test(after) || !OTHER_BEFORE.test(before)))
     );
   return [
-    ...found(RATIO).map(({ match: [, share, total], after }) => {
+    ...found(RATIO).map(({ match: [ratio, share, total], before, after }) => {
       const [parts, [size]] = [numbersIn(share ?? ""), numbersIn(total)];
-      const counted = new RegExp(
-        String.raw`^(?: of)?(?: the)? ?(?:${COMMITS}|${WAS_COVERED})`,
-        "iu",
-      );
       return {
         partial: !parts.length || parts.some((part) => part !== size),
-        ...(counted.test(after) ? { commits: size } : {}),
+        ...(countsOther(ratio, before, after) ? {} : { commits: size }),
       };
     }),
     ...found(PORTION).map(({ match: [, percent] }) => ({ partial: Number(percent) !== 100 })),

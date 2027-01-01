@@ -890,6 +890,9 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           ", 1/3 of the commits reviewed.",
           ", 3 commits, 33% reviewed.",
           ", 3 commits, 2/2 reviewed.",
+          ", 3 commits, 2/2 were reviewed.",
+          ", 2/2 of the new commits reviewed.",
+          ".\n- ✅ 2/2 of the new commits reviewed.",
           ".\n- ✅ 33% reviewed.",
           ", a third of the commits.",
           ". 1 of 3 commits reviewed.",
@@ -1181,6 +1184,11 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         [`Reviewed ${whole}, 1/3 commits.`, false],
         [`Reviewed ${whole}, 1/3 of the commits reviewed.`, false],
         [`Reviewed ${whole}, 3/3 of the commits reviewed.`, true],
+        [`Reviewed ${whole}, 2/2 of the new commits reviewed.`, false],
+        [`Reviewed ${whole}, 3/3 of the new commits reviewed.`, true],
+        [`Reviewed ${whole}, 3 commits, 2/2 were reviewed.`, false],
+        [`Reviewed ${whole}, 3 commits, 3/3 were reviewed.`, true],
+        [`Reviewed ${whole}, 3 commits, 12/12 tests were reviewed.`, true],
         [`Reviewed ${whole}, 3 commits, 33% reviewed.`, false],
         [`Reviewed ${whole}, 3 commits, 100% reviewed.`, true],
         [`Reviewed ${whole}, \`1 small fix commit\` by Terra.`, false],
@@ -1233,6 +1241,8 @@ Deno.test("a share of the work is read the same way however it is written", () =
     ", # of the commits were read.",
     ", 3 commits, # reviewed.",
     ", # of the new commits.",
+    ", # of the new commits reviewed.",
+    ", 3 commits, # were reviewed.",
     ", # of the range.",
     ", #.",
     ", 3 commits (#).",
@@ -1265,6 +1275,63 @@ Deno.test("a share of the work is read the same way however it is written", () =
       [".\n- ✅ The bar fills 33% of the page.", true],
     ] as const
   ) assertEquals(credited(tail), covered, tail);
+  // A complete share gives a total too, and three commits were read. Any words can stand between.
+  for (
+    const place of [
+      ", # of the new commits reviewed.",
+      ", # new commits reviewed.",
+      ", # of the small, tested commits.",
+      ", # of the test commits.",
+      ", 3 commits, # were reviewed.",
+      ", 3 commits, # have now been reviewed.",
+      ", 3 commits, # fully reviewed.",
+      ", 3 commits, # of them read.",
+      ", 3 commits (#).",
+      ", # of the range.",
+      ", # of the changes were read.",
+      ". # of them.",
+      ". # of them were all read.",
+      ". # of the new changes covered.",
+      ", #.",
+      ".\n- ✅ # of the new commits reviewed.",
+      ".\n- ✅ Commits with tests: # reviewed.",
+    ]
+  ) {
+    for (
+      const [two, three] of [["2/2", "3/3"], ["2 of 2", "3 of 3"], ["two of two", "three of three"]]
+    ) {
+      assertEquals(credited(place.replace("#", two)), false, two + place);
+      assertEquals(credited(place.replace("#", three)), true, three + place);
+    }
+  }
+  for (
+    const tail of [
+      ", 3 commits, a third were carefully checked.",
+      ". A third of them were all read.",
+      ". Half of the remaining changes were covered.",
+      ". Two thirds of the newly added changes covered.",
+      ". 33% of the changes covered.",
+      ". 2/2 of the small, tested changes covered.",
+      ". All 2/2.",
+    ]
+  ) assertEquals(credited(tail), false, tail);
+  // A count of something else says nothing about how many commits were read.
+  for (
+    const tail of [
+      ", 12/12 tests reviewed.",
+      ", 12/12 of the new tests were reviewed.",
+      ", 12/12 findings checked.",
+      ", 3 commits, 5/5 files reviewed.",
+      ", 5/5 of the changed files were read.",
+      ", 40/40 lines covered.",
+      ". 95% covered.",
+      ". 95% of the lines covered.",
+      ". Half of the tests were rewritten.",
+      ", a third review of the same code.",
+      ".\n- ✅ 12/12 tests reviewed.",
+      ".\n- ✅ Tests: 12/12 reviewed.",
+    ]
+  ) assertEquals(credited(tail), true, tail);
 });
 
 Deno.test("only verified review evidence can shorten a review", () =>
