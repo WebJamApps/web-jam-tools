@@ -1228,6 +1228,39 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       const ids = moved.map(([id]) => id);
       assertEquals(result.scope.awaitingCommits, covered ? ids.slice(3) : ids, scope);
     }
+    // A follow-up that read two commits, and says so or takes one back, in either section.
+    for (
+      const [words, covered] of [
+        ["I read 1 commit.", false],
+        ["One commit still needs review.", false],
+        ["One commit was read.", false],
+        ["The other is still pending.", false],
+        ["I read both commits.", true],
+        ["I read 2 commits.", true],
+        ["I ran 1 test.", true],
+      ] as const
+    ) {
+      const claim = `Reviewed ${range(A)}, 2 commits. ${words}`;
+      for (const item of [scoped(fits, `- ✅ ${claim}`), scoped(claim)]) {
+        const reviews = [review(A), item];
+        const before = await check(reviews);
+        const after = await compare(repo, T2, moved, reviews, {}, { mergeBase: T2 });
+        for (
+          const [result, ids] of [[before, commits], [
+            after,
+            moved.map(([id]) => id),
+          ]] as const
+        ) {
+          if (covered) {
+            assertEquals(
+              [result.scope.awaitingCommits, result.awaiting],
+              [[ids[3]], ["Neon"]],
+              words,
+            );
+          } else assertFull(result, "review-range-unproven", [...ids], authors, item.body);
+        }
+      }
+    }
     await repo.branch("merging", B);
     await repo.git("merge", "-q", "--no-ff", "-m", "merge", T2);
     const M = await repo.git("rev-parse", "HEAD");
@@ -1710,3 +1743,104 @@ Deno.test("each surface finds the same remaining changes, and a posted review ke
       assertEquals(full.scope.fullReview?.code, "target-history-unavailable", surface);
     }
   }));
+
+Deno.test("words about unread commits count the same in every section", () => {
+  const [start, end] = ["b136bc66", "7817130e"];
+  const claim = `Reviewed \`${start}\` (exclusive) through \`${end}\` (inclusive), 3 commits.`;
+  const body = (changes: string, scope = "All changes fit.", other = "It fits the design.") =>
+    signedReview(ASTRA).replace(
+      "### Checklist Verification",
+      (text) => `### Changes Since Last Review\n\n${changes}\n\n${text}`,
+    ).replace(
+      "- **Mergeability**: ✅ Clean.",
+      (text) => `${text}\n- **Scope**: ✅ ${scope}\n- **Architecture**: ✅ ${other}`,
+    );
+  const sections: Record<string, (words: string) => string> = {
+    "after the range": (words) => body(`- ✅ ${claim} ${words}`),
+    "a bullet of its own": (words) => body(`- ✅ ${claim}\n- ✅ ${words}`),
+    "a fixed finding": (words) => body(`- ✅ ${claim}\n- ✅ Fixed: quotes. ${words}`),
+    "the Scope row": (words) => body(`- ✅ ${claim}`, words),
+    "the Scope row's own range": (words) => body("- ✅ Nothing else.", `${claim} ${words}`),
+    "another row": (words) => body(`- ✅ ${claim}`, undefined, words),
+  };
+  const credited = (text: string) => {
+    const range = statedRange(text, end.padEnd(40, "0"));
+    return typeof range === "object" && range.counts.every((count) => count === 3);
+  };
+  const check = (expected: boolean, words: string[], names = Object.keys(sections)) => {
+    for (const name of names) {
+      for (const text of words) {
+        assertEquals(credited(sections[name](text)), expected, `${name}: ${text}`);
+      }
+    }
+  };
+  const some = ["one commit", "1 commit", "the second commit", "Opus's commit", "the other commit"];
+  const first = (text: string) => text[0].toUpperCase() + text.slice(1);
+  for (const commits of some) {
+    check(false, [
+      `I read ${commits}.`,
+      `Read ${commits}.`,
+      `I looked at ${commits}.`,
+      `I read ${commits} in this range.`,
+      `I still need to read ${commits}.`,
+      `I will review ${commits} tomorrow.`,
+      `Still to review: ${commits}.`,
+      `That leaves ${commits}.`,
+      ...[
+        "was read",
+        "still needs review",
+        "needs another look",
+        "awaits review",
+        "is pending",
+        "is left",
+        "remains unread",
+        "has yet to be read",
+        "was skipped",
+        "wasn't opened",
+        "should still be reviewed",
+        "is outside this review",
+      ].map((state) => `${first(commits)} ${state}.`),
+    ]);
+  }
+  check(false, [
+    "Two commits still need review.",
+    "Two commits are pending.",
+    "I read two commits.",
+    "One still needs review.",
+    "Another needs review.",
+    "I read the first.",
+    "I read some of them.",
+    "The last one awaits review.",
+  ]);
+  // Without the noun, other bullets and rows can mean their own tests or findings.
+  check(false, ["The second is pending.", "I read one.", "Two are left.", "I read both."], [
+    "after the range",
+    "a bullet of its own",
+    "the Scope row",
+  ]);
+  check(true, [
+    "I read 3 commits.",
+    "I read all three commits.",
+    "I read all the commits.",
+    "Three commits were read.",
+    "I read 3 commits in this range.",
+  ]);
+  // None of this says how much was read.
+  check(true, [
+    "I ran 1 test.",
+    "One commit adds a guard.",
+    "Neon wrote the first commit.",
+    "Earlier commits retain their prior review.",
+    "All seven earlier commits replayed exactly.",
+    "The last commit merges `dev`.",
+    "“One commit still needs review” now requires full review.",
+    "The previous examples now require full review.",
+  ], ["after the range", "a bullet of its own"]);
+  check(true, [
+    "It is blocked because a draft is pending review.",
+    "The suite passed at the PR head commit.",
+    "All jobs passed (checked last, after the content).",
+    "Two commits fall outside the issue.",
+    "The rebase resolved it, leaving one clean commit.",
+  ], ["another row"]);
+});
