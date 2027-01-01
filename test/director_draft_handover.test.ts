@@ -1349,7 +1349,24 @@ const handoverCases: Array<[question: string | null, message: string, saved: num
   [offerThree, "maybe tomorrow", []],
   [offerThree, "ok, wait, I'm still working on them", []],
   [offerThree, "yes, hold on, let me check them first", []],
-  // Coordinator questions with status prose, code spans, quotes, and bold numbers.
+  // Replies that start affirmatively or mention all/both but withhold permission hold everything.
+  [offerThree, "yes, but not yet", []],
+  [offerThree, "yes, tomorrow", []],
+  [offerThree, "yes, once I push my changes", []],
+  [offerThree, "sure, but let me finish first", []],
+  [offerThree, "yes they are still mine", []],
+  [offerThree, "all of them need more work", []],
+  [offerThree, "both of them are still mine", []],
+  // Choice / ordinal replies resolve to the named draft or choice.
+  [offerThree, "the first one", [11]],
+  // Positive draft descriptions choose those drafts; ambiguous or conditional phrasing holds all.
+  [offerThree, "yes, 11 and 12 are ready", [11, 12]],
+  [offerThree, "11 and 12 are ready", [11, 12]],
+  [offerThree, "yes, 11 is done", [11]],
+  [offerThree, "take a look at 13", []],
+  [null, "take a look at 13", []],
+  [offerThree, "yes, take 13, but only after I push", []],
+  // Coordinator questions with status prose, exclusions, code spans, quotes, and bold numbers.
   ["Draft 11 is on hold with its author. Hand it over?", "yes", [11]],
   ["Draft 11 is still with its author. Hand it over?", "yes", [11]],
   [
@@ -1362,15 +1379,29 @@ const handoverCases: Array<[question: string | null, message: string, saved: num
     "yes",
     [11],
   ],
+  ["Hand over drafts 11 and 12? Draft 13 stays with its author.", "yes", [11, 12]],
+  ["Hand over drafts 11 and 12? I will leave draft 13 alone.", "yes", [11, 12]],
+  ["Hand over drafts 11 and 12 but not draft 13?", "yes", [11, 12]],
+  ["Hand over all drafts except draft 13?", "yes", []],
   ["Hand over `web-jam-tools#11`?", "yes", [11]],
   ["Hand over **11**, **12** and **13**?", "yes", [11, 12, 13]],
   ['Hand over "#11" and "#12"?', "yes", [11, 12]],
   [null, "hand over `web-jam-tools#11` and `web-jam-tools#12`", [11, 12]],
   [offerThree, "yes, **11** and **12**", [11, 12]],
-  // Deliberately odd phrases verify the hold-by-default fallback.
-  [offerThree, "yes, draft 13 is wearing a funny hat", [11, 12]],
-  [offerThree, "yes, 13 belongs to Tuesday", [11, 12]],
-  [offerThree, "yes, regarding 13, check with Maria", [11, 12]],
+  // Plain standalone requests and whole-reply approvals.
+  [null, "hand over drafts 11 and 12 since Neon is done", [11, 12]],
+  [null, "I want Director to take 11 and 12", [11, 12]],
+  [null, "you can take 11 and 12", [11, 12]],
+  [null, "take over drafts 11 and 12 and finish them", [11, 12]],
+  [offerThree, "that's fine", [11, 12, 13]],
+  [offerThree, "please do", [11, 12, 13]],
+  [offerThree, "you can have them", [11, 12, 13]],
+  [offerThree, "do all three", [11, 12, 13]],
+  [offerThree, "let's do it", [11, 12, 13]],
+  // Deliberately odd phrases verify the hold-by-default fallback (never inverting to hand over others).
+  [offerThree, "yes, draft 13 is wearing a funny hat", []],
+  [offerThree, "yes, 13 belongs to Tuesday", []],
+  [offerThree, "yes, regarding 13, check with Maria", []],
   [offerThree, "banana pancakes", []],
   [offerThree, "ask me again after lunch", []],
 ];
@@ -1378,42 +1409,76 @@ const handoverCases: Array<[question: string | null, message: string, saved: num
 for (const hostTool of QUESTION_HOSTS) {
   Deno.test(hostTool + " saves exactly the drafts selected in each reply", async () => {
     for (const [question, message, expected] of handoverCases) {
-      await withDirectorFixture(async (fx) => {
-        const at = await multiHandoverFixture(fx, hostTool);
-        at.drafts.d1.pr.title = instructionTitle;
-        if (question) await at.host.show(question);
-        const messageId = await at.host.say(message);
-        const { digest, questions } = await at.challenge();
-        const result = await at.attest({
-          digest,
-          messageId,
-          fits: [11, 12, 13],
-          several: true,
-          ...(question ? { question: questions.at(-1)!.digest } : {}),
-        }) as { held: Array<{ number: number; reason: string }> };
-        const saved = (await at.record()).draftHandovers ?? [];
-        assertEquals(saved.map((item) => item.number), expected, message);
-        if (message === "yes, maybe 13") assertStringIncludes(result.held[0].reason, "ask Josh");
-      });
-    }
-    // Verify correct subset fits ([11, 12]) also save [11, 12] when draft 13 is qualified.
-    for (const message of ["yes, but draft 13 isn't ready", "yes, but #13 isn't ready"]) {
-      await withDirectorFixture(async (fx) => {
-        const at = await multiHandoverFixture(fx, hostTool);
-        await at.host.show(offerThree);
-        const messageId = await at.host.say(message);
-        const { digest, questions } = await at.challenge();
-        await at.attest({
-          digest,
-          messageId,
-          fits: [11, 12],
-          several: true,
-          question: questions.at(-1)!.digest,
+      // Run every subset case with both the full [11, 12, 13] list and the exact expected fits.
+      const fitSets = expected.length > 0 && expected.length < 3
+        ? [[11, 12, 13], expected]
+        : [[11, 12, 13]];
+      for (const fits of fitSets) {
+        await withDirectorFixture(async (fx) => {
+          const at = await multiHandoverFixture(fx, hostTool);
+          at.drafts.d1.pr.title = instructionTitle;
+          if (question) await at.host.show(question);
+          const messageId = await at.host.say(message);
+          const { digest, questions } = await at.challenge();
+          const result = await at.attest({
+            digest,
+            messageId,
+            fits,
+            several: true,
+            ...(question ? { question: questions.at(-1)!.digest } : {}),
+          }) as { held: Array<{ number: number; reason: string }> };
+          const saved = (await at.record()).draftHandovers ?? [];
+          assertEquals(
+            saved.map((item) => item.number),
+            expected,
+            `${message} (fits: ${JSON.stringify(fits)})`,
+          );
+          if (message === "yes, maybe 13" && fits.includes(13)) {
+            assertStringIncludes(result.held[0].reason, "ask Josh");
+          }
+          if (question === null && message === "take a look at 13") {
+            const held13 = result.held.find((item) => item.number === 13);
+            assert(held13 && held13.reason.includes("ambiguous for draft 13"));
+          }
         });
-        const saved = (await at.record()).draftHandovers ?? [];
-        assertEquals(saved.map((item) => item.number), [11, 12], `fits [11, 12]: ${message}`);
-      });
+      }
     }
+    // Numbered-choice option pointing to "None of them" must decline and save nothing.
+    await withDirectorFixture(async (fx) => {
+      const at = await multiHandoverFixture(fx, hostTool);
+      await at.host.show("Hand over drafts?\n1. Hand over drafts 11, 12 and 13\n2. None of them");
+      const messageId = await at.host.say("option 2");
+      const { digest, questions } = await at.challenge();
+      await assertRejects(
+        () =>
+          at.attest({
+            digest,
+            messageId,
+            fits: [11, 12, 13],
+            several: true,
+            question: questions.at(-1)!.digest,
+          }),
+        DraftHold,
+        "declined",
+      );
+      assertEquals((await at.record()).draftHandovers, undefined);
+    });
+    // Numbered-choice option naming specific drafts selects only those drafts.
+    await withDirectorFixture(async (fx) => {
+      const at = await multiHandoverFixture(fx, hostTool);
+      await at.host.show("Hand over drafts?\n1. Hand over drafts 11 and 12\n2. None of them");
+      const messageId = await at.host.say("option 1");
+      const { digest, questions } = await at.challenge();
+      await at.attest({
+        digest,
+        messageId,
+        fits: [11, 12, 13],
+        several: true,
+        question: questions.at(-1)!.digest,
+      });
+      const saved = (await at.record()).draftHandovers ?? [];
+      assertEquals(saved.map((item) => item.number), [11, 12]);
+    });
   });
 
   Deno.test(
