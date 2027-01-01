@@ -29,6 +29,8 @@ export async function disposableRepo(dir: string) {
   await git("init", "-q", "-b", "dev");
   await git("config", "user.name", "Worker");
   await git("config", "user.email", "worker@example.com");
+  // Git can pack its objects after any commit, and then `removeObject` has no file to move.
+  await git("config", "maintenance.auto", "false");
   await git("remote", "add", "origin", "https://github.com/WebJamApps/web-jam-tools.git");
   return {
     dir,
