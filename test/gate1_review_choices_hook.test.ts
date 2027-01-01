@@ -109,6 +109,7 @@ Deno.test("only a request to approve a whole design needs the two choices", () =
       "Do you approve of the design?",
       "Do you approve both design changes: the Director design and the hooks design?",
       "Do you approve everything in the design?",
+      "Do you approve the design document?",
     ]
   ) {
     // One of these names the issue plan only as the next step, so it is still a presentation.
@@ -136,6 +137,8 @@ Deno.test("only a request to approve a whole design needs the two choices", () =
       "Here is option 3 for the design. Do you approve it?",
       "Since the design is approved should I file the issues?",
       "Do I have your approval to build the design?",
+      "Do you approve the design PR?",
+      "Is the design doc pull request approved?",
     ]
   ) assertEquals(asksForDesignApproval(text), false, text);
 });
@@ -154,6 +157,7 @@ Deno.test("both choices must be there, in order, naming the other model", () => 
       "1. Approve this design.\n2. Have Astra review the corrected version, as a one-off background run.",
       "1. Approve Director design 1.46.0.\n2. Have Astra review it first, then decide.",
       "1. Approve version 1.44.0 of the Director design.\n2. Have Astra review this version before you approve it.",
+      "1. Approve the design document.\n2. Have Astra review the design doc first.",
       "  1. Approve the design as it is.\n  2. Have Astra review the design first at xhigh effort.",
     ]
   ) assertEquals(offersBothChoices(text, ["Astra"]), true, text);
@@ -182,6 +186,7 @@ Deno.test("both choices must be there, in order, naming the other model", () => 
       "1. Approve the design.\n2. Have Astra review the implementation of the design.",
       "1. Approve the design.\n2. Have Astra review the design's issue plan.",
       "1. Approve the issue plan.\n2. Have Astra review it first.",
+      "1. Approve the design PR.\n2. Have Astra review it first.",
       "1. Approve the design after the merge.\n2. Have Astra review it first.",
       CHOICES + "1. Approve the design.\n2. Skip the Astra review.",
       "```\n1. Approve the design.\n2. Have Astra review it first.\n```",
@@ -221,6 +226,26 @@ Deno.test("a presentation needs the choices even when the reply asks nothing", a
       .code,
     2,
   );
+  // A note that quotes the command does not hide the log that a real one wrote.
+  const write = {
+    type: "assistant",
+    message: {
+      role: "assistant",
+      model: OPUS,
+      content: [{
+        type: "tool_use",
+        id: "w",
+        name: "Write",
+        input: { file_path: "/n.md", content: "Run `cat old > /t/new.log`" },
+      }],
+    },
+  };
+  const logged = ran("a", "deno task design:gate1 /d.md > /t/new.log", "");
+  assertEquals(
+    (await run(CLEAR, reply, [user("go"), ...logged, write, ...ran("b", "cat /t/new.log", OPENED)]))
+      .code,
+    2,
+  );
   // Approved since, presented in an earlier turn, refused by the command, or only read from a file.
   for (
     const entries of [
@@ -250,6 +275,11 @@ Deno.test("each presenter offers the other model and other models offer nobody",
   const other = CHOICES.replace("Astra", "Opus") + ASK;
   assertEquals((await run(CLEAR, { ...astra, last_assistant_message: other })).code, 0);
   assertEquals((await run(CLEAR, { ...astra, model: "gpt-6.1-terra" })).code, 0);
+  // A blank model is no answer, so the transcript's own record is read.
+  for (const model of ["", " "]) {
+    assertEquals((await run(CLEAR, { ...astra, model }, [turn("gpt-6.1-terra")])).code, 0);
+    assertEquals((await run(CLEAR, { ...astra, model }, [turn("gpt-6.3-astra")])).code, 2);
+  }
   // With no model named the offer is still required, and the suggested line is accepted.
   const either = CHOICES.replace("Astra", "Astra or Opus") + ASK;
   assertEquals((await run(CLEAR, { last_assistant_message: either })).code, 0);
@@ -340,6 +370,33 @@ Deno.test("a Codex result counts only when its command ran, however it was start
       codex({ type: "function_call", call_id: "b", name: "wait", arguments: '{"cell_id":"824"}' }),
       codex({ type: "function_call_output", call_id: "b", output: OPENED }),
     ],
+    "an unseen helper's result that arrives through a session": [
+      ...codexRan("a", `await eval(load("gate"))`, "Process running with session ID 90355"),
+      ...codexRan("b", `await tools.write_stdin({session_id:90355,chars:""})`, OPENED),
+    ],
+    "an unseen script's output read back from a file": [
+      ...codexRan("a", cmd("bash /tmp/unseen.sh > /tmp/out.log"), ""),
+      ...codexRan("b", cmd("cat /tmp/out.log"), OPENED),
+    ],
+    "an unseen script that seems to approve": [
+      ...opened,
+      ...codexRan("a", cmd("bash /tmp/unseen.sh > /tmp/out.log"), ""),
+      ...codexRan("b", cmd("cat /tmp/out.log"), approved),
+    ],
+    "a script written and run in one command": codexRan(
+      "a",
+      cmd(`cat > /tmp/now.sh <<'END' && bash /tmp/now.sh\n${present}\nEND`),
+      OPENED,
+    ),
+    "a script printed to a file and run": [
+      ...codexRan("w", cmd(`printf '#!/bin/sh\n${present}\n' > /tmp/p.sh`), ""),
+      ...codexRan("a", cmd("sh /tmp/p.sh"), OPENED),
+    ],
+    "commands given to a shell as its input": codexRan(
+      "a",
+      cmd(`bash <<'END'\n${present}\nEND`),
+      OPENED,
+    ),
     "output sent to a file and read back": [
       ...codexRan("a", cmd(`${present} > /tmp/new.log 2>&1`), ""),
       ...codexRan("b", cmd("cat /tmp/new.log"), OPENED),
@@ -361,6 +418,15 @@ Deno.test("a Codex result counts only when its command ran, however it was start
       ...codexRan("r", cmd("cat /tmp/old.log"), OPENED),
     ],
     "a genuine approval": [...opened, ...codexRan("y", cmd(`${approve} --reply 1`), approved)],
+    "an approval from a script written here": [
+      ...opened,
+      ...codexRan("w", cmd(`cat > /tmp/ok.sh <<'END'\n${approve} --reply 1\nEND`), ""),
+      ...codexRan("y", cmd("bash /tmp/ok.sh"), approved),
+    ],
+    "a note that quotes a presentation": [
+      ...codexRan("w", cmd(`cat > /tmp/n.md <<'END'\n${present}\n${OPENED}\nEND`), ""),
+      ...codexRan("r", cmd("cat /tmp/n.md"), OPENED),
+    ],
   };
   const check = async ([name, rows]: [string, Entry[]], code: number) =>
     assertEquals((await run(CLEAR, reply, [...start, ...rows])).code, code, name);
@@ -368,6 +434,68 @@ Deno.test("a Codex result counts only when its command ran, however it was start
     ...Object.entries(refused).map((item) => check(item, 2)),
     ...Object.entries(passed).map((item) => check(item, 0)),
   ]);
+});
+
+Deno.test("writing or searching for an approval never approves the waiting design", async () => {
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const approve = "deno task design:gate1-approve /d.md";
+  const approved = "[design:gate1-approve] Gate 1 approved for /d.md";
+  const body = `Run this:\n${approve}\nIt prints:\n${approved}`;
+  const read = "cat /tmp/notes.md";
+  // Each command is followed by what it prints. The note itself is read in a second call.
+  const commands: [string, string][] = [
+    [`cat > /tmp/notes.md <<'END'\n${body}\nEND`, ""],
+    [`cat <<'END' > /tmp/notes.md\n${body}\nEND`, ""],
+    [`cat >> /tmp/notes.md <<'END'\n${body}\nEND`, ""],
+    [`cat > /tmp/notes.md <<'END'\n${body}\nEND\n${read}`, body],
+    [`tee /tmp/notes.md <<'END'\n${body}\nEND`, body],
+    [`cat <<'END' | tee /tmp/notes.md\n${body}\nEND`, body],
+    [`cat <<'END'\n${body}\nEND`, body],
+    [`printf '${body}\n' > /tmp/notes.md`, ""],
+    [`echo '${body}' | tee /tmp/notes.md`, body],
+  ];
+  const tool = (name: string, input: Entry, output: string): Entry[] => [
+    {
+      type: "assistant",
+      message: {
+        role: "assistant",
+        model: OPUS,
+        content: [{ type: "tool_use", id: "t", name, input }],
+      },
+    },
+    user([{ type: "tool_result", tool_use_id: "t", content: output }]),
+  ];
+  const present = "deno task design:gate1 /d.md";
+  const claude = [user("go"), ...ran("p", present, OPENED)];
+  const astra = [
+    turn("gpt-6.3-astra"),
+    codexUser("go"),
+    ...codexRan("p", `await tools.exec_command({cmd:"${present}"})`, OPENED),
+  ];
+  const cases: [string, Entry[]][] = commands.flatMap(([command, output]) =>
+    [
+      [`Claude Code: ${command}`, [
+        ...claude,
+        ...ran("w", command, output),
+        ...ran("r", read, body),
+      ]],
+      [`Codex: ${command}`, [
+        ...astra,
+        ...codexRan("w", `await tools.exec_command({cmd:${JSON.stringify(command)}})`, output),
+        ...codexRan("r", `await tools.exec_command({cmd:"${read}"})`, body),
+      ]],
+    ] as [string, Entry[]][]
+  );
+  const edit = { file_path: "/tmp/notes.md", old_string: "x", new_string: approve };
+  cases.push(
+    ["Write", [...claude, ...tool("Write", { file_path: "/n.md", content: body }, body)]],
+    ["Edit", [...claude, ...tool("Edit", edit, body)]],
+    ["Grep", [...claude, ...tool("Grep", { pattern: approve, path: "/saved.log" }, approved)]],
+  );
+  const wrong = await Promise.all(
+    cases.map(async ([name, entries]) => (await run(CLEAR, reply, entries)).code === 2 ? "" : name),
+  );
+  assertEquals(wrong.filter(Boolean), []);
 });
 
 Deno.test("a presentation counts when its state folder is a relative path", async () => {

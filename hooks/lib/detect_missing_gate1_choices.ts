@@ -67,11 +67,12 @@ const APPROVED = new RegExp(`${LINE}\\[design:gate1-approve\\] Gate 1 approved f
 // issue plan for the design" and "the design's approach" are not, whatever else the sentence names.
 const ARTICLE = "(?:the|this|that|these|both|all|my|your|our|an?)";
 const PART = "(?:options?|approach(?:es)?|decisions?|choices?|questions?|sections?" +
-  "|(?:issue )?plans?|issues?|implementation)";
+  "|(?:issue )?plans?|issues?|implementation|PRs?|pull requests?)";
 const WORDS =
   "(?:(?!(?:of|for|from|in|on|to|by|or|after|with|options?|approach|decisions?)\\b)[\\w.'’/&-]+\\s+){0,7}?";
 const NAMED =
-  `${WORDS}designs?(?:\\s+(?:version\\s+)?v?\\d[\\d.]*(?<=\\d))?(?!['’\\w-]|\\s+${PART}\\b)`;
+  `${WORDS}designs?(?:\\s+doc(?:ument)?s?)?(?:\\s+(?:version\\s+)?v?\\d[\\d.]*(?<=\\d))?` +
+  `(?!['’\\w-]|\\s+(?:doc(?:ument)?s?\\s+)?${PART}\\b)`;
 const DESIGN = `${ARTICLE}\\s+${NAMED}`;
 const VERSION =
   `(?:${ARTICLE}\\s+(?:[\\w-]+\\s+)?)?(?:version|revision|draft)(?:\\s+v?[\\d.]*\\d)?(?![\\w-])`;
@@ -224,6 +225,63 @@ function readable(text: string): string {
     .replace(/\$\{load\(\s*["'`](.+?)["'`]\s*\)\}/g, "${$1}");
 }
 
+// Something that runs the text it is given.
+const RUNNER = /\|[^\n|]*?\b(?:bash|sh|zsh|python3?|deno|node|xargs)\b/;
+const HEREDOC =
+  /<<-?[ \t]*(["']?)([A-Za-z_]\w*)\1([^\n]*)\n(?:|([\s\S]*?)\n)\t*\2(?=\s*(?:$|[\n"'`)]))/g;
+const PRINTED =
+  /((?:^|[;&|({\n"'`]|\b(?:do|then|else)\s)\s*(?:echo|printf))((?:\s+(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s"'`;|&<>()]+))+)([^\n;&]*)/g;
+
+interface WrittenText {
+  path: string;
+  content: string;
+  /** It is added to what the file already holds. */
+  added: boolean;
+}
+
+/**
+ * A command without the text that it only writes or prints, and the files that text goes to. Text
+ * given to a shell or another program as its input is still part of the command.
+ */
+function splitWrittenText(text: string): { commands: string; written: WrittenText[] } {
+  const written: WrittenText[] = [];
+  const save = (command: string, content: string) => {
+    for (const path of writtenPaths(command)) {
+      written.push({ path, content, added: /(?<![=-])>>|\btee\s+-a\b/.test(command) });
+    }
+  };
+  let commands = "", at = 0;
+  const heredocs = new RegExp(HEREDOC);
+  for (let match = heredocs.exec(text); match; match = heredocs.exec(text)) {
+    const [whole, quote, , after, body = ""] = match;
+    const before = text.slice(at, match.index);
+    const line = before.slice(Math.max(...[..."\n;|&"].map((end) => before.lastIndexOf(end))) + 1);
+    const writer = /(?<![^\s"'`({])(?:cat|tee)\s(?!.*\s(?:cat|tee)\s)/.exec(line);
+    const runs = !writer || RUNNER.test(after) || (!quote && /\$\(|`/.test(body)) ||
+      /(?:\beval|\s-l?c|<)\s*["']?\$?\(\s*$/.test(line.slice(0, writer.index));
+    if (runs) {
+      // The text can write a file of its own, so look inside it as well.
+      heredocs.lastIndex = match.index + 2;
+      continue;
+    }
+    const own = /^[^;&]*/.exec(after)![0];
+    save(line.slice(writer.index) + own, body);
+    commands += `${before.slice(0, before.length - line.length + writer.index)}:${
+      after.slice(own.length)
+    }\n`;
+    at = match.index + whole.length;
+  }
+  commands = (commands + text.slice(at)).replace(PRINTED, (whole, command, content, after) => {
+    if (RUNNER.test(after) || /"[^"]*(?:\$\(|`)/.test(content)) return whole;
+    save(after, content.replace(/^\s+["']?/, "").replace(/["']$/, ""));
+    return writtenPaths(after).length ? command : command + after;
+  });
+  return { commands, written };
+}
+
+/** Claude Code tools that read, search or write text and never run it. */
+const RUNS_NOTHING = /^(?:Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob)$/;
+
 /** What a command, a saved value or a file is known to do. */
 interface Origin {
   presents: boolean;
@@ -262,7 +320,17 @@ class CommandTrace {
   call(id: unknown, name: unknown, input: unknown) {
     const own = callText(name, input);
     for (const [key, value] of savedValues(own)) this.#saved.set(key, this.#read(value));
-    const text = readable(own), origins = [this.#read(own)];
+    const runs = !RUNS_NOTHING.test(String(name));
+    const { commands: text, written } = runs
+      ? splitWrittenText(readable(own))
+      : { commands: readable(own), written: [] };
+    // A file can be written and run in one command, so its text is read first.
+    for (const { path, content, added } of written) {
+      const before = added ? this.#scripts.get(path) : undefined;
+      this.#scripts.set(path, combine([this.#read(content), ...before ? [before] : []]));
+      if (!added) this.#logs.delete(path);
+    }
+    const origins = [runs ? this.#read(own) : combine([])];
     for (const [path, origin] of this.#logs) if (mentions(text, path)) origins.push(origin);
     if (origins[0].waits) {
       const named = new Set(own.match(/[\w-]+/g));
@@ -271,9 +339,9 @@ class CommandTrace {
       }
     }
     const origin = combine(origins);
-    for (const path of writtenPaths(text)) {
+    for (const path of runs ? writtenPaths(text) : []) {
       this.#scripts.set(path, origin);
-      if (origin.presents || origin.approves) this.#logs.set(path, origin);
+      if (origin.presents || origin.approves || origin.unknown) this.#logs.set(path, origin);
       else this.#logs.delete(path);
     }
     if (
@@ -291,7 +359,7 @@ class CommandTrace {
     const presented = origin.presents || origin.unknown ? last(PRESENTED) : -1;
     const approved = origin.approves ? last(APPROVED) : -1;
     if (presented !== approved) return presented > approved;
-    if (origin.presents || origin.approves) {
+    if (origin.presents || origin.approves || origin.unknown) {
       const ids = output.matchAll(
         /\b(?:(?:cell|session)[ _]id|with id)\W+([\w-]+)|\b(\d{4,})\b/gi,
       );
@@ -304,7 +372,7 @@ class CommandTrace {
 
   /** What `source` does, with the saved values and script files it uses. */
   #read(source: string): Origin {
-    const text = readable(source);
+    const text = splitWrittenText(readable(source)).commands;
     const origins: Origin[] = [{
       presents: RUNS_PRESENT.test(text),
       approves: RUNS_APPROVE.test(text),
@@ -433,7 +501,9 @@ if (import.meta.main) {
   const entries = typeof path === "string" && path
     ? parseTranscriptJsonl(await Deno.readTextFile(path).catch(() => ""))
     : [];
-  const model = typeof payload.model === "string" ? payload.model : presentingModel(entries);
+  const model = typeof payload.model === "string" && payload.model.trim()
+    ? payload.model
+    : presentingModel(entries);
   const report = gate1ChoicesReport(Deno.env.get("MSG_FOR_PY") ?? "", entries, model);
   if (report) console.log(report);
 }
