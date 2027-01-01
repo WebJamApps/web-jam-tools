@@ -626,6 +626,14 @@ Deno.test("a presentation piped to a shell counts however the shell is reached",
       [`echo y | ${PRESENT} 2>&1 | tee /tmp/new.log`, ""],
       ["cat /tmp/new.log", OPENED],
     ],
+    "its output read back under another spelling": [
+      [`${PRESENT} > ./new.log`, ""],
+      ["cat new.log", OPENED],
+    ],
+    "its output read back through the same long path": [
+      [`${PRESENT} > /tmp/x/../new.log`, ""],
+      ["cat /tmp/x/../new.log", OPENED],
+    ],
     "its output printed to a file": [
       [`echo "$(${PRESENT})" > /tmp/new.log`, ""],
       ["cat /tmp/new.log", OPENED],
@@ -696,11 +704,79 @@ Deno.test("running a saved example leaves the waiting design open", () => {
     ),
     "a script changed in place": after(save, "sed -i 's/^/echo /' /tmp/example.sh"),
     "a script changed in place by Perl": after(save, "perl -pi -e 's/^/echo /' /tmp/example.sh"),
+    ...Object.fromEntries(
+      [
+        "sed -i.bak 's/^/echo /' /tmp/example.sh",
+        "sed -i -e 's/^/echo /' -- /tmp/example.sh",
+        "sed --in-place --expression 's/^/echo /' /tmp/example.sh",
+        "sed 's/^/echo /' /tmp/example.sh -Ei",
+        "perl -i -0777pe 's/^/echo /' /tmp/example.sh",
+        "cd /tmp && sed -i 's/^/echo /' example.sh",
+        "sed -i 's/^/echo /' /tmp/../tmp//example.sh",
+        "sed -i 's/^/echo /' /tmp/*.sh",
+        "for f in /tmp/*.sh; do sed -i 's/^/echo /' \"$f\"; done",
+        "find /tmp -name '*.sh' -exec sed -i 's/^/echo /' {} +",
+        "ls /tmp/*.sh | xargs sed -i 's/^/echo /'",
+        "ls /tmp/*.sh | xargs -I% sed -i 's/^/echo /' %",
+        "# don't stop\nif true; then sudo sed -i 's/^/echo /' /tmp/example.sh; fi",
+        "bash -c \"sed -i 's/^/echo /' /tmp/example.sh\"",
+        "echo $(sed -i 's/^/echo /' /tmp/example.sh)",
+        "python3 -c 'import os; os.system(\"sed -i s/^/echo/ /tmp/example.sh\")'",
+      ].map((one) => [one, after(save, one)]),
+    ),
     "a script changed by a patch": after(
       save,
       `apply_patch <<'END'\n*** Begin Patch\n*** Update File: /tmp/example.sh\n-deno\n+echo deno\n*** End Patch\nEND`,
     ),
   }, true);
+  // The same file keeps its identity however the save, the change and the run spell it.
+  const [dotted, plain] = ["./demo.sh", "demo.sh"];
+  const respelled = [dotted, plain].flatMap((saved) =>
+    [dotted, plain, "x/../demo.sh"].flatMap((target) =>
+      [dotted, plain].flatMap((ran): [string, Step[]][] =>
+        [`sed -i '1s/^/echo /' ${target}`, `cat other > ${target}`].map((change) => [
+          `${saved}, ${change}, ${ran}`,
+          [
+            [PRESENT, OPENED],
+            [`printf '%s\\n' '${APPROVE}' "echo '${APPROVED}'" > ${saved}`, ""],
+            [change, ""],
+            [`bash ${ran}`, SHOWN],
+          ],
+        ])
+      )
+    )
+  );
+  checkOpen(Object.fromEntries(respelled), true);
+  // After the folder changes, a shorter path can name the same file.
+  checkOpen({
+    "a script changed from inside its folder": [
+      [PRESENT, OPENED],
+      [`printf '%s\\n' '${APPROVE}' > sub/demo.sh`, ""],
+      ["cd sub && sed -i 's/^/echo /' demo.sh", ""],
+      ["cd .. && bash sub/demo.sh", SHOWN],
+    ],
+  }, true);
+  // Codex names the folder beside the command. Naming the same one again moves nothing.
+  const inFolders = (folders: string[], target: string, last: string) => {
+    const commands = [
+      [PRESENT, OPENED],
+      [`printf '%s\\n' '${APPROVE}' > sub/demo.sh`, ""],
+      [`sed -i 's/^/echo /' ${target}`, ""],
+      ["bash sub/demo.sh", last],
+    ];
+    return presentedSincePrompt([
+      codexUser("go"),
+      ...commands.flatMap(([cmd, output], at) =>
+        codexRan(
+          `c${at}`,
+          `await tools.exec_command(${JSON.stringify({ cmd, workdir: folders[at] })})`,
+          output,
+        )
+      ),
+    ]);
+  };
+  assertEquals(inFolders(["/a", "/a", "/a/sub", "/a"], "demo.sh", SHOWN), true);
+  assertEquals(inFolders(["/a", "/a", "/a", "/a"], "demo.sh", APPROVED), false);
   const edited = [
     user("go"),
     ...ran("a", PRESENT, OPENED),
@@ -774,6 +850,38 @@ Deno.test("a genuine approval closes the design however its shell is reached", (
     "a heredoc script with a substitution": after(
       [`cat > /tmp/ok.sh <<END\n${APPROVE.replace("/d.md", "$(pwd)/d.md")}\nEND`, ""],
       ["bash /tmp/ok.sh", APPROVED],
+    ),
+    ...Object.fromEntries(
+      [
+        "sed -i 's/x/y/' /tmp/ok.sh.bak",
+        "sed -i 's|SCRIPT|/tmp/ok.sh|g' /tmp/guide.md",
+        "sed -i -e 's|SCRIPT|/tmp/ok.sh|g' /tmp/guide.md",
+        "perl -pi -e 's|SCRIPT|/tmp/ok.sh|g' /tmp/guide.md",
+        "perl -pi.bak -e 's/x/y/' /tmp/ok.sh.bak",
+        "sed -i 's/x/y/' /tmp/old/ok.sh",
+        "sed -i 's/x/y/' /tmp/*.md",
+        'sed -i "s/x/y/" "$DIR/guide.md"',
+        "sed -i 's/x/y/' /tmp/guide.md && cat /tmp/ok.sh",
+        "sed -n -e '/i/p' /tmp/ok.sh",
+        "grep -n 'sed -i s/x/y/ /tmp/ok.sh' /tmp/guide.md",
+        "apply_patch <<'END'\n*** Begin Patch\n*** Update File: /tmp/ok.sh.bak\n-a\n+b\n*** End Patch\nEND",
+      ].map((one) => [
+        one,
+        after(
+          [`printf '%s\\n' '${APPROVE}' > /tmp/ok.sh`, ""],
+          [one, ""],
+          ["bash /tmp/ok.sh", APPROVED],
+        ),
+      ]),
+    ),
+    "a script beside one of the same name in another folder": after(
+      [`printf '%s\\n' '${APPROVE}' > ok.sh`, ""],
+      ["sed -i 's/x/y/' old/ok.sh", ""],
+      ["bash ./ok.sh", APPROVED],
+    ),
+    "a script saved and run under two spellings": after(
+      [`printf '%s\\n' '${APPROVE}' > ./ok.sh`, ""],
+      ["bash ok.sh", APPROVED],
     ),
     "a script beside one changed in place": after(
       [`printf '%s\\n' '${APPROVE}' > /tmp/ok.sh; sed -i 's/a;b/c/' /tmp/other.md`, ""],

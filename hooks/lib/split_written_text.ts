@@ -332,6 +332,71 @@ function follow(stages: readonly Stage[], depth = 0): Followed {
   return { use, altered, files };
 }
 
+/** Stands for a file that the command does not name. */
+const ANY_FILE = "{}";
+/** Options of `sed` and `perl` that can be joined, then one that can take the rest as its value. */
+const SED_OPTIONS = /^-[Enrsuz]*(?:([a-zA-Z])([\s\S]*))?$/;
+const PERL_OPTIONS =
+  /^-(?:[acfnpstuwSTUWX]|0(?:x[\da-fA-F]+|[0-7]*)|l[0-7]*)*(?:([a-zA-Z])([\s\S]*))?$/;
+
+/** The files that `sed` or `perl` changes in place with these arguments. */
+function inPlaceFiles(perl: boolean, args: readonly string[]): string[] {
+  const operands: string[] = [];
+  let inPlace = false, hasProgram = false, ended = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (ended || !/^-./.test(arg)) {
+      operands.push(arg);
+      ended ||= perl;
+    } else if (arg === "--") ended = true;
+    else if (arg.startsWith("--")) {
+      const takesValue = /^--(?:e|fi|l)/.test(arg);
+      inPlace ||= arg.startsWith("--i");
+      hasProgram ||= /^--(?:e|fi)/.test(arg);
+      if (takesValue && !arg.includes("=")) i++;
+    } else {
+      const [, option, value] = (perl ? PERL_OPTIONS : SED_OPTIONS).exec(arg) ?? [];
+      const program = option && (perl ? "eE" : "ef").includes(option);
+      inPlace ||= option === "i";
+      hasProgram ||= !!program;
+      if (!value && (program || option === (perl ? "I" : "l"))) i++;
+    }
+  }
+  if (!inPlace) return [];
+  const files = hasProgram ? operands : operands.slice(1);
+  return files.length ? files : [ANY_FILE];
+}
+
+/** A string that another program is given to run, such as a Python helper's shell command. */
+const PASSED = /(?:[[(,:=]\s*|\s-\w*c\s+|\beval\s+)(["'`])((?:\\[\s\S]|(?!\1)[^\\])*)\1/g;
+
+/** Every file that the commands in `text` change in place. */
+function editedFiles(text: string): string[] {
+  if (!/\b(?:sed|perl)\s/.test(text)) return [];
+  const files = [...text.matchAll(PASSED)].flatMap((match) => editedFiles(match[2]));
+  for (let at = 0; at < text.length;) {
+    const { stages, end } = readPipeline(text, at);
+    for (const { words } of stages) {
+      const names = words.map((one) => one.text);
+      const program = names.findIndex((one) => /^(?:\S*\/)?g?(?:sed|perl)$/.test(one));
+      if (program >= 0) {
+        const edited = inPlaceFiles(names[program].endsWith("perl"), names.slice(program + 1));
+        files.push(...edited);
+        // `xargs` adds the files it was given.
+        if (edited.length && names.slice(0, program).some((one) => /^(?:\S*\/)?xargs$/.test(one))) {
+          files.push(ANY_FILE);
+        }
+      }
+      for (const { runs } of words) files.push(...runs.flatMap(editedFiles));
+    }
+    // After a comment or a quote that never closes, the next command is on the next line.
+    const next = /[#"'$]/.test(text[end] ?? "") ? text.indexOf("\n", end) : end;
+    if (next < 0) break;
+    at = next + 1;
+  }
+  return files;
+}
+
 const PRINTF_SPEC = /%(%|[-+ #0]*(?:\d+)?(?:\.\d+)?([a-zA-Z]))/g;
 
 function unescapePrintf(text: string): { text: string; uncertain: boolean } {
@@ -403,6 +468,8 @@ export interface SplitText {
   /** The command without the text that it only writes or prints. */
   commands: string;
   written: WrittenText[];
+  /** The files that it changes in place, as the command spells them. */
+  edited: string[];
   /** Text given to a program that might run it. */
   possible: string[];
   /** It runs text that the command does not show. */
@@ -427,12 +494,19 @@ const MAY_RUN_BY = /(?:<|\b\w+=["']?\$)\(\s*$/;
 const GROUP_END = /(?:[)}]|\b(?:done|fi|esac))(?=[^\S\n]*(?:\d*>[^|;\n]*)?\|(?!\|))/g;
 
 export function splitWrittenText(text: string, depth = 0): SplitText {
-  const result: SplitText = { commands: "", written: [], possible: [], unknown: false };
+  const result: SplitText = {
+    commands: "",
+    written: [],
+    edited: [],
+    possible: [],
+    unknown: false,
+  };
   if (depth > MAX_WRAPPER_RECURSION_DEPTH) return { ...result, commands: text, unknown: true };
   const shown: string[] = [];
   const nested = (source: string) => {
     const part = splitWrittenText(source, depth + 1);
     result.written.push(...part.written);
+    result.edited.push(...part.edited);
     result.possible.push(...part.possible);
     result.unknown ||= part.unknown;
     return part.commands;
@@ -554,6 +628,7 @@ export function splitWrittenText(text: string, depth = 0): SplitText {
     }
   }
   result.commands += text.slice(at);
+  result.edited.push(...editedFiles(result.commands));
   // Text printed inside a group goes wherever the whole group is sent.
   for (const end of shown.length ? result.commands.matchAll(GROUP_END) : []) {
     const { stages } = readPipeline(result.commands, end.index + end[0].length);
@@ -581,9 +656,16 @@ function unescapeScript(text: string): string {
  * as the shell would receive it, with `${load("dir")}` written as `${dir}`.
  */
 export function splitScript(source: string): SplitText {
-  const result: SplitText = { commands: "", written: [], possible: [], unknown: false };
+  const result: SplitText = {
+    commands: "",
+    written: [],
+    edited: [],
+    possible: [],
+    unknown: false,
+  };
   const add = (part: SplitText) => {
     result.written.push(...part.written);
+    result.edited.push(...part.edited);
     result.possible.push(...part.possible);
     result.unknown ||= part.unknown;
     return part.commands;

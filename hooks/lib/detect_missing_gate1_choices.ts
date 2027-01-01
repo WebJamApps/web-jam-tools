@@ -17,6 +17,7 @@
  * detectors use. Prints the refusal, or nothing. Used by hooks/require-clear-communication.sh.
  */
 
+import { normalize } from "node:path";
 import { stripCode } from "./detect_bare_issue_refs.ts";
 import { findQuestionPositions, stripNonProse } from "./detect_clear_communication_violations.ts";
 import {
@@ -206,20 +207,52 @@ function writtenPaths(text: string): string[] {
     .map((match) => match[1]).filter((path) => !path.startsWith("/dev/"));
 }
 
-/** Text naming each file that a call changes in place: an edit, a patch, or `sed -i` and its like. */
-function editedPaths(name: string, input: unknown, own: string, commands: string): string[] {
-  const edit = /^(?:Multi)?Edit$/.test(name) && isRecord(input) ? [String(input.file_path)] : [];
-  const patched = [...own.matchAll(/\*\*\* Update File: (?:(?!\\n)[^\n"'`])+/g)].flat();
-  const inPlace = [...commands.matchAll(/\b(?:sed|perl)(?=\s)/g)]
-    .map((match) => expressionAt(commands, match.index, ";|&\n"))
-    .filter((one) => /\s-(?:\w*i|-in-place)/.test(one));
-  return [...edit, ...patched, ...inPlace];
+/** Each file that an edit or a patch changes. */
+function patchedPaths(name: string, input: unknown, own: string): string[] {
+  if (RUNS_NOTHING.test(name)) {
+    return /^(?:Multi)?Edit$/.test(name) && isRecord(input) ? [String(input.file_path)] : [];
+  }
+  return [...own.matchAll(/\*\*\* Update File: ((?:(?!\\n)[^\n"'`])+)/g)].map((one) =>
+    one[1].trim()
+  );
 }
 
+/** The parts of a path that the shell, `find` or `xargs` replaces. */
+const REPLACED = /\$\([^)]*\)|\$\{[^}]*\}|\$\w+|\$.|`[^`]*`|\{[^}]*\}|\[[^\]]*\]|[*?]/;
+
+/** A command that changes the folder that relative paths start from. */
+const MOVES = /\b(?:cd|pushd|popd)\b/;
+/** The folder that a tool call names for its command, which is the capture. */
+const FOLDER = /\b(?:workdir|cwd)["']?\s*:\s*["'`]([^"'`]+)/g;
+
+/** `text` with each path in it written the shortest way. */
+function shortPaths(text: string): string {
+  return text.replace(/[^\s"'`;|&<>()=]*\/[^\s"'`;|&<>()=]*/g, (path) => normalize(path));
+}
+
+/** Matches every path that `path` could stand for. A relative one can be in any absolute folder. */
+function pathPattern(path: string, moved: boolean): RegExp {
+  const source = (text: string) =>
+    text.split(REPLACED).map((part) => part.replace(/[.+^$(){}|[\]\\]/g, "\\$&")).join(".*");
+  if (path.startsWith("/")) return new RegExp(`^${source(path)}$`, "s");
+  const inside = path.replace(/^(?:(?:\.\.|~)\/)+/, "");
+  return new RegExp(`^(?:${source(path)}|${moved ? "" : "/"}(?:.*/)?${source(inside)})$`, "s");
+}
+
+/** Whether two normalized paths can name one file. Relative ones share a folder until it `moved`. */
+function mayBeSame(one: string, other: string, moved: boolean): boolean {
+  return one === other || pathPattern(one, moved).test(other) ||
+    pathPattern(other, moved).test(one);
+}
+
+/** Whether `text` names this exact file. A full stop can end the sentence or start an extension. */
 function mentions(text: string, path: string): boolean {
-  const at = text.indexOf(path);
-  return at >= 0 && !/[\w.-]/.test(text[at - 1] ?? "") &&
-    !/[\w-]/.test(text[at + path.length] ?? "");
+  for (let at = text.indexOf(path); at >= 0; at = text.indexOf(path, at + 1)) {
+    if (
+      !/[\w.-]/.test(text[at - 1] ?? "") && !/^(?:[\w-]|\.\w)/.test(text.slice(at + path.length))
+    ) return true;
+  }
+  return false;
 }
 
 /** A tool call, saved value or file, split into what it runs and what it only writes or prints. */
@@ -270,9 +303,35 @@ class CommandTrace {
   #scripts = new Map<string, Origin>();
   #logs = new Map<string, Origin>();
   #running: { ids: Set<string>; origin: Origin }[] = [];
+  #moved = false;
+  #folders = new Set<string>();
 
   newTurn() {
     this.#logs.clear();
+  }
+
+  /** Records what a script now does. The same file under another spelling is no longer certain. */
+  #save(path: string, origin: Origin) {
+    const file = normalize(path);
+    if (!REPLACED.test(file)) this.#change(file);
+    // Saved again, so that the latest script comes last.
+    this.#scripts.delete(file);
+    this.#scripts.set(file, origin);
+  }
+
+  /** Notes whether relative paths can now start from another folder. */
+  #follow(own: string, input: string) {
+    const named = [...input.matchAll(FOLDER)].map((match) => normalize(match[1]));
+    if (!named.length && /\b(?:exec_command|shell|Bash)\b/.test(own)) named.push("");
+    for (const folder of named) this.#folders.add(folder);
+    this.#moved ||= this.#folders.size > 1 || MOVES.test(own);
+  }
+
+  #change(path: string) {
+    const file = normalize(path);
+    for (const [script, origin] of this.#scripts) {
+      if (mayBeSame(script, file, this.#moved)) this.#scripts.set(script, changed(origin));
+    }
   }
 
   call(id: unknown, name: unknown, input: unknown) {
@@ -281,11 +340,14 @@ class CommandTrace {
       this.#saved.set(key, this.#read(value, true));
     }
     const runs = !RUNS_NOTHING.test(String(name));
-    const { commands: text, written } = runs ? split(own, script) : { commands: own, written: [] };
+    const { commands: text, written, edited } = runs
+      ? split(own, script)
+      : { commands: own, written: [], edited: [] };
+    if (runs) this.#follow(own, typeof input === "string" ? input : JSON.stringify(input) ?? "");
     // A file can be written and run in one command, so its text is read first.
     for (const { path, content, added, uncertain, altered } of written) {
-      const before = added ? this.#scripts.get(path) ?? UNSEEN : undefined;
-      this.#scripts.set(
+      const before = added ? this.#scripts.get(normalize(path)) ?? UNSEEN : undefined;
+      this.#save(
         path,
         combine([
           altered ? changed(this.#read(content)) : this.#read(content),
@@ -293,35 +355,33 @@ class CommandTrace {
           ...before ? [before] : [],
         ]),
       );
-      if (!added) this.#logs.delete(path);
+      if (!added) this.#logs.delete(normalize(path));
     }
-    const edited = editedPaths(String(name), input, own, text);
-    for (const [path, origin] of this.#scripts) {
-      if (edited.some((one) => mentions(one, path))) this.#scripts.set(path, changed(origin));
-    }
+    for (const path of [...edited, ...patchedPaths(String(name), input, own)]) this.#change(path);
     const origins = [runs ? this.#read(own, script) : combine([])];
-    for (const [path, origin] of this.#logs) if (mentions(text, path)) origins.push(origin);
+    const named = this.#logs.size ? shortPaths(text) : "";
+    for (const [path, origin] of this.#logs) if (mentions(named, path)) origins.push(origin);
     if (origins[0].waits) {
-      const named = new Set(own.match(/[\w-]+/g));
+      const words = new Set(own.match(/[\w-]+/g));
       for (const { ids, origin } of this.#running) {
-        if ([...ids].some((one) => named.has(one))) origins.push(origin);
+        if ([...ids].some((one) => words.has(one))) origins.push(origin);
       }
     }
     const origin = combine(origins);
     const logged = origin.presents || origin.approves || origin.unknown;
     for (const path of runs ? writtenPaths(text) : []) {
       // What a program wrote is not in the transcript, so running it later could do anything.
-      this.#scripts.set(path, UNSEEN);
-      if (logged) this.#logs.set(path, origin);
-      else this.#logs.delete(path);
+      this.#save(path, UNSEEN);
+      if (logged) this.#logs.set(normalize(path), origin);
+      else this.#logs.delete(normalize(path));
     }
     // Printed text can hold the output of a command that ran inside it.
     for (const { path, uncertain } of written) {
-      if (uncertain && logged) this.#logs.set(path, origin);
+      if (uncertain && logged) this.#logs.set(normalize(path), origin);
     }
     if (
       isRecord(input) && typeof input.file_path === "string" && typeof input.content === "string"
-    ) this.#scripts.set(input.file_path, this.#read(input.content));
+    ) this.#save(input.file_path, this.#read(input.content));
     this.#calls.set(String(id), origin);
   }
 
@@ -365,8 +425,9 @@ class CommandTrace {
         if (saved) origins.push(saved);
       }
     }
-    for (const [, file] of text.matchAll(RUNS_SCRIPT)) {
-      if (OWN_SCRIPT.test(file)) continue;
+    for (const [, path] of text.matchAll(RUNS_SCRIPT)) {
+      if (OWN_SCRIPT.test(path)) continue;
+      const file = normalize(path);
       const known = this.#scripts.get(file) ??
         [...this.#scripts].findLast(([path]) => file.endsWith(`/${path}`))?.[1];
       origins.push(known ?? UNSEEN);
