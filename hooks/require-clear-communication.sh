@@ -191,7 +191,7 @@ fi
 # Reading the transcript costs a second Deno start, so only a reply or a session that could be
 # presenting a design pays for it. A failure here never hides what the other rules found.
 gate1=""
-if printf '%s' "$msg" | grep -qiE 'approv|sign off' ||
+if printf '%s' "$msg" | grep -qiE 'approv|sign(ing)?[ -]?off' ||
   { [ -f "$tp" ] && grep -qF '[design:gate1] Gate 1 record opened' "$tp"; }; then
   if ! gate1="$(printf '%s' "$input" | MSG_FOR_PY="$msg" "$HOOK_DIR/lib/run_hook.sh" --group workflow --name require-clear-communication --event Stop --note-file "$NOTE_FILE" deno run --config "$DENO_HOOK_CONFIG" --no-lock --allow-env --allow-read "$GATE1_DETECTOR" 2>"$TMP_ERR")"; then
     [ -n "$report" ] || cannot_evaluate "check the choices offered with a design" "$(<"$TMP_ERR")"

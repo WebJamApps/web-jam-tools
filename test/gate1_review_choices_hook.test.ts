@@ -99,6 +99,16 @@ Deno.test("only a request to approve a whole design needs the two choices", () =
       "Do you approve the following design?",
       "Does the design have your approval?",
       "Now that Astra has reviewed it, do you approve the design?",
+      "Are you comfortable approving this design?",
+      "Now that the design is ready do you approve it?",
+      "The design is open in Chrome. Do you approve?",
+      "Do you approve Director design version 1.44.0?",
+      "Do I have your approval for the design?",
+      "Are you ready for signing off on the design?",
+      "Have you approved the design?",
+      "Do you approve of the design?",
+      "Do you approve both design changes: the Director design and the hooks design?",
+      "Do you approve everything in the design?",
     ]
   ) {
     // One of these names the issue plan only as the next step, so it is still a presentation.
@@ -118,6 +128,14 @@ Deno.test("only a request to approve a whole design needs the two choices", () =
       "Should I file the issues after your approval of the design?",
       "Is the approved design the one to file?",
       "Do you approve filing the issues for this design?",
+      "Is the issue plan for this design approved?",
+      "Does the issue plan for this design have your approval?",
+      "Do you approve the design's issue plan?",
+      "Do you approve the implementation of the design?",
+      "The design has an issue plan. Do you approve it?",
+      "Here is option 3 for the design. Do you approve it?",
+      "Since the design is approved should I file the issues?",
+      "Do I have your approval to build the design?",
     ]
   ) assertEquals(asksForDesignApproval(text), false, text);
 });
@@ -131,6 +149,12 @@ Deno.test("both choices must be there, in order, naming the other model", () => 
       "1) Approve it\n2) Have Astra review it again",
       "1. Approve the design.\n2. Send it to Astra for review first.",
       "1. Fixed the limit.\n2. Fixed the names.\n\n" + CHOICES,
+      "1. Approve the design.\n2. Ask Astra to review it first.",
+      "1. Approve the design.\n2. Have Astra review the corrections first.",
+      "1. Approve this design.\n2. Have Astra review the corrected version, as a one-off background run.",
+      "1. Approve Director design 1.46.0.\n2. Have Astra review it first, then decide.",
+      "1. Approve version 1.44.0 of the Director design.\n2. Have Astra review this version before you approve it.",
+      "  1. Approve the design as it is.\n  2. Have Astra review the design first at xhigh effort.",
     ]
   ) assertEquals(offersBothChoices(text, ["Astra"]), true, text);
   for (
@@ -147,6 +171,18 @@ Deno.test("both choices must be there, in order, naming the other model", () => 
       "1. Approve the design.\n2. Don't have Astra review it.",
       "1. Approve the design.\n2. Have Astra review it? Already done.",
       "1. Don't approve the design.\n2. Have Astra review it first.",
+      "1. Approve the design.\n2. Have Astra review it after approval.",
+      "1. Approve the design.\n2. Have Astra review it\n   after approval.",
+      "1. Approve the design.\n2. Have Astra review it\nafter approval.",
+      "1. Approve the design.\n2. Have Astra review it. It starts once you approve.",
+      "1. Approve the design.\n2. Have Astra review it before I file the issues.",
+      "1. Approve the design.\n2. Have Astra review the implementation after merge.",
+      "1. Approve the design.\n2. Have Astra review it, once you approve.",
+      "1. Approve the design.\n2. Have Astra review it in the pull request.",
+      "1. Approve the design.\n2. Have Astra review the implementation of the design.",
+      "1. Approve the design.\n2. Have Astra review the design's issue plan.",
+      "1. Approve the issue plan.\n2. Have Astra review it first.",
+      "1. Approve the design after the merge.\n2. Have Astra review it first.",
       CHOICES + "1. Approve the design.\n2. Skip the Astra review.",
       "```\n1. Approve the design.\n2. Have Astra review it first.\n```",
     ]
@@ -174,6 +210,17 @@ Deno.test("a presentation needs the choices even when the reply asks nothing", a
   const notice = { ...user("task finished"), origin: { kind: "task-notification" } };
   const retry = [user("go"), ...present, says("The design is open."), feedback, notice];
   assertEquals((await run(CLEAR, reply, retry)).code, 2);
+  // A background command prints its result to a file that a later call reads.
+  const background = ran(
+    "a",
+    "deno task design:gate1 /d.md",
+    "Command running in background with ID: b1x. Output is being written to: /t/b1x.output. You will",
+  );
+  assertEquals(
+    (await run(CLEAR, reply, [user("go"), ...background, ...ran("b", "cat /t/b1x.output", OPENED)]))
+      .code,
+    2,
+  );
   // Approved since, presented in an earlier turn, refused by the command, or only read from a file.
   for (
     const entries of [
@@ -189,6 +236,7 @@ Deno.test("a presentation needs the choices even when the reply asks nothing", a
       [user("go"), ...present, says("done"), user("thanks")],
       [user("go"), ...ran("a", "deno task design:gate1 /d.md", "[design:gate1] refused")],
       [user("go"), ...ran("a", "cat notes.txt", OPENED)],
+      [user("go"), ...ran("a", "grep 'deno task design:gate1 ' notes.txt", OPENED)],
       [user("go"), ...ran("a", "deno task design:gate1-status /d.md", OPENED)],
     ]
   ) assertEquals((await run(CLEAR, reply, entries)).code, 0, JSON.stringify(entries));
@@ -230,12 +278,110 @@ Deno.test("a Codex presentation that asks nothing still needs Opus offered", asy
   const source = "log(`[design:gate1] Gate 1 record opened: ${result.recordPath}`);";
   for (
     const entries of [
-      [...start, ...present, ...codexRan("c", "await eval(load('ok'))", approved)],
+      [
+        ...start,
+        ...present,
+        ...codexRan("c", "store('ok', `deno task design:gate1-approve /d.md --reply 1`)", ""),
+        ...codexRan("d", "await eval(load('run'))(load('ok'))", approved),
+      ],
       [...start, ...present, codexUser("thanks")],
       [...start, ...codexRan("d", "sed -n 146p cli.ts", source)],
       [turn("gpt-6.1-terra"), codexUser("design it"), ...present],
     ]
   ) assertEquals((await run(CLEAR, reply, entries)).code, 0, JSON.stringify(entries));
+});
+
+Deno.test("a Codex result counts only when its command ran, however it was started", async () => {
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const start = [turn("gpt-6.3-astra"), codexUser("design it")];
+  const present = "deno task design:gate1 /d.md", approve = "deno task design:gate1-approve /d.md";
+  const approved = "[design:gate1-approve] Gate 1 approved for /old.md";
+  const cmd = (command: string) => `await tools.exec_command({cmd:${JSON.stringify(command)}})`;
+  const opened = codexRan("p", cmd(present), OPENED);
+  const save = codexRan(
+    "s",
+    `const t=await tools.exec_command({cmd:"mktemp -d"});store("tmp",t.output);` +
+      `store("gate",\`${present}\`);store("run","async c=>text(await tools.exec_command({cmd:c}))")`,
+    "{}",
+  );
+  const script = codexRan("w", cmd(`cat > /tmp/present.sh <<'END'\n${present}\nEND`), "");
+  const refused: Record<string, Entry[]> = {
+    "an old approval read after a presentation": [
+      ...opened,
+      ...codexRan("r", cmd("cat saved.log"), approved),
+    ],
+    "a search that names the approval command": [
+      ...opened,
+      ...codexRan("r", cmd(`rg -N '${approve}|approved for' saved.log`), approved),
+    ],
+    "a saved helper": [...save, ...codexRan("a", `await eval(load("run"))(load("gate"))`, OPENED)],
+    "a saved script": [...script, ...codexRan("a", cmd("bash /tmp/present.sh"), OPENED)],
+    "a script the transcript never shows": codexRan("a", cmd("bash /tmp/other.sh"), OPENED),
+    "an argument list in Python": codexRan(
+      "a",
+      cmd(`python3 - <<'PY'\nrun(['deno','task','--quiet','design:gate1','/d.md'])\nPY`),
+      OPENED,
+    ),
+    "a structured call": [
+      codex({
+        type: "function_call",
+        call_id: "a",
+        name: "shell",
+        arguments: JSON.stringify({ command: ["bash", "-lc", `cd /repo && ${present}`] }),
+      }),
+      codex({ type: "function_call_output", call_id: "a", output: OPENED }),
+    ],
+    "a result that arrives through a session": [
+      ...codexRan("a", cmd(present), "Process running with session ID 90355"),
+      ...codexRan("b", `await tools.write_stdin({session_id:90355,chars:""})`, OPENED),
+    ],
+    "a result that arrives through a wait": [
+      ...codexRan("a", cmd(present), "Script running with cell ID 824"),
+      codex({ type: "function_call", call_id: "b", name: "wait", arguments: '{"cell_id":"824"}' }),
+      codex({ type: "function_call_output", call_id: "b", output: OPENED }),
+    ],
+    "output sent to a file and read back": [
+      ...codexRan("a", cmd(`${present} > /tmp/new.log 2>&1`), ""),
+      ...codexRan("b", cmd("cat /tmp/new.log"), OPENED),
+    ],
+  };
+  const passed: Record<string, Entry[]> = {
+    "a saved opening line": codexRan("r", cmd("cat saved.log"), OPENED),
+    "a log in a folder saved beside the command": [
+      ...save,
+      ...codexRan("r", 'await eval(load("run"))(`cat ${load("tmp")}/saved.log`)', OPENED),
+    ],
+    "a script that only reads the log": [
+      ...codexRan("w", cmd("cat > /tmp/read.sh <<'END'\ncat saved.log\nEND"), ""),
+      ...codexRan("r", cmd("bash /tmp/read.sh"), OPENED),
+    ],
+    "a log written before Josh's last message": [
+      ...codexRan("a", cmd(`${present} > /tmp/old.log 2>&1`), ""),
+      codexUser("what does the log say?"),
+      ...codexRan("r", cmd("cat /tmp/old.log"), OPENED),
+    ],
+    "a genuine approval": [...opened, ...codexRan("y", cmd(`${approve} --reply 1`), approved)],
+  };
+  const check = async ([name, rows]: [string, Entry[]], code: number) =>
+    assertEquals((await run(CLEAR, reply, [...start, ...rows])).code, code, name);
+  await Promise.all([
+    ...Object.entries(refused).map((item) => check(item, 2)),
+    ...Object.entries(passed).map((item) => check(item, 0)),
+  ]);
+});
+
+Deno.test("a presentation counts when its state folder is a relative path", async () => {
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const command = "deno task design:gate1 /d.md --state-dir ./state";
+  const output = OPENED.replace("/x.json", "state/0a1b2c.json");
+  const claude = [user("go"), ...ran("a", command, output)];
+  const astra = [
+    turn("gpt-6.3-astra"),
+    codexUser("go"),
+    ...codexRan("a", `await tools.exec_command({cmd:"${command}"})`, output),
+  ];
+  assertEquals((await run(CLEAR, reply, claude)).code, 2);
+  assertEquals((await run(CLEAR, reply, astra)).code, 2);
 });
 
 Deno.test("an unreadable transcript never drops the offer or another rule", async () => {
