@@ -740,6 +740,12 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         // A fix, or another row, describes the code and its own check.
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: the parser never read quotes.`),
         scoped(`Reviewed ${whole}.\n- **Test Plan**: ✅ I did not read the old logs.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: empty pages are skipped only once.`),
+        // A hyphenated word and an issue's title do not narrow the review.
+        scoped(
+          `Commit \`${short(C)}\` is a read-only check for o/r#7 "Send only to an idle tab".`,
+          `- ✅ Reviewed ${whole}.`,
+        ),
       ]
     ) {
       const result = await check([review(A, NEON), item]);
@@ -764,6 +770,25 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ The tests were not checked.`),
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. I did not read the tests.`),
         scoped(`Reviewed ${whole}.\n- **Architecture**: ✅ \`${short(B)}\` was not reviewed.`),
+        scoped(`Reviewed ${whole}.\n- **Architecture**: ✅ I left out \`${short(B)}\`.`),
+        // The order of the words does not matter, in a bullet or in the Scope row.
+        ...[
+          `I only reviewed \`${short(C)}\`.`,
+          `I reviewed \`${short(C)}\` only.`,
+          `I left out \`${short(B)}\`.`,
+          `I left \`${short(B)}\` out.`,
+          `\`${short(B)}\` awaits the next reviewer.`,
+          "This review covers just the tests.",
+          "Everything was reviewed except the tests.",
+        ].flatMap((limit) => [
+          scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ ${limit}`),
+          scoped(limit, `- ✅ Reviewed ${whole}.`),
+        ]),
+        // A second Scope row is never ignored, whichever comes first.
+        scoped(`Reviewed ${whole}.\n- **Scope**: ✅ Reviewed Terra's fix from ${whole}.`),
+        scoped(`Reviewed Terra's fix from ${whole}.\n- **Scope**: ✅ Reviewed ${whole}.`),
+        scoped(`Reviewed ${whole}.\n- **Scope check**: ✅ ${fits}`),
+        scoped(`Reviewed ${whole}.\n- **Architecture**: ✅ Reviewed Terra's fix from ${whole}.`),
         // Two claims for the same range disagree about whose work was read.
         scoped(`Reviewed Opus's fix from ${whole}.`, `- ✅ Reviewed ${whole}.`),
         scoped(`Reviewed ${whole}.`, `- ✅ Reviewed Opus's fix from ${whole}.`),
@@ -808,10 +833,26 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
 
     // The first review read everything up to its commit, unless its own text says otherwise.
     const first = (item: Review) => ({ ...item, submittedAt: "2026-12-28T09:01:00Z" });
-    assertEquals((await check([first(scoped(fits))])).scope.awaitingCommits, [D]);
+    for (
+      const scope of [
+        fits,
+        "Only the guard changed.",
+        `Reviewed all three commits through \`${short(C)}\`.`,
+        `Reviewed the full change at \`${short(C)}\`.`,
+      ]
+    ) {
+      const result = await check([first(scoped(scope))]);
+      assertEquals([result.scope.awaitingCommits, result.awaiting], [[D], ["Neon"]], scope);
+    }
     for (
       const item of [
         scoped(`I did not review \`${short(A)}\`.`),
+        scoped("I only reviewed the tests."),
+        scoped("I reviewed the tests only."),
+        scoped("Reviewed the tests."),
+        scoped("Reviewed everything except the tests."),
+        scoped(`${fits}\n  - I only reviewed the tests.`),
+        scoped(`Reviewed all commits through \`${short(B)}\`.`),
         scoped(fits, "- ✅ Earlier commits retain their prior review."),
       ]
     ) {
