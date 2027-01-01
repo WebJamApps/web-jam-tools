@@ -14,6 +14,7 @@ import {
   githubPrAttributionSource,
   type PrAttributionFacts,
   type PrAttributionSource,
+  reviewScope,
   type ReviewScopeOptions,
   signedClaudeModel,
 } from "../src/director/pr_attribution.ts";
@@ -271,16 +272,16 @@ const review = (commit: string, reviewer = ASTRA, minute = 1, start?: string): R
   edited: false,
 });
 
-/** Compare a pull request made of these commits, each written as [commit, author]. */
-async function compare(
+/** A pull request made of these commits, each written as [commit, author]. */
+const history = (
   repo: Repo,
   baseTip: string,
   commits: [string, string?][],
   reviews: Review[],
   options: Partial<ReviewScopeOptions> = {},
   facts: Partial<PrAttributionFacts> = {},
-) {
-  return await awaitingReview({
+): [PrAttributionFacts, ReviewScopeOptions] => [
+  {
     ref: { repo: REPO, number: 7 },
     head: commits.at(-1)![0],
     headBranch: "feature",
@@ -291,15 +292,19 @@ async function compare(
     comments: [],
     reviews,
     ...facts,
-  }, {
+  },
+  {
     commitAuthors: new Map(commits.flatMap(([commit, by]) => by ? [[commit, by]] : [])),
     label,
     compare: repo.compare,
     targetChangedAt: () => Promise.resolve(undefined),
     gitDir: repo.dir,
     ...options,
-  });
-}
+  },
+];
+
+const compare = async (...args: Parameters<typeof history>) =>
+  await awaitingReview(...history(...args));
 
 /** Require a review of the whole pull request, for this reason and by all of its authors. */
 function assertFull(
@@ -731,6 +736,10 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped(fits, `- I reviewed the full PR from\n  ${whole}.\n- ✅ Fixed: nothing is skipped.`),
         scoped(fits, `The old trees match; this review covers ${whole} plus integration.`),
         scoped(fits, `- ✅ Reviewed ${whole}.\n\n> Reviewed ${range(A, B)}.`),
+        scoped(`Reviewed ${whole}.`, `- ✅ Reviewed ${whole}.`),
+        // A fix, or another row, describes the code and its own check.
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: the parser never read quotes.`),
+        scoped(`Reviewed ${whole}.\n- **Test Plan**: ✅ I did not read the old logs.`),
       ]
     ) {
       const result = await check([review(A, NEON), item]);
@@ -749,6 +758,15 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped(`Reviewed ${whole}. I did not read \`${short(B)}\`.`),
         scoped(`Only \`${short(C)}\` was reviewed.`, `- ✅ Reviewed ${whole}.`),
         scoped(`Only \`${short(C)}\` was reviewed.`, `> Reviewed ${whole}.`),
+        // The limit can stand in a bullet or a row of its own.
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ I did not review \`${short(B)}\`.`),
+        scoped(fits, `- ✅ Only \`${short(C)}\` was reviewed.\n- ✅ Reviewed ${whole}.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ The tests were not checked.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. I did not read the tests.`),
+        scoped(`Reviewed ${whole}.\n- **Architecture**: ✅ \`${short(B)}\` was not reviewed.`),
+        // Two claims for the same range disagree about whose work was read.
+        scoped(`Reviewed Opus's fix from ${whole}.`, `- ✅ Reviewed ${whole}.`),
+        scoped(`Reviewed ${whole}.`, `- ✅ Reviewed Opus's fix from ${whole}.`),
         scoped(fits, `\`\`\`text\nReviewed ${whole}.\n\`\`\``),
         scoped(fits, `<!-- Reviewed ${whole}. -->`),
         scoped(fits, `- The form says "Reviewed ${whole}."`),
@@ -768,6 +786,25 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
       scoped(fits, `- ✅ Reviewed Opus’s fix from ${range(A)}.`),
     ]);
     assertFull(named, "review-range-unproven", commits, authors, "two authors in the range");
+    const fixes: [string, string][] = [[A, "Neon"], [B, "Opus"], [C, "Opus"], [D, "Neon"]];
+    for (const [author, awaiting] of [["Opus", [D]], ["Terra", commits]] as const) {
+      const result = await compare(repo, T1, fixes, [
+        review(A),
+        scoped(
+          `Reviewed ${author}'s fix from ${range(A)}.`,
+          `- ✅ Reviewed Opus's fix from ${range(A)}.`,
+        ),
+      ]);
+      assertEquals(result.scope.awaitingCommits, awaiting, author);
+    }
+    // An unknown name in the claim never matches an unknown author.
+    const unknown = await reviewScope(
+      ...history(repo, T1, [[A, "Neon"], [B, "Nobody"], [C, "Nobody"], [D, "Neon"]], [
+        review(A),
+        scoped(fits, `- ✅ Reviewed Nobody's fix from ${range(A)}.`),
+      ]),
+    );
+    assertEquals(unknown.fullReview?.code, "review-range-unproven");
 
     // The first review read everything up to its commit, unless its own text says otherwise.
     const first = (item: Review) => ({ ...item, submittedAt: "2026-12-28T09:01:00Z" });

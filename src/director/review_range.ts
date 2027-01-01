@@ -38,24 +38,26 @@ const LEFT_OUT = new RegExp(
   "iu",
 );
 
-/** The bullets and paragraphs where the form states a scope, each on one line. */
-function scopeBlocks(body: string): string[] {
+const COMMIT = /`[0-9a-f]{7,40}`/;
+/** A fixed finding describes the code. Only words about the review itself can limit it. */
+const FIXED = /^[-*+]\s+(?:✅\s*)?(?:\*\*)?(?:Fixed|Resolved|Addressed)\b/iu;
+const ABOUT_REVIEW = new RegExp(String.raw`\b(?:I|[Ww]e)\b|${COMMIT.source}`, "u");
+
+const sentencesOf = (block: string) => block.split(/(?<=[.!?])\s+/);
+
+/** The bullets and paragraphs of one section, each on one line. */
+function sectionBlocks(body: string, heading: string): string[] {
   const blocks: string[] = [];
-  const add = (lines: string[]) => {
-    for (const line of lines) {
-      if (!blocks.length || /^[-*+]\s/.test(line)) blocks.push(line);
-      else blocks.push(`${blocks.pop()} ${line}`);
-    }
-  };
-  add(reviewSection(body, "### Changes Since Last Review"));
-  const rows = reviewSection(body, "### Checklist Verification");
-  const start = rows.findIndex((row) => /^- \*\*Scope\*\*:/.test(row));
-  if (start >= 0) {
-    const end = rows.findIndex((row, index) => index > start && /^[-*+]\s/.test(row));
-    add(rows.slice(start, end < 0 ? undefined : end));
+  for (const line of reviewSection(body, heading)) {
+    if (!blocks.length || /^[-*+]\s/.test(line)) blocks.push(line);
+    else blocks.push(`${blocks.pop()} ${line}`);
   }
   return blocks;
 }
+
+/** Whether a block says that some of the work was left out, in a sentence that fits `about`. */
+const leavesOut = (block: string, about = /^/) =>
+  sentencesOf(block).some((item) => LEFT_OUT.test(item) && about.test(item));
 
 /** Read one sentence with a range, or undefined unless it plainly claims that range. */
 function readClaim(sentence: string, commit: string): StatedRange | undefined {
@@ -81,15 +83,15 @@ function readClaim(sentence: string, commit: string): StatedRange | undefined {
  * Undefined means that the review gives no range at all.
  */
 export function statedRange(body: string, commit: string): StatedRange | "unproven" | undefined {
-  const blocks = scopeBlocks(body);
+  const changes = sectionBlocks(body, "### Changes Since Last Review");
+  const rows = sectionBlocks(body, "### Checklist Verification");
+  const scope = rows.find((row) => /^- \*\*Scope\*\*:/.test(row));
   const claims: StatedRange[] = [];
-  let limited = false;
-  for (const block of blocks) {
-    const sentences = block.split(/(?<=[.!?])\s+/);
-    const ranged = sentences.filter((sentence) => sentence.match(RANGE));
-    if (ranged.length || /^- \*\*Scope\*\*:/.test(block)) {
-      limited ||= sentences.some((item) => LEFT_OUT.test(item));
-    }
+  // Another row describes its own check, so it limits the claim only when it names a commit.
+  let limited = rows.some((row) => row !== scope && leavesOut(row, COMMIT));
+  for (const block of scope ? [...changes, scope] : changes) {
+    const ranged = sentencesOf(block).filter((sentence) => sentence.match(RANGE));
+    limited ||= leavesOut(block, FIXED.test(block) && !ranged.length ? ABOUT_REVIEW : undefined);
     for (const sentence of ranged) {
       const claim = readClaim(sentence, commit);
       if (!claim) return "unproven";
@@ -97,7 +99,10 @@ export function statedRange(body: string, commit: string): StatedRange | "unprov
     }
   }
   const [first, ...others] = claims;
-  if (limited || others.some((claim) => claim.start !== first.start)) return "unproven";
+  // Claims that name different authors, or only sometimes name one, leave the coverage in doubt.
+  const differs = ({ start, author }: StatedRange) =>
+    start !== first.start || author?.toLowerCase() !== first.author?.toLowerCase();
+  if (limited || others.some(differs)) return "unproven";
   return first ??
     (body.match(RANGE) || reviewSection(body, "### Changes Since Last Review").length
       ? "unproven"

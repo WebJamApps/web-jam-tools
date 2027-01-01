@@ -630,9 +630,10 @@ async function provenRange(
     }
   }
   // A review of one model's work proves nothing about another model's commits in that range.
-  const byAuthor = (sha: string) =>
-    modelIdentity(options.commitAuthors.get(sha) ?? "") === modelIdentity(author!);
-  return author === undefined || range.every(byAuthor) ? range : undefined;
+  if (author === undefined) return range;
+  const claimed = modelIdentity(author);
+  const byAuthor = (sha: string) => modelIdentity(options.commitAuthors.get(sha) ?? "") === claimed;
+  return claimed && range.every(byAuthor) ? range : undefined;
 }
 
 /**
