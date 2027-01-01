@@ -2611,6 +2611,51 @@ for (const tool of QUESTION_HOSTS) {
     assertEquals(await run.actions(), moving);
   });
 
+  const COSMETIC = [
+    "update the branch?\n1. rebase\n2. hold",
+    "Update the branch?\n1. Rebase.\n2. Hold.",
+    "**Update the branch:**\n1) Rebase;\n2) Hold!",
+  ];
+  for (const target of [["--whole-run", "--about", "none"], ["--pr", `${ORDERED_REPO}#1`]]) {
+    const form = target[0] === "--pr" ? target : ["--whole-run"];
+    for (const how of ["a listed choice", "his own words", "no answer yet"]) {
+      reads(`a cosmetic edit asks nothing new after ${how} (${target[0]})`, async (run) => {
+        let { question } = await run.ask(...target, PR_QUESTION);
+        await run.show(PR_QUESTION);
+        if (how === "a listed choice") {
+          const reply = await run.say("1");
+          question = await run.command("answer", ...form, question.id, reply) as PendingQuestion;
+        } else if (how === "his own words") {
+          const reply = await run.say("Let Terra handle that update.");
+          question = await run.attest(question.id, reply, { reading: "Terra updates it." });
+        }
+        // Nothing is saved, so nothing is held and there is no new question to alert about.
+        const before = await snapshot(run.stateDir);
+        for (const text of [PR_QUESTION, ...COSMETIC]) {
+          assertEquals(await run.ask(...target, text), { question, created: false }, text);
+        }
+        const two = ["--pr", `${ORDERED_REPO}#2`];
+        if (how === "no answer yet") {
+          // His reply could not be told apart from one to the same words about other work.
+          for (const text of COSMETIC) {
+            const twin = () => run.ask(...two, text);
+            await assertRejects(twin, DirectorRefusal, "unanswered question with this wording");
+          }
+          assertEquals(await snapshot(run.stateDir), before);
+          return;
+        }
+        assertEquals(await snapshot(run.stateDir), before);
+        assertEquals(await run.actions(), moving);
+        // Another pull request can ask the same thing. Words about the whole run cover it already.
+        const again = () => run.ask(...two, COSMETIC[1]);
+        if (target[0] === "--pr" || how === "a listed choice") assert((await again()).created);
+        else await assertRejects(again, DirectorRefusal, "already replied to these choices");
+        // Different choices are a different decision.
+        assert((await run.ask(...target, "Update the branch?\n1. Merge\n2. Hold")).created);
+      });
+    }
+  }
+
   reads("a question answered with a listed choice is not asked again", async (run) => {
     const pr = `${ORDERED_REPO}#1`;
     for (

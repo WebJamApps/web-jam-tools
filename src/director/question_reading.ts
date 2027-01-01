@@ -1,6 +1,6 @@
 /**
- * Read a reply that picks none of a question's choices ("When no listed choice fits" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * Read a reply that picks none of a question's choices
+ * (`skills/director/design.md#when-no-listed-choice-fits`).
  *
  * The coordinator judges what Josh's words mean. Which messages are his, when he sent them and
  * which question they can settle are checked here.
@@ -76,15 +76,20 @@ const FORCE_PUSH_REPLY =
 const refOf = ({ tool, sessionId, messageId }: Omit<ReplyRef, "timestamp">) =>
   `${tool}/${sessionId}/${messageId}`;
 
+/** A question's words alone. Capitals and the punctuation that ends a word change no decision. */
+const wording = (text: string): string =>
+  plainQuestion(text).toLowerCase().replaceAll("’", "'").replace(/[.,:;!?)]+(?=\s|$)/g, "");
+
+/** Whether two texts are the same question, apart from how they are typed. */
+export const sameWording = (one: string, other: string): boolean => wording(one) === wording(other);
+
 /** The choices that a question lists, without their numbers. */
 const choices = (text: string): string[] =>
-  [...text.matchAll(/^\s*\d+[.)]\s+(.+)$/gm)].map(([, choice]) =>
-    plainQuestion(choice).toLowerCase()
-  );
+  [...text.matchAll(/^\s*\d+[.)]\s+(.+)$/gm)].map(([, choice]) => wording(choice));
 
 /** Whether two texts ask the same thing or offer the same choices. Any question can offer yes or no. */
 export function repeatsQuestion(one: string, other: string): boolean {
-  if (plainQuestion(one).toLowerCase() === plainQuestion(other).toLowerCase()) return true;
+  if (sameWording(one, other)) return true;
   const offered = choices(one).sort();
   return offered.some((choice) => !/^(?:yes|no)\W*$/.test(choice)) &&
     offered.join("\n") === choices(other).sort().join("\n");

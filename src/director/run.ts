@@ -194,8 +194,9 @@ import {
   repeatsQuestion,
   type ReplyEvidence,
   replyEvidence,
+  sameWording,
 } from "./question_reading.ts";
-import { plainQuestion, replyToQuestion } from "./question_reply.ts";
+import { replyToQuestion } from "./question_reply.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "./repair_args.ts";
 import {
   authorizesForcePush,
@@ -2105,7 +2106,7 @@ function alreadyReplied(
         samePullRequest(question.pullRequest, target.pullRequest))
       : question.holds === "pull-request" &&
         samePullRequest(question.pullRequest, target.pullRequest);
-    if (same && plainQuestion(question.text) === plainQuestion(text)) return question;
+    if (same && sameWording(question.text, text)) return question;
     const ownWords = question.answer?.reading !== undefined || clarified;
     if (ownWords && (same || (run && !question.pullRequest))) {
       throw new DirectorRefusal(
@@ -2147,7 +2148,7 @@ export async function requestDecision(
   }
   const id = crypto.randomUUID();
   const matches = (question: PendingQuestion) =>
-    question.from === "coordinator" && question.text === text && !question.answer &&
+    question.from === "coordinator" && sameWording(question.text, text) && !question.answer &&
     ("assignment" in target
       ? question.assignment === target.assignment
       : question.holds === target.holds &&
@@ -2176,7 +2177,7 @@ export async function requestDecision(
       if (!add) throw new DirectorRefusal("conflict", "The saved question changed; ask again");
       // Josh's reply could not be matched to either of two questions with the same wording.
       const twin = record.pendingQuestions.find((item) =>
-        plainQuestion(item.text) === plainQuestion(text) && !item.answer
+        sameWording(item.text, text) && !item.answer
       );
       if (twin) {
         throw new DirectorRefusal(
