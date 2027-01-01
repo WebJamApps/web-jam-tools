@@ -2680,6 +2680,147 @@ for (const tool of QUESTION_HOSTS) {
     assert((await run.ask("--pr", `${ORDERED_REPO}#2`, PR_QUESTION)).created);
   });
 
+  reads("a yes about one file never covers another", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`];
+    const texts = ["Keep the file `config_prod.ts`?", "Keep the file `configprod.ts`?"];
+    const { question: first } = await run.ask(...pr, texts[0]);
+    await run.show(texts[0]);
+    const yes = await run.say("yes");
+    await run.command("answer", ...pr, first.id, yes);
+    assertEquals(await run.actions(), moving);
+    const { question: second, created } = await run.ask(...pr, texts[1]);
+    assert(created);
+    assertEquals(await run.actions(), [[1, "blocked"], ...moving.slice(1)]);
+    // The earlier yes cannot settle it, and his own answer does.
+    const reuse = () => run.command("answer", ...pr, second.id, yes);
+    await assertRejects(reuse, DirectorRefusal);
+    await run.show(texts[1]);
+    await run.command("answer", ...pr, second.id, await run.say("no"));
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("two open questions about similar file names each take their own reply", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`];
+    const texts = ["Keep the file `config_prod.ts`?", "Keep the file `configprod.ts`?"];
+    const questions = [];
+    for (const text of texts) questions.push((await run.ask(...pr, text)).question);
+    for (const [index, reply] of ["yes", "no"].entries()) {
+      await run.show(texts[index]);
+      const sent = await run.say(reply);
+      const { messages } = await run.challenge(questions[index].id);
+      assertEquals(messages.at(-1)!.asked, [questions[index].id]);
+      const other = questions[1 - index];
+      if (index === 0) {
+        await assertRejects(() => run.command("answer", ...pr, other.id, sent), DirectorRefusal);
+      }
+      await run.command("answer", ...pr, questions[index].id, sent);
+    }
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a follow-up never offers a rejected choice that is a name", async (run) => {
+    const pr = `${ORDERED_REPO}#1`, text = "Which file?\n1. `config_prod.ts`\n2. JaMmusic";
+    const { question } = await run.ask("--pr", pr, text);
+    await run.show(text);
+    const reply = await run.say("neither of those");
+    for (const name of ["config_prod.ts", "JaMmusic"]) {
+      const followUp = `Is it ${name} after all?`;
+      await run.refused("turned down", question.id, reply, { rejects: true, followUp });
+    }
+    const followUp = "Which file do you mean?";
+    await run.attest(question.id, reply, { rejects: true, followUp });
+  });
+
+  reads("the same decision in other words keeps a listed choice", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`], choices = "\n1. Rebase\n2. Hold";
+    const { question } = await run.ask(...pr, PR_QUESTION);
+    await run.show(PR_QUESTION);
+    const answered = await run.command("answer", ...pr, question.id, await run.say("1"));
+    const before = await snapshot(run.stateDir);
+    for (
+      const text of [
+        "Should I update the branch?",
+        "Do you want me to update the branch of PR 1?",
+        "Which option do you want for updating the branch?",
+        "Should the branch be updated now?",
+      ]
+    ) {
+      const again = await run.ask(...pr, text + choices);
+      assertEquals(again, { question: answered, created: false }, text);
+    }
+    // Nothing is saved, so nothing is held and there is nothing to alert about.
+    assertEquals(await snapshot(run.stateDir), before);
+    assertEquals(await run.actions(), moving);
+    // Other work, and another decision with the same choices, still need an answer.
+    const reworded = `Should I update the branch?${choices}`;
+    assert((await run.ask("--pr", `${ORDERED_REPO}#2`, reworded)).created);
+    assert((await run.ask(...pr, `Update the release notes?${choices}`)).created);
+  });
+
+  reads("a reply that names an earlier pull request settles that one", async (run) => {
+    const ask = async (number: number) =>
+      (await run.ask("--pr", `${ORDERED_REPO}#${number}`, `Who fixes PR ${number}?`)).question;
+    const first = await ask(1);
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const second = await ask(2);
+    await run.show(second.text);
+    const reading = "Terra fixes pull request 1.";
+    // None of these says plainly that it is about the first one alone.
+    for (
+      const text of [
+        "use Terra instead",
+        "1",
+        "option 1",
+        "#1",
+        "For PR 1 and PR 2 use Terra",
+        "PRs 1 and 2 go to Terra",
+        "For PR 1 use Terra and hold 2",
+        "For PR 2 use Terra",
+        "For issue 1 use Terra",
+        "JaMmusic#1 goes to Terra",
+        "not PR 1, use Terra",
+      ]
+    ) {
+      await run.show(second.text);
+      await run.refused("answered another question", first.id, await run.say(text), { reading });
+    }
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    await run.show(second.text);
+    const named = await run.say("For PR 1 use Terra instead.");
+    await run.attest(first.id, named, { reading });
+    assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+    await run.refused("already replied to question", second.id, named, { reading });
+  });
+
+  reads("a named pull request still leaves doubt when two questions are about it", async (run) => {
+    const pr = `${ORDERED_REPO}#1`, reading = "Terra.";
+    const { question: first } = await run.ask("--pr", pr, "Who fixes PR 1?");
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const { question: second } = await run.ask("--pr", pr, "Who reviews it?");
+    await run.show(second.text);
+    const both = await run.say("For PR 1 use Terra instead.");
+    await run.refused("answered another question", first.id, both, { reading });
+    await run.attest(second.id, both, { reading: "Terra reviews it." });
+    // A question that only mentions it in passing counts too.
+    const { question: third } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Hold this for PR 1?");
+    await run.show(third.text);
+    const named = await run.say("PR 1 goes to Terra.");
+    await run.refused("answered another question", first.id, named, { reading });
+  });
+
+  reads(
+    "a pull request that Josh was never asked about is not settled by its name",
+    async (run) => {
+      const { question: first } = await run.ask("--pr", `${ORDERED_REPO}#1`, "Who fixes PR 1?");
+      const { question: second } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Who fixes PR 2?");
+      await run.show(second.text);
+      const named = await run.say("For PR 1 use Terra instead.");
+      await run.refused("answered another question", first.id, named, { reading: "Terra." });
+    },
+  );
+
   reads("an unreadable session leads to one question and no guess", async (run) => {
     const question = await run.legacy(HAIKU_QUESTION);
     await run.show(HAIKU_QUESTION);

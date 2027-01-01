@@ -189,14 +189,9 @@ import { spelled } from "./pr_reading.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
-import {
-  judgeReply,
-  repeatsQuestion,
-  type ReplyEvidence,
-  replyEvidence,
-  sameWording,
-} from "./question_reading.ts";
+import { judgeReply, type ReplyEvidence, replyEvidence } from "./question_reading.ts";
 import { replyToQuestion } from "./question_reply.ts";
+import { repeatsQuestion, sameDecision, sameWording } from "./question_wording.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "./repair_args.ts";
 import {
   authorizesForcePush,
@@ -2083,10 +2078,20 @@ const samePullRequest = (one: PendingQuestion["pullRequest"], other: typeof one)
   one?.number === other?.number &&
   one?.repository.toLowerCase() === other?.repository.toLowerCase();
 
+/** Whether a text puts a saved question's decision to Josh in other words. */
+const restates = ({ text, pullRequest, assignment }: PendingQuestion, other: string): boolean => {
+  const [, repository, number] = /^pr:(.+)#(\d+)$/.exec(assignment ?? "") ?? [];
+  const assigned = repository ? { repository, number: Number(number) } : undefined;
+  return sameDecision(text, other, pullRequest ?? assigned);
+};
+const asksAgain = (question: PendingQuestion, other: string): boolean =>
+  repeatsQuestion(question.text, other) || restates(question, other);
+
 /**
  * Never ask again what Josh has answered, or what already has a follow-up. The same question for
- * the same work returns the saved one. The same choices are refused once he replied in his own
- * words. After a listed choice, they can be a new decision.
+ * the same work returns the saved one, and so does the same decision in other words after a listed
+ * choice. The same choices are refused once he replied in his own words. After a listed choice,
+ * they can be a new decision.
  */
 function alreadyReplied(
   record: RunRecord,
@@ -2097,7 +2102,7 @@ function alreadyReplied(
 ): PendingQuestion | undefined {
   for (const question of record.pendingQuestions.toReversed()) {
     const clarified = clarifying([...record.pendingQuestions, ...others], question.id).length > 0;
-    if ((!question.answer && !clarified) || !repeatsQuestion(question.text, text)) continue;
+    if ((!question.answer && !clarified) || !asksAgain(question, text)) continue;
     const run = !question.assignment && !question.allowance && question.holds !== "pull-request";
     const same = "assignment" in target
       ? question.assignment === target.assignment
@@ -2106,8 +2111,9 @@ function alreadyReplied(
         samePullRequest(question.pullRequest, target.pullRequest))
       : question.holds === "pull-request" &&
         samePullRequest(question.pullRequest, target.pullRequest);
-    if (same && sameWording(question.text, text)) return question;
     const ownWords = question.answer?.reading !== undefined || clarified;
+    if (same && sameWording(question.text, text)) return question;
+    if (same && !ownWords && restates(question, text)) return question;
     if (ownWords && (same || (run && !question.pullRequest))) {
       throw new DirectorRefusal(
         "conflict",
@@ -2156,7 +2162,7 @@ export async function requestDecision(
   const owned = await readOwned(runId, await verifyCoordinator(options), options);
   // Only a repeat can have a follow-up in another run, so an unreadable run stops no new question.
   const elsewhere = async (record: RunRecord) =>
-    record.pendingQuestions.some((question) => repeatsQuestion(question.text, text))
+    record.pendingQuestions.some((question) => asksAgain(question, text))
       ? (await otherRuns(runId, options)).flatMap((run) => run.pendingQuestions)
       : [];
   const replied = alreadyReplied(owned, target, text, await elsewhere(owned));

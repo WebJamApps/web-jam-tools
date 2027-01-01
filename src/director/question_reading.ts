@@ -14,6 +14,7 @@ import {
 import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { plainQuestion } from "./question_reply.ts";
+import { choices, repeatsQuestion, showsNames } from "./question_wording.ts";
 import {
   clarifying,
   type CoordinatorRecord,
@@ -52,6 +53,8 @@ export interface ReplyEvidence {
     id: string;
     runId: string;
     text: string;
+    /** The pull request or issue that it is about, when it names one. */
+    target?: string;
     /** He has already had the one follow-up about it. */
     clarified?: true;
   }[];
@@ -76,23 +79,69 @@ const FORCE_PUSH_REPLY =
 const refOf = ({ tool, sessionId, messageId }: Omit<ReplyRef, "timestamp">) =>
   `${tool}/${sessionId}/${messageId}`;
 
-/** A question's words alone. Capitals and the punctuation that ends a word change no decision. */
-const wording = (text: string): string =>
-  plainQuestion(text).toLowerCase().replaceAll("’", "'").replace(/[.,:;!?)]+(?=\s|$)/g, "");
+/** What one question is about, such as `pr:owner/repo#1`, or an issue without the `pr:`. */
+const targetOf = ({ pullRequest, assignment }: PendingQuestion): string | undefined =>
+  pullRequest
+    ? `pr:${pullRequest.repository}#${pullRequest.number}`.toLowerCase()
+    : assignment?.toLowerCase();
 
-/** Whether two texts are the same question, apart from how they are typed. */
-export const sameWording = (one: string, other: string): boolean => wording(one) === wording(other);
+/** Pull requests and issues that a text names, with any more numbers listed after one. */
+const NAMED =
+  /github\.com\/(?<url>[\w.-]+\/[\w.-]+)\/(?<path>pull|issues)\/(?<a>\d+)|(?:\b(?<kind>PRs?|pull requests?|issues?)\s*(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:\/[\w.-]+)?)#(?<b>\d+)/gi;
 
-/** The choices that a question lists, without their numbers. */
-const choices = (text: string): string[] =>
-  [...text.matchAll(/^\s*\d+[.)]\s+(.+)$/gm)].map(([, choice]) => wording(choice));
+interface Mention {
+  numbers: number[];
+  repo?: string;
+  kind?: "pr" | "issue";
+  /** The words rule it out, as in "not PR 1". */
+  excluded: boolean;
+}
 
-/** Whether two texts ask the same thing or offer the same choices. Any question can offer yes or no. */
-export function repeatsQuestion(one: string, other: string): boolean {
-  if (sameWording(one, other)) return true;
-  const offered = choices(one).sort();
-  return offered.some((choice) => !/^(?:yes|no)\W*$/.test(choice)) &&
-    offered.join("\n") === choices(other).sort().join("\n");
+function mentions(text: string): Mention[] {
+  return [...text.matchAll(NAMED)].map((match) => {
+    const { url, path, a, repo, b, kind, c, more } = match.groups!;
+    const word = (path ?? kind)?.toLowerCase();
+    return {
+      numbers: [a ?? b ?? c, ...more?.match(/\d+/g) ?? []].map(Number),
+      ...(url || repo ? { repo: (url ?? repo).toLowerCase() } : {}),
+      ...(word ? { kind: word.startsWith("issue") ? "issue" as const : "pr" as const } : {}),
+      excluded:
+        /\b(?:not|except|besides|instead of|(?:other|rather) than)(?: (?:for|on|about))?\s*$/i
+          .test(text.slice(0, match.index)),
+    };
+  });
+}
+
+/** Whether a mention names exactly this target. */
+function names({ numbers, repo, kind }: Mention, target: string): boolean {
+  const [name, number] = target.replace(/^pr:/, "").split("#");
+  return numbers.every((item) => item === Number(number)) &&
+    (!repo || repo === name || repo === name.split("/")[1]) &&
+    (!kind || (kind === "pr") === target.startsWith("pr:"));
+}
+
+/**
+ * Whether Josh names this question's pull request or issue, so that his words fit it even though he
+ * was shown another question since. Anything that could also fit another open question leaves doubt.
+ */
+function namesTarget(reply: JoshMessage, { question, open, messages }: ReplyEvidence): boolean {
+  const target = targetOf(question), said = mentions(reply.text);
+  if (
+    !target || !said.some(({ repo, kind }) => repo || kind) ||
+    !said.every((item) => !item.excluded && names(item, target))
+  ) return false;
+  const number = Number(target.split("#")[1]);
+  const mentioned = (reply.text.match(/\b\d+\b/g) ?? []).map(Number);
+  const doubt = open.some((other) => {
+    if (other.id === question.id) return false;
+    if (mentions(other.text).some(({ numbers }) => numbers.includes(number))) return true;
+    if (!other.target) return false;
+    const also = other.target.split("#")[1];
+    return said.every((item) => names(item, other.target!)) ||
+      (Number(also) !== number && mentioned.includes(Number(also)));
+  });
+  return !doubt && messages.slice(0, messages.indexOf(reply))
+    .some(({ asked }) => asked.includes(question.id));
 }
 
 const refuse = (message: string) => new DirectorRefusal("conflict", message);
@@ -167,18 +216,24 @@ export async function replyEvidence(
   );
   // Remove a longer wording first, so that a shorter one inside it is not counted as shown.
   const wordings = questions.flatMap(({ id, text, followUp }) => [
-    { id, words: plainQuestion(text) },
-    ...(followUp?.about.map((about) => ({ id: about, words: plainQuestion(followUp.text) })) ?? []),
+    { id, text, words: plainQuestion(text) },
+    ...(followUp?.about.map((about) => ({
+      id: about,
+      text: followUp.text,
+      words: plainQuestion(followUp.text),
+    })) ?? []),
   ]).filter(({ words }) => words);
   const unique = [...new Set(wordings.map(({ words }) => words))]
     .sort((a, b) => b.length - a.length);
   const questionsIn = (texts: string[]): string[] => {
-    let shown = plainQuestion(texts.join("\n"));
+    const typed = texts.join("\n");
+    let shown = plainQuestion(typed);
     const found = new Set<string>();
     for (const words of unique) {
       if (!shown.includes(words)) continue;
       shown = shown.replaceAll(words, " ");
-      wordings.filter((item) => item.words === words).forEach(({ id }) => found.add(id));
+      wordings.filter((item) => item.words === words && showsNames(typed, item.text))
+        .forEach(({ id }) => found.add(id));
     }
     return [...found];
   };
@@ -228,12 +283,16 @@ export async function replyEvidence(
     runId: record.runId,
     question,
     holds: questionHold(question),
-    open: questions.filter(({ open }) => open).map(({ id, runId, text }) => ({
-      id,
-      runId,
-      text,
-      ...(clarifying(questions, id).length ? { clarified: true as const } : {}),
-    })),
+    open: questions.filter(({ open }) => open).map((item) => {
+      const { id, runId, text } = item, target = targetOf(item);
+      return {
+        id,
+        runId,
+        text,
+        ...(target ? { target } : {}),
+        ...(clarifying(questions, id).length ? { clarified: true as const } : {}),
+      };
+    }),
     messages: messages.map(({ at: _, ...message }) => message),
     unreadable: gaps.map(({ session }) => session),
     ...(Number.isFinite(gapEnd) ? { unreadableUntil: new Date(gapEnd).toISOString() } : {}),
@@ -347,7 +406,7 @@ function checkFollowUp(text: string, evidence: ReplyEvidence, rejects?: boolean)
   const offered = rejects
     ? choices(question.text).find((choice) =>
       ` ${plain.replace(/[^\w]+/g, " ")} `.includes(
-        ` ${choice.replace(/[^\w]+/g, " ").trim()} `,
+        ` ${plainQuestion(choice).toLowerCase().replace(/[^\w]+/g, " ").trim()} `,
       )
     )
     : undefined;
@@ -441,7 +500,10 @@ export function judgeReply(
     }
     // Words that left the question he was shown unclear can still need a follow-up about this one.
     const about = followUp === undefined ? fits : [...fits, ...reply.unclear ?? []];
-    if (reply.asked.length && !about.some((id) => reply.asked.includes(id))) {
+    if (
+      reply.asked.length && !about.some((id) => reply.asked.includes(id)) &&
+      !(!several && namesTarget(reply, evidence))
+    ) {
       throw refuse("That message answered another question");
     }
     // An unclear message can still need a follow-up about another question, but it settles none.

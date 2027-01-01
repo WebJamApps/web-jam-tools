@@ -3,6 +3,7 @@
  * The coordinator reads any other reply with question_reading.ts.
  */
 import type { ConversationMessage, HumanMessage, ShownText } from "./human_messages.ts";
+import { showsNames } from "./question_wording.ts";
 import type { RunRecord } from "./record.ts";
 import { authorizesForcePush, type ForceTarget } from "./repair_imperative.ts";
 
@@ -130,12 +131,12 @@ export function replyToQuestion(
       continue;
     }
     const message = item.josh, last = texts.at(-1);
-    const shown = plainQuestion(texts.map((text) => text.shown).join("\n"));
+    const typed = texts.map((text) => text.shown).join("\n"), shown = plainQuestion(typed);
     const others = shown.replaceAll(plainQuestion(question.text), " ");
     const asked = questions.filter(({ question: { text, answer } }) =>
       (plainQuestion(text) === plainQuestion(question.text) ? shown : others).includes(
         plainQuestion(text),
-      ) &&
+      ) && showsNames(typed, text) &&
       !(answer && Date.parse(answer.answeredAt) <= time(message))
     );
     // Whatever Josh sends concerns this question until he is shown another one.
