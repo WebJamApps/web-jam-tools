@@ -1,7 +1,6 @@
 /**
  * src/director/agy_session.ts — typed Antigravity conversation, command and history reader
- * ("Starting Director with Neon" in
- * `~/Dropbox/web-jam-llms/Token_Savings/astra-epic-urgent-issues-design.md`).
+ * ("Starting Director with Neon" in `skills/director/design.md`).
  *
  * Antigravity records each `run_command` tool call in the main conversation transcript before
  * starting its shell, and lists terminal-typed prompts in `~/.gemini/antigravity-cli/history.jsonl`

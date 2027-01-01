@@ -53,6 +53,11 @@ export interface ReassignmentSources {
   pullRequests?: PullRequestSource;
 }
 
+/** Identify a message by what Josh sent. Other fields depend on which command reads it back. */
+function requestDigest({ text, messageId, timestamp }: HumanMessage): Promise<string> {
+  return invocationDigest(JSON.stringify({ text, messageId, timestamp }));
+}
+
 async function eligibleRepairs(
   runId: string,
   record: import("./record.ts").RunRecord,
@@ -196,7 +201,7 @@ export async function challengeRepairReassignment(
   const request = {
     sessionId: identity.sessionId,
     messageId: message.messageId,
-    digest: await invocationDigest(JSON.stringify(message)),
+    digest: await requestDigest(message),
   };
   const evidence = {
     key: selected.key,
@@ -443,7 +448,7 @@ export async function checkPreparedRepairReassignment(
   };
   const position = messages.findIndex((item) => item.messageId === request.messageId);
   if (
-    matches.length !== 1 || await invocationDigest(JSON.stringify(matches[0])) !== request.digest
+    matches.length !== 1 || await requestDigest(matches[0]) !== request.digest
   ) throw new Error("The operator request changed or was superseded");
   const later = messages.slice(position + 1).map((message) => ({
     sessionId: request.sessionId,
