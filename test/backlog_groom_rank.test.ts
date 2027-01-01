@@ -65,9 +65,13 @@ Deno.test("Epic promotions respect local capacity without choosing winners by in
       children: [{ number: 100 + n, priority: "Urgent" }],
     })
   );
+  rows[2].title = "Fix\ncalendar";
+  rows[3].title = "Update\rmenu";
   const limited = rankIssues("web-jam-tools", rows, {}, [], undefined, 3);
   assertEquals(limited.moves.map((m) => m.number), [5]);
-  assertStringIncludes(limited.notices[0], "2 of 3");
+  assertEquals(limited.notices, [
+    'Urgent Epic limit in web-jam-tools: 2 of 3 occupied. Choose among web-jam-tools#3 "Fix calendar", web-jam-tools#4 "Update menu" before promotion.',
+  ]);
   const allowed = rankIssues("web-jam-tools", rows, {}, [], undefined, 4);
   assertEquals(allowed.moves.map((m) => m.number), [3, 4, 5]);
 });

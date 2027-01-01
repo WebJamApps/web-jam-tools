@@ -59,6 +59,10 @@ export interface RankResult {
   moves: PriorityMove[];
 }
 
+export function issueCitation(repo: string, issue: Pick<IssueFacts, "number" | "title">): string {
+  return `${repo}#${issue.number} "${issue.title.replace(/[\r\n]/g, " ")}"`;
+}
+
 export function isPriority(value: unknown): value is Priority {
   return typeof value === "string" && LEVELS.some((level) => level === value);
 }
@@ -215,7 +219,7 @@ export function rankIssues(
   const epics = active.filter((issue) => issue.epic);
   const occupied =
     epics.filter((e) => e.priority === "Urgent" && countsTowardEpicLimit(e.labels)).length;
-  const promotions = new Set<number>();
+  const promotions = new Map<number, IssueFacts>();
   for (const epic of epics) {
     const childLevels = epic.children.map((child) => child.priority).filter(isPriority);
     let target: Priority;
@@ -229,7 +233,9 @@ export function rankIssues(
       reason = `Caller level tests give ${target}; ${judgment.reason}`;
     }
     if (epic.priority !== target) {
-      if (target === "Urgent" && countsTowardEpicLimit(epic.labels)) promotions.add(epic.number);
+      if (target === "Urgent" && countsTowardEpicLimit(epic.labels)) {
+        promotions.set(epic.number, epic);
+      }
       moves.push({
         number: epic.number,
         title: epic.title,
@@ -245,7 +251,7 @@ export function rankIssues(
   if (promotions.size && occupied + promotions.size > limitPerRepo) {
     notices.push(
       `Urgent Epic limit in ${repo}: ${occupied} of ${limitPerRepo} occupied. Choose among ${
-        [...promotions].map((n) => "#" + n).join(", ")
+        [...promotions.values()].map((epic) => issueCitation(repo, epic)).join(", ")
       } before promotion.`,
     );
     for (let i = moves.length - 1; i >= 0; i--) {

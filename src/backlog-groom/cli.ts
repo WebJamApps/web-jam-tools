@@ -2,7 +2,7 @@ import { parseArgs } from "@std/cli/parse-args";
 import { type CommandRunner } from "../shared/repos.ts";
 import { urgentEpicLimit } from "../shared/priority_settings.ts";
 import { readRepository } from "./github.ts";
-import { type Judgment, rankIssues, type RankResult } from "./rank.ts";
+import { issueCitation, type Judgment, rankIssues, type RankResult } from "./rank.ts";
 import { readSnapshot, repositoryFacts } from "./snapshot.ts";
 
 interface CliOptions {
@@ -31,9 +31,7 @@ export function formatReport(result: RankResult): string {
   ];
   for (const move of result.moves) {
     lines.push(
-      `${result.repo}#${move.number} "${move.title.replace(/[\r\n]/g, " ")}" | ${
-        move.from ?? "unset"
-      } | ${move.to} | ${move.reason}`,
+      `${issueCitation(result.repo, move)} | ${move.from ?? "unset"} | ${move.to} | ${move.reason}`,
     );
   }
   if (!result.moves.length) lines.push("No Priority moves proposed.");
