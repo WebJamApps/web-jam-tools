@@ -2889,6 +2889,7 @@ for (const tool of QUESTION_HOSTS) {
         "Use Terra for **PR 1** or **PR 2**",
         // The number and the link name different pull requests.
         `Use Terra for [PR 2](https://github.com/${ORDERED_REPO}/pull/1)`,
+        "For 1 change the fixer to Luna",
         // The link's label leaves a choice.
         `Use Terra for [PRs 2 (or 1)](https://github.com/${ORDERED_REPO}/pull/2)`,
       ]
@@ -2910,6 +2911,7 @@ for (const tool of QUESTION_HOSTS) {
         "For PR 2 use Terra",
         "Use Terra for PR 2 in 1 to 2 hours",
         "Use Terra for PR 2 with 1 retry",
+        "Use Terra for PR 2 and do 1 more test",
         "web-jam-tools#2 goes to Terra",
         "Terra, same as PR 1",
         "use Terra once PR 1 is merged",

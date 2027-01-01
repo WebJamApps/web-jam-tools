@@ -15,6 +15,7 @@ import { DirectorRefusal } from "./identity.ts";
 import { invocationDigest } from "./invocation.ts";
 import { plainQuestion } from "./question_reply.ts";
 import { choices, repeatsQuestion, showsNames } from "./question_wording.ts";
+import { withoutAmounts } from "./reply_amounts.ts";
 import { WORKER_LABELS } from "./urgent_selection.ts";
 import {
   clarifying,
@@ -86,61 +87,13 @@ const targetOf = ({ pullRequest, assignment }: PendingQuestion): string | undefi
     ? `pr:${pullRequest.repository}#${pullRequest.number}`.toLowerCase()
     : assignment?.toLowerCase();
 
-/** One number or a range, as in "1 to 2", "1-2" or "between 1 and 2". */
-const AMOUNTS = String.raw`\d+(?:\s*(?:to|or|through|[-–—/]|(?<=\bbetween\s+\d+\s+)and)\s*` +
-  String.raw`(?:\d+|two|three|four|five|more|so)\b)*(?:\s+and\s+a\s+half\b)?`;
-/** Words that can stand between a number and what it counts. */
-const COUNT_GAP = String.raw`(?:\s*-\s*|\s+)(?:(?:more|extra|additional|full|whole|single|small|` +
-  String.raw`short|quick|new|last|final|clean|fresh|business|working|failed|separate|different)` +
-  String.raw`[\s-]+){0,2}`;
-/** What only a number counts. Pull requests and issues are left out, because they are work. */
-const UNITS = `(?:(?:${
-  [
-    "min(?:ute)?|hour|hr|day|night|week|weekend|month|year|percent|dollar|token",
-    "commit|file|line|change|comment|question|thing|reason|step|round|turn",
-    "worker|helper|agent|model|reviewer|person|session|terminal|tab",
-    "error|failure|warning|bug|conflict|finding|suggestion",
-  ].join("|")
-})s?|secs?|seconds|h|am|pm|a\\.m|p\\.m|o['’]clock)`;
-/** What a number counts or a pull request does, as in "with 1 retry" and "let 1 retry". */
-const ACTS = "(?:run|test|review|fix|build|check|push|pass|merge|attempt)";
-const MONTHS = "(?:(?:jan|febr?)(?:uary)?|mar(?:ch)?|apr(?:il)?|june?|july?|aug(?:ust)?|" +
-  "(?:sept?|octo?|nov|dec)(?:(?:em)?ber)?)";
-const UNIT_COUNT = String.raw`${AMOUNTS}${COUNT_GAP}${UNITS}\b`;
-const ACT_COUNT = String.raw`1${COUNT_GAP}(?:${ACTS}|(?:re)?try)\b`;
-/** What makes the number after it the work itself, as in "let 1 run" or "give 1 more time". */
-const ACTS_ON = String.raw`\b(?:let|have|make|give|assign|send|hand|do|does|can|could|should|` +
-  String.raw`will|would|must|may|allow(?=\s+\d+\s+more\s+time\b))\s+`;
-const CLAUSE_START = String.raw`(?:^|[.,;:!?()/|\n–—]|\b(?:and|but|or|then|so))\s*`;
-/** An amount, a time or a numbered thing other than work, as in "1 to 2 hours" or "tab 1". */
-const AMOUNT = new RegExp(
-  String.raw`(?<![\w.:#-])(?:${
-    [
-      // "Move 1 to 2 days from now" is about pull request 1.
-      String.raw`(?<!\b(?:move|delay|shift|push|bump)\s+(?=\d+\s+to\b))${UNIT_COUNT}`,
-      `(?<!${ACTS_ON})${ACT_COUNT}`,
-      String.raw`(?<!${ACTS_ON})(?:\d+\s+(?:more|of)|1\s+time|\d+\s+times(?!\s+out\b))\b`,
-      // "2 first and 1 second" puts them in order.
-      String.raw`(?<=\b(?:in|within|wait|another)\s+)1\s+(?:second|go)\b`,
-      // "2 runs on Terra" can start a clause about pull request 2, and so can any "1 runs".
-      `(?<!${CLAUSE_START})${AMOUNTS}` +
-      String.raw`(?<!\b1)${COUNT_GAP}(?:${ACTS}e?s|(?:re)?tries)\b`,
-      String.raw`\d+\s+${MONTHS}\b`,
-      String.raw`\d+/\d+/\d{2,4}\b`,
-    ].join("|")
-  })|` +
-    String.raw`\b(?:tab|window|pane|step|phase|part|round|version|tier|level|priority|effort|` +
-    String.raw`line|section|may|${MONTHS})\.?\s+\d+\b`,
-  "gi",
-);
-
 /**
  * Pull requests and issues that a text names, with any more numbers listed after one. A link counts
  * whole, from any label or scheme in front of it to the page or comment at its end.
  */
 const NAMED = new RegExp(
   String
-    .raw`(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[(?<label>[^[\]\n]{0,300})\]\()?(?:https?://)?(?:www\.)?github\.com/(?<url>[\w.-]+/[\w.-]+)/(?<path>pull|issues)/(?<a>\d+)(?:/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?(?:\s+"[^"\n]*"(?=\)))?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)(?:\s*|(?<=(?:^|[^\w./-])(?:PRs?|issues?))-)(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?(?!${UNIT_COUNT}|${ACT_COUNT})\d+)*)|(?<repo>\w[\w.-]*(?:/[\w.-]+)?)#(?<b>\d+)`,
+    .raw`(?:\b(?:PR|pull request|issue)\s+)?(?:<|\[(?<label>[^[\]\n]{0,300})\]\()?(?:https?://)?(?:www\.)?github\.com/(?<url>[\w.-]+/[\w.-]+)/(?<path>pull|issues)/(?<a>\d+)(?:/[\w/-]+)?(?:\?[\w=&%-]+)?(?:#[\w-]+)?(?:\s+"[^"\n]*"(?=\)))?[>)]?|(?:\b(?<kind>PRs?|pull requests?|issues?)(?:\s*|(?<=(?:^|[^\w./-])(?:PRs?|issues?))-)(?:numbers?\s*)?#?|(?<![\w.-])#)(?<c>\d+)(?<more>(?:\s*(?:,|and|or|&|to|through|-)+\s*#?\d+)*)|(?<repo>\w[\w.-]*(?:/[\w.-]+)?)#(?<b>\d+)`,
   "gi",
 );
 
@@ -498,7 +451,7 @@ const PLAIN_NUMBER = /(?<![\w.:#$]|\w-)(?<!^\s*(?=\d+[.)]\s))\d+\b(?!\s*(?:[%:]\
 
 /** The numbers that can name work on their own, and where they stand. */
 function plainNumbers(text: string): { number: number; start: number; end: number }[] {
-  const words = text.replace(NAMED, blank).replace(AMOUNT, blank);
+  const words = text.replace(NAMED, blank);
   const named = spans(text).map(({ start }) => start);
   return [...words.matchAll(PLAIN_NUMBER)].filter(({ index }) => {
     const before = words.slice(0, index);
@@ -511,13 +464,14 @@ function plainNumbers(text: string): { number: number; start: number; end: numbe
 }
 
 /**
- * A reply as its checks read it: without formatting or the question's own choices. A link whose
+ * A reply as its checks read it: without formatting, the question's own choices or amounts. A link whose
  * label names more or other work than the link becomes plain text, with the link after its own
  * number. Its label then means what the same words mean anywhere else.
  */
 function wordsOf({ text }: JoshMessage, { question, open }: ReplyEvidence): string {
   const targets = [targetOf(question), ...open.map(({ target }) => target)];
-  return withoutChoices(unformatted(text), question.text).replace(NAMED, (...match) => {
+  const words = withoutAmounts(withoutChoices(unformatted(text), question.text));
+  return words.replace(NAMED, (...match) => {
     const [name] = match, { label, url } = match.at(-1) as Record<string, string | undefined>;
     if (!label || !url) return name;
     const at = name.indexOf("["), [link] = /[^\s)]+/.exec(name.slice(at + label.length + 3))!;

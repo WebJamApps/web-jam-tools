@@ -642,6 +642,17 @@ Deno.test("an amount, a time or a numbered thing is no other pull request", () =
     "and push 1 commit",
     "and delay 1 hour",
     "and try 1 more time",
+    "and do 1 more test",
+    "and do 1 more review",
+    "and do 1 test",
+    "and run 1 more test",
+    "and make 1 change",
+    "with 1 change",
+    "with 1 comment on the review",
+    "in 1 commit",
+    "and allow 1 more retry",
+    "and allow 1 more test",
+    "and use 1 worker for it",
     "and wait 1 second",
     "after 1 test run",
     "with 1 extra review",
@@ -691,6 +702,14 @@ Deno.test("an amount, a time or a numbered thing is no other pull request", () =
     "Use Terra for PR 2 and 1 should wait",
     "Use Terra for PR 2, hold PR-1",
     "Use Terra for PR 2 and 1 PR",
+    "For 1 change the fixer to Luna",
+    "For 1 comment on the review",
+    "In 1 change the fixer to Luna",
+    "Use Terra for PR 2. For 1 retry on Luna",
+    "Use Terra for PR 2 and have 1 review it",
+    "Use Terra for PR 2 and give 1 more review",
+    "Use Terra for PR 2 and do 1 more time",
+    "Use Terra for PR 2 and do 1 more carefully",
     "Hold 1 and use Terra for PR 2 in 2 hours",
   ]);
   // A direct answer for the earlier question can hold an amount too.
@@ -712,6 +731,8 @@ Deno.test("numbers with four digits are read the same way", () => {
   check([2], [
     "Use Terra for PR 2692 in 1 to 2 hours",
     "Use Terra for PR 2692 with 1 retry",
+    "Use Terra for PR 2692 with 1 change",
+    "Use Terra for PR 2692 and do 1 more test",
     `Use Terra for ${link("PR 2692: wait 2 or 3 minutes")}`,
   ], [2681, 2692]);
   check([], [
@@ -720,6 +741,38 @@ Deno.test("numbers with four digits are read the same way", () => {
     `Use Terra for ${link("PRs 2692 vs 2681")}`,
     "Use Terra for PR 2692 and hold 2681",
     "Use Terra for PR 2692, 2681 runs on Luna",
+    // One thing takes the singular, so none of these numbers counts the word after it.
+    ...[
+      "change the fixer to Luna",
+      "comment on the review",
+      "commit the fix",
+      "file an issue",
+      "question the reviewer",
+      "model Luna",
+      "line up Luna",
+      "turn to Luna",
+      "retry on Luna",
+      "test with Luna",
+      "review first",
+      "step back",
+    ].flatMap((order) =>
+      [
+        "For =",
+
+        "In =",
+        "On =",
+        "Use Terra for 2692. For =",
+        "Use Terra for PR 2692 and on =",
+      ]
+        .map((lead) => `${lead.replace("=", "2681")} ${order}`)
+    ),
+    "Use Terra for PR 2692 and give 2681 more hours",
+    "Use Terra for PR 2692 and give 2681 more retries",
+    "Use Terra for PR 2692 and limit 2681 to 2 hours",
+    "Use Terra for PR 2692 and keep 2681 to 1 retry",
+    "Use Terra for PR 2692 and do 2681 more carefully",
+    "Use Terra for PR 2692. For 2681 more tests are needed",
+    "Use Terra for PR 2692, and 2681 changes the same file",
   ], [2681, 2692]);
 });
 
