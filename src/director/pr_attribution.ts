@@ -612,6 +612,7 @@ async function provenRange(
   const claim = statedRange(body, commit);
   if (claim === undefined) return first ? commits : undefined;
   if (claim === "unproven") return undefined;
+  if (claim.whole && !first) return undefined;
   const { start, author } = claim;
   const starts = [base, ...reviewedIds].flatMap((id, index) => id?.startsWith(start) ? index : []);
   if (starts.length > 1) return undefined;
@@ -629,6 +630,7 @@ async function provenRange(
       return undefined;
     }
   }
+  if (claim.whole && range.length !== commits.length) return undefined;
   // A review of one model's work proves nothing about another model's commits in that range.
   if (author === undefined) return range;
   const claimed = modelIdentity(author);

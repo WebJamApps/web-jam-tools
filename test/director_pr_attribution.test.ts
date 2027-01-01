@@ -752,11 +752,16 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           "Rechecked all five findings.",
           "Only the guard changed.",
           "Fixed: quotes. Skipped pages now count.",
+          "Fixed: quotes. skipped_pages now count.",
+          "Fixed: quotes. `_skipped_` stays literal in code.",
           "Fixed: left the index untouched.",
         ].map((extra) => scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ ${extra}`)),
-        ...["Only the guard changed.", "Reviewed all three commits."].map((scope) =>
-          scoped(scope, `- ✅ Reviewed ${whole}.`)
-        ),
+        ...[
+          "Only the guard changed.",
+          "Only the review_range_guard changed.",
+          "Reviewed all three commits.",
+          `Reviewed all commits from \`${short(T1)}\` through \`${short(C)}\`.`,
+        ].map((scope) => scoped(scope, `- ✅ Reviewed ${whole}.`)),
       ]
     ) {
       const result = await check([review(A, NEON), item]);
@@ -798,6 +803,9 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
           "Mostly reviewed the tests.",
           "Only verified the tests.",
           "Skipped the tests.",
+          "_Skipped the tests._",
+          "_Skipped_ the tests.",
+          "__Skipped__ the tests.",
           "Left the tests out.",
           "The tests were skipped.",
           "The code fits; only read the tests.",
@@ -814,6 +822,14 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped("Checked the tests.", `- ✅ Reviewed ${whole}.`),
         scoped("The tests were reviewed.", `- ✅ Reviewed ${whole}.`),
         scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. Skipped the tests.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. _Skipped the tests._`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ **Fixed: quotes.** _Skipped_ the tests.`),
+        scoped(fits, `- ✅ Reviewed ${whole}.\n- ✅ Fixed: quotes. _I did not read the tests._`),
+        scoped(
+          `Reviewed all commits after \`${short(B)}\` through \`${short(C)}\`.`,
+          `- ✅ Reviewed ${whole}.`,
+        ),
+        scoped(`First review of the full change from \`${short(T1)}\` through \`${short(C)}\`.`),
         // A second Scope row is never ignored, whichever comes first.
         scoped(`Reviewed ${whole}.\n- **Scope**: ✅ Reviewed Terra's fix from ${whole}.`),
         scoped(`Reviewed Terra's fix from ${whole}.\n- **Scope**: ✅ Reviewed ${whole}.`),
@@ -870,7 +886,9 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         `Reviewed all three commits through \`${short(C)}\`.`,
         `Reviewed the full change at \`${short(C)}\`.`,
         `First review of the full change from \`${short(T1)}\` through \`${short(C)}\`.`,
+        `Reviewed all commits after \`${short(T1)}\` through \`${short(C)}\`.`,
         "All commits were reviewed.",
+        "Only the review_range_guard changed.",
         "Checked against the messaging design.",
         "Limited to the label tool and its tests.",
         "A newer, verified request can add the order.",
@@ -888,12 +906,23 @@ Deno.test("a review gets credit only for the commits that it clearly says it rea
         scoped("Reviewed everything except the tests."),
         scoped("Only reviewed the tests."),
         scoped("Skipped the tests."),
+        scoped("_Skipped the tests._"),
+        scoped("_Skipped_ the tests."),
+        scoped("__Skipped__ the tests."),
+        scoped(`_Skipped \`${short(B)}\`._`),
         scoped("The tests were reviewed."),
         scoped("First review, covering the tests."),
         scoped("Reviewed the fix."),
         scoped("Focused on the tests."),
         scoped(`${fits}\n  - I only reviewed the tests.`),
         scoped(`Reviewed all commits through \`${short(B)}\`.`),
+        scoped(`Reviewed all commits after \`${short(B)}\` through \`${short(C)}\`.`),
+        scoped(`Reviewed all commits since \`${short(B)}\` up to \`${short(C)}\`.`),
+        scoped(`Reviewed all commits from \`${short(B)}\` through \`${short(C)}\`.`),
+        scoped(`Reviewed all commits after \`${short(A)}\` through \`${short(C)}\`.`),
+        scoped(`All commits were reviewed after \`${short(B)}\` through \`${short(C)}\`.`),
+        scoped(`Reviewed all commits after \`${short(C)}\`.`),
+        scoped(`Reviewed all commits from \`0123456789abcdef\` through \`${short(C)}\`.`),
         scoped(fits, "- ✅ Earlier commits retain their prior review."),
       ]
     ) {
