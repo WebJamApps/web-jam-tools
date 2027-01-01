@@ -2,8 +2,8 @@
 import { requireOwnedRun } from "./authority.ts";
 import { readCodexBalances } from "./codex_capacity.ts";
 import { codexEfforts } from "./effort.ts";
-import { type HumanMessage, readHumanMessages } from "./human_messages.ts";
-import { invocationDigest } from "./invocation.ts";
+import { type HumanMessage, readHumanMessages, skillCallIn } from "./human_messages.ts";
+import { invocationDigest, namesResume } from "./invocation.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { inspectOperatorCapacity } from "./operator_capacity.ts";
 import { assessedPrContributors, type PrAttributionSource } from "./pr_attribution.ts";
@@ -435,13 +435,11 @@ export async function checkPreparedRepairReassignment(
   const messages = await readMessages();
   const matches = messages.filter((item) => item.messageId === request.messageId);
   const resume = (message: HumanMessage) => {
-    const text = message.text.trim().toLowerCase();
-    return [
-      "$director resume",
-      `/director resume`,
-      `$director resume ${runId.toLowerCase()}`,
-      `/director resume ${runId.toLowerCase()}`,
-    ].includes(text);
+    const call = skillCallIn(message);
+    if (!call) return false;
+    const director = call.name === "director" ||
+      (call.name === "webjam-tasks:director" && call.text.trimStart().startsWith("/"));
+    return director && namesResume(call, runId, true);
   };
   const position = messages.findIndex((item) => item.messageId === request.messageId);
   if (

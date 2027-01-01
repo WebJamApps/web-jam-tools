@@ -392,7 +392,7 @@ export function invocationMatchesScope(args: string, scope: RunScope): boolean {
 
 /** A new session/invocation must expressly resume the selected run; bare resume is unique-only. */
 export function namesResume(
-  invocation: DirectorInvocation,
+  invocation: Pick<DirectorInvocation, "arguments">,
   runId: string,
   unique: boolean,
 ): boolean {
