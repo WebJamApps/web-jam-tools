@@ -1322,6 +1322,57 @@ const handoverCases: Array<[question: string | null, message: string, saved: num
   [offerThree, "yes, maybe 13", [11, 12]],
   [offerThree, "yes, except 11 and 13", [12]],
   ["Hand over drafts 11 and 12?", "yes, and 13 too", [11, 12, 13]],
+  // Unfamiliar qualifications hold only the mentioned draft while plain yes covers the rest.
+  [offerThree, "yes, but draft 13 isn't ready", [11, 12]],
+  [offerThree, "yes, but #13 isn't ready", [11, 12]],
+  [offerThree, "yes, draft 13 needs more work first", [11, 12]],
+  [offerThree, "yes, I have unpushed changes in draft 13", [11, 12]],
+  [offerThree, "yes, but 13 isn't ready", [11, 12]],
+  [offerThree, "yes, but I'm still working on 13", [11, 12]],
+  [offerThree, "yes, I still need 13", [11, 12]],
+  [offerThree, "yes, apart from 13", [11, 12]],
+  [offerThree, "yes, other than 13", [11, 12]],
+  [offerThree, "yes, without 13", [11, 12]],
+  [offerThree, "everything but 13", [11, 12]],
+  // Subset selections hold unmentioned drafts.
+  [offerThree, "go ahead with 11 and 12", [11, 12]],
+  [offerThree, "do 11 and 12", [11, 12]],
+  [offerThree, "Director can have 11 and 12", [11, 12]],
+  [offerThree, "yes, take 11 and 12 and skip 13", [11, 12]],
+  [offerThree, "hand over 11 and 12 but not 13", [11, 12]],
+  // Replies that approve nothing hold every offered draft.
+  [offerThree, "wait, I'm still working on them", []],
+  [offerThree, "keep them for now", []],
+  [offerThree, "I'm not sure", []],
+  [offerThree, "hold on, let me check them first", []],
+  [offerThree, "I'd rather finish them myself", []],
+  [offerThree, "maybe tomorrow", []],
+  [offerThree, "ok, wait, I'm still working on them", []],
+  [offerThree, "yes, hold on, let me check them first", []],
+  // Coordinator questions with status prose, code spans, quotes, and bold numbers.
+  ["Draft 11 is on hold with its author. Hand it over?", "yes", [11]],
+  ["Draft 11 is still with its author. Hand it over?", "yes", [11]],
+  [
+    'web-jam-tools#11 "Calendar fix" is on hold with its author, Neon. Should Director take it over?',
+    "yes",
+    [11],
+  ],
+  [
+    `web-jam-tools#11 "${instructionTitle}" is on hold with its author, Neon. Should Director take it over?`,
+    "yes",
+    [11],
+  ],
+  ["Hand over `web-jam-tools#11`?", "yes", [11]],
+  ["Hand over **11**, **12** and **13**?", "yes", [11, 12, 13]],
+  ['Hand over "#11" and "#12"?', "yes", [11, 12]],
+  [null, "hand over `web-jam-tools#11` and `web-jam-tools#12`", [11, 12]],
+  [offerThree, "yes, **11** and **12**", [11, 12]],
+  // Deliberately odd phrases verify the hold-by-default fallback.
+  [offerThree, "yes, draft 13 is wearing a funny hat", [11, 12]],
+  [offerThree, "yes, 13 belongs to Tuesday", [11, 12]],
+  [offerThree, "yes, regarding 13, check with Maria", [11, 12]],
+  [offerThree, "banana pancakes", []],
+  [offerThree, "ask me again after lunch", []],
 ];
 
 for (const hostTool of QUESTION_HOSTS) {
@@ -1343,6 +1394,24 @@ for (const hostTool of QUESTION_HOSTS) {
         const saved = (await at.record()).draftHandovers ?? [];
         assertEquals(saved.map((item) => item.number), expected, message);
         if (message === "yes, maybe 13") assertStringIncludes(result.held[0].reason, "ask Josh");
+      });
+    }
+    // Verify correct subset fits ([11, 12]) also save [11, 12] when draft 13 is qualified.
+    for (const message of ["yes, but draft 13 isn't ready", "yes, but #13 isn't ready"]) {
+      await withDirectorFixture(async (fx) => {
+        const at = await multiHandoverFixture(fx, hostTool);
+        await at.host.show(offerThree);
+        const messageId = await at.host.say(message);
+        const { digest, questions } = await at.challenge();
+        await at.attest({
+          digest,
+          messageId,
+          fits: [11, 12],
+          several: true,
+          question: questions.at(-1)!.digest,
+        });
+        const saved = (await at.record()).draftHandovers ?? [];
+        assertEquals(saved.map((item) => item.number), [11, 12], `fits [11, 12]: ${message}`);
       });
     }
   });

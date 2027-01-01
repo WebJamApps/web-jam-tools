@@ -345,8 +345,12 @@ const AUTHOR_GENERIC_WORDS = new Set(["code", "gpt", "pro", "high", "low", "medi
 
 const draftKey = (ref: DraftRef) => ref.repository.toLowerCase() + "#" + ref.number;
 
+const PURE_DRAFT_REF =
+  /^(?:((?:https?:\/\/|github\.com\/)\S+)|((?:[\w.-]+\/)?[\w.-]+#\d+)(?:\s+["“][^"”\n]+["”])?|((?:pr|draft)\s*#?\d+|#\d+|\d+))$/i;
+
 // Match the longest complete title first. Keep its identity, but never interpret
 // instructions, numbers or exclusions inside a title or quotation as the operator's.
+// Preserve draft references written in code, quotation marks or bold emphasis.
 function protectTitles(message: string, refs: DraftRef[]) {
   const titles = new Map<string, string[]>();
   for (const ref of refs) {
@@ -358,13 +362,21 @@ function protectTitles(message: string, refs: DraftRef[]) {
   }
   const labels: string[][] = [];
   const token = (keys: string[]) => "\uFFFC" + (labels.push(keys) - 1) + "\uFFFC";
-  let text = message.toLowerCase().replaceAll("\uFFFC", " ").replace(
-    /"([^"\n]*)"|“([^”\n]*)”|(?<!\w)'([^'\n]*)'(?!\w)|‘([^’\n]*)’|\x60([^\x60\n]*)\x60/g,
-    (quote) => {
-      const keys = titles.get(quote.slice(1, -1).trim());
-      return keys ? token(keys) : " ";
-    },
-  );
+  let text = message.toLowerCase().replaceAll("\uFFFC", " ")
+    .replace(/\*\*([^*\n]+?)\*\*/g, "$1")
+    .replace(/__([^_\n]+?)__/g, "$1")
+    .replace(/(?<!\w)\*([^*\s\n][^*\n]*?)\*(?!\w)/g, "$1")
+    .replace(
+      /"([^"\n]*)"|“([^”\n]*)”|(?<!\w)'([^'\n]*)'(?!\w)|‘([^’\n]*)’|\x60([^\x60\n]*)\x60/g,
+      (quote) => {
+        const inner = quote.slice(1, -1).trim();
+        const keys = titles.get(inner);
+        if (keys) return token(keys);
+        const ref = PURE_DRAFT_REF.exec(inner);
+        if (ref) return ref[1] ?? ref[2] ?? ref[3];
+        return " ";
+      },
+    );
   for (const [title, keys] of [...titles].sort(([a], [b]) => b.length - a.length)) {
     let start = 0;
     while (start < text.length) {
@@ -384,74 +396,185 @@ function protectTitles(message: string, refs: DraftRef[]) {
 }
 
 const LIST_JOIN = /^(?:[,/&]|(?:,\s*)?(?:and|or|plus|&))$/;
-const DRAFT_INTRO =
+const QUESTION_INTRO =
   /\b(?:(?:prs?|drafts?)(?:\s+(?:numbers?|on hold))?|hand\s+over|take(?:\s+over)?|only|just|yes,?\s+(?:to|and|also|plus|add))\s*:?\s*$/;
 const EXCLUSION =
-  /\b(?:except(?:\s+for)?|all\s+but|not|skip|exclude|drop|leave(?:\s+out)?|keep|hold|wait\s+on|(?:don['’]?t|do\s+not|never)\s+(?:hand|take)(?:\s+over)?)\s*(?:the\s+)?(?:drafts?|prs?)?\s*$/;
+  /\b(?:except(?:\s+for)?|all\s+but|everything\s+but|apart\s+from|other\s+than|without|not|skip|exclude|drop|leave(?:\s+out)?|keep|(?<!\bon\s)hold|wait\s+on|(?:don['’]?t|do\s+not|never)\s+(?:hand|take|do|touch|pick\s+up)(?:\s+over)?)\s*(?:the\s+)?(?:drafts?|prs?)?\s*:?\s*$/;
+const RETAINED_AFTER =
+  /^(?:(?:is|are|stays?|remains?)\s+)?(?:still\s+)?(?:mine|with\s+(?:me|its\s+author|their\s+authors?)|on\s+hold)\b/;
+const COUNT_UNIT =
+  /^(?:tests?|commits?|files?|lines?|items?|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|bytes?|kb|mb|gb|errors?|warnings?|failures?|bugs?|rounds?|passes?|percent|%)\b/;
 const NEGATIVE_REPLY = /^(?:no|nope|nah|not|don['’]?t|do not|never)\b/;
-const ADDITION = /^(?:yes|yeah|ok(?:ay)?|all(?: of them)?)\s*,?\s*(?:and|plus|also|add)\b/;
+const ADDITION =
+  /^(?:yes|yeah|yep|yup|ok(?:ay)?|sure|all(?: of them)?|everything)\s*,?\s*(?:and|plus|also|add)\b/;
+const AFFIRMATIVE_OFFER =
+  /^(?:yes|yeah|yep|yup|sure|approved?|sounds\s+good|go\s+ahead|go\s+for\s+it|(?:just\s+)?do\s+it|(?:(?:just|please)\s+)*(?:hand|take)\s+(?:them|it|those|all(?:\s+of\s+them)?)\s+over|(?:(?:just|please)\s+)*take\s+(?:them|it|those|all(?:\s+of\s+them)?)|all(?:\s+of\s+them)?|everything|both(?:\s+of\s+them)?|director\s+can\s+(?:have|take(?:\s+over)?)\s+(?:them|it|those|all(?:\s+of\s+them)?)|(?:the\s+)?(?:first|second|third|fourth|fifth|last)\s+one|(?:option|choice)\s+\d+)\b/;
+const OK_OFFER =
+  /^ok(?:ay)?(?:\s*(?:[.,!?]*|\s*,?\s*(?:please|thanks?|thank\s+you)[.!?]*)$|\s*,?\s*(?:yes|yeah|yep|yup|sure|go\s+ahead|go\s+for\s+it|all|everything|both|but|except|and|plus|also|just|only|hand|take|do|sounds\s+good|approved?)\b)/;
+const POSITIVE_ACTION_INTRO =
+  /(?:^|[,;.!?\n]|\b(?:and|but)\b)\s*(?:(?:yes|yeah|yep|yup|ok(?:ay)?|sure|no|nope|nah)[, ]+)?(?:(?:please|just|only)\s+)*(?:(?:hand|take)\s+over|take|pick\s+up|go\s+ahead\s+with|proceed\s+with|do|approve|allow|include|add|give\s+director|director\s+can\s+(?:have|take(?:\s+over)?))(?:\s+(?:the|a|for|of|on|hold|numbers?|drafts?|prs?|(?!(?:not|except|without|but|skip|drop|keep|leave|maybe|unsure)\b)[\w'-]+)){0,6}\s*:?\s*$/;
+const DIRECT_SELECTION_INTRO =
+  /^(?:(?:yes|yeah|yep|yup|ok(?:ay)?|sure)(?:,\s*|\s+)(?:to|and|plus|also|add|only|just|but\s+(?:only|just))|(?:yes|yeah|yep|yup|ok(?:ay)?|sure),|(?:no|nope|nah),?\s+(?:only|just)|,\s*(?:only|just)|(?:only|just)|(?:the\s+)?(?:drafts?|prs?)(?:\s+numbers?)?|)\s*(?:(?:the\s+)?(?:drafts?|prs?)(?:\s+numbers?)?)?\s*:?\s*$/;
+const POSITIVE_TAIL =
+  /^(?:$|[.,;!?]|\b(?:but|except|without|apart\s+from|other\s+than)\b|\band\s+(?:skip|drop|leave|keep|hold|exclude|not|don['’]?t|do\s+not|hand|take|go\s+ahead)\b|(?:draft|pr|(?:to|for)\s+director|now|please|too|as\s+well|only|thanks?|thank\s+you)(?:\s+(?:draft|pr|(?:to|for)\s+director|now|please|too|as\s+well|only|thanks?|thank\s+you))*\s*(?:$|[.,;!?]|\b(?:but|except|without|apart\s+from|other\s+than)\b|\band\s+(?:skip|drop|leave|keep|hold|exclude|not|don['’]?t|do\s+not|hand|take|go\s+ahead)\b))/;
+const OFFER_HESITATION =
+  /(?<!\b(?:don['’]?t|do\s+not|never)\s)\b(?:hold\s+on|not\s+sure|unsure|maybe\s+(?:later|tomorrow)|let\s+me\s+check|still\s+working\s+on\s+them|keep\s+them)\b/;
 
-// A number introduced as a draft, or continuing a list, needs no particular
-// following word. Only an unintroduced number needs evidence of a direct answer.
-function draftSelection(message: string, refs: DraftRef[], crossRepo: (n: number) => boolean) {
+interface RefItem {
+  start: number;
+  end: number;
+  keys: string[];
+  numbered: boolean;
+}
+
+interface RefGroup {
+  start: number;
+  end: number;
+  before: string;
+  after: string;
+  items: RefItem[];
+}
+
+function isPositiveApproval(text: string): boolean {
+  if (NEGATIVE_REPLY.test(text) || OFFER_HESITATION.test(text)) return false;
+  if (OK_OFFER.test(text)) return true;
+  const trimmed = text.replace(
+    /^(?:(?:ok(?:ay)?|well|actually|sorry|thanks?|thank\s+you|please)[ ,]+)+/,
+    "",
+  );
+  return !NEGATIVE_REPLY.test(trimmed) && AFFIRMATIVE_OFFER.test(trimmed);
+}
+
+// Parse draft references from either a coordinator question (which names offered
+// drafts without treating status prose as exclusions) or an operator reply (where
+// every mentioned draft defaults to unclear/held unless clearly chosen or excluded).
+function draftSelection(
+  message: string,
+  refs: DraftRef[],
+  crossRepo: (n: number) => boolean,
+  mode: "reply" | "question" = "reply",
+) {
   const { text: protectedText, labels } = protectTitles(message, refs);
-  const text = protectedText.replace(/^[ \t]*\d+[.)][ \t]+/gm, "")
-    .trim().replace(/^(?:(?:ok(?:ay)?|well|actually|sorry|thanks?|thank you|please)[ ,]+)+/, "")
+  const rawNormalized = protectedText.replace(/^[ \t]*\d+[.)][ \t]+/gm, "").trim()
     .replace(POSITIVE_NO_PHRASE, "yes");
-  const negative = NEGATIVE_REPLY.test(text);
+  const acceptsOffer = mode === "reply" && isPositiveApproval(rawNormalized);
+  const text = rawNormalized
+    .replace(/^(?:(?:well|actually|sorry|thanks?|thank\s+you|please)[ ,]+)+/, "");
+  const negative = mode === "reply" && NEGATIVE_REPLY.test(text);
   const included = new Set<string>(), excluded = new Set<string>(), unclear = new Set<string>();
   const numbers = new Set<string>();
   const references =
-    /\uFFFC(\d+)\uFFFC|(?:https?:\/\/|github\.com\/)\S+|(?:[\w.-]+\/)?[\w.-]+#\d+\b|(?<![\w.])(?:pr|draft|#)?\d+(?!\w|\.\d)/g;
-  let lastEnd = -1;
-  let group = included;
-  let explicit = false;
+    /\uFFFC(\d+)\uFFFC|(?:https?:\/\/|github\.com\/)\S+|(?:[\w.-]+\/)?[\w.-]+#\d+\b|(?<![\w.])(?:pr|draft)\s*#?\d+(?!\w|\.\d)|(?<![\w.])#?\d+(?!\w|\.\d)/g;
+
+  const items: RefItem[] = [];
   for (const match of text.matchAll(references)) {
     const raw = match[0];
-    const before = text.slice(Math.max(0, lastEnd), match.index).trim();
+    const prevEnd = items.length ? items.at(-1)!.end : 0;
+    const before = text.slice(prevEnd, match.index).trim();
     const after = text.slice(match.index + raw.length).trimStart();
-    const joined = lastEnd >= 0 && LIST_JOIN.test(before);
-    const excluding = EXCLUSION.test(before);
-    const uncertain = /\b(?:maybe|perhaps|unsure about|what about)\s*(?:draft|pr)?$/.test(before) ||
-      /^(?:is\s+)?(?:unclear|maybe|perhaps|not sure|can wait)\b/.test(after);
-    const retained =
-      /^(?:is |stays? |remains? )?(?:still )?(?:mine|with (?:me|its author)|on hold)\b/.test(after);
+    const joined = items.length > 0 && LIST_JOIN.test(before);
     let keys: string[];
+    let numbered = false;
     if (match[1] !== undefined) {
       keys = labels[Number(match[1])];
     } else {
       const link = /^(?:https?:\/\/)?github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/.exec(raw);
       if (!link && raw.includes("/") && !raw.includes("#")) continue;
-      const ref = link ?? /^(?:(?:([\w./-]+)?#)|pr|draft)?(\d+)$/.exec(raw);
+      const ref = link ?? /^(?:(?:([\w./-]+)?#)|(?:pr|draft)\s*#?)?(\d+)$/.exec(raw);
       if (!ref) continue;
       const [, repo, digits] = ref;
-      const direct = (!before || /^yes,?$/.test(before)) &&
-        (!after || /^(?:[,/&.!?;]|\b(?:and|or|plus|too|please|only|as well)\b)/.test(after));
-      if (
-        raw === digits && !joined && !excluding && !retained && !uncertain &&
-        !DRAFT_INTRO.test(before) && !direct
-      ) continue;
       const number = Number(digits);
       keys = refs.filter((item) => {
         const full = item.repository.toLowerCase();
         return item.number === number &&
           (repo ? repo === full || repo === full.split("/").at(-1) : !crossRepo(number));
       }).map(draftKey);
-      for (const key of keys) numbers.add(key);
+      if (raw === digits) {
+        if (mode === "question") {
+          const direct = !before &&
+            (!after || /^(?:[,/&.!?;]|\b(?:and|or|plus|too|please|only|as well)\b)/.test(after));
+          if (!joined && !QUESTION_INTRO.test(before) && !direct) continue;
+        } else {
+          if (!keys.length) continue;
+          if (
+            COUNT_UNIT.test(after) && !joined && !QUESTION_INTRO.test(before) &&
+            !EXCLUSION.test(before)
+          ) continue;
+        }
+      }
+      numbered = true;
     }
-    if (!joined && !(lastEnd >= 0 && !before)) {
-      const positive =
-        /(?:^|[,;.!?\n]|\bbut\b)\s*(?:please\s+)?(?:only|just|hand over|take(?: over)?)\b/.test(
-          before,
-        );
-      group = excluding || (negative && !positive) ? excluded : included;
+    const prev = items.at(-1);
+    if (
+      prev && !before && keys.length === 1 && prev.keys.length === 1 &&
+      prev.keys[0] === keys[0]
+    ) {
+      prev.end = match.index + raw.length;
+      prev.numbered ||= numbered;
+      continue;
     }
-    if (retained) group = excluded;
-    else if (uncertain || keys.length > 1) group = unclear;
-    if (group === included) explicit = true;
-    for (const key of keys) group.add(key);
-    lastEnd = match.index + raw.length;
+    items.push({ start: match.index, end: match.index + raw.length, keys, numbered });
   }
+
+  const groups: RefGroup[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const prev = groups.at(-1);
+    const between = prev ? text.slice(prev.end, item.start).trim() : "";
+    if (prev && LIST_JOIN.test(between)) {
+      prev.items.push(item);
+      prev.end = item.end;
+    } else {
+      groups.push({ start: item.start, end: item.end, before: "", after: "", items: [item] });
+    }
+  }
+  for (let i = 0; i < groups.length; i++) {
+    const prevEnd = i > 0 ? groups[i - 1].end : 0;
+    const nextStart = i + 1 < groups.length ? groups[i + 1].start : text.length;
+    groups[i].before = text.slice(prevEnd, groups[i].start).trim();
+    groups[i].after = text.slice(groups[i].end, nextStart).trim();
+  }
+
+  let explicit = false;
+  for (const group of groups) {
+    for (const item of group.items) {
+      if (item.numbered) {
+        for (const key of item.keys) numbers.add(key);
+      }
+    }
+    if (mode === "question") {
+      for (const item of group.items) {
+        for (const key of item.keys) included.add(key);
+      }
+      continue;
+    }
+    const isExcluded = EXCLUSION.test(group.before) || RETAINED_AFTER.test(group.after);
+    const hasPositiveAction = POSITIVE_ACTION_INTRO.test(group.before);
+    const hasDirectIntro = DIRECT_SELECTION_INTRO.test(group.before);
+    const hasPositiveAfterNegative =
+      /(?:^|[,;.!?\n]|\bbut\b)\s*(?:please\s+)?(?:only|just|hand\s+over|take(?:\s+over)?|go\s+ahead\s+with|do|approve|director\s+can\s+(?:have|take))\b/
+        .test(group.before);
+    const isPositive = !isExcluded &&
+      POSITIVE_TAIL.test(group.after) &&
+      (hasPositiveAction || hasDirectIntro) &&
+      (!negative || hasPositiveAfterNegative);
+
+    let target: Set<string>;
+    if (isExcluded || (negative && !isPositive)) {
+      target = excluded;
+    } else if (isPositive) {
+      target = included;
+    } else {
+      target = unclear;
+    }
+
+    for (const item of group.items) {
+      const dest = item.keys.length > 1 ? unclear : target;
+      if (dest === included) explicit = true;
+      for (const key of item.keys) dest.add(key);
+    }
+  }
+
   const declined = !explicit &&
     (negative ||
       !excluded.size &&
@@ -464,6 +587,7 @@ function draftSelection(message: string, refs: DraftRef[], crossRepo: (n: number
     numbers,
     declined,
     explicit,
+    acceptsOffer,
     addition: ADDITION.test(text),
   };
 }
@@ -884,9 +1008,10 @@ export async function attestDraftHandover(
       });
     }
   }
-  const reply = draftSelection(message.text, refs, reposForNumber);
-  const offered = verifiedQuestion && draftSelection(verifiedQuestion.text, refs, reposForNumber);
-  const acceptsOffer = /^(?:yes|yeah|ok(?:ay)?|all|sure|go ahead)\b/.test(reply.text);
+  const reply = draftSelection(message.text, refs, reposForNumber, "reply");
+  const offered = verifiedQuestion &&
+    draftSelection(verifiedQuestion.text, refs, reposForNumber, "question");
+  const acceptsOffer = reply.acceptsOffer;
   if (reply.declined) throw new DraftHold("Josh's reply declined the handover");
   if (!verifiedQuestion && allowSeveral && !resolved.some((item) => reply.included.has(item.key))) {
     throw new DraftHold(
@@ -968,6 +1093,9 @@ export async function attestDraftHandover(
     } else if (verifiedQuestion && !namedByMessage) {
       if (!namedByQuestion) reason = "the question did not name it";
       else if (reply.explicit && !reply.addition) reason = "Josh's reply did not select it";
+      else if (!acceptsOffer) {
+        reason = "Josh's reply did not approve the handover; ask him to confirm";
+      }
     } else if (!verifiedQuestion && allowSeveral && !namedByMessage) {
       reason = "Josh's message did not name it";
     }
