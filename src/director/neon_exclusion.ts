@@ -1,5 +1,8 @@
 /** The reason an Opus fallback can pass over Neon without an allowance reading.
  * A missing model in a plan, or a coordinator's capacity judgment, is never permission. */
+import { readAgentMessages, UncertainAuthorship } from "../../hooks/lib/agent_messages.ts";
+import { readCodexSession } from "../../hooks/lib/codex_session_reader.ts";
+import { readClaudeRecord } from "./claude_session.ts";
 import { type HumanMessage, readHumanMessages, skillCallIn } from "./human_messages.ts";
 import { invocationDigest, invocationMatchesScope, namesResume } from "./invocation.ts";
 import type { RunRecord } from "./record.ts";
@@ -12,8 +15,33 @@ export interface NeonExclusion {
   provider: boolean;
 }
 
+const mentionsProvider = /\b(?:gemini|neon)\b/i;
 const EXCLUDE = /^(?:please )?(?:(?:do not|don['’]t) use|exclude) gemini(?: for this run)?[.!]?$/i;
 const RESTORE = /^(?:please )?(?:allow|use) gemini again(?: for this run)?[.!]?$/i;
+
+/** Expired delivery coverage cannot grant or lift an exclusion. An older owner whose
+ * entire conversation never mentions this provider has no bearing on this check. */
+async function unrelatedHistory(owner: RunRecord["coordinator"], options: DirectorOptions) {
+  const { sessionId, tool, invocation } = owner;
+  const env = options.env ?? Deno.env.get;
+  const claude = tool === "claude-code";
+  const raw = claude ? (await readClaudeRecord(sessionId, env)).raw : (await readCodexSession({
+    env: (name) => name === "CODEX_THREAD_ID" ? sessionId : env(name),
+  })).text;
+  const history = readAgentMessages(
+    { tool: claude ? "claude" : "codex", session: sessionId },
+    raw,
+    env("HOME") ?? "",
+  );
+  if (history.kind !== "read") return false;
+  const requests = history.turns.filter((t) => t.ref === invocation?.messageId);
+  return requests.length === 1 && requests[0].kind === "uncertain" &&
+    requests[0].reason === "Original entry predates delivery coverage" &&
+    history.turns.every((t) =>
+      !mentionsProvider.test(t.text) &&
+      (t.kind !== "uncertain" || t.reason === "Original entry predates delivery coverage")
+    );
+}
 
 /** Reconstruct only an exact, unqualified operator exclusion. Follow the original request through
  * resumes, stopping at the next skill call in each session. A later explicit change invalidates
@@ -40,7 +68,15 @@ export async function neonExclusion(
     const key = tool + ":" + sessionId;
     let messages = sessions.get(key);
     if (!messages) {
-      messages = await readHumanMessages({ sessionId, tool }, options);
+      try {
+        messages = await readHumanMessages({ sessionId, tool }, options);
+      } catch (error) {
+        if (
+          successor && error instanceof UncertainAuthorship &&
+          await unrelatedHistory(owner, options)
+        ) continue;
+        throw error;
+      }
       sessions.set(key, messages);
     }
     const start = messages.findIndex((m) => m.messageId === invocation.messageId);
@@ -57,7 +93,7 @@ export async function neonExclusion(
       if (
         skillCallIn(message) || next && Date.parse(message.timestamp) >= Date.parse(next.timestamp)
       ) break;
-      if (!/\b(?:gemini|neon)\b/i.test(message.text)) continue;
+      if (!mentionsProvider.test(message.text)) continue;
       if (!(Date.parse(message.timestamp) >= Date.parse(invocation.timestamp))) {
         throw new Error("Cannot establish when the operator changed the model restrictions");
       }

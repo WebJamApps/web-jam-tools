@@ -4,6 +4,7 @@ import { UncertainAuthorship } from "../hooks/lib/agent_messages.ts";
 import { directorCommand } from "../scripts/director.ts";
 import { readConversation } from "../src/director/human_messages.ts";
 import { verifyCoordinator } from "../src/director/identity.ts";
+import { neonExclusion } from "../src/director/neon_exclusion.ts";
 import { readDirectorInvocation } from "../src/director/invocation.ts";
 import {
   attestOperatorAvailability,
@@ -95,6 +96,26 @@ Deno.test("takeover after delivery coverage advances expires the previous coordi
       () => inspectOperatorCapacity(run.runId, "claude-code", options),
       UncertainAuthorship,
     );
+  }));
+
+Deno.test("expired coverage cannot authorize a Gemini exclusion from a prior coordinator", () =>
+  withDirectorFixture(async (fx) => {
+    const claude = new ClaudeSession(fx, SESSION_A);
+    await claude.start();
+    const run = await startRun(EPIC_SCOPE, claude.options());
+    await claude.say("Do not use Gemini.");
+    const later = new Date(Date.now() + 5 * 86400000);
+    await fx.session(SESSION_B, { at: later });
+    await fx.invocation(SESSION_B, `resume ${run.runId}`, later);
+    const options = fx.options(SESSION_B, { now: () => later });
+    await Deno.writeTextFile(
+      join(fx.root, "home", ".claude", "state", "agent-messages", "sent.jsonl"),
+      JSON.stringify({ coverageStart: later.getTime() - 86400000 }) + "\n",
+      { mode: 0o600 },
+    );
+    const resumed = await resumeRun(run.runId, options);
+    assert(resumed.kind === "resumed");
+    await assertRejects(() => neonExclusion(resumed.record, options), UncertainAuthorship);
   }));
 
 Deno.test("a dated exhaustion report still requires original attribution after takeover", () =>
