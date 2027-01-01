@@ -22,7 +22,18 @@ export interface SavedValue {
   changed: boolean;
   /** Whether it is an object that shows the name of every option in it. */
   shown: boolean;
+  /** Whether one of the options that it shows is a command. */
+  command?: boolean;
+  /** The saved value that its own command comes from, if it loads one. */
+  loads?: string;
 }
+
+/** Whether a saved value names a command, or nothing when that cannot be told. */
+export type NamesCommand = (key: string) => boolean | undefined;
+
+/** A program in a command can hold its own strings, so their escapes are read as well. */
+export const unescaped = (text: string): string =>
+  text.replace(/\\n/g, "\n").replace(/\\(["'`])/g, "$1");
 
 interface Declaration {
   name: string;
@@ -51,9 +62,9 @@ const declarations = (masked: string): Declaration[] =>
 const ASSIGNED = /^\s*(?:[-+*/%&|^?<>]*=(?![=>])|\+\+|--)/;
 /** Text or a number. Only a new value can change it. */
 const PLAIN = /^\s*(?:(["'`])(?:\\[^]|(?!\1)[^\\])*\1\s*(?:$|\+)|[\d.]+\s*$|(?:true|false)\s*$)/;
-/** What a command returned, or a copy of some text. Reading one of these hands out no object. */
+/** A command, what one returned, or a copy of some text. Reading these hands out no object. */
 const RESULT_FIELD =
-  /^\.(?:(?:output|exit_code|session_id|cell_id|length)\b(?!\s*[.[(])|(?:trim|slice|split|replace|replaceAll|includes|match|startsWith|endsWith|join)\()/;
+  /^\.(?:(?:cmd|output|exit_code|session_id|cell_id|length)\b(?!\s*[.[(])|(?:trim|slice|split|replace|replaceAll|includes|match|startsWith|endsWith|join)\()/;
 /** What can stand before a value that is only printed or copied. */
 const ONLY_READS =
   /(?:\$\{|\b(?:text|notify|eval|JSON\.stringify|structuredClone|Object\.keys)\()\s*$/;
@@ -82,17 +93,58 @@ function mayChange(
       if (field) return ASSIGNED.test(after.slice(field.length));
       if (/\.\.\.\s*$/.test(before) && /^\s*[,}]/.test(after)) return false;
       if (ONLY_READS.test(before) && /^\s*[,})]/.test(after)) return false;
+      // Joined to other text it is only read.
+      if (/^\s*\+/.test(after)) return false;
       return !reads.some(([start, stop]) => index >= start && index < stop) ||
         !/^\s*(?:$|[,})])/.test(after);
     });
 }
 
+/** A copy of other options, as in `...name`. */
+const COPY = /^\s*\.\.\.\s*/;
+/**
+ * Text that starts a command with a value, after nothing but whole commands, as in
+ * `cd /repo && ${value}`. An `echo` in front of the value would only print it.
+ */
+const STARTS_WITH = new RegExp(
+  "^\\s*(?:`(?:[^\"'`$\\\\#|]*(?:&&|[;\\n]))?\\s*\\$\\{" +
+    "|([\"'])[^\"'`$\\\\#|]*(?:&&|;)\\s*\\1\\s*\\+" +
+    "|(?=[^\"'`]))\\s*" +
+    "((?:load\\(\\s*([\"'`])[^\"'`\\\\\\n]+\\3\\s*\\)|[\\w$]+)(?:\\.cmd)?)" +
+    "\\s*(?:\\}(?=[\\s;&|`])|\\+|$)",
+);
+/** A helper that runs the one value it is given. */
+const HELPER = new RegExp(
+  "^\\s*(?:async\\s*)?\\(?\\s*([\\w$]+)\\s*\\)?\\s*=>[^]*\\bexec_command\\(\\s*(?:\\1|\\{\\s*cmd\\s*:\\s*\\1" +
+    "(?:\\s*,\\s*(?!cmd\\b|command\\b)[\\w$]+\\s*:\\s*[\\w$.]+)*\\s*,?\\s*\\})\\s*\\)",
+);
+/** The name of the option that holds the command. */
+const COMMAND = /(?<![\w$-])(?:cmd|command)["'`\]]*\s*:?$/;
 /** One option of an object, up to where its value starts. Anything else hides the option's name. */
 const OPTION =
   /^(?:\s|\/\/[^\n]*\n|\/\*[^]*?\*\/)*(?!["'`[]*__proto__\b)(?:[\w$]+|(["'])[\w$-]+\1|\[(["'`])[\w$-]+\2\])\s*(?::|$)/;
 /** The name of a saved value, when the text loads all of it and does nothing else with it. */
 const loadedKey = (text: string): string | undefined =>
   /^\s*load\(\s*(["'`])([^"'`\\\n]+)\1\s*\)\s*$/.exec(text)?.[2];
+
+/** Where each option of the object from `from` to `to` stands, if that text is one whole object. */
+function optionsIn(
+  script: string,
+  masked: string,
+  from: number,
+  to: number,
+): [number, number][] | undefined {
+  const open = from + masked.slice(from, to).search(/\S/), options: [number, number][] = [];
+  if (script[open] !== "{") return undefined;
+  for (let at = open + 1;;) {
+    const end = at + expressionAt(masked, at, ",}").length, last = masked[end] === "}";
+    if (end >= to) return undefined;
+    // A comma can also stand after the last option.
+    if (!last || masked.slice(at, end).trim()) options.push([at, end]);
+    if (last) return masked.slice(end + 1, to).trim() ? undefined : options;
+    at = end + 1;
+  }
+}
 
 /**
  * Whether the text from `from` to `to` is one object that shows the name of every option in it. A
@@ -106,21 +158,66 @@ function showsNames(
   to: number,
   known: (key: string) => boolean = () => false,
 ): boolean {
-  const open = from + masked.slice(from, to).search(/\S/);
-  if (script[open] !== "{") return false;
-  for (let at = open + 1;;) {
-    const end = at + expressionAt(masked, at, ",}").length, option = script.slice(at, end);
-    const last = masked[end] === "}";
-    if (end >= to) return false;
-    const copied = loadedKey(option.replace(/^\s*\.\.\./, ""));
-    // A comma can also stand after the last option.
-    if (
-      !OPTION.test(option) && !(copied !== undefined && known(copied)) &&
-      !(last && !masked.slice(at, end).trim())
-    ) return false;
-    if (last) return !masked.slice(end + 1, to).trim();
-    at = end + 1;
+  return !!optionsIn(script, masked, from, to)?.every(([start, end]) => {
+    const option = script.slice(start, end), copied = loadedKey(option.replace(COPY, ""));
+    return OPTION.test(option) || (copied !== undefined && known(copied));
+  });
+}
+
+/** Whether the object from `from` to `to` has an option for the command. */
+const givesCommand = (script: string, masked: string, from: number, to: number): boolean =>
+  !!optionsIn(script, masked, from, to)
+    ?.some(([start, end]) => COMMAND.test(OPTION.exec(script.slice(start, end))?.[0] ?? ""));
+
+/** Where a command comes from: the `load` that gives it, no command at all, or anything else. */
+type Source = { key: string; at: number; sure: boolean } | "none" | undefined;
+
+/**
+ * Finds the `load` that gives the command of the options, or of the text, from `from` to `to`. The
+ * last command in an object is the one that runs. A copy can leave out a command, so beside another
+ * command it counts only when `names` says that it has one.
+ */
+function commandSource(
+  script: string,
+  masked: string,
+  [from, to]: readonly [number, number],
+  reads: readonly [number, number][],
+  names: NamesCommand,
+): Source {
+  const follow = (start: number, end: number) =>
+    commandSource(script, masked, [start, end], reads, names);
+  // Comments are blanked, so that every character keeps its place.
+  const text = script.slice(from, to)
+    .replace(TOKEN, (one) => one.startsWith("/") ? " ".repeat(one.length) : one);
+  const key = loadedKey(text);
+  if (key !== undefined) {
+    const named = names(key);
+    return named === false ? "none" : { key, at: from + text.indexOf("load"), sure: !!named };
   }
+  if (/^[\w$]+$/.test(text.trim())) {
+    const item = declarations(masked).find(({ name, at }) => name === text.trim() && at < from);
+    return item && !mayChange(script, masked, item, to, reads)
+      ? follow(item.from, item.from + expressionAt(script, item.from, ";\n").length)
+      : undefined;
+  }
+  const joined = STARTS_WITH.exec(text);
+  if (joined) {
+    const start = from + joined[0].lastIndexOf(joined[2]);
+    return follow(start, start + joined[2].replace(/\.cmd$/, "").length);
+  }
+  const sources = optionsIn(script, masked, from, to)?.map(([start, end]): Source => {
+    const option = script.slice(start, end), copy = COPY.exec(option)?.[0];
+    if (copy) return follow(start + copy.length, end);
+    const named = OPTION.exec(option)?.[0];
+    if (!named) return undefined;
+    if (!COMMAND.test(named)) return "none";
+    // `{cmd}` stands for `{cmd: cmd}`.
+    const given = follow(named.trimEnd().endsWith(":") ? start + named.length : start, end);
+    return typeof given === "object" ? { ...given, sure: true } : undefined;
+  }).filter((source) => source !== "none");
+  if (!sources?.length) return sources && "none";
+  const last = sources.at(-1);
+  return typeof last === "object" && (last.sure || sources.length === 1) ? last : undefined;
 }
 
 /** What each `store` in a script saves. */
@@ -144,7 +241,16 @@ export function savedValues(script: string): SavedValue[] {
       value += `\n${expressionAt(script, item.from, ";\n")}`;
       changed ||= mayChange(script, masked, item, span[1], reads);
     }
-    return { key, value, sure: writeOrder(script, at, "/") === "before", changed, shown };
+    const source = commandSource(script, masked, span, reads, () => undefined);
+    return {
+      key,
+      value,
+      sure: writeOrder(script, at, "/") === "before",
+      changed,
+      shown,
+      ...(shown ? { command: givesCommand(script, masked, from, to) } : {}),
+      ...(typeof source === "object" ? { loads: source.key } : {}),
+    };
   });
 }
 
@@ -188,4 +294,46 @@ export function showsOptions(script: string, known: (key: string) => boolean): b
     return !!item && shown(item.from, item.from + expressionAt(script, item.from, ";\n").length) &&
       !mayChange(script, masked, item, to, [[from, to]]);
   });
+}
+
+/**
+ * The saved values whose own command a script runs. A value that it only prints, or whose command it
+ * replaces with another one, is left out. So is one that it may have changed.
+ */
+export function ranValues(script: string, names: NamesCommand): Set<string> {
+  // A script can be saved as text.
+  const text = /^\s*(["'`])((?:\\[^]|(?!\1)[^\\])*)\1\s*$/.exec(script)?.[2];
+  if (text !== undefined) return ranValues(unescaped(text), names);
+  const masked = code(script), spans = optionSpans(script, masked);
+  // `eval(load("run"))(load("command"))` runs both.
+  for (const match of masked.matchAll(/\beval\(/g)) {
+    const from = match.index + match[0].length, to = from + expressionAt(script, from, ")").length;
+    spans.push([from, to]);
+    const given = /^\)\s*\(/.exec(masked.slice(to))?.[0];
+    if (given) {
+      const start = to + given.length;
+      spans.push([start, start + expressionAt(script, start, ")").length]);
+    }
+  }
+  // So does a helper that the script keeps in a variable.
+  for (const { name, from } of declarations(masked)) {
+    const helper = expressionAt(script, from, ";\n");
+    if (helper.split("exec_command(").length > 2) continue;
+    if (!/^\s*eval\(/.test(helper) && !HELPER.test(helper)) continue;
+    for (const { index } of masked.matchAll(usesOf(name, "g"))) {
+      const start = index + name.length + 1;
+      if (masked[start - 1] !== "(") continue;
+      spans.push([start, start + expressionAt(script, start, ")").length]);
+    }
+  }
+  const ran = new Map<number, string>();
+  for (const span of spans) {
+    const source = commandSource(script, masked, span, spans, names);
+    if (typeof source === "object") ran.set(source.at, source.key);
+  }
+  const elsewhere = [...script.matchAll(/\bload\(\s*(["'`])(.+?)\1/g)].filter(({ index }) => {
+    const before = masked.slice(0, index);
+    return !ran.has(index) && !ONLY_READS.test(before) && !/\bif\s*\(\s*$/.test(before);
+  }).map((match) => match[2]);
+  return new Set([...ran.values()].filter((key) => !elsewhere.includes(key)));
 }

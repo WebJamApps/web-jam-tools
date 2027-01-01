@@ -1845,6 +1845,94 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
     );
   }
 
+  // A saved command counts only when it is the one that runs in the end.
+  const opts = `store("opts", {cmd:${approve}})`, one = `store("one", ${approve})`;
+  const other = `cmd:${demo}`, more = 'store("more", {yield_time_ms:1000})';
+  const exec = (input: string) => `await tools.exec_command(${input})`;
+  const overridden: [string[], string][] = [
+    [[opts], exec(`{...load("opts"), ${other}}`)],
+    [[opts], exec(`{...load("opts"), "cmd":${demo}}`)],
+    [[opts], exec(`{...load("opts"), ["cmd"]:${demo}}`)],
+    [[opts], exec(`{...load("opts"), ["c"+"md"]:${demo}}`)],
+    [[opts], exec(`{...load("opts"), yield_time_ms:1000, ${other},}`)],
+    [[opts], `const cmd = ${demo};\n${exec('{...load("opts"), cmd}')}`],
+    [[opts], `const o = {...load("opts"), ${other}};\n${exec("o")}`],
+    [[opts], `const o = load("opts");\n${exec(`{...o, ${other}}`)}`],
+    [[opts], `const o = load("opts");\no.cmd = ${demo};\n${exec("o")}`],
+    [[opts], `const o = {${other}};\n${exec('{...load("opts"), ...o}')}`],
+    [[opts], `const o = Object.assign(load("opts"), {${other}});\n${exec("o")}`],
+    [[opts], `const o = Object.assign(load("opts"), {${other}});\n${exec('load("opts")')}`],
+    [[opts], exec(`Object.assign(load("opts"), {${other}})`)],
+    [[opts], `text(load("opts").cmd);\n${exec(`{${other}}`)}`],
+    [[opts], `text(load("opts"));\n${exec(`{${other}}`)}`],
+    [[opts], `load("opts");\n${exec(`{${other}}`)}`],
+    [[opts], `const o = load("opts");\n${exec(`{${other}}`)}`],
+    [[opts], exec(`{${other}, env:load("opts")}`)],
+    [[opts], exec(`ready ? load("opts") : {${other}}`)],
+    [[opts, `store("show", {${other}})`], exec('{...load("opts"), ...load("show")}')],
+    [[opts, `store("show", {...load("opts"), ${other}})`], exec('load("show")')],
+    [[opts, `const o = {...load("opts"), ${other}};\nstore("show", o)`], exec('load("show")')],
+    [[`store("note", {note:${approve}})`], exec(`{${other}, ...load("note")}`)],
+    [[`store("note", {note:${approve}})`], exec('load("note")')],
+    [[one], exec(`{cmd:load("one"), ${other}}`)],
+    [[one], exec(`{${other}, note:load("one")}`)],
+    [[one], exec("{cmd:`echo '${load(\"one\")}'`}")],
+    [[one], exec('{cmd:`echo ${load("one")}`}')],
+    [[one], exec('{cmd:"echo " + load("one")}')],
+    [[one], exec('{cmd:`echo "cd /repo && ${load("one")}"`}')],
+    [[opts], exec(`{cmd:load("opts").cmd, ${other}}`)],
+    [[opts], `const run = (o) => tools.exec_command({...o, ${other}});\nawait run(load("opts"))`],
+    [[one], `const run = (c) => text(c);\nawait run(load("one"));\n${exec(`{${other}}`)}`],
+    [[one], `const run = (c) => tools.exec_command({cmd:c, ${other}});\nawait run(load("one"))`],
+    [[one], `const c = load("one");\n${exec(`{${other}}`)}`],
+    [[one], `let c = load("one");\nc = ${demo};\n${exec("{cmd:c}")}`],
+    [[one, 'store("run", "async c => 1")'], `text(load("one"));\nawait eval(load("run"))(${demo})`],
+    [
+      ["store(\"run\", `text(load('one'));\\nawait tools.exec_command({" + other + "})`)", one],
+      'await eval(load("run"))',
+    ],
+  ];
+  assertEquals(overridden.filter(([stores, call]) => atRoot(stores, call)), []);
+  // The real approval still closes the design, however it reaches the call.
+  const genuine: [string[], string][] = [
+    [[opts], exec('load("opts")')],
+    [[opts], exec('{...load("opts")}')],
+    [[opts], exec('{cmd:"ls", ...load("opts")}')],
+    [[opts], exec('{...load("opts"), yield_time_ms:1000, workdir:"/repo"}')],
+    [[opts, more], exec('{...load("opts"), ...load("more")}')],
+    [[opts], `const o = load("opts");\n${exec("o")}`],
+    [[opts], `const o = load("opts");\ntext(o);\n${exec("{...o}")}`],
+    [[opts], `text(load("opts").cmd);\n${exec('load("opts")')}`],
+    [[opts, 'store("again", {...load("opts"), workdir:"/repo"})'], exec('load("again")')],
+    [[opts, 'const o = {...load("opts")};\nstore("again", o)'], exec('load("again")')],
+    [[one], exec('{cmd:load("one")}')],
+    [[one], exec('{cmd:"ls", cmd:load("one")}')],
+    [[one], exec('{cmd:`${load("one")} --reply 1`}')],
+    [[one], exec('{cmd:`cd /repo && ${load("one")}`}')],
+    [[one], exec('{cmd:load("one") + " --reply 1"}')],
+    [[one], exec('{cmd:"cd /repo && " + load("one")}')],
+    [[one], `const c = load("one");\n${exec('{cmd:c + " --reply 1"}')}`],
+    [[one], `if (load("one")) ${exec('{cmd:load("one")}')}`],
+    [[opts], exec('{cmd:load("opts").cmd}')],
+    [[opts], `const o = load("opts");\n${exec("{cmd:o.cmd}")}`],
+    [[opts], exec('\n  // approve\n  load("opts"),\n')],
+    [[one], 'const run = (c) => tools.exec_command({cmd:c});\nawait run(load("one"))'],
+    [[opts], 'const run = async (o) => tools.exec_command(o);\nawait run(load("opts"))'],
+    [
+      [one, 'store("run", "async c => 1")'],
+      'const run = eval(load("run"));\nawait run(load("one"))',
+    ],
+    [[one], `const c = load("one");\n${exec("{cmd:c}")}`],
+    [[one], `const cmd = load("one");\n${exec("{cmd}")}`],
+    [[one, 'store("again", {cmd:load("one")})'], exec('load("again")')],
+    [[one, 'store("run", "async c => 1")'], 'await eval(load("run"))(load("one"))'],
+    [
+      [one, 'store("run", "await tools.exec_command({cmd:load(\'one\')})")'],
+      'await eval(load("run"))',
+    ],
+  ];
+  assertEquals(genuine.filter(([stores, call]) => !atRoot(stores, call, APPROVED)), []);
+
   const reply = { last_assistant_message: "The design is open in Chrome." };
   const stored = [`store("opts", ${hidden[0]})`];
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stored, loadAll, SHOWN))).code, 2);
@@ -1853,7 +1941,20 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
   assertEquals((await run(CLEAR, reply, entries(SUB, ROOT, shown, loadAll, APPROVED))).code, 0);
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [sub], copied, SHOWN))).code, 2);
   assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, [quiet], copied, APPROVED))).code, 0);
-  for (const [stores, call] of [mutated[0], mutated[12], parts[0], dollar[0]]) {
+  for (const [stores, call] of genuine.slice(0, 2)) {
+    assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stores, call, APPROVED))).code, 0);
+  }
+  for (
+    const [stores, call] of [
+      mutated[0],
+      mutated[12],
+      parts[0],
+      dollar[0],
+      overridden[0],
+      overridden[6],
+      overridden[20],
+    ]
+  ) {
     assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stores, call, SHOWN))).code, 2);
   }
 });

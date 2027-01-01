@@ -32,7 +32,7 @@ import {
 } from "./command_folder.ts";
 import { stripCode } from "./detect_bare_issue_refs.ts";
 import { findQuestionPositions, stripNonProse } from "./detect_clear_communication_violations.ts";
-import { mayReplace, savedValues, showsOptions } from "./script_values.ts";
+import { mayReplace, ranValues, savedValues, showsOptions, unescaped } from "./script_values.ts";
 import {
   isHumanPrompt,
   parseTranscriptJsonl,
@@ -255,9 +255,6 @@ function split(source: string, script: boolean): SplitText {
   return { ...parts, commands: unescaped(parts.commands) };
 }
 
-/** A program in a command can hold its own strings, so their escapes are read as well. */
-const unescaped = (text: string) => text.replace(/\\n/g, "\n").replace(/\\(["'`])/g, "$1");
-
 /** Claude Code tools that read, search or write text and never run it. */
 const RUNS_NOTHING = /^(?:Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob)$/;
 
@@ -369,6 +366,10 @@ interface Runnable {
   doubted?: boolean;
   /** It is an object that shows the name of every option in it. */
   shown?: boolean;
+  /** Whether one of those options is a command. */
+  command?: boolean;
+  /** The saved value that its own command comes from, if it loads one. */
+  loads?: string;
 }
 
 /** A change to a file, and where the text that makes it stands. */
@@ -497,7 +498,7 @@ class CommandTrace {
     this.#readsLeft = MOST_READS;
     const stored = script ? savedValues(own) : [], logs = new Map(this.#logs);
     const values = new Map(stored.map(({ key }) => [key, this.#saved.get(key)]));
-    for (const { key, value, sure, changed, shown } of stored) {
+    for (const { key, value, sure, changed, ...rest } of stored) {
       // A script that perhaps skips this leaves the older value, if there is one.
       const before = sure ? undefined : this.#saved.get(key);
       this.#saved.set(key, {
@@ -509,7 +510,7 @@ class CommandTrace {
         unknown: !!before || (changed && NAMES_PRESENT.test(own)),
         script: true,
         doubted: changed,
-        shown,
+        ...rest,
       });
       this.#reads.clear();
     }
@@ -695,6 +696,7 @@ class CommandTrace {
     parts: SplitText,
     folder: Folder,
     writes: readonly Write[],
+    given?: string,
   ): Origin {
     const text = parts.commands, scripts = this.#ran(text, folder), loads = /\bload\(/.test(source);
     const readAt = (at: number, all: readonly Write[], read: () => Origin): Origin => {
@@ -712,7 +714,7 @@ class CommandTrace {
     const madeBy = (origin: Origin, at: number) => origin.changes.map((one) => ({ ...one, at }));
     /** The place where a saved value runs is unknown. */
     const readOwn = (all: readonly Write[]) =>
-      readAt(NaN, loads ? all : [], () => this.#readText(source, parts, folder));
+      readAt(NaN, loads ? all : [], () => this.#readText(source, parts, folder, given));
     let own = readOwn(writes);
     const ran = scripts.map(() => combine([])), repeats = anyOrder(text);
     const made = (but?: number) => [
@@ -760,7 +762,7 @@ class CommandTrace {
       origin = combine([
         ...parts.map(({ text, altered }) => {
           const from = saved.script ? this.#folder(text, true, folder) : folder;
-          const part = this.#read(text, saved.script, from);
+          const part = this.#read(text, saved.script, from, saved.loads);
           return altered ? changed(part) : part;
         }),
         ...saved.unknown ? [UNSEEN] : [],
@@ -782,14 +784,17 @@ class CommandTrace {
   }
 
   /** What `source` does in `folder`, with the saved values and script files it uses. */
-  #read(source: string, script: boolean, folder: Folder): Origin {
+  #read(source: string, script: boolean, folder: Folder, given?: string): Origin {
     const parts = split(source, script);
-    const origin = this.#readParts(source, parts, folder, this.#writes(parts, folder));
+    const origin = this.#readParts(source, parts, folder, this.#writes(parts, folder), given);
     return { ...origin, changes: origin.changes.filter(({ path }) => !REPLACED.test(path)) };
   }
 
-  /** The same without the script files that it runs or writes. */
-  #readText(source: string, parts: SplitText, folder: Folder): Origin {
+  /**
+   * The same without the script files that it runs or writes. `given` is the saved value that gives
+   * the command of a saved `source`.
+   */
+  #readText(source: string, parts: SplitText, folder: Folder, given?: string): Origin {
     const { commands: text, possible, unknown } = parts;
     // Text that a program might run can have presented a design. It never counts as an approval.
     const mightPresent = possible.some((one) => {
@@ -805,9 +810,17 @@ class CommandTrace {
       changes: [],
     }];
     if (/\bload\(/.test(source)) {
+      const ran = ranValues(source, (key) => {
+        const saved = this.#saved.get(key);
+        return saved?.unknown || saved?.doubted ? undefined : saved?.command;
+      });
+      if (given !== undefined) ran.add(given);
       for (const match of source.matchAll(/(["'`])([^"'`\n]+)\1/g)) {
         const saved = this.#saved.get(match[2]);
-        if (saved) origins.push(this.#use(`value ${match[2]}`, saved, folder));
+        if (!saved) continue;
+        const origin = this.#use(`value ${match[2]}`, saved, folder);
+        // An approval that another command replaced, or that was only loaded, never ran.
+        origins.push(ran.has(match[2]) ? origin : { ...origin, approves: false });
       }
     }
     return combine(origins);
