@@ -5,10 +5,16 @@
  * Markdown leaves a doubt, the path does not count.
  */
 
-/** What can follow a path that is a whole reference: an anchor, a query or a line number. */
-const PLACE = /^(?:[?#].*|:\d+)?$/;
-/** What can follow a path in plain text, up to the next space. */
-const ENDS = /^(?:[?#]\S*|(?::\d+)?(?:['’]s)?[.,;:!?)\]}"'”’*_]*(?:\|\S*)?)$/;
+/** A URI scheme such as "https://", where ":45" belongs to the path and not a line shorthand. */
+const URL_SCHEME = /^[a-z][a-z\d+.-]*:\/\//i;
+/** What can follow a URL or link destination: an anchor or a query. */
+const URL_PLACE = /^(?:[?#].*)?$/;
+/** What can follow a local file path in code or plain-unit form: an anchor, a query or a line number. */
+const LOCAL_PLACE = /^(?:[?#].*|:\d+)?$/;
+/** What can follow a URL or file URI in plain text, up to the next space. */
+const URL_ENDS = /^(?:[?#]\S*|(?:['’]s)?[.,;:!?)\]}"'”’*_]*(?:\|\S*)?)$/;
+/** What can follow a local file path in plain text, up to the next space. */
+const LOCAL_ENDS = /^(?:[?#]\S*|(?::\d+)?(?:['’]s)?[.,;:!?)\]}"'”’*_]*(?:\|\S*)?)$/;
 /** What comes before only part of a longer path, or a link that is not closed properly. */
 const CONTINUES = /(?:[\p{L}\p{M}\p{N}_.~/%\\@+=-]|\]\()$/u;
 const QUOTES: Record<string, string> = { '"': '"', "'": "'", "“": "”", "‘": "’" };
@@ -66,16 +72,22 @@ function matchAt(pattern: RegExp, text: string, at: number): RegExpExecArray | n
 /** Link names are compared without case, and any space counts as one. */
 const linkName = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase();
 
+interface Unit {
+  text: string;
+  /** True when the text is a Markdown/HTML link destination or autolink, never local shorthand. */
+  link: boolean;
+}
+
 interface Shown {
   /** Parts that hold one reference each, such as a code span or a link's destination. */
-  units: string[];
+  units: Unit[];
   /** The other words, where a space ends a path. */
   plain: string;
 }
 
 /** What the text shows. This also adds each link definition, and the first one for a name wins. */
 function shown(text: string, definitions: Map<string, string>): Shown {
-  const units: string[] = [], unclosed = new Set<string>();
+  const units: Unit[] = [], unclosed = new Set<string>();
   const open: { at: number; plain: number; units: number; image: boolean }[] = [];
   let plain = "", at = 0;
 
@@ -107,7 +119,10 @@ function shown(text: string, definitions: Map<string, string>): Shown {
         let end = matchAt(CLOSING_FENCE, text, from);
         while (end && !end[1].startsWith(mark)) end = CLOSING_FENCE.exec(text);
         units.push(
-          ...text.slice(from, end?.index).split("\n").map((line) => line.replace(/^[ \t>]+/, "")),
+          ...text.slice(from, end?.index).split("\n").map((line) => ({
+            text: line.replace(/^[ \t>]+/, ""),
+            link: false,
+          })),
         );
         plain += "\n";
         at = end ? end.index + end[0].length : text.length;
@@ -122,7 +137,7 @@ function shown(text: string, definitions: Map<string, string>): Shown {
     }
     const code = matchAt(CODE, text, at);
     if (code) {
-      units.push(code[2]);
+      units.push({ text: code[2], link: false });
       plain += " ";
       at += code[0].length;
       continue;
@@ -140,14 +155,14 @@ function shown(text: string, definitions: Map<string, string>): Shown {
         ? [...tag[2].matchAll(ATTRIBUTE)].find((item) => item[1].toLowerCase() === "href")
         : undefined;
       if (href) {
-        units.push(href[2] ?? href[3] ?? href[4] ?? "");
+        units.push({ text: href[2] ?? href[3] ?? href[4] ?? "", link: true });
         plain += " ";
         // The words inside are only its label.
         at = upTo("a", at)?.end ?? text.length;
       } else if (tag[1] && name !== "a" && Object.hasOwn(CLOSING, name)) {
         const inside = upTo(name, at);
         if (inside) {
-          units.push(...inside.body.split("\n"));
+          units.push(...inside.body.split("\n").map((line) => ({ text: line, link: false })));
           at = inside.end;
         }
         plain += " ";
@@ -156,7 +171,7 @@ function shown(text: string, definitions: Map<string, string>): Shown {
     }
     const angled = matchAt(ANGLED, text, at);
     if (angled) {
-      units.push(angled[1]);
+      units.push({ text: angled[1], link: true });
       // After a broken tag, as in '<a href="other.md>design.md', the next word is part of it.
       plain += /\s/.test(angled[1]) ? "=" : " ";
       at += angled[0].length;
@@ -176,7 +191,9 @@ function shown(text: string, definitions: Map<string, string>): Shown {
         plain = plain.slice(0, label.plain) + (unfinished ? "](" : " ");
         units.length = label.units;
         const destination = inline ? inline[1] ?? inline[2] : unfinished ? undefined : defined;
-        if (destination !== undefined && !label.image) units.push(destination);
+        if (destination !== undefined && !label.image) {
+          units.push({ text: destination, link: true });
+        }
         at += 1 + (unfinished ? 1 : (inline ?? reference)?.[0].length ?? 0);
         continue;
       }
@@ -190,20 +207,27 @@ function shown(text: string, definitions: Map<string, string>): Shown {
 }
 
 /** Whether a unit is this reference and nothing else. */
-function isReference(unit: string, name: string): boolean {
-  const path = unit.trim().replace(/^file:\/\//, "");
-  return path.startsWith(name) && PLACE.test(path.slice(name.length));
+function isReference(unit: Unit, name: string): boolean {
+  const trimmed = unit.text.trim();
+  const isFileUri = name.startsWith("/") && trimmed.startsWith("file://");
+  const path = isFileUri ? trimmed.slice("file://".length) : trimmed;
+  const place = unit.link || isFileUri || URL_SCHEME.test(name) ? URL_PLACE : LOCAL_PLACE;
+  return path.startsWith(name) && place.test(path.slice(name.length));
 }
 
 /** Whether plain text has this reference as a whole word. */
 function inPlainText(text: string, name: string): boolean {
+  const url = URL_SCHEME.test(name);
   for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) {
-    const before = text.slice(0, at).replace(/file:\/\/$/, "");
+    const rawBefore = text.slice(0, at);
+    const isFileUri = name.startsWith("/") && /file:\/\/$/.test(rawBefore);
+    const before = isFileUri ? rawBefore.slice(0, -"file://".length) : rawBefore;
     const after = text.slice(at + name.length), word = /^\S*/.exec(after)![0];
     const quote = QUOTES[before.slice(-1)];
+    const ends = url || isFileUri ? URL_ENDS : LOCAL_ENDS;
     // "design.md (copy).md" is one file name, and quotes hold one name as well.
     const longer = /^\s*\([^()\n]*\)\.\w/.test(after) || quote && !word.includes(quote);
-    if (!CONTINUES.test(before) && ENDS.test(word) && !longer) return true;
+    if (!CONTINUES.test(before) && ends.test(word) && !longer) return true;
   }
   return false;
 }

@@ -152,6 +152,18 @@ Deno.test("Epic assessment reads a published design from the installed tools che
       ) await assertRejects(() => challenge(design, body), Error, "must name");
     }
     await challenge(design, `Design: file://${design}`);
+    await challenge(design, `[Design](${link + shared}#L45)`);
+    await challenge(design, `Design: ${design}:45`);
+    await challenge(design, `Design: ~/WebJamApps/web-jam-tools/${shared}:45`);
+    for (
+      const body of [
+        `[Design](${link + shared}:45)`,
+        `[Design][spec]\n\n[spec]: ${link + shared}:45`,
+        `<a href="${link + shared}:45">Design</a>`,
+        `Design: file://${link + shared}`,
+        `[Design](file://${link + shared})`,
+      ]
+    ) await assertRejects(() => challenge(design, body), Error, "must name");
 
     const outside = join(home, "private.md");
     await Deno.writeTextFile(outside, "Not a design");
