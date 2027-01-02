@@ -1,12 +1,14 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { issueKey } from "../src/director/discovery.ts";
 import {
   type PrerequisiteEvidence,
   prerequisiteFingerprint,
 } from "../src/work-issue/prerequisite.ts";
-import { consumeAssessment, saveAssessment } from "../src/work-issue/assessment_store.ts";
+import { saveAssessment } from "../src/work-issue/assessment_store.ts";
 import { createDependentCheckout } from "../src/work-issue/dependent_checkout.ts";
+import { readStandaloneClaim } from "../src/work-issue/claims.ts";
+import { setupAssessedIssue, type SetupIdentity } from "../src/work-issue/standalone_setup.ts";
+import { guardDependentPublication } from "../src/work-issue/dependent_guard.ts";
 
 Deno.test("locked assessment starts one isolated child at the published commit and preserves parent", async () => {
   const root = await Deno.makeTempDir({ prefix: "dependent-checkout-" });
@@ -49,7 +51,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       epic: false,
       title: "Child work",
       body: "Requirements",
-      labels: [],
+      labels: ["Terra"],
       comments: [],
     };
     const prerequisite = { ...targetIssue, ref: upstream, title: "Parent work" };
@@ -57,6 +59,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       issue: upstream,
       repository: target.repo,
       number: 20,
+      title: "Parent pull request",
       state: "open" as const,
       draft: true,
       owner: "worker",
@@ -101,32 +104,90 @@ Deno.test("locked assessment starts one isolated child at the published commit a
     const verify = () => Promise.resolve(true);
     const id = await saveAssessment(root, "fixture-session", evidence, judgment, verify);
     const otherId = await saveAssessment(root, "other-session", evidence, judgment, verify);
-    const create = (session = "fixture-session", attempt = id) =>
-      consumeAssessment(
-        root,
+    const stateDir = join(root, "director-state");
+    const create = (session = "fixture-session", attempt = id) => {
+      const identity: SetupIdentity = {
         session,
+        surface: "codex",
+        author: "Codex — GPT-6.1 Terra",
+        label: "Terra",
+      };
+      return setupAssessedIssue(
+        target,
+        target.repo,
         attempt,
-        issueKey(target),
-        () => Promise.resolve(evidence),
+        identity,
+        () => Promise.resolve(identity),
         verify,
-        async (current) => {
-          const created = await createDependentCheckout(
-            current,
-            main,
-            join(root, "checkouts"),
-            "codex",
-            { verifyOrigin: (url) => url === remote },
-          );
-          checkout = created.path;
-          return created;
+        () => Promise.resolve(),
+        {
+          home: root,
+          stateDir,
+          repoDir: main,
+          worktreeRoot: join(root, "checkouts"),
+          fresh: () => Promise.resolve(evidence),
+          reviewer: () => Promise.resolve("gpt-6.3-astra"),
+          existingWork: () => Promise.resolve(false),
+          recordModel: () => Promise.resolve(),
+          verifyOrigin: (url) => url === remote,
         },
       );
+    };
     const [first, second] = await Promise.allSettled([create(), create("other-session", otherId)]);
     assertEquals([first, second].filter((row) => row.status === "fulfilled").length, 1);
+    const successful = first.status === "fulfilled"
+      ? first.value
+      : second.status === "fulfilled"
+      ? second.value
+      : undefined;
+    checkout = successful?.path;
     assertEquals(await git(checkout!, "rev-parse", "HEAD"), parent);
+    assertEquals(await git(main, "rev-parse", "refs/remotes/origin/topic/parent"), parent);
     assertEquals(await git(source, "rev-parse", "HEAD"), parent);
     assertEquals(await git(main, "symbolic-ref", "--short", "HEAD"), "dev");
-    await assertRejects(() => create(), Error, "consumed");
+    const savedClaim = await readStandaloneClaim(stateDir, target);
+    assertEquals(savedClaim?.state, "checkout");
+    assertEquals(savedClaim?.path, checkout);
+    const guardIdentity: SetupIdentity = {
+      session: savedClaim!.session,
+      surface: "codex",
+      author: "Codex — GPT-6.1 Terra",
+      label: "Terra",
+    };
+    const guardDeps = {
+      stateDir,
+      home: root,
+      origin: (url: string) => url === remote ? target.repo : undefined,
+      identity: () => Promise.resolve(guardIdentity),
+      reviewer: () => Promise.resolve("gpt-6.3-astra"),
+      fresh: () => Promise.resolve(evidence),
+      source: () => Promise.resolve(true),
+      history: { read: () => Promise.resolve([]) },
+    };
+    const allowed = await guardDependentPublication(
+      checkout!,
+      savedClaim!.branch!,
+      "topic/parent",
+      guardDeps,
+    );
+    assertEquals(allowed && allowed.start, parent);
+    await assertRejects(
+      () => guardDependentPublication(checkout!, savedClaim!.branch!, "dev", guardDeps),
+      Error,
+      "must target",
+    );
+    const changed = structuredClone(evidence);
+    changed.pulls[0].reviews = [{ body: "New finding" }];
+    await assertRejects(
+      () =>
+        guardDependentPublication(checkout!, savedClaim!.branch!, "topic/parent", {
+          ...guardDeps,
+          fresh: () => Promise.resolve(changed),
+        }),
+      Error,
+      "evidence changed",
+    );
+    await assertRejects(() => create(), Error, "claim needs reconciliation");
     await git(source, "switch", "dev");
     await Deno.writeTextFile(join(source, "base.txt"), "new dev\n");
     await git(source, "commit", "-am", "advance dev");

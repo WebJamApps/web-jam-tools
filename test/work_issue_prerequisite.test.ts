@@ -34,6 +34,7 @@ function fixture() {
     issue: ref(2),
     repository: repo,
     number: 20,
+    title: "Parent pull request",
     state: "open",
     draft: true,
     owner: "worker",
@@ -289,6 +290,36 @@ Deno.test("a cross-repository issue can have its work in the target repository",
   assertEquals(evidence.repository, repo);
   assertEquals(evidence.candidate?.head, commit("2"));
   assertEquals(evidence.crossRepository, []);
+});
+
+Deno.test("source issue and target checkout remain distinct", async () => {
+  const f = fixture();
+  const target = { repo: "WebJamApps/specs", number: 21 };
+  const upstream = { repo: "WebJamApps/specs", number: 22 };
+  const source: PrerequisiteSource = {
+    ...f.source,
+    issue: (id) =>
+      Promise.resolve({
+        ref: id,
+        state: "open",
+        epic: false,
+        title: `Issue ${id.number}`,
+        body: "Requirements",
+        labels: [],
+        comments: [],
+      }),
+    blockers: (id) => Promise.resolve(id.number === target.number ? [upstream] : []),
+    pulls: (id, repository) =>
+      Promise.resolve(
+        id.number === upstream.number && repository === repo
+          ? [{ ...f.pulls.get(2)![0], issue: upstream }]
+          : [],
+      ),
+  };
+  const evidence = await readPrerequisites(source, target, repo);
+  assertEquals(evidence.target.ref, target);
+  assertEquals(evidence.repository, repo);
+  assertEquals(evidence.candidate?.head, commit("2"));
 });
 
 Deno.test("assessment is session-bound, stale-safe and consumed by at most one setup", async () => {

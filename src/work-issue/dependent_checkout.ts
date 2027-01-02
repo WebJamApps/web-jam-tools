@@ -23,13 +23,12 @@ function refs(text: string): Map<string, string> {
  * The caller must hold the issue ownership lock and have rechecked issue, worker, reviewer,
  * claims and the assessment. This function never updates a prerequisite branch.
  */
-export async function createDependentCheckout(
+export async function verifyDependentDestination(
   evidence: PrerequisiteEvidence,
   repoDir: string,
-  worktreeRoot: string,
   surface: "codex" | "claude" | "agy",
   options: { verifyOrigin?: (url: string, repository: string) => boolean } = {},
-): Promise<{ branch: string; path: string; start: string; target: string }> {
+): Promise<{ branch: string; start: string; target: string }> {
   const target = evidence.candidate?.headBranch ?? "dev";
   const start = evidence.candidate?.head ?? evidence.dev;
   if (!/^[0-9a-f]{40}$/.test(start) || !/^[0-9a-f]{40}$/.test(evidence.dev)) {
@@ -66,6 +65,25 @@ export async function createDependentCheckout(
   if (local.split("\n").some((name) => belongsToIssue.test(name))) {
     throw new Error("Existing local issue work needs reconciliation");
   }
+  return { branch, start, target };
+}
+
+/** The caller keeps the ownership lock and rechecks the same facts immediately before this call. */
+export async function createDependentCheckout(
+  evidence: PrerequisiteEvidence,
+  repoDir: string,
+  worktreeRoot: string,
+  surface: "codex" | "claude" | "agy",
+  options: { verifyOrigin?: (url: string, repository: string) => boolean } = {},
+): Promise<{ branch: string; path: string; start: string; target: string }> {
+  const { branch, start, target } = await verifyDependentDestination(
+    evidence,
+    repoDir,
+    surface,
+    options,
+  );
+  const number = evidence.target.ref.number;
+  const belongsToIssue = new RegExp(`^(?:agy|gemini|claude|codex)/${number}(?:-|$)`);
   await line(repoDir, ["fetch", "--no-tags", "origin", `refs/heads/${target}`]);
   if (await line(repoDir, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"]) !== start) {
     throw new Error("Fetched starting commit changed");
@@ -90,6 +108,10 @@ export async function createDependentCheckout(
     await line(path, ["symbolic-ref", "--short", "HEAD"]) !== branch
   ) {
     throw new Error("Created checkout does not match the verified start");
+  }
+  const after = refs(await line(repoDir, ["ls-remote", "--heads", "origin"]));
+  if (after.get("dev") !== evidence.dev || after.get(target) !== start) {
+    throw new Error(`The starting branch moved; preserve ${path} and reassess`);
   }
   return { branch, path: join(path), start, target };
 }

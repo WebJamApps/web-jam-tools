@@ -1,5 +1,4 @@
 /** Resolve review rungs from the single maintained tier design. */
-import { join } from "@std/path";
 import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { availableReviewer } from "./launch_models.ts";
@@ -65,22 +64,14 @@ export function parseReviewRanks(document: string, labels: ReadonlySet<string>):
 }
 
 export async function readReviewRanks(
-  env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+  _env?: (name: string) => string | undefined,
+  source: string | URL = new URL("../../publications/model-tier-order-1.32.0.md", import.meta.url),
 ): Promise<ReviewRanks> {
-  const home = env("HOME");
-  if (!home) throw new Error("The model tier design is unavailable");
-  const path = join(
-    home,
-    "Dropbox",
-    "web-jam-llms",
-    "Token_Savings",
-    "model-tier-order-design-2026-10-02.md",
-  );
-  const stat = await Deno.stat(path);
+  const stat = await Deno.stat(source);
   if (!stat.isFile || stat.size > 8 * 1024 * 1024) {
     throw new Error("The model tier design is unreadable");
   }
-  return parseReviewRanks(await Deno.readTextFile(path), loadModelLabels());
+  return parseReviewRanks(await Deno.readTextFile(source), loadModelLabels());
 }
 
 /**

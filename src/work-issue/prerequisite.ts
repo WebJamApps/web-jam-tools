@@ -17,6 +17,7 @@ export interface PrerequisitePull {
   issue: IssueRef;
   repository: string;
   number: number;
+  title: string;
   state: "open";
   draft: boolean;
   owner: string;
@@ -87,6 +88,7 @@ function validatePull(pull: PrerequisitePull, issue: IssueRef, repo: string): vo
     !pull || !same(pull.issue, issue) || pull.repository.toLowerCase() !== repo.toLowerCase() ||
     pull.headRepository.toLowerCase() !== repo.toLowerCase() || pull.state !== "open" ||
     typeof pull.draft !== "boolean" || !Number.isSafeInteger(pull.number) || pull.number < 1 ||
+    !pull.title?.trim() ||
     !pull.owner?.trim() || typeof pull.body !== "string" || !branch(pull.headBranch) ||
     !branch(pull.baseBranch) ||
     pull.headBranch === pull.baseBranch || pull.baseBranch === "main" || !sha(pull.head) ||

@@ -46,7 +46,7 @@ An issue `<Repo>#<num>` is **startable** when it passes all four checks:
    gh api repos/WebJamApps/<Repo>/issues/<num>/dependencies/blocked_by \
      --jq '.[] | select(.state == "open") | "\(.repository.full_name)#\(.number) \(.state) — \(.title)"'
    ```
-   Any output means **blocked by `<repo#number "title">`**. Also check the body for an external non-issue blocker marker (assets, vendors, credentials); an un-met one also means **blocked**. A prerequisite issue cited without a native link must be `CLOSED` (the check 1 command).
+   Read all native prerequisites, including those inherited from a parent Epic. An open prerequisite can supply a starting point only after the shared evidence and behavioral assessment below succeed. A usable branch never clears an unmet external condition (assets, vendors, credentials, deployment or a decision). A prerequisite issue cited without a native link must be `CLOSED` (the check 1 command). Keep the GitHub links in place.
 
 3. **Not already in flight** (see "Checking branch history" in the master design):
    ```bash
@@ -83,6 +83,24 @@ An issue `<Repo>#<num>` is **startable** when it passes all four checks:
    - **Hard safety bounds on completion detection**:
      - **Never close an issue autonomously:** Agents are strictly forbidden from running `gh issue close` autonomously without Josh's explicit authorization in chat naming the specific issue (human-gated per `~/WebJamApps/web-jam-tools/docs/cross-ai-rules.md`).
      - **No label or worklist edits:** the agent never edits labels (`gh issue edit --add-label` / `--remove-label`) and never writes to `haiku-issues.md` (or any other worklist file) during completion detection.
+
+### Assess a prerequisite starting point
+
+For a selected issue with an open prerequisite, run the shared reader before setup. It reads the live graph and PR chains; a missing page, ambiguous owner, unsupported chain or unresolved external condition holds the start. It does not decide whether a function or contract meets the issue's needs. A worklist or Epic listing remains read-only and does not create an assessment.
+
+```sh
+deno task --config ~/WebJamApps/web-jam-tools/deno.json work-issue:prerequisites inspect \
+  WebJamApps/<issue-repo>#<number> WebJamApps/<target-repo>
+```
+
+Inspect the referenced source or tests at the exact selected commit, the reviews and checks, and every external condition for the target, its parents and open prerequisites. In a private scratch file, prepare JSON containing the returned `fingerprint`, an `inputs` array with `prerequisite` (`repo` and `number`), `requirement`, `source`, `commit`, `reviewEffect`, `reason` and `satisfied` for every needed input, and an `external` array with `issue` (`repo` and `number`), `reason` and `clear` for each relevant issue. A cross-repository contract must be demonstrated from the target checkout. Never infer a successful deployment or decision from a branch. Submit only a complete positive assessment:
+
+```sh
+deno task --config ~/WebJamApps/web-jam-tools/deno.json work-issue:prerequisites assess \
+  WebJamApps/<issue-repo>#<number> WebJamApps/<target-repo> < /tmp/<private-assessment-file>
+```
+
+The command prints an attempt ID. Pass it to `handle-agy-tasks.sh --setup-only --assessment-id <ID> <Repo>#<number>` (and `--repo <target-repo>` when needed). Setup rechecks and consumes it under the ownership locks, verifies the assigned model and independent reviewer, and reports the isolated checkout, exact starting commit and draft target. A stale or used attempt requires a fresh assessment. A cross-repository-only starting point is held until its delivery condition is tracked. The assessed path currently supports `--setup-only`; headless and Director dispatch do not yet start dependent work through it.
 
 ## No-argument mode — auto-pick worklist based on agent surface
 
@@ -136,8 +154,8 @@ Rules: "5.4. Task Startability" in the blocked-label design named under the Star
    gh api repos/WebJamApps/<Repo>/issues/<num>/dependencies/blocked_by \
      --jq '.[] | "\(.repository.full_name)#\(.number) \(.state) — \(.title)"'
    ```
-3. Evaluate: an **OPEN** native blocker or an **UNMET** external prerequisite is a genuine block, so stop and report it (`<repo#number "title">`). **ALL** native blockers **CLOSED** (or none) and no unmet external prerequisite is **blocked drift**.
-4. On blocked drift **stop and report** that `<Repo>#<num> "<title>"` carries `Blocked` although every native blocker is closed (or none exist) and no external blocker exists; show the blocker-state receipts and ask Josh to confirm before any branch or implementation. Do NOT silently proceed and do NOT silently ignore the label. **Once Josh confirms**, remove the stale label from the target issue only (the child if resolved from an Epic; never the Epic, never a sibling), then continue to the Design-sync check and Steps:
+3. Evaluate the external prerequisite independently. An unmet external condition is a genuine block even if a prerequisite branch is usable. When native dependencies explain the whole label and no external condition remains, report the stale label and use the existing confirmation rule before removing it. An open native prerequisite also needs the assessment above; it never authorizes removing the label.
+4. On blocked drift **stop and report** that `<Repo>#<num> "<title>"` carries `Blocked` although no unmet external blocker exists; show the native blocker and external-condition receipts and ask Josh to confirm before any branch or implementation. Do NOT silently proceed and do NOT silently ignore the label. **Once Josh confirms**, remove the stale label from the target issue only (the child if resolved from an Epic; never the Epic, never a sibling), then continue to the Design-sync check and Steps:
    ```bash
    gh issue edit <num> --repo WebJamApps/<Repo> --remove-label Blocked
    ```
@@ -211,7 +229,7 @@ When an issue's deliverables are strictly external documents (such as manual ver
    === END TASK ===
    ```
 
-   The branch is **already created and checked out in an isolated `/tmp` worktree** off fresh `dev` (branch rules: "Starting an issue branch", "Checking branch history" and "Preserving work on a merged branch" in the master design). A refusal caused only by verified stale issue-body blocker wording follows `~/WebJamApps/web-jam-tools/docs/rules/work-issue.md`; retry setup. Any other non-zero exit (dirty tree, missing repo, bad issue argument): stop and report the error; do not improvise.
+   The branch is **already created and checked out in an isolated `/tmp` worktree** at the reported starting commit (fresh `dev` for an ordinary start, or the verified prerequisite commit for an assessed start). Branch rules: "Starting an issue branch", "Checking branch history" and "Preserving work on a merged branch" in the master design. A refusal caused only by verified stale issue-body blocker wording follows `~/WebJamApps/web-jam-tools/docs/rules/work-issue.md`; retry setup. Any other non-zero exit: stop and report the error; do not improvise.
 
 3. **Apply Model Label Check & Approval above**: when delegating, use the playbook's routing table and supported models; explicit model choices and task-line tags still apply, and media work requires a model capable of ingesting its files. A failed agy helper stops and reports rather than retrying on another model; Codex works directly, with no agy model switch or fallback chain.
 
@@ -231,6 +249,7 @@ When an issue's deliverables are strictly external documents (such as manual ver
    deno task --config ~/WebJamApps/web-jam-tools/deno.json push --repo-dir "$PWD"
    ~/WebJamApps/web-jam-tools/scripts/create-draft-pr.sh \
      --author "<Surface> — <Model>" \
+     --base "<reported draft base, or dev for an ordinary start>" \
      --summary "<what changed and why>" \
      --test-plan "<exact commands to verify + expected result>" \
      --test-evidence "<the actual lint + test output you saw, confirming both ran green>" \

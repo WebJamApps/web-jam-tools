@@ -372,6 +372,7 @@ export async function runCoverageWorkers(options: CoverageRunOptions = {}): Prom
           "--allow-run",
           "--allow-read",
           "--allow-write",
+          "--allow-sys=uid",
           `--coverage=${covDir}/worker-${workerNum}`,
           ...bucket,
         ];

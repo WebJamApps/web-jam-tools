@@ -28,7 +28,13 @@ function checkedPages(value: unknown): Obj[] {
     value.some((page) => !Array.isArray(page) || page.length > 100) ||
     value.slice(0, -1).some((page) => page.length !== 100)
   ) throw new Error("Incomplete GitHub pages");
-  return value.flatMap((page) => page.map(object));
+  const rows = value.flatMap((page) => page.map(object));
+  const ids = rows.map((row) => row.id);
+  if (
+    ids.some((id) => !Number.isSafeInteger(id) || (id as number) < 1) ||
+    new Set(ids).size !== ids.length
+  ) throw new Error("Malformed or duplicate GitHub page entries");
+  return rows;
 }
 
 /** Construct a fresh source for each inspection; never retain a planning cache for setup. */
@@ -140,6 +146,7 @@ export function githubPrerequisites(runner: CommandRunner = runGh): Prerequisite
           issue: id,
           repository,
           number: current.number,
+          title: current.title,
           state: "open",
           draft: current.draft,
           owner: current.owner,

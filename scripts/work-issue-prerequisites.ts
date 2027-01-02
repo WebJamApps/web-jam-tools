@@ -1,4 +1,4 @@
-/** Read and assess a prerequisite graph; this command does not authorize setup. */
+/** Read, assess and prepare an issue using session-bound prerequisite evidence. */
 import { runGh } from "../src/backlog-groom/github.ts";
 import { issueKey, parseIssueRef } from "../src/director/discovery.ts";
 import { resolveRunningModel } from "./running-model.ts";
@@ -8,9 +8,10 @@ import { type PrerequisiteJudgment } from "../src/work-issue/assessment.ts";
 import { saveAssessment } from "../src/work-issue/assessment_store.ts";
 import { prerequisiteFingerprint, readPrerequisites } from "../src/work-issue/prerequisite.ts";
 import { githubPrerequisites } from "../src/work-issue/prerequisite_github.ts";
+import { setupAssessedIssue, type SetupIdentity } from "../src/work-issue/standalone_setup.ts";
 
 /** Resolve session and model from recorded surface evidence, never from a command argument. */
-export async function currentAssessmentSession(): Promise<string> {
+export async function currentAssessmentIdentity(): Promise<SetupIdentity> {
   const surfaces = [
     ["codex", Deno.env.get("CODEX_THREAD_ID")],
     ["claude", Deno.env.get("CLAUDE_CODE_SESSION_ID")],
@@ -21,7 +22,22 @@ export async function currentAssessmentSession(): Promise<string> {
     throw new Error("Multiple surfaces claim the session");
   }
   const model = await resolveRunningModel();
-  return `${surfaces[0][0]}:${surfaces[0][1]}:${model}`;
+  const surface = surfaces[0][0] as SetupIdentity["surface"];
+  const author = surface === "codex"
+    ? `Codex — ${model}`
+    : surface === "agy"
+    ? `agy — ${model}`
+    : `Claude Code — ${model.replace(/^Claude /, "")}`;
+  const script = new URL("./create-draft-pr.sh", import.meta.url).pathname;
+  const labelResult = await new Deno.Command("bash", {
+    args: [script, "--author-label", author],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  const label = new TextDecoder().decode(labelResult.stdout).trim();
+  if (!labelResult.success || !label) throw new Error("The working model label is unavailable");
+  return { session: `${surface}:${surfaces[0][1]}:${model}`, surface, author, label };
 }
 
 async function readInput(): Promise<unknown> {
@@ -71,16 +87,71 @@ export async function githubSourceExists(
   }
 }
 
+async function checkExternal(ref: { repo: string; number: number }): Promise<void> {
+  const [owner, shortRepo] = ref.repo.split("/");
+  if (owner.toLowerCase() !== "webjamapps") throw new Error("Issue owner is unsupported");
+  const shell = new URL("./handle-agy-tasks.sh", import.meta.url).pathname;
+  const preflight = await new Deno.Command("bash", {
+    args: [shell, "--setup-only", "--validate-only", `${shortRepo}#${ref.number}`],
+    stdin: "null",
+    stdout: "piped",
+    stderr: "null",
+  }).output();
+  if (
+    !preflight.success ||
+    !new TextDecoder().decode(preflight.stdout).split("\n").includes("READ_ONLY_PREFLIGHT_OK")
+  ) {
+    throw new Error("The issue's external status could not be cleared by the existing guard");
+  }
+}
+
 export async function main(args: string[]): Promise<void> {
-  if (args.length !== 3 || !["inspect", "assess"].includes(args[0])) {
+  if (
+    !(["inspect", "assess"].includes(args[0]) && args.length === 3) &&
+    !(args[0] === "setup" && (args.length === 5 || args.length === 7) &&
+      args[3] === "--assessment-id" &&
+      (args.length === 5 || args[5] === "--author"))
+  ) {
     throw new Error(
-      "Usage: work-issue-prerequisites inspect|assess owner/repo#issue target-owner/repo",
+      "Usage: work-issue-prerequisites inspect|assess owner/repo#issue target-owner/repo, or setup owner/repo#issue target-owner/repo --assessment-id ID",
     );
   }
   const [action, rawRef, repository] = args;
   const ref = parseIssueRef(rawRef);
   issueKey({ repo: repository, number: 1 });
-  const session = await currentAssessmentSession();
+  const identity = await currentAssessmentIdentity();
+  if (action === "setup") {
+    if (args.length === 7 && args[6] !== identity.author) {
+      throw new Error("The supplied author does not match the recorded working model");
+    }
+    const created = await setupAssessedIssue(
+      ref,
+      repository,
+      args[4],
+      identity,
+      currentAssessmentIdentity,
+      (commit, path) => githubSourceExists(repository, commit, path),
+      () => checkExternal(ref),
+    );
+    console.log(`=== ASSESSED TASK READY ===
+REPO_DIR: ${created.path}
+BRANCH: ${created.branch}
+STARTING_COMMIT: ${created.start}
+DRAFT_BASE: ${created.target}
+REVIEWER: ${created.reviewer}
+${
+      created.upstream
+        ? `UPSTREAM_PR: ${repository}#${created.upstream.number} "${
+          created.upstream.title.replace(/[\r\n]/g, " ")
+        }"\n`
+        : ""
+    }=== TASK PROMPT ===
+Work on the selected issue in REPO_DIR. Read its body and cited design.
+Verify the prerequisite behavior and external conditions before editing. Keep the source branch untouched.
+Push with the guarded push task. Create the draft against ${created.target} and keep it waiting until all prerequisites land and the final comparison receives independent review.
+=== END TASK ===`);
+    return;
+  }
   const evidence = await readPrerequisites(githubPrerequisites(), ref, repository);
   if (action === "inspect") {
     const text = JSON.stringify({ evidence, fingerprint: await prerequisiteFingerprint(evidence) });
@@ -90,12 +161,13 @@ export async function main(args: string[]): Promise<void> {
     console.log(text);
     return;
   }
+  await checkExternal(ref);
   const home = Deno.env.get("HOME");
   if (!home) throw new Error("Home directory unavailable");
   const judgment = await readInput() as PrerequisiteJudgment;
   const id = await saveAssessment(
     home,
-    session,
+    identity.session,
     evidence,
     judgment,
     (commit, path) => githubSourceExists(repository, commit, path),

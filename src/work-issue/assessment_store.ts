@@ -107,6 +107,41 @@ export async function saveAssessment(
   return id;
 }
 
+/** Read a consumed record only from the verified session's private directory. */
+export async function readConsumedAssessment(
+  home: string,
+  session: string,
+  attempt: string,
+): Promise<{ evidence: PrerequisiteEvidence; judgment: PrerequisiteJudgment }> {
+  validSession(session);
+  if (!/^[0-9a-f]{32}$/.test(attempt)) throw new Error("Invalid assessment attempt");
+  const root = rootDir(home);
+  const dir = join(root, await hash(session));
+  const info = await Deno.lstat(dir);
+  if (
+    !info.isDirectory || info.isSymlink || info.uid !== Deno.uid() || info.mode === null ||
+    (info.mode & 0o077) || await Deno.realPath(dir) !== dir
+  ) {
+    throw new Error("Assessment directory is not private");
+  }
+  const path = join(dir, attempt + ".json");
+  const file = await Deno.lstat(path);
+  if (
+    !file.isFile || file.isSymlink || file.uid !== Deno.uid() || file.mode === null ||
+    (file.mode & 0o077)
+  ) {
+    throw new Error("Assessment record is not private");
+  }
+  const saved = parse(JSON.parse(await Deno.readTextFile(path)));
+  if (
+    !saved.consumed || saved.session !== session ||
+    saved.target !== issueKey(saved.evidence.target.ref)
+  ) {
+    throw new Error("Consumed assessment does not match its owner");
+  }
+  return { evidence: saved.evidence, judgment: saved.judgment };
+}
+
 /** Re-read and consume under both the issue lock and the attempt lock before invoking setup. */
 export async function consumeAssessment<T>(
   home: string,

@@ -86,6 +86,24 @@ Deno.test("unknown evidence and active drafts stay out of the ready count", () =
   assertEquals(decisions.ready, 0);
 });
 
+Deno.test("an approved feature-target draft waits without occupying a ready slot", () => {
+  const dependent = item(1);
+  dependent.pullRequest.draft = true;
+  dependent.pullRequest.baseBranch = "topic/parent";
+  const result = reviewQueue([dependent], 1);
+  assertEquals(result.ready, 0);
+  assertEquals(result.uncertain, 0);
+  assertEquals(result.mayAssignNewIssues, true);
+  assertEquals(result.items[0].action, "blocked");
+  assertEquals(
+    result.items[0].reason,
+    "The target topic/parent must land and the final comparison needs review",
+  );
+  const promotion = item(2);
+  promotion.pullRequest.baseBranch = "main";
+  assertEquals(reviewQueue([promotion]).ready, 1);
+});
+
 Deno.test("a conflict needs repair while a restricted fork is held", () => {
   const conflicting = item(1);
   conflicting.review = { ...conflicting.review!, mergeable: "conflicting" };

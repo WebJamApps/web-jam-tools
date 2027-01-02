@@ -288,6 +288,14 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       continue;
     }
     if (decision.kind === "ready") {
+      if (pr.baseBranch !== "dev" && pr.baseBranch !== "main") {
+        decisions.push({
+          ...target,
+          action: "blocked",
+          reason: `The target ${pr.baseBranch} must land and the final comparison needs review`,
+        });
+        continue;
+      }
       ready++;
       decisions.push({
         ...target,

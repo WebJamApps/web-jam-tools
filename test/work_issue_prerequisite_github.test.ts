@@ -96,4 +96,11 @@ Deno.test("live adapter rejects inconsistent dependency counts and incomplete ch
     Error,
     "Incomplete check run",
   );
+  const h = fixture();
+  h.routes.set(`repos/${repo}/pulls/20/reviews?per_page=100`, [[{ id: 1 }, { id: 1 }]]);
+  await assertRejects(
+    () => readPrerequisites(githubPrerequisites(h.runner), { repo, number: 1 }),
+    Error,
+    "duplicate GitHub page",
+  );
 });
