@@ -21,23 +21,42 @@ const EXCLUDE = /^(?:please )?(?:(?:do not|don['’]t) use|exclude) gemini(?: fo
 const RESTORE = /^(?:please )?(?:allow|use) gemini again(?: for this run)?[.!]?$/i;
 const REQUEST_EXCLUDE = /(?:^|[\s,;])(?:do not|don['’]t) use gemini[.!]?$/i;
 const QUOTED = /"[^"\n]*"|“[^”\n]*”|`[^`\n]*`/g;
-const PROHIBITION =
-  /\b(?:do not|don['’]t|cannot|can['’]t|must not|mustn['’]t|should not|shouldn['’]t|will not|won['’]t|never|exclude|excluding|excluded|omit|omitting|skip|skipping|avoid|avoiding|forbid|forbidding|forbidden|disallow|disallowing|disallowed|disable|disabling|disabled|block|blocking|ban|banning|banned|stop using|without)\b|\b(?:no|not)\s+(?:gemini|neon)\b|\b(?:leave|keep)\s+(?:gemini|neon)\s+out\b/i;
+const CLARIFY = 'Send "Do not use Gemini." or "Use Gemini again." as a separate message.';
+const NEGATIVE =
+  /\b(?:not|no|don['’]t|cannot|can['’]t|mustn['’]t|shouldn['’]t|won['’]t|never|without|stop)\b/;
+const RESTRICT =
+  /\b(?:exclud(?:e|ing|ed)|omit(?:ting|ted)?|skip(?:ping|ped)?|avoid(?:ing|ed)?|forbid(?:ding|den)?|disallow(?:ing|ed)?|disabl(?:e|ing|ed)|block(?:ing|ed)?|ban(?:ning|ned)?)\b/;
+// Match the object of a prohibition, not an unrelated instruction in the same message.
+const PASSIVE =
+  /(?:excluded|omitted|skipped|avoided|forbidden|disallowed|disabled|blocked|banned)\b/;
+const MODEL_ACTION = /(?:be +)?(?:used|allowed|enabled|selected|assigned|available)\b/;
+const TARGET =
+  /(?:(?:ever|currently|temporarily|use|using|of|the|any|more|ask|allow|enable|select|choose|assign|delegate|dispatch|route|send|work|jobs?|tasks?|to|with|on|via) +)*/;
+const PROHIBITION = new RegExp(
+  `(?:${NEGATIVE.source}|${RESTRICT.source}) +${TARGET.source}${mentionsProvider.source}` +
+    `|\\b(?:leave|keep) +${mentionsProvider.source} +out\\b` +
+    `|${mentionsProvider.source} +(?:(?:is|are|should|must|will|be|still|currently) +)*` +
+    `(?:${PASSIVE.source}|${NEGATIVE.source} +${MODEL_ACTION.source})`,
+  "i",
+);
 
-const UNRELATED_UNCERTAIN_REASONS = new Set([
+const DELIVERY_GAPS = new Set([
   "Original entry predates delivery coverage",
   "Cannot verify a unique delivery and original entry",
 ]);
 
 function unrecognizedExclusion(text: string): boolean {
-  const unquoted = text.replace(QUOTED, " ");
-  return mentionsProvider.test(unquoted) && PROHIBITION.test(unquoted);
+  return PROHIBITION.test(text.replace(QUOTED, " ").replace(/\s+/g, " "));
 }
 
 /** Expired delivery coverage or an unverified unrelated delivery cannot grant or lift an
  * exclusion. An older owner whose entire conversation never mentions this provider has no
  * bearing on this check. */
-async function unrelatedHistory(owner: RunRecord["coordinator"], options: DirectorOptions) {
+async function recordDeliveryGap(
+  owner: RunRecord["coordinator"],
+  options: DirectorOptions,
+  events: ExclusionEvent[],
+): Promise<boolean> {
   const { sessionId, tool = "codex", invocation } = owner;
   const env = options.env ?? Deno.env.get;
   const raw = tool === "claude-code"
@@ -55,16 +74,22 @@ async function unrelatedHistory(owner: RunRecord["coordinator"], options: Direct
   );
   if (history.kind !== "read") return false;
   const requests = history.turns.filter((t) => t.ref === invocation?.messageId);
-  return requests.length === 1 &&
-    (requests[0].kind === "human" ||
-      (requests[0].kind === "uncertain" && UNRELATED_UNCERTAIN_REASONS.has(requests[0].reason))) &&
-    history.turns.every((t) =>
-      !mentionsProvider.test(t.text) &&
-      (t.kind !== "uncertain" || UNRELATED_UNCERTAIN_REASONS.has(t.reason))
-    );
+  // Only delivery attribution may be missing. A changed request is still invalid.
+  if (
+    !invocation || requests.length !== 1 || requests[0].kind === "agent" ||
+    requests[0].time !== Date.parse(invocation.timestamp) ||
+    await invocationDigest(requests[0].text) !== invocation.digest
+  ) return false;
+  const uncertain = history.turns.filter((t) => t.kind === "uncertain");
+  if (!uncertain.length || uncertain.some((t) => !DELIVERY_GAPS.has(t.reason))) return false;
+  if (history.turns.some((t) => mentionsProvider.test(t.text))) {
+    events.push({ kind: "uncertain", error: new UncertainAuthorship(uncertain[0]) });
+  }
+  return true;
 }
 
 type ExclusionEvent =
+  | { kind: "uncertain"; error: UncertainAuthorship }
   | { kind: "request-exclude"; digest: string }
   | { kind: "request-unclear"; text: string }
   | { kind: "followup"; message: HumanMessage };
@@ -86,8 +111,8 @@ export async function neonExclusion(
     const successor = owners[i + 1];
     if (
       !invocation || owner.generation !== i + 1 ||
-      (successor && (owner.endedAt !== successor.since ||
-        !(Date.parse(invocation.timestamp) < Date.parse(successor.invocation!.timestamp))))
+      (successor && (!successor.invocation || owner.endedAt !== successor.since ||
+        !(Date.parse(invocation.timestamp) < Date.parse(successor.invocation.timestamp))))
     ) {
       throw new Error("Cannot verify this run's model restrictions");
     }
@@ -99,14 +124,14 @@ export async function neonExclusion(
       } catch (error) {
         if (
           successor && error instanceof UncertainAuthorship &&
-          await unrelatedHistory(owner, options)
+          await recordDeliveryGap(owner, options, events)
         ) continue;
         throw error;
       }
       sessions.set(key, messages);
     }
     const start = messages.findIndex((m) => m.messageId === invocation.messageId);
-    if (start < 0 && successor && await unrelatedHistory(owner, options)) continue;
+    if (start < 0 && successor && await recordDeliveryGap(owner, options, events)) continue;
     const call = start < 0 ? null : skillCallIn(messages[start]);
     if (
       !call || call.name.split(":").at(-1) !== "director" ||
@@ -141,16 +166,23 @@ export async function neonExclusion(
       events.push({ kind: "followup", message });
     }
   }
+  // A repeat or resume cannot settle an older gap. Only a verified directive can.
   let excluded: string | undefined;
-  let unclear: string | undefined;
+  let unclear: Error | undefined;
   for (const event of events) {
+    if (event.kind === "uncertain") {
+      unclear = event.error;
+      continue;
+    }
     if (event.kind === "request-exclude") {
       unclear = undefined;
       excluded = event.digest;
       continue;
     }
     if (event.kind === "request-unclear") {
-      unclear = `An unclear instruction may exclude Gemini or Neon: ${JSON.stringify(event.text)}`;
+      unclear = new Error(
+        `An unclear instruction may exclude Gemini or Neon: ${JSON.stringify(event.text)}`,
+      );
       continue;
     }
     const { message } = event;
@@ -162,14 +194,21 @@ export async function neonExclusion(
       unclear = undefined;
       excluded = undefined;
     } else if (unrecognizedExclusion(text)) {
-      unclear = `An unclear instruction may exclude Gemini or Neon: ${JSON.stringify(text)}`;
+      unclear = new Error(
+        `An unclear instruction may exclude Gemini or Neon: ${JSON.stringify(text)}`,
+      );
     } else if (
       excluded && /\b(?:allow|enable|use|instead|again)\b/i.test(text)
     ) {
-      unclear = `A later instruction may change the Gemini restriction: ${JSON.stringify(text)}`;
+      unclear = new Error(
+        `A later instruction may change the Gemini restriction: ${JSON.stringify(text)}`,
+      );
     }
   }
-  if (unclear) throw new Error(unclear);
+  if (unclear) {
+    unclear.message += " " + CLARIFY;
+    throw unclear;
+  }
   if (excluded) return { digest: excluded, provider: true };
   if (!restrictionAllows(record.scope, "Neon")) {
     const digest = await invocationDigest(

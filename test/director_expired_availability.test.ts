@@ -117,7 +117,19 @@ Deno.test("expired coverage cannot authorize a Gemini exclusion from a prior coo
     );
     const resumed = await resumeRun(run.runId, options);
     assert(resumed.kind === "resumed");
-    await assertRejects(() => neonExclusion(resumed.record, options), UncertainAuthorship);
+    const check = () => neonExclusion(resumed.record, options);
+    await assertRejects(
+      check,
+      UncertainAuthorship,
+      'Send "Do not use Gemini." or "Use Gemini again."',
+    );
+    await fx.human(SESSION_B, 'Was the instruction "Use Gemini again."?', later);
+    await assertRejects(check, UncertainAuthorship);
+    await fx.human(SESSION_B, "Use Gemini again.", later);
+    assertEquals(await check(), undefined);
+    const altered = structuredClone(resumed.record);
+    altered.previousCoordinators[0].invocation!.digest = "0".repeat(64);
+    await assertRejects(() => neonExclusion(altered, options), UncertainAuthorship);
   }));
 
 Deno.test("expired coverage on an earlier Antigravity coordinator leaves planning unblocked unless Gemini or Neon was mentioned", async () => {
@@ -141,6 +153,8 @@ Deno.test("expired coverage on an earlier Antigravity coordinator leaves plannin
       assert(resumed.kind === "resumed");
       if (mention) {
         await assertRejects(() => neonExclusion(resumed.record, options), UncertainAuthorship);
+        await fx.human(SESSION_B, "Do not use Gemini.", later);
+        assert((await neonExclusion(resumed.record, options))?.provider);
       } else {
         assertEquals(await neonExclusion(resumed.record, options), undefined);
       }
@@ -208,6 +222,8 @@ Deno.test("an earlier owner's unverified delivery holds neonExclusion only when 
           UncertainAuthorship,
           "Cannot verify a unique delivery and original entry",
         );
+        await fx.human(SESSION_B, "Use Gemini again.", later);
+        assertEquals(await neonExclusion(resumed.record, options), undefined);
       } else {
         assertEquals(await neonExclusion(resumed.record, options), undefined);
       }

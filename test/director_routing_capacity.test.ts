@@ -597,6 +597,10 @@ Deno.test("unrecognized Gemini or Neon prohibitions hold planning and quote the 
       "Do not use Gemini for anything",
       "Don't use Gemini models",
       "Please do not use Gemini until January 2.",
+      "Don't use Gemini or Neon.",
+      "Do not assign work to Neon.",
+      "Gemini must not be used.",
+      "Keep Neon out of this run.",
     ]
   ) {
     await withDirectorFixture(async (fx) => {
@@ -604,11 +608,12 @@ Deno.test("unrecognized Gemini or Neon prohibitions hold planning and quote the 
       const options = fx.options(SESSION_A);
       const run = await startRun(EPIC_SCOPE, options);
       await fx.human(SESSION_A, phrasing);
-      await assertRejects(
+      const hold = await assertRejects(
         () => neonExclusion(run, options),
         Error,
         phrasing,
       );
+      assertStringIncludes(hold.message, 'Send "Do not use Gemini." or "Use Gemini again."');
       await fx.human(SESSION_A, "Do not use Gemini.");
       assert((await neonExclusion(run, options))?.provider);
       await fx.human(SESSION_A, "Use Gemini again.");
@@ -616,3 +621,23 @@ Deno.test("unrecognized Gemini or Neon prohibitions hold planning and quote the 
     });
   }
 });
+
+Deno.test("unrelated instructions beside a model name leave the provider available", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    for (
+      const message of [
+        "Neon finished the fix, do not merge it yet",
+        "Ask Neon to review it without waiting for the build",
+        "don't worry, Gemini has tokens",
+        "Skip the blocked ones and use Neon",
+        "Neon should not merge this.",
+        "Use Neon without waiting.",
+      ]
+    ) {
+      await fx.human(SESSION_A, message);
+      assertEquals(await neonExclusion(run, options), undefined, message);
+    }
+  }));

@@ -58,6 +58,13 @@ function ordinaryToolFailure(
   }
   const toolError = /^<tool_use_error>([\s\S]+)<\/tool_use_error>$/.exec(text);
   if (toolError && !toolError[1].includes("</tool_use_error>") && toolError[1].trim()) {
+    // Claude also wraps permission refusals in tool_use_error. The wrapper alone
+    // cannot establish who refused the action or whether it is safe to continue.
+    if (
+      /\b(?:denied|permissions?|not allowed|not authorized|forbidden|refused|rejected)\b/i.test(
+        toolError[1],
+      )
+    ) return false;
     return toolUseResult === "Error: " + toolError[1] || toolUseResult === "Error: " + text;
   }
   return false;

@@ -242,6 +242,8 @@ Deno.test("ordinary failed commands and Edit errors stay verified while human re
     const command = "/work-issue web-jam-tools#2353\n\nDirector handoff: abc123\n\nDo the work.";
     const denied = "PreToolUse:Bash hook error: [guard] blocked";
     const failedTest = "Exit code 1\n1 failed";
+    const denial = "File is in a directory that is denied by your permission settings.";
+    const wrappedDenial = `<tool_use_error>${denial}</tool_use_error>`;
     const editInner = "String to replace not found in file.";
     const editError = `<tool_use_error>${editInner}</tool_use_error>`;
     const writeTurn = async (steps: Record<string, unknown>[]) => {
@@ -310,6 +312,8 @@ Deno.test("ordinary failed commands and Edit errors stay verified while human re
         ["Bash", failedTest, "User rejected tool use"],
         ["Bash", failedTest, undefined],
         ["Edit", editError, "User rejected tool use"],
+        ["Read", wrappedDenial, "Error: " + denial],
+        ["Read", wrappedDenial, "Error: " + wrappedDenial],
         [
           "Bash",
           "Unexpected failure without exit code",

@@ -10,7 +10,8 @@ import { liveRecoveryPlan } from "../src/director/recovery_plan.ts";
 import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
 import type { OpusCapacityEvidence } from "../src/director/quota.ts";
 import type { DiscoveryScope } from "../src/director/discovery_seam.ts";
-import { activeAssignment, takeOver } from "../src/director/record.ts";
+import { activeAssignment, type RunRecord, takeOver } from "../src/director/record.ts";
+import { invocationDigest } from "../src/director/invocation.ts";
 import { nativeTaskName } from "../src/director/native_handoff.ts";
 import type { ExternalLocalJob } from "../src/director/terminal_capacity.ts";
 import {
@@ -1400,22 +1401,24 @@ Deno.test("stale coordinator generation after takeover A -> B -> A is refused in
     const saved = await readRun(runA.runId, dirA);
     assert("record" in saved);
     const key = `${repo}#2355`;
-    const takenB = takeOver(
-      saved.record,
-      { sessionId: SESSION_B, author: ASTRA_AUTHOR },
-      "2026-12-22T10:00:00.000Z",
-    );
-    const takenBackA = takeOver(
-      takenB,
-      {
-        sessionId: SESSION_A,
+    const request = `$director resume ${runA.runId}`;
+    const digest = await invocationDigest(request);
+    const takeover = async (record: RunRecord, sessionId: string, at: number) => {
+      const timestamp = new Date(at).toISOString();
+      const messageId = await fx.human(sessionId, request, timestamp);
+      return takeOver(record, {
+        sessionId,
         author: ASTRA_AUTHOR,
-        ...(saved.record.coordinator.invocation
-          ? { invocation: saved.record.coordinator.invocation }
-          : {}),
-      },
-      "2026-12-22T10:05:00.000Z",
-    );
+        invocation: { messageId, timestamp, digest },
+      }, timestamp);
+    };
+    const now = Date.now();
+    const takenB = await takeover(saved.record, SESSION_B, now + 1);
+    const takenBackA = await takeover(takenB, SESSION_A, now + 2);
+    const incomplete = structuredClone(takenBackA);
+    delete incomplete.previousCoordinators[1].invocation;
+    await saveRecord(incomplete, dirA);
+    await assertRejects(attestNeon, Error, "Cannot verify this run's model restrictions");
     await saveRecord(takenBackA, dirA);
     await attestNeon();
 
@@ -1451,7 +1454,7 @@ Deno.test("stale coordinator generation after takeover A -> B -> A is refused in
     assertEquals(preserved?.handoffs.at(-1)?.coordinatorGeneration, 1);
 
     // Missing coordinatorGeneration is also refused in both planning and launch.
-    const withoutGen = structuredClone(saved.record);
+    const withoutGen = structuredClone(takenBackA);
     delete activeAssignment(withoutGen, key)!.handoffs.at(-1)!.coordinatorGeneration;
     await saveRecord(withoutGen, dirA);
     await attestNeon();
