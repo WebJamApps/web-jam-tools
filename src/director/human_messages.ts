@@ -100,8 +100,7 @@ export function humanMessages(rollout: string): HumanMessage[] {
 function codexConversation(rollout: string, acting = false): ConversationMessage[] {
   const messages: ({ josh: HumanMessage } | (ShownText & { turn?: CodexTurn }))[] = [];
   const turns = new CodexTurns();
-  for (const line of rollout.split("\n")) {
-    if (!line.trim()) continue;
+  const rows = rollout.split("\n").filter((line) => line.trim()).map((line) => {
     let value: unknown;
     try {
       value = JSON.parse(line);
@@ -111,7 +110,13 @@ function codexConversation(rollout: string, acting = false): ConversationMessage
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new Error("Invalid session record");
     }
-    const entry = value as Record<string, unknown>;
+    return value as Record<string, unknown>;
+  });
+  const first = rows[0];
+  const session = first?.type === "session_meta"
+    ? (first.payload as { id?: unknown })?.id
+    : undefined;
+  for (const [index, entry] of rows.entries()) {
     const p = entry.payload;
     const reply = p as Record<string, unknown> | undefined;
     turns.observe(entry);
@@ -128,7 +133,10 @@ function codexConversation(rollout: string, acting = false): ConversationMessage
         turn: turns.open,
       });
     }
-    const user = codexInput(entry);
+    const user = codexInput(entry, {
+      next: rows[index + 1],
+      session: typeof session === "string" ? session : undefined,
+    });
     if (user) messages.push({ josh: user });
   }
   if (acting && !isCoordinatorModel(turns.modelOf(turns.open))) {

@@ -2114,3 +2114,46 @@ for (const surface of FIXTURES) {
     },
   );
 }
+
+for (const surface of FIXTURES) {
+  Deno.test(
+    surface.name + " Gate 1 verifies a separate whole reply despite unrelated delivery fragments",
+    async () => {
+      const tool = surface.name === "Codex" ? "codex" : surface.name === "agy" ? "agy" : "claude";
+      using state = historyFixture(tool);
+      const reply = "I approve this design as presented";
+      const other = "Checking status in tab 1 while another agent works";
+      const session = await surface.build(
+        state.home,
+        [other, reply, "1"].map((text, i) => ({
+          kind: "josh" as const,
+          text,
+          at: new Date(offer + i * 1000),
+        })),
+      );
+      const link = linkDelivery(tool, session.sessionId, session.transcriptPath, other);
+      const pending = { ...link, link: undefined, outcome: "typed, not entered" };
+      state.save([pending]);
+      const after = iso(offer + 500);
+      const check = (text: string) => verifyReplyTypedByJosh({ ...session, reply: text, after });
+      assertEquals((await check(reply)).turnAt, offer + 1000);
+      for (const fragment of [other, "1", "approve", "unknown"]) {
+        await assertRejects(() => check(fragment), Error, "Cannot tell who sent");
+      }
+      await assertRejects(
+        () => verifyReplyTypedByJosh({ ...session, reply }),
+        Error,
+        "Cannot tell who sent",
+      );
+      await assertRejects(
+        () => verifyReplyTypedByJosh({ ...session, reply, after: iso(offer + 1000) }),
+        Error,
+        "Cannot tell who sent",
+      );
+      state.save([{ ...pending, text: link.text.replace(other, reply) }]);
+      await assertRejects(() => check(reply), Error, "Cannot tell who sent");
+      Deno.removeSync(state.path);
+      await assertRejects(() => check(reply), Error, state.path);
+    },
+  );
+}

@@ -137,7 +137,38 @@ export function hasValidHumanSessionMeta(text: string, sessionId: string): boole
   return metas.length === 1 && metas[0].id === sessionId && isHumanStartedCodexMeta(metas[0]);
 }
 
-export function codexInput(entry: Record<string, unknown>, images = false): HumanMessage | null {
+type Row = Record<string, unknown>;
+
+function record(value: unknown): Row | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Row : undefined;
+}
+
+function single(value: unknown): Row | undefined {
+  return Array.isArray(value) && value.length === 1 ? record(value[0]) : undefined;
+}
+
+/** Codex also records harness feedback as a user-role message of kind "unknown".
+ * Require both native records before treating it as non-human. Never trust markup alone. */
+function verifiedHookPrompt(payload: Row, meta: Row, next?: Row, session?: string): boolean {
+  const event = record(next?.payload);
+  const item = record(event?.item);
+  const fragment = single(item?.fragments);
+  const part = single(payload.content);
+  const provenance = record(single(meta.content_item_metadata)?.provenance);
+  return provenance?.type === "harness" && provenance.hook === true &&
+    !!session?.trim() && next?.type === "event_msg" && event?.type === "item_completed" &&
+    event.thread_id === session && typeof meta.turn_id === "string" && !!meta.turn_id.trim() &&
+    event.turn_id === meta.turn_id && item?.type === "HookPrompt" &&
+    typeof payload.id === "string" && !!payload.id.trim() && item.id === payload.id &&
+    typeof fragment?.hookRunId === "string" && !!fragment.hookRunId.trim() &&
+    typeof fragment.text === "string" && part?.type === "input_text" &&
+    part.text === `<hook_prompt hook_run_id="${fragment.hookRunId}">${fragment.text}</hook_prompt>`;
+}
+
+export function codexInput(
+  entry: Row,
+  { images = false, next, session }: { images?: boolean; next?: Row; session?: string } = {},
+): HumanMessage | null {
   const p = entry.payload;
   if (
     entry.type === "response_item" && p && typeof p === "object" && !Array.isArray(p) &&
@@ -151,6 +182,16 @@ export function codexInput(entry: Record<string, unknown>, images = false): Huma
     const kinds = (meta as Record<string, unknown>).content_item_kinds;
     if (
       !Array.isArray(kinds) || !kinds.length || kinds.some((kind) => typeof kind !== "string")
+    ) {
+      throw new Error("The user message provenance is ambiguous");
+    }
+    if (
+      kinds.length === 1 && kinds[0] === "unknown" &&
+      verifiedHookPrompt(p as Row, meta as Row, next, session)
+    ) return null;
+    const parts = (meta as Row).content_item_metadata;
+    if (
+      Array.isArray(parts) && parts.some((part) => record(record(part)?.provenance)?.hook === true)
     ) {
       throw new Error("The user message provenance is ambiguous");
     }

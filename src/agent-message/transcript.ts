@@ -61,7 +61,9 @@ export function transcript(owner: Recipient, raw: string): Transcript {
     })
   ) throw new Error("Missing Claude prompt identity");
   const messages = owner.tool === "codex"
-    ? rows.flatMap((row) => codexInput(row, true) ?? [])
+    ? rows.flatMap((row, index) =>
+      codexInput(row, { images: true, next: rows[index + 1], session: sessionId }) ?? []
+    )
     : owner.tool === "claude"
     ? currentBranch(main).flatMap((row) => {
       const sent = claudeHumanText(row, sessionId);
