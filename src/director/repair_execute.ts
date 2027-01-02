@@ -1,5 +1,5 @@
 /** Execute only a verified Director repair; the standalone push flow remains separate. */
-import { join, resolve } from "@std/path";
+import { resolve } from "@std/path";
 import { readHumanMessages } from "./human_messages.ts";
 import { verifyCoordinator } from "./identity.ts";
 import { carriesReviewHeading, runFormGuards } from "../../scripts/gh-write/guard.ts";
@@ -16,6 +16,7 @@ import {
 import { invocationDigest } from "./invocation.ts";
 import { repairPushLanded, repairSnapshot, type SnapshotDeps } from "./repair_snapshot.ts";
 import { listRuns, runPaths, type StoreOptions, withFileLock } from "./store.ts";
+import { type PushReceipt, receiptPath as receiptFile } from "./repair_receipt.ts";
 import { assertReplyMatchesRepair } from "./repair_question.ts";
 import { verifyDirectorRepair } from "./repair_context.ts";
 
@@ -31,28 +32,6 @@ export interface DirectorPushDeps {
   /** Optional snapshot/context overrides for isolated fixtures; never exposed via CLI flags. */
   context?: Omit<SnapshotDeps, "allowOpenQuestionId">;
   readback?: typeof repairPushLanded;
-}
-
-interface PushReceipt {
-  request: string;
-  commentDigest: string;
-  snapshot: Pick<
-    RepairPushSnapshot,
-    | "runId"
-    | "coordinatorSession"
-    | "coordinatorGeneration"
-    | "assignmentKey"
-    | "handoffId"
-    | "workerSession"
-    | "workerAuthor"
-    | "repository"
-    | "pullRequest"
-    | "targetBranch"
-    | "localCommit"
-    | "remoteCommit"
-    | "baseCommit"
-  >;
-  status: "pending" | "posting" | "complete";
 }
 
 async function saveReceipt(path: string, receipt: PushReceipt): Promise<void> {
@@ -174,10 +153,7 @@ export async function runDirectorRepairPush(
       deps.snapshot ? deps.snapshot(request) : repairSnapshot(request, snapshotDeps);
     return await withFileLock(runPaths(request.runId, deps.store).lock, async () => {
       const receiptKey = await invocationDigest(JSON.stringify({ target, prepared }));
-      const receiptPath = join(
-        runPaths(request.runId, deps.store).dir,
-        `personal-push-${receiptKey}.json`,
-      );
+      const receiptPath = receiptFile(request.runId, receiptKey, deps.store);
       const requestKey = JSON.stringify({
         target,
         prepared,

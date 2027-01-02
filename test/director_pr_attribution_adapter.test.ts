@@ -1,7 +1,8 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { evidenceChanged } from "../src/director/branch_target.ts";
-import { githubPrAttributionSource } from "../src/director/pr_attribution.ts";
+import { awaitingReview, githubPrAttributionSource } from "../src/director/pr_attribution.ts";
 import { withDirectorFixture } from "./support/director_fixture.ts";
+import { disposableRepo, signedReview } from "./support/review_history_fixture.ts";
 
 Deno.test("PR attribution adapter verifies complete evidence and rejects changed refs", () =>
   withDirectorFixture(async ({ root }) => {
@@ -64,19 +65,34 @@ esac
     const oldPath = Deno.env.get("PATH");
     Deno.env.set("PATH", `${bin}:${oldPath ?? ""}`);
     try {
-      const source = githubPrAttributionSource(true);
+      const source = githubPrAttributionSource({ requireMatchingRange: true });
       assertEquals(await source.read(ref), {
         ref,
         head,
+        headBranch: "feature",
         baseBranch: "dev",
         baseTip: base,
         body: "Work",
         commits: [first, head],
         comments: [{ id: "IC_fixture", body: "Fix" }],
+        mergeBase: base,
+        reviewsProblem: "review-history-unavailable",
       });
       assertEquals(await source.label("Codex — GPT-6.1 Terra"), "Terra");
       await assertRejects(() => source.label("untrusted author"), Error, "Invalid signed author");
       await assertRejects(() => source.label("Codex — Unknown Model"), Error, "not on the roster");
+      // Recovery requires the publication and comparison ranges to agree; ordinary attribution
+      // can follow the refreshed comparison even when GitHub's publication list differs.
+      await Deno.writeTextFile(
+        `${root}/details`,
+        JSON.stringify({ ...details, commits: [{ oid: head }] }),
+      );
+      await assertRejects(
+        () => source.read(ref),
+        Error,
+        "The draft and target comparison disagree on the commit range",
+      );
+      assertEquals((await githubPrAttributionSource().read(ref)).commits, [first, head]);
       for (
         const bad of [
           { ...details, baseRefOid: first },
@@ -209,3 +225,170 @@ esac
       else Deno.env.set("PATH", oldPath);
     }
   }));
+
+/** Answer the adapter's reads from files in this directory. Any other read fails. */
+async function withGithub(root: string, run: () => Promise<void>) {
+  const bin = `${root}/bin`, oldPath = Deno.env.get("PATH");
+  await Deno.mkdir(bin);
+  await Deno.writeTextFile(
+    `${bin}/gh`,
+    `#!/bin/sh
+case "$1 $2" in
+  'api graphql') cat '${root}/target-changes' ;;
+  'api repos/WebJamApps/web-jam-tools/pulls/7') cat '${root}/pr' ;;
+  'api repos/WebJamApps/web-jam-tools/commits/dev') cat '${root}/base' ;;
+  'api repos/WebJamApps/web-jam-tools/compare/'*) cat "${root}/\${2##*/}" ;;
+  'pr view') cat '${root}/details' ;;
+  *) exit 1 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  Deno.env.set("PATH", `${bin}:${oldPath ?? ""}`);
+  try {
+    await run();
+  } finally {
+    if (oldPath === undefined) Deno.env.delete("PATH");
+    else Deno.env.set("PATH", oldPath);
+  }
+}
+
+Deno.test("the GitHub adapter finds the changes that still await review after a rebase", () =>
+  withDirectorFixture(({ root }) =>
+    withGithub(root, async () => {
+      const repo = "WebJamApps/web-jam-tools", ref = { repo, number: 7 };
+      const astra = "Codex — GPT-6.3 Astra";
+      const local = await disposableRepo(`${root}/WebJamApps/web-jam-tools`);
+      const T1 = await local.commit("base.txt", "base\n");
+      await local.branch("before", T1);
+      await local.commit("a.txt", "a\n");
+      const B = await local.commit("b.txt", "b\n");
+      await local.branch("moved", T1);
+      const T2 = await local.commit("target.txt", "moved\n");
+      await local.branch("after", T2);
+      const A2 = await local.commit("a.txt", "a\n"), B2 = await local.commit("b.txt", "b\n");
+      const C = await local.commit("c.txt", "fix\n");
+      const save = (name: string, value: unknown) =>
+        Deno.writeTextFile(`${root}/${name}`, JSON.stringify(value));
+      for (const start of [T2, B, B2]) {
+        await save(`${start}...${C}`, await local.compare(repo, start, C));
+      }
+      await save("base", { sha: T2 });
+      await save("pr", {
+        number: 7,
+        title: "Work",
+        state: "open",
+        draft: false,
+        merged_at: null,
+        user: { login: "author" },
+        head: { sha: C, ref: "feature", repo: { full_name: repo } },
+        base: { sha: T2, ref: "dev", repo: { full_name: repo } },
+      });
+      const review = {
+        id: "PRR_1",
+        body: signedReview(astra),
+        submittedAt: "2026-12-28T09:01:00Z",
+        state: "COMMENTED",
+        authorAssociation: "MEMBER",
+        includesCreatedEdit: false,
+        commit: { oid: B },
+      };
+      const setReviews = (reviews: unknown) =>
+        save("details", {
+          number: 7,
+          state: "OPEN",
+          headRefName: "feature",
+          headRefOid: C,
+          headRepository: { nameWithOwner: repo },
+          baseRefName: "dev",
+          baseRefOid: T2,
+          body: "Work",
+          commits: [A2, B2, C].map((oid) => ({ oid })),
+          comments: [{ id: "IC_ci", body: signedReview("agy — Gemini Neon") }],
+          reviews,
+        });
+      const setTargetChanges = (nodes: unknown) =>
+        save("target-changes", {
+          data: { repository: { pullRequest: { timelineItems: { nodes } } } },
+        });
+      const source = githubPrAttributionSource({
+        env: (name) => name === "HOME" ? root : undefined,
+      });
+      const check = async () => {
+        const result = await awaitingReview(await source.read(ref), {
+          commitAuthors: new Map([[A2, "Neon"], [B2, "Neon"], [C, "Astra"]]),
+          label: source.label,
+          compare: source.compare!,
+          targetChangedAt: source.targetChangedAt!,
+          gitDir: source.gitDir!(repo),
+        });
+        return result.scope.fullReview?.code ?? result.awaiting.join();
+      };
+      await setTargetChanges([]);
+      await setReviews([review]);
+      assertEquals(await check(), "Astra");
+
+      // A comment, a member's other reviews and a stranger's copy neither set nor block the range.
+      const later = { submittedAt: "2026-12-28T10:00:00Z", commit: { oid: C } };
+      const ignored = [
+        { ...review, ...later, id: "PRR_stranger", authorAssociation: "NONE" },
+        { ...review, ...later, id: "PRR_past", authorAssociation: "CONTRIBUTOR" },
+        { ...review, ...later, id: "PRR_dismissed", state: "DISMISSED" },
+        { ...review, id: "PRR_draft", state: "PENDING", submittedAt: null },
+        { ...review, ...later, id: "PRR_human", body: "Looks good" },
+        { ...review, ...later, id: "PRR_quote", body: `\`\`\`\n${review.body}\n\`\`\`` },
+        {
+          ...review,
+          ...later,
+          id: "PRR_ci",
+          body: `## PR Review Summary\n\n- 🛑 CI failed\n\n🤖 Reviewed by ${astra}`,
+        },
+      ];
+      await setReviews([...ignored, review]);
+      assertEquals(await check(), "Astra");
+      await setReviews(ignored);
+      assertEquals(await check(), "no-prior-review");
+
+      for (
+        const [code, reviews] of [
+          ["review-history-unavailable", undefined],
+          ["review-history-malformed", "none"],
+          ["review-history-malformed", [null]],
+          ["review-history-malformed", [{ ...review, body: null }]],
+          ["review-history-malformed", [{ ...review, authorAssociation: undefined }]],
+          ["review-history-malformed", [{ ...review, includesCreatedEdit: undefined }]],
+          // No run recorded the original text, so the edit may have changed the signer.
+          ["prior-review-invalid", [{ ...review, includesCreatedEdit: true }]],
+          ["prior-review-invalid", [{
+            ...review,
+            body: `## PR Review Summary\n### Checklist Verification\n🤖 Reviewed by ${astra}`,
+          }]],
+          ["review-history-incomplete", Array(100).fill(ignored[0])],
+          ["prior-review-invalid", [{ ...review, commit: null }]],
+          ["prior-review-invalid", [{ ...review, submittedAt: "yesterday" }]],
+          ["prior-review-invalid", [{ ...review, id: "" }]],
+          ["prior-review-ambiguous", [review, { ...review, commit: { oid: C } }]],
+        ] as const
+      ) {
+        await setReviews(reviews);
+        assertEquals(await check(), code, JSON.stringify(reviews)?.slice(0, 80));
+      }
+
+      await setReviews([review]);
+      await setTargetChanges([{ createdAt: "2026-12-28T09:30:00Z" }]);
+      assertEquals(await check(), "branch-identity-mismatch");
+      const early = { createdAt: "2026-12-28T08:00:00Z" };
+      await setTargetChanges([early]);
+      assertEquals(await check(), "Astra");
+      for (const unclear of [[{}], [null], [early, early]]) {
+        await setTargetChanges(unclear);
+        assertEquals(await check(), "target-history-unavailable", JSON.stringify(unclear));
+      }
+      await setTargetChanges(null);
+      assertEquals(await check(), "target-history-unavailable");
+      await setTargetChanges([]);
+      await Deno.remove(`${root}/${B}...${C}`);
+      assertEquals(await check(), "compare-unavailable");
+      assertEquals(githubPrAttributionSource({ env: () => undefined }).gitDir!(repo), undefined);
+    })
+  ));

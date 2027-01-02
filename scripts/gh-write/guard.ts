@@ -415,6 +415,13 @@ function parseReviewForm(body: string): ParsedForm | string {
 const findSection = (form: ParsedForm, heading: string) =>
   form.sections.findIndex((section) => section.heading === heading);
 
+/** The lines of one section that can be form, without quotations, code or comments. */
+export function reviewSection(body: string, heading: string): string[] {
+  const form = parseReviewForm(body);
+  if (typeof form === "string") return [];
+  return form.sections[findSection(form, heading)]?.lines.map((line) => line.text) ?? [];
+}
+
 /** A finding section must exist and carry at least one top-level icon bullet. */
 function needBullet(form: ParsedForm, heading: string, bullet: string): string | undefined {
   const index = findSection(form, heading);

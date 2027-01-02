@@ -2014,14 +2014,10 @@ exec sleep infinity`,
       assertEquals(report.elsewhereCount, 0);
     };
 
-    const isPidAlive = async (pid: number): Promise<boolean> => {
-      try {
-        await Deno.stat(`/proc/${pid}`);
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    // Deno refuses to read process files without every permission, which CI does not give, so a
+    // direct check would call every process stopped there.
+    const isPidAlive = async (pid: number) => !await fixtureProcessExited(pid);
+    assert(await isPidAlive(Deno.pid), "the process check cannot see a live process");
 
     let reqIndex = 0;
     const canarySecretArg = "--secret-arg=PRIVATE_CANARY_ARG_VALUE";
@@ -2231,19 +2227,20 @@ exec sleep infinity`,
       });
       assertEquals([report.occupied, report.remaining], [2, 1]);
       await writeListing(threadAmbiguous, [], "2020-01-01T00:00:00Z");
-      const stale = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
+      // The pane and both locks stay verified here, so each check gets the same recheck as above.
+      const stale = await probeConnected(thread1, p1, threadAmbiguous);
       assertEquals(stale.refusal, {
         name: "DirectorRefusal",
         kind: "unreadable",
         message: "Sibling native worker activity cannot be verified",
-      });
+      }, stale.failureReason);
       assertNoPrivateLeak(stale.refusal?.message);
       await Deno.writeTextFile(join(sessionsDir, `rollout-${threadAmbiguous}.jsonl`), "invalid\n");
-      const malformed = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
-      assertEquals(malformed.refusal, stale.refusal);
+      const malformed = await probeConnected(thread1, p1, threadAmbiguous);
+      assertEquals(malformed.refusal, stale.refusal, malformed.failureReason);
       await Deno.remove(join(sessionsDir, `rollout-${threadAmbiguous}.jsonl`));
-      const absent = await probeFromServer({ ...paneRequest, CODEX_THREAD_ID: thread1 });
-      assertEquals(absent.refusal, stale.refusal);
+      const absent = await probeConnected(thread1, p1, threadAmbiguous);
+      assertEquals(absent.refusal, stale.refusal, absent.failureReason);
       await writeListing(threadAmbiguous, []);
       const strict = await probeFromServer({ ...paneRequest, TEST_UNIQUE_CALLER: "1" });
       assertStringIncludes(strict.failureReason ?? "", "binding is ambiguous");
@@ -2530,11 +2527,7 @@ exec "${realTmuxPath}" "$@"
       `declare -x TMUX="${p2.socketPath},${p2.serverPid},0"\ndeclare -x TMUX_PANE="${p2.paneId}"\n`,
     );
     try {
-      const readableUnrelated = await probeFromServer({
-        CODEX_THREAD_ID: thread1,
-        TMUX: `${p1.socketPath},${p1.serverPid},0`,
-        TMUX_PANE: p1.paneId,
-      });
+      const readableUnrelated = await probeConnected(thread1, p1);
       assertEquals(
         readableUnrelated.origin?.id,
         `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
@@ -2565,11 +2558,7 @@ exec "${realTmuxPath}" "$@"
     }
 
     // Positive control: with only valid unrelated-pane snapshots (thread2 -> p2), thread1 resolves cleanly!
-    const positiveControl = await probeFromServer({
-      CODEX_THREAD_ID: thread1,
-      TMUX: `${p1.socketPath},${p1.serverPid},0`,
-      TMUX_PANE: p1.paneId,
-    });
+    const positiveControl = await probeConnected(thread1, p1);
     assertEquals(
       positiveControl.origin?.id,
       `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
@@ -2649,11 +2638,7 @@ exec "${realTmuxPath}" "$@"
     assertNoPrivateLeak(reconnectedRes.failureReason);
     await assertCountsAllSix(reconnectedRes);
     // Confirm both processes stayed alive and the new stable connection resolves afterward.
-    const afterReconnect = await probeFromServer({
-      CODEX_THREAD_ID: thread1,
-      TMUX: `${p1.socketPath},${p1.serverPid},0`,
-      TMUX_PANE: p1.paneId,
-    });
+    const afterReconnect = await probeConnected(thread1, p1);
     assertEquals(
       afterReconnect.origin?.id,
       `tmux:${p1.socketPath}:${p1.serverPid}:${p1.paneId}`,
@@ -2916,11 +2901,10 @@ printf '%s %s\\n' "$client_start_lower_ns" "$client_start_upper_ns"
     await new Promise((resolve) => setTimeout(resolve, 80));
     const freshAfterRestartSnap = await writeSnapshot(thread2, p2);
     try {
-      const freshAfterRestartRes = await probeFromServer({
-        CODEX_THREAD_ID: thread2,
-        TMUX: `${p2.socketPath},${p2.serverPid},0`,
-        TMUX_PANE: p2.paneId,
-      });
+      // The replacement client stays connected and both locks stay held, so this gets the same
+      // recheck as the other positive controls. The refusals above stay single probes.
+      const freshAfterRestartRes = await probeConnected(thread2, p2);
+      assert(await isPidAlive(replacementPid), "the replacement client stopped during its check");
       assertEquals(
         freshAfterRestartRes.origin?.id,
         `tmux:${p2.socketPath}:${p2.serverPid}:${p2.paneId}`,

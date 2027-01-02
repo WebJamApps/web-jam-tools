@@ -31,7 +31,18 @@ Deno.test("stopped checkout publication accounts for rebased patches and the ful
       editor.close();
       await Deno.remove(join(repo, "editing"));
     }
-    const env = { HOME: root, PATH: Deno.env.get("PATH") ?? "", GIT_CONFIG_NOSYSTEM: "1" };
+    // Git may start maintenance in the background after commits. It must not keep writing this
+    // disposable repository while the fixture's finally block removes it.
+    const env = {
+      HOME: root,
+      PATH: Deno.env.get("PATH") ?? "",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_COUNT: "2",
+      GIT_CONFIG_KEY_0: "maintenance.auto",
+      GIT_CONFIG_VALUE_0: "false",
+      GIT_CONFIG_KEY_1: "gc.auto",
+      GIT_CONFIG_VALUE_1: "0",
+    };
     const run: QueueRead = async (_command, args, cwd) => {
       const result = await new Deno.Command("git", {
         args,

@@ -34,8 +34,12 @@ export interface DraftAuthor {
   path: string;
 }
 
-async function codexDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
-  const own = "gpt-6.2-sol", path = await fx.session(SESSION_B, { model: own });
+/** A Codex session and its author, which is the fixture's own one unless a test names another. */
+export async function codexDraftAuthor(
+  fx: DirectorFixture,
+  { session = SESSION_B, own = "gpt-6.2-sol", signature = "Codex — GPT-6.2 Sol" } = {},
+): Promise<DraftAuthor> {
+  const path = await fx.session(session, { model: own });
   let count = 0;
   const write = async (type: string, ...payloads: Record<string, unknown>[]) => {
     const rows = payloads.map((payload) => JSON.stringify({ type, payload }) + "\n");
@@ -50,7 +54,7 @@ async function codexDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
   const endTurn = async (turn_id: string, command: string, how: Ran) => {
     await write("event_msg", {
       type: "item_completed",
-      thread_id: SESSION_B,
+      thread_id: session,
       turn_id,
       started_at_ms: how.start,
       completed_at_ms: how.end ?? how.start + 1200,
@@ -66,7 +70,7 @@ async function codexDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
     }, { type: "task_complete", turn_id });
   };
   return {
-    signature: "Codex — GPT-6.2 Sol",
+    signature,
     path,
     ran: async (command, how) => await endTurn(await startTurn(how.model), command, how),
     begin: async (command) => {
@@ -81,8 +85,8 @@ async function codexDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
       );
     },
     options: (extra = {}, env = {}) => {
-      const vars: Record<string, string> = { ...fx.env(SESSION_B), ...env };
-      return fx.options(SESSION_B, { env: (name) => vars[name], ...extra });
+      const vars: Record<string, string> = { ...fx.env(session), ...env };
+      return fx.options(session, { env: (name) => vars[name], ...extra });
     },
   };
 }
@@ -97,6 +101,7 @@ async function claudeDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
     ran: async (command, how) => {
       const id = `toolu_past${++count}`, model = session.model;
       const cwd = how.cwd ? { cwd: how.cwd } : {};
+      const failure = `Exit code 1\n${how.output ?? ""}`;
       session.model = how.model ?? model;
       await session.reply(
         [{ type: "tool_use", id, name: "Bash", input: { command } }],
@@ -107,10 +112,15 @@ async function claudeDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
         type: "user",
         timestamp: new Date(how.end ?? how.start + 1200).toISOString(),
         ...cwd,
-        toolUseResult: how.failed ? "Error: Exit code 1" : { stdout: how.output ?? "" },
+        toolUseResult: how.failed ? `Error: ${failure}` : { stdout: how.output ?? "" },
         message: {
           role: "user",
-          content: [{ type: "tool_result", tool_use_id: id, content: "", is_error: how.failed }],
+          content: [{
+            type: "tool_result",
+            tool_use_id: id,
+            content: how.failed ? failure : "",
+            is_error: how.failed,
+          }],
         },
       });
       await session.reply();
@@ -130,7 +140,10 @@ async function claudeDraftAuthor(fx: DirectorFixture): Promise<DraftAuthor> {
   };
 }
 
-export const DRAFT_AUTHORS = { Codex: codexDraftAuthor, "Claude Code": claudeDraftAuthor };
+export const DRAFT_AUTHORS = {
+  Codex: (fx: DirectorFixture) => codexDraftAuthor(fx),
+  "Claude Code": claudeDraftAuthor,
+};
 
 export async function draftFixture(fx: DirectorFixture, author: DraftAuthor) {
   const home = fx.env(SESSION_B).HOME;

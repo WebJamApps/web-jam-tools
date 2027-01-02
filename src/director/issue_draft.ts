@@ -36,7 +36,7 @@ function localDraftSources(options: DirectorOptions): DraftSources {
   return {
     checkout: localIssueWorktreeSource(options),
     pr: githubIssuePrSource(options, { includeChecks: true }),
-    attribution: githubPrAttributionSource(true),
+    attribution: githubPrAttributionSource({ requireMatchingRange: true }),
     open: githubPullRequests().open,
     async session(id) {
       const record = await readCodexSession({

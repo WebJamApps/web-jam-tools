@@ -15,6 +15,7 @@ import {
   splitShellTokens,
 } from "../../hooks/lib/normalize_command.ts";
 import { CodexTurns } from "./codex_turns.ts";
+import { parseDirectorPushArgs } from "./repair_args.ts";
 
 /** One command as the session that ran it recorded it. */
 export interface SessionCommand {
@@ -79,6 +80,91 @@ export function codexCommands(text: string, session: string): SessionCommand[] {
     const model = turns.modelOf(turns.named(turn));
     return typeof model === "string" ? { ...command, model } : command;
   });
+}
+
+/** What Antigravity writes when a command ends, before the command's own output. */
+const AGY_EXIT = /^Command exited with code (\d+)\.$/m;
+
+/** Antigravity saves some arguments as JSON text and others as they are. */
+function agyArgument(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const text: unknown = JSON.parse(value);
+    return typeof text === "string" ? text : value;
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * Every command that this Antigravity conversation ran, oldest first. Each reply lists its calls,
+ * and their results follow in the same order. A command that outlasts its wait ends in a later
+ * message from the system that names its task.
+ */
+export function agyCommands(text: string, session: string): SessionCommand[] {
+  const rows = text.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line));
+  const at = (row: Record<string, unknown>) => Date.parse(String(row.created_at));
+  const finish = (command: SessionCommand, end: number, content: string) => {
+    command.end = end;
+    command.succeeded = AGY_EXIT.exec(content)?.[1] === "0";
+    command.output = /^Command output:\n([^]*)$/m.exec(content)?.[1] ?? "";
+  };
+  const commands: SessionCommand[] = [], background = new Map<string, SessionCommand>();
+  let calls: Array<SessionCommand | undefined> = [];
+  for (const row of rows) {
+    const content: string = typeof row.content === "string" ? row.content : "";
+    if (row.type === "PLANNER_RESPONSE") {
+      calls = (Array.isArray(row.tool_calls) ? row.tool_calls : []).map(
+        (call: { name?: unknown; args?: Record<string, unknown> }, index: number) => {
+          const line = call.name === "run_command" && agyArgument(call.args?.CommandLine);
+          if (!line) return undefined;
+          return {
+            id: `${row.step_index}.${index}`,
+            text: line,
+            folder: agyArgument(call.args?.Cwd) ?? null,
+            start: at(row),
+            succeeded: false,
+            ...(typeof row.model === "string" ? { model: row.model } : {}),
+            output: "",
+          };
+        },
+      );
+      commands.push(...calls.filter((command) => command !== undefined));
+    } else if (row.type === "GENERIC") {
+      const command = calls.shift();
+      if (!command) continue;
+      const task = `${session}/task-${row.step_index}`;
+      if (row.status !== "RUNNING") {
+        const ended = Date.parse(/^Completed At: (\S+)$/m.exec(content)?.[1] ?? "");
+        finish(command, Number.isFinite(ended) ? ended : at(row), content);
+      } else if (content.split("\n").some((line) => line.endsWith(` task id: ${task}`))) {
+        background.set(task, command);
+      }
+    } else if (row.type === "SYSTEM_MESSAGE" && row.source === "SYSTEM") {
+      const [, sender, task] =
+        /^\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=Task id "([^"]+)" finished with result:/m
+          .exec(content) ?? [];
+      const command = sender === task ? background.get(task) : undefined;
+      if (command && command.end === undefined) finish(command, at(row), content);
+    }
+  }
+  return commands;
+}
+
+/** What this Codex session asked for and has no answer to, unless its turn ended without one. */
+export function codexPending(text: string): string[] {
+  const pending = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    if (!/"(?:\w+_call(?:_output)?|task_complete|turn_aborted)"/.test(line)) continue;
+    const { type, payload } = JSON.parse(line);
+    if (type === "event_msg" && ["task_complete", "turn_aborted"].includes(payload?.type)) {
+      pending.clear();
+    } else if (type === "response_item" && typeof payload?.call_id === "string") {
+      if (String(payload.type).endsWith("_output")) pending.delete(payload.call_id);
+      else pending.set(payload.call_id, String(payload.input ?? payload.arguments ?? ""));
+    }
+  }
+  return [...pending.values()];
 }
 
 interface Program {
@@ -150,6 +236,8 @@ export interface Published {
   repository: string;
   branch: string;
   head: string;
+  /** The commit that the push replaced or continued, when it is known. */
+  before?: string;
 }
 
 interface Push {
@@ -236,7 +324,8 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
   // The guarded push publishes the checkout's own branch. Any other option has another purpose.
   const option = task.rest.indexOf("--repo-dir");
   const plain = task.rest.every((word, index) =>
-    ["--repo-dir", "--fix-comment", "--force-with-lease"].includes(word) ||
+    // The shell keeps this one, which only sends errors to the same place as the output.
+    word === "2>&1" || ["--repo-dir", "--fix-comment", "--force-with-lease"].includes(word) ||
     ["--repo-dir", "--fix-comment"].includes(task.rest[index - 1])
   );
   return {
@@ -247,7 +336,7 @@ function pushOf({ argv, folder }: Program, home: string, branch: string): Push |
 
 /** Git's own line for a branch that it published: "  1234567..89abcde  feature -> feature". */
 const RESULT =
-  /^\s*[+*]?\s*(?:\[new branch\]|[0-9a-f]{4,40}\.{2,3}([0-9a-f]{4,40}))\s+\S+\s+->\s+(\S+)(?:\s+\(forced update\))?\s*$/;
+  /^\s*[+*]?\s*(?:\[new branch\]|([0-9a-f]{4,40})\.{2,3}([0-9a-f]{4,40}))\s+\S+\s+->\s+(\S+)(?:\s+\(forced update\))?\s*$/;
 
 /** Whether this whole address is the repository on GitHub. A local path can hold the same words. */
 export function isGithubRemote(address: string, repository: string): boolean {
@@ -258,7 +347,7 @@ export function isGithubRemote(address: string, repository: string): boolean {
 /** Whether Git printed that it published this commit, or nothing when it printed no result. */
 function printedResult(
   output: string,
-  { repository, branch, head }: Published,
+  { repository, branch, head, before }: Published,
   named: boolean,
 ): boolean | undefined {
   // A shortened output can lack the repository. Then the push has to name it.
@@ -271,8 +360,9 @@ function printedResult(
     if (/^Everything up-to-date$/.test(line.trim())) printed ??= false;
     const result = RESULT.exec(line);
     if (!result) continue;
-    const [, commit, name] = result;
-    if (here && name === branch && (!commit || head.startsWith(commit))) return true;
+    const [, from, commit, name] = result;
+    const follows = before === undefined || (from !== undefined && before.startsWith(from));
+    if (here && name === branch && follows && (!commit || head.startsWith(commit))) return true;
     printed = false;
   }
   return printed;
@@ -303,6 +393,14 @@ function releases(command: SessionCommand, home: string): boolean {
   });
 }
 
+/** The commands that were running at one of Git's times, which are whole seconds. */
+function runningAt(commands: readonly SessionCommand[], time: number): SessionCommand[] {
+  const seconds = (ms: number) => Math.floor(ms / 1000);
+  return commands.filter(({ start, end }) =>
+    seconds(start) <= time && (end === undefined || time <= seconds(end))
+  );
+}
+
 /**
  * The one command that pushed the commit. `pushedAt` is Git's own time for that push, in whole
  * seconds. Commands that push something else, or push from another checkout, cannot have made it.
@@ -319,10 +417,7 @@ export function pushedBy(
   home: string,
   published: Published,
 ): SessionCommand {
-  const seconds = (ms: number) => Math.floor(ms / 1000);
-  const during = commands.filter(({ start, end }) =>
-    seconds(start) <= pushedAt && (end === undefined || pushedAt <= seconds(end))
-  ).flatMap((command) => {
+  const during = runningAt(commands, pushedAt).flatMap((command) => {
     const pushes = programs(command.text, command.folder, home)
       .map((program) => pushOf(program, home, published.branch)).filter((push) =>
         push !== undefined
@@ -642,4 +737,425 @@ export function issuePublication(
   }
   if (!commits.length) refuse("The worker session recorded no commits for the draft");
   return commits;
+}
+
+/** One repair that a session may have pushed to a pull request. */
+export interface RepairPush extends Published {
+  before: string;
+  number: number;
+}
+
+type RepairTarget = Pick<RepairPush, "repository" | "branch" | "number">;
+
+/** Runs the guarded push in a terminal pane for Josh's answer, and returns the push's own status. */
+const PANE_HELPER = "webjam-fix-pr-pane";
+/** The guarded push prints this when Git accepted the push and only the comment is missing. */
+const COMMENT_FAILED = "Push landed, but the fix comment was not posted.";
+
+const shortName = (repository: string) => repository.split("/")[1].toLowerCase();
+/** Whether some text names the folder or branch in which this pull request is repaired. */
+const namesFolder = (text: string, number: number): boolean =>
+  text.matchAll(/fix-pr[-/](\d+)/gi).some(([, found]) => found === String(number));
+/** Whether some text cites this pull request with its repository, or gives a link to it. */
+const cites = (text: string, { repository, number }: RepairTarget): boolean =>
+  text.matchAll(/(?:#|\/pulls?\/)(\d+)/gi).some(({ 1: found, index }) => {
+    if (found !== String(number)) return false;
+    const [, name] = /([\w-]+)$/.exec(text.slice(Math.max(0, index - 101), index)) ?? [];
+    return name?.toLowerCase() === shortName(repository);
+  });
+const repairFolder = (number: number) => `/tmp/fix-pr-${number}`;
+
+/** Whether some text names this pull request's repair folder, branch or full citation. */
+export const namesRepair = (text: string, repair: RepairTarget): boolean =>
+  text.includes(repair.branch) || namesFolder(text, repair.number) || cites(text, repair);
+
+/**
+ * Whether a command ties this pull request's number to this repository. A repair folder is named
+ * only for the number, and another repository can have a pull request with the same one.
+ */
+function namesRepository(text: string, repair: RepairPush): boolean {
+  const own = (name: string | undefined) => name?.toLowerCase() === shortName(repair.repository);
+  return text.split("\n").some((line) => {
+    if (cites(line, repair)) return true;
+    const [, checkout, rest] = /\/([\w.-]+)["']?\s+worktree\s+add\s(.*)/i.exec(line) ?? [];
+    if (own(checkout) && namesFolder(rest, repair.number)) return true;
+    return line.split(/[^\w.-]+/).includes(String(repair.number)) &&
+      line.matchAll(/--repo[= ]["']?(?:[\w-]+\/)?([\w.-]+)(?![\w/.-])/gi)
+        .some(([, name]) => own(name));
+  });
+}
+
+/** The value of an option, written either after a space or after "=". */
+function option(words: readonly string[], name: string): string | undefined {
+  const at = words.findIndex((word) => word === name || word.startsWith(name + "="));
+  return at < 0 ? undefined : words[at] === name ? words[at + 1] : words[at].slice(name.length + 1);
+}
+
+/** Whether this command posted a comment on the pull request through the guarded command. */
+function postsComment(command: SessionCommand, home: string, repair: RepairPush): boolean {
+  const posting = programs(command.text, command.folder, home).some(({ argv }) => {
+    const task = denoTask(argv);
+    return task?.task === "post-pr-comment" && task.runs && !task.rest.includes("--dry-run") &&
+      option(task.rest, "--repo")?.toLowerCase() === repair.repository.toLowerCase() &&
+      option(task.rest, "--pr") === String(repair.number);
+  });
+  const line = `posted comment to ${repair.repository}#${repair.number}`.toLowerCase();
+  return posting && command.succeeded &&
+    (command.output.toLowerCase().split(/[\r\n]+/).includes(line) || runsEverything(command.text));
+}
+
+/** What a command could have pushed for this repair. Nothing when it was a push of something else. */
+function repairPushes(command: SessionCommand, home: string, repair: RepairPush) {
+  const own = repairFolder(repair.number);
+  const pushes = programs(command.text, command.folder, home).flatMap((program) => {
+    const { argv } = program;
+    if (named(argv, PANE_HELPER)) {
+      // The helper runs only from the repair folder of the number that it is given.
+      return argv.at(-1) === String(repair.number)
+        ? [{ folder: own, guarded: true, never: false, pane: true, comments: true }]
+        : [];
+    }
+    const push = pushOf(program, home, repair.branch), task = denoTask(argv);
+    return push
+      ? [{
+        folder: push.folder,
+        guarded: task?.task === "push" && !push.unsure,
+        never: push.never === true,
+        pane: false,
+        comments: task?.rest.includes("--fix-comment") === true,
+      }]
+      : [];
+  });
+  const shown = printedResult(command.output, repair, false);
+  const elsewhere = ({ folder }: { folder: string | null }) => {
+    const [found] = /^\/tmp\/fix-pr-\d+(?=\/|$)/.exec(folder ?? "") ?? [];
+    return found !== undefined && found !== own;
+  };
+  return pushes.every(({ never }) => never) || shown === false ||
+      (!shown && pushes.every(elsewhere))
+    ? undefined
+    : { command, pushes, shown };
+}
+
+/**
+ * The guarded push that a session made for one repair, and the commands that posted its comment.
+ * Nothing when the session ran no push at that time that could have been this one. A push that
+ * could have been, but does not show that it was, is a hold.
+ *
+ * `pushedAt` is Git's own time for the push. As in `pushedBy`, the time only finds the command. The
+ * command has to show the result, either in Git's own lines or in the status that the terminal
+ * helper returned for this pull request.
+ */
+export function repairPushedBy(
+  commands: readonly SessionCommand[],
+  pushedAt: number,
+  home: string,
+  repair: RepairPush,
+): { command: SessionCommand; posts: SessionCommand[] } | undefined {
+  const possible = runningAt(commands, pushedAt)
+    .map((command) => repairPushes(command, home, repair)).filter((found) => found !== undefined);
+  if (!possible.length) return undefined;
+  if (possible.length > 1) {
+    throw new DraftHold("two commands in the session could both have pushed this commit");
+  }
+  const [{ command, pushes, shown }] = possible;
+  if (command.end === undefined) throw new DraftHold("the command that pushed is still running");
+  if (pushes.some(({ guarded, never }) => !guarded || never)) {
+    throw new DraftHold("the session did not use only the guarded push for this commit");
+  }
+  const unposted = shown === true && command.output.includes(COMMENT_FAILED);
+  if (!command.succeeded && !unposted) {
+    throw new DraftHold("the command that pushed this commit did not succeed");
+  }
+  if (!shown) {
+    const [push, ...others] = pushes;
+    // The helper prints the status of the push. When it did, that status has to agree.
+    const status = push.pane
+      ? command.output.matchAll(/^PR #(\d+) push task exited (\d+)\./gm)
+        .find(([, number]) => number === String(repair.number))?.[2]
+      : undefined;
+    if (
+      others.length || push.folder !== repairFolder(repair.number) ||
+      REDIRECTS.test(command.text) ||
+      !(status === undefined ? runsEverything(command.text) : status === "0")
+    ) throw new DraftHold("the session does not show that its push published this commit");
+    const placed = commands.some((item) =>
+      item.succeeded && item.start <= command.start && namesRepository(item.text, repair)
+    );
+    if (!placed) {
+      throw new DraftHold("the session does not show which repository its repair folder is for");
+    }
+  }
+  const { end } = command;
+  const posts = !unposted && pushes.some(({ comments }) => comments)
+    ? [command]
+    : commands.filter((item) => item.start >= end && postsComment(item, home, repair));
+  if (!posts.length) throw new DraftHold("the session does not show that it posted a fix comment");
+  return { command, posts };
+}
+
+/** The saved Director result that one guarded push published. */
+export interface DirectorPush extends RepairPush {
+  runId: string;
+  handoffId: string;
+  assignment: string;
+  base: string;
+  worktree: string;
+}
+
+/**
+ * The commands that could have run Director's guarded push of this exact result at the time of the
+ * push. Each one names the run, the handoff and both commits, and shows no other result. `shown`
+ * says whether its own result proves that the push ran. Any other command at that time says nothing
+ * about who pushed.
+ */
+export function directorPushes(
+  commands: readonly SessionCommand[],
+  pushedAt: number,
+  home: string,
+  repair: DirectorPush,
+): Array<{ command: SessionCommand; shown: boolean }> {
+  return runningAt(commands, pushedAt).flatMap((command) => {
+    const pushes = programs(command.text, command.folder, home).some(({ argv, folder }) => {
+      const task = denoTask(argv);
+      if (task?.task !== "push" || !task.runs || task.rest[0] !== "--repo-dir") return false;
+      try {
+        const push = parseDirectorPushArgs(task.rest.slice(2), task.rest[1]);
+        const selector = push.selector;
+        const checkout = resolveCommandPath(selector.repoDir, folder, home);
+        return selector.runId === repair.runId && selector.handoffId === repair.handoffId &&
+          selector.assignment.toLowerCase() === repair.assignment.toLowerCase() &&
+          selector.target.toLowerCase() === `${repair.repository}#${repair.number}`.toLowerCase() &&
+          checkout !== null && checkout === resolveCommandPath(repair.worktree, null, home) &&
+          push.localCommit === repair.head && push.remoteCommit === repair.before &&
+          push.baseCommit === repair.base;
+      } catch {
+        return false;
+      }
+    });
+    const printed = printedResult(command.output, repair, false);
+    if (!pushes || printed === false) return [];
+    return [{ command, shown: printed ?? (command.succeeded && runsEverything(command.text)) }];
+  });
+}
+
+/** Whether a command works on this repair, in its folder or on its branch. */
+function worksOn(text: string, folder: string | null, repair: RepairTarget): boolean {
+  const own = repairFolder(repair.number);
+  return folder === own || folder?.startsWith(own + "/") === true || text.includes(repair.branch) ||
+    namesFolder(text, repair.number);
+}
+
+/** Whether a session has unfinished work on this repair. `pending` holds calls without a result. */
+export const stillRepairing = (
+  commands: readonly SessionCommand[],
+  pending: readonly string[],
+  repair: RepairTarget,
+): boolean =>
+  commands.some(({ text, folder, end }) => end === undefined && worksOn(text, folder, repair)) ||
+  pending.some((text) => worksOn(text, null, repair));
+
+/** Each Git command that can write commits, with the options that make it write none. */
+const WRITES_COMMITS: Readonly<Record<string, readonly string[]>> = {
+  commit: ["--dry-run", "--short", "--porcelain", "--long", "--null", "-z"],
+  rebase: ["--abort", "--quit", "--edit-todo", "--show-current-patch"],
+  "cherry-pick": ["--abort", "--quit", "--no-commit"],
+  merge: ["--abort", "--quit", "--no-commit", "--squash", "--ff-only"],
+  revert: ["--abort", "--quit", "--no-commit"],
+  am: ["--abort", "--quit", "--show-current-patch"],
+};
+
+/** What Git prints when one of these commands succeeded and had no commit to write. */
+const WROTE_NONE = /^(?:Current branch .+ is up to date\.|Already up to date\.|Fast-forward)$/m;
+
+/** A commit that an update published, and when Git wrote it, in whole seconds. */
+export interface WrittenCommit {
+  sha: string;
+  at: number;
+}
+
+/** The Git steps in a command that can write a commit for this repair. */
+function writingSteps(
+  command: SessionCommand,
+  home: string,
+  repair: RepairTarget,
+): Array<{ name: string; words: readonly string[] }> {
+  return programs(command.text, command.folder, home).flatMap(({ argv, folder }) => {
+    const index = gitSubcommandIndex(argv), name = index === undefined ? "" : argv[index];
+    if (!Object.hasOwn(WRITES_COMMITS, name) || !worksOn(command.text, folder, repair)) return [];
+    const rest = argv.slice(index! + 1), end = rest.indexOf("--");
+    const words = end < 0 ? rest : rest.slice(0, end);
+    const idle = words.some((word) => {
+      if (/^(?:-h|--help)$/.test(word) || WRITES_COMMITS[name].includes(word)) return true;
+      // Git also takes the start of a long option. In these two, "-n" means "--no-commit".
+      if (!word.startsWith("--")) {
+        return ["cherry-pick", "revert"].includes(name) && /^-[^XSm]*n/.test(word);
+      }
+      const [option] = word.split("=");
+      return option !== "--ff" && WRITES_COMMITS[name].some((none) => none.startsWith(option));
+    });
+    if (idle || (["rebase", "merge"].includes(name) && WROTE_NONE.test(command.output))) return [];
+    return [{ name, words }];
+  });
+}
+
+/** Whether a command's own result shows that one of its steps wrote this commit of an update. */
+function showsCommit(
+  command: SessionCommand,
+  steps: ReturnType<typeof writingSteps>,
+  sha: string,
+  written: readonly WrittenCommit[],
+): boolean {
+  if (!steps.length) return false;
+  const { output } = command;
+  // Git names each commit that it makes by hand: "[fix-pr/7 1234567] The message".
+  const named = output.split(/[\r\n]+/).flatMap((line) =>
+    /^\[[^\]]* ([0-9a-f]{4,40})\] /.exec(line)?.[1] ?? []
+  );
+  if (named.some((id) => sha.startsWith(id))) return true;
+  // A quiet step names nothing. Success alone counts for one only when every commit that Git did
+  // name is part of this update, and another step is left that can have written this one.
+  const quiet = named.length < steps.length &&
+    named.every((id) => written.some((other) => other.sha.startsWith(id)));
+  if (quiet && command.succeeded && runsEverything(command.text)) return true;
+  // The others count their steps, and stop at the first one that failed.
+  const passed = (step: RegExp) =>
+    Number([...output.matchAll(step)].at(-1)?.[1] ?? 0) > 1 &&
+    !steps.some(({ words }) => words.includes("--skip"));
+  return steps.some(({ name }) =>
+    name === "rebase"
+      ? output.includes("Successfully rebased and updated ") || passed(/Rebasing \((\d+)\/\d+\)/g)
+      : name === "merge"
+      ? /^Merge made by the /m.test(output)
+      : name === "am" && ((command.succeeded && /^Applying: /m.test(output)) ||
+        passed(/^Patch failed at (\d+)/gm))
+  );
+}
+
+const ranDuring = ({ start, end }: SessionCommand, at: number): boolean =>
+  end !== undefined && Math.floor(start / 1000) <= at && at <= Math.floor(end / 1000);
+
+/**
+ * Whether this session wrote every one of these commits. Git has to have dated each one within a
+ * command of the session's own, and that command's result has to show that it wrote a commit. So a
+ * command that only reads, stops or fails is no evidence, and neither is work on an earlier update.
+ */
+export function wroteCommits(
+  commands: readonly SessionCommand[],
+  written: readonly WrittenCommit[],
+  home: string,
+  repair: RepairTarget,
+): boolean {
+  if (!written.length || new Set(written.map(({ sha }) => sha)).size !== written.length) {
+    return false;
+  }
+  const slots: Array<Set<string>> = [];
+  for (const command of commands) {
+    const steps = writingSteps(command, home, repair);
+    const candidates = written.filter(({ at }) => ranDuring(command, at)).map(({ sha }) => sha);
+    if (!steps.length || !candidates.length) continue;
+    const named = command.output.split(/[\r\n]+/).flatMap((line) =>
+      /^\[[^\]]* ([0-9a-f]{4,40})\] /.exec(line)?.[1] ?? []
+    );
+    const multi = steps.filter(({ name }) => name === "rebase" || name === "am");
+    if (multi.length) {
+      // Progress and named summaries can describe the same operation. With multiple writing
+      // steps their output cannot reliably be assigned to a particular step.
+      if (steps.length > 1) {
+        const marker = "Successfully rebased and updated ";
+        const boundary = command.output.indexOf(marker);
+        const summaries = [...command.output.matchAll(/^\[[^\]]* ([0-9a-f]{4,40})\] /gm)];
+        const orderedNames = steps.length === 2 && steps[0].name === "rebase" &&
+          steps[1].name === "commit" && command.succeeded && runsEverything(command.text) &&
+          named.length === 2 && boundary >= 0 && boundary === command.output.lastIndexOf(marker) &&
+          summaries.length === 2 && summaries[0].index < boundary && summaries[1].index > boundary;
+        if (named.length === 1 || orderedNames) {
+          for (const id of named) {
+            const matches = written.filter(({ sha }) => sha.startsWith(id));
+            if (matches.length === 1 && candidates.includes(matches[0].sha)) {
+              slots.push(new Set([matches[0].sha]));
+            }
+          }
+        } else if (!named.length && showsCommit(command, steps, candidates[0], written)) {
+          slots.push(new Set(candidates));
+        }
+        continue;
+      }
+      const step = multi[0];
+      const rebaseProgress = [...command.output.matchAll(/Rebasing \((\d+)\/(\d+)\)/g)];
+      const sequential = rebaseProgress.every((match, index) =>
+        Number(match[1]) === index + 1 && Number(match[2]) === Number(rebaseProgress[0][2])
+      );
+      const count = step.name === "rebase"
+        ? sequential ? rebaseProgress.length : 0
+        : [...command.output.matchAll(/^Applying: /gm)].length;
+      const completed = count - (command.succeeded ? 0 : 1);
+      const proven = Math.max(
+        0,
+        completed,
+        showsCommit(command, [step], candidates[0], written) ? 1 : 0,
+      );
+      const identified = named.map((id) => written.filter(({ sha }) => sha.startsWith(id)));
+      if (identified.some((matches) => matches.length !== 1) || named.length > proven) continue;
+      for (const [match] of identified) {
+        if (candidates.includes(match.sha)) slots.push(new Set([match.sha]));
+      }
+      for (let i = named.length; i < Math.min(proven, candidates.length); i++) {
+        slots.push(new Set(candidates));
+      }
+      continue;
+    }
+    // One commit/merge step cannot produce several summaries. Cherry-pick and revert can apply
+    // several commits in a single invocation and their individual summaries identify each one.
+    if (
+      named.length > steps.length &&
+      !steps.some(({ name }) => ["cherry-pick", "revert"].includes(name))
+    ) continue;
+    for (const id of named) {
+      const matches = written.filter(({ sha }) => sha.startsWith(id));
+      if (matches.length === 1 && candidates.includes(matches[0].sha)) {
+        slots.push(new Set([matches[0].sha]));
+      }
+    }
+    const quiet = named.every((id) => written.some(({ sha }) => sha.startsWith(id))) &&
+        command.succeeded && runsEverything(command.text)
+      ? Math.max(0, steps.length - named.length)
+      : 0;
+    for (let i = 0; i < quiet; i++) slots.push(new Set(candidates));
+    if (
+      !quiet && !named.length && steps.length === 1 && steps[0].name === "merge" &&
+      /^Merge made by the /m.test(command.output)
+    ) slots.push(new Set(candidates));
+  }
+  const owners = new Map<number, string>();
+  const assign = (sha: string, seen: Set<number>): boolean => {
+    for (let i = 0; i < slots.length; i++) {
+      if (seen.has(i) || !slots[i].has(sha)) continue;
+      seen.add(i);
+      const owner = owners.get(i);
+      if (!owner || assign(owner, seen)) {
+        owners.set(i, sha);
+        return true;
+      }
+    }
+    return false;
+  };
+  return written.every(({ sha }) => assign(sha, new Set()));
+}
+
+/** Whether this session could have written one of these commits, even when nothing shows that. */
+export function mayHaveWritten(
+  commands: readonly SessionCommand[],
+  written: readonly WrittenCommit[],
+  home: string,
+  repair: RepairTarget,
+): boolean {
+  return written.some(({ sha, at }) =>
+    commands.some((command) => {
+      if (!ranDuring(command, at)) return false;
+      const steps = writingSteps(command, home, repair);
+      return showsCommit(command, steps, sha, written) ||
+        steps.some(({ name }) => command.succeeded || name !== "commit");
+    })
+  );
 }

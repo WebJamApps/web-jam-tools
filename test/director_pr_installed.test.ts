@@ -140,6 +140,7 @@ for (
             Promise.resolve({
               ref,
               head,
+              headBranch: "feature/pr-12",
               baseBranch: "dev",
               baseTip: base,
               body,
