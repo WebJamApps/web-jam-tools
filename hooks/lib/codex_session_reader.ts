@@ -351,3 +351,62 @@ export async function readCodexTypedSession(
     : null;
   return { threadId, path, latestSkillCall };
 }
+
+/** A pending literal tool invocation in one already-verified active turn. */
+export function pendingCodexInvocation(
+  text: string,
+  path: string,
+  turnId: string,
+  toolName: string,
+  canonicalInput: string,
+): string {
+  if (!text.endsWith("\n")) throw new Error(`Incomplete session record in ${path}`);
+  const records = parseSessionRecords(text, path);
+  extractSessionMeta(records, path);
+  let active = false;
+  let foundTurn = false;
+  const calls = new Map<string, { type: unknown; name: unknown; input: unknown }>();
+  const results = new Set<string>();
+  for (const record of records) {
+    if (!isRecord(record.payload)) throw new Error(`Invalid session payload in ${path}`);
+    const item = record.payload;
+    if (record.type === "event_msg" && item.type === "task_started") {
+      if (item.turn_id === turnId) {
+        if (foundTurn) throw new Error(`Duplicate active turn in ${path}`);
+        foundTurn = true;
+        active = true;
+      } else if (active) throw new Error(`Overlapping turns in ${path}`);
+    } else if (
+      record.type === "event_msg" &&
+      (item.type === "task_complete" || item.type === "turn_aborted") && active
+    ) {
+      if (item.turn_id !== turnId) throw new Error(`Mismatched turn completion in ${path}`);
+      active = false;
+    } else if (record.type === "response_item" && active) {
+      if (item.type === "function_call" || item.type === "custom_tool_call") {
+        if (typeof item.call_id !== "string" || !item.call_id || calls.has(item.call_id)) {
+          throw new Error(`Invalid or duplicate call ID in ${path}`);
+        }
+        calls.set(item.call_id, {
+          type: item.type,
+          name: item.name,
+          input: item.input ?? item.arguments,
+        });
+      } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+        if (typeof item.call_id !== "string" || !item.call_id || results.has(item.call_id)) {
+          throw new Error(`Invalid or duplicate result ID in ${path}`);
+        }
+        results.add(item.call_id);
+      }
+    }
+  }
+  if (!active || !foundTurn) throw new Error(`Turn is not active in ${path}`);
+  const matching = [...calls].filter(([id, call]) =>
+    call.type === "custom_tool_call" && call.name === toolName && call.input === canonicalInput &&
+    !results.has(id)
+  );
+  if (matching.length !== 1) {
+    throw new Error(`Expected one pending canonical invocation in ${path}`);
+  }
+  return matching[0][0];
+}
