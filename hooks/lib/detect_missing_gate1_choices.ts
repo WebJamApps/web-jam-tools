@@ -1,9 +1,9 @@
 /**
  * Refuses a reply that asks Josh to approve a design without offering the other model's review.
  *
- * Requirement: publications/design-issue-2.56.0.md, "A second model's review at Gate 1". Every
- * Gate 1 presentation by Opus or Astra ends with two numbered choices: approve the design, or have
- * the other model review it first.
+ * Requirement: publications/design-issue.md, "A second model's review at Gate 1" (interim
+ * two-choice rule). Every Gate 1 presentation by Opus or Astra ends with two numbered choices:
+ * approve the design, or have the other model review it first.
  *
  * A reply needs both choices when either is true:
  *   - a design was presented with `design:gate1` since Josh last wrote, and not approved; or

@@ -235,7 +235,14 @@ later.
 
 ### A second model's review at Gate 1
 
-Every Gate 1 presentation by an architect model — Opus, Astra or Neon — ends with three numbered choices for Josh:
+**Interim two-choice rule (currently active).** Until the switch condition below is satisfied, Gate 1 presentations follow the current two-choice procedure: when Opus or Astra presents, every presentation ends with two numbered choices for Josh — `1. Approve the design.` and `2. Have Astra review it first.` (or `Opus` when Astra presents). The review is optional, starts only when Josh picks choice `2`, and the reviewer never approves in his place; every later presentation offers the same two choices. On Claude Code and Codex, the installed end-of-turn presentation hook (`hooks/lib/detect_missing_gate1_choices.ts`, invoked by `hooks/require-clear-communication.sh` and tested by `test/gate1_review_choices_hook.test.ts`) currently enforces those two choices for Opus (`Astra`) and Astra (`Opus`), with Neon omitted.
+
+**Condition for switching from two choices to three.** Switch from the interim two-choice procedure to the target three-choice procedure below only once both prerequisites are complete and verified:
+
+1. The three-choice Gate 1 presentation, choice-vs-approval parser, `deno task design:peer-review`, and updated end-of-turn hook (`deno task design:gate1`, `deno task design:gate1-approve`, `deno task design:peer-review`, `hooks/lib/detect_missing_gate1_choices.ts`, and `skills/design-issue/SKILL.md`) are implemented and updated together in lockstep; and
+2. The Neon verification gate below has passed: a live disposable probe with the complete installed hook chain proves that the `WJT_PEER_REVIEW_READONLY=1` fence blocks `write_file` and `run_command` while reading both a Dropbox design document and a repository file cleanly and leaving concurrent shared-server agy sessions unaffected.
+
+**Target three-choice rule (once the switch condition is met).** Every Gate 1 presentation by an architect model — Opus, Astra or Neon — ends with three numbered choices for Josh:
 
 1. Approve the design.
 2. Have the first other architect review it first: Astra when Opus presents, Opus when Astra presents, Astra when Neon presents.
@@ -243,7 +250,7 @@ Every Gate 1 presentation by an architect model — Opus, Astra or Neon — ends
 
 The review is optional. It starts only when Josh picks one of the two peer architects, and the reviewer never approves in his place. Every later presentation, one after a review included, offers the same three choices for the presenting architect. `deno task design:gate1` mints a unique `presentationId`, records `presentingModel` and `offeredReviewers` (`[r1, r2]`) in the Gate 1 record, and prints the three numbered choices when the session runs on Opus, Astra or Neon, so the offer does not rest on the agent remembering it.
 
-**Enforcing the three choices across tools.** On Claude Code and Codex, the end-of-turn presentation hook (`hooks/lib/detect_missing_gate1_choices.ts`, `skills/design-issue/SKILL.md` and `test/gate1_review_choices_hook.test.ts`) requires all three numbered choices for Opus (Astra, Neon) and Astra (Opus, Neon). On agy, blocking `Stop` hooks are not supported to hold a turn open (see the hooks design); therefore Neon’s three-choice presentation is enforced through `deno task design:gate1` printing the exact choices and recording `offeredReviewers: ["astra", "opus"]`, `skills/design-issue/SKILL.md` instructing Neon to emit them verbatim, and the approval/review choice parser below enforcing the distinction at command time.
+**Enforcing the three choices across tools (once switched).** Once the switch condition above is met, on Claude Code and Codex the end-of-turn presentation hook (`hooks/lib/detect_missing_gate1_choices.ts`, `skills/design-issue/SKILL.md` and `test/gate1_review_choices_hook.test.ts`) is updated to require all three numbered choices for Opus (Astra, Neon) and Astra (Opus, Neon). On agy, blocking `Stop` hooks are not supported to hold a turn open (see the hooks design); therefore Neon’s three-choice presentation is enforced through `deno task design:gate1` printing the exact choices and recording `offeredReviewers: ["astra", "opus"]`, `skills/design-issue/SKILL.md` instructing Neon to emit them verbatim, and the approval/review choice parser below enforcing the distinction at command time.
 
 **Distinguishing approval from a reviewer selection.** Neither `deno task design:gate1-approve` nor `deno task design:peer-review` may match part of a message or treat a reviewer selection (`2` or `3`) as approval. Both read the attributed human turn strictly after the active presentation’s `presentedAt`, bound to `(documentPath, presentationId, fingerprint, runId, presentingModel, offeredReviewers)`, and enforce this closed table:
 

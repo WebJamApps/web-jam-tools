@@ -28,6 +28,7 @@ import { join } from "@std/path";
 import { installSkills } from "../src/install-skills/lib.ts";
 import { installCodex } from "../src/install-codex/install.ts";
 import { loadLimits } from "../src/session-load/report.ts";
+import { offersBothChoices, reviewersFor } from "../hooks/lib/detect_missing_gate1_choices.ts";
 
 const SKILLS_DIR = new URL("../skills/", import.meta.url).pathname;
 
@@ -3151,4 +3152,58 @@ Deno.test("planners, filing, grooming and Director use one Epic hierarchy rule",
 Deno.test("published design names carry no version or date", async () => {
   const names = (await Array.fromAsync(Deno.readDir("publications"))).map((entry) => entry.name);
   assertEquals(names.sort(), ["design-issue.md", "model-tier-order.md", "pr-review.md"]);
+});
+
+Deno.test("design-issue skill, shared publication, and Gate 1 hook agree on the interim two-choice rule", async () => {
+  const skill = await Deno.readTextFile("skills/design-issue/SKILL.md");
+  const publication = await Deno.readTextFile("publications/design-issue.md");
+  const hookSource = await Deno.readTextFile("hooks/lib/detect_missing_gate1_choices.ts");
+
+  assertStringIncludes(hookSource, "publications/design-issue.md");
+  assertFalse(hookSource.includes("design-issue-2.56.0.md"));
+
+  const opusReviewers = reviewersFor("claude-opus-5-6");
+  const astraReviewers = reviewersFor("gpt-6.3-astra");
+  assertEquals(opusReviewers, ["Astra"]);
+  assertEquals(astraReviewers, ["Opus"]);
+  assertEquals(
+    offersBothChoices(
+      "1. Approve the design.\n2. Have Astra review it first.",
+      opusReviewers,
+    ),
+    true,
+  );
+  assertEquals(
+    offersBothChoices(
+      "1. Approve the design.\n2. Have Opus review it first.",
+      astraReviewers,
+    ),
+    true,
+  );
+
+  const sectionMatch = publication.match(
+    /^### A second model's review at Gate 1\n([\s\S]*?)\n### /m,
+  );
+  assertExists(sectionMatch, "publications/design-issue.md must contain Gate 1 review section");
+  const section = sectionMatch[1];
+
+  // Skill and publication must agree on the interim two-choice rule and its switch condition.
+  assertStringIncludes(skill, "interim two-choice rule");
+  assertStringIncludes(skill, "1. Approve the design.");
+  assertStringIncludes(skill, "2. Have Astra review it first.");
+  assertStringIncludes(skill, "switch to three choices");
+  assertStringIncludes(skill, "Neon read-only fence verification probe");
+
+  assertStringIncludes(section, "**Interim two-choice rule (currently active).**");
+  assertStringIncludes(section, "**Condition for switching from two choices to three.**");
+  assertStringIncludes(section, "**Target three-choice rule (once the switch condition is met).**");
+  assertStringIncludes(
+    section,
+    "Keep Neon disabled as a `design:peer-review` target until a live disposable probe",
+  );
+  assertFalse(
+    /end-of-turn presentation hook\s*\([^)]*detect_missing_gate1_choices\.ts[^)]*\)\s*requires all three/i
+      .test(section),
+    "publications/design-issue.md must not claim the installed hook already requires all three choices",
+  );
 });
