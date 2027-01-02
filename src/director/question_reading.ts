@@ -520,13 +520,63 @@ const ACTS_ON_WORK = new RegExp(
 const THE = /\bthe\s+$/i;
 const ITS_WORK =
   /^\s+(?:fix|work|change|branch|build|review|repair|update|task|job|one)\b(?!\s+[a-z]*[^s]s\b)/i;
-/** The number ends the words about it, or more of the order follows. */
-const WORK_ENDS = new RegExp(
-  String
-    .raw`^\s*(?:$|[^\s\w'’]|(?:and|or|but|then|please|now|instead|today|too|only|with|at|in|on|` +
-    String.raw`to|when|once|if|until|after|before|because|since|it|you|we|I|this|first)\b)`,
+/** Words that end or break a counted plural noun phrase, never acting as its adjective. */
+const STOP_COUNT = new RegExp(
+  `^(?:${
+    [
+      "and|or|nor|but|yet|so|then|because|since|unless|until|till|while|when|whenever|where|once",
+      "if|though|although|whether|than|as|for|on|in|at|to|with|without|from|by|via|of|about",
+      "around|before|after|during|through|into|onto|over|under|between|against|across|toward",
+      "towards|near|off|out|up|down|not|no|never|except|excluding|besides|instead|rather|right",
+      "now|today|tonight|tomorrow|soon|later|asap|immediately|already|still|again|always|often",
+      "sometimes|perhaps|maybe|just|only|even|also|too|very|really|please|thanks|thank|yes|yeah",
+      "yep|ok|okay|sure|fine|well|here|there|first|next|back|away|alone|anyway|however|otherwise",
+      "actually|basically|probably|definitely|certainly|directly|separately|locally|manually",
+      "automatically|i|we|you|they|he|she|it|me|us|him|her|them|my|our|your|their|his|its|this",
+      "that|these|those|the|a|an|both|all|each|every|either|neither|some|any|none|who|which|what",
+      "whose|is|are|was|were|be|been|being|am|do|does|did|have|has|had|can|could|will|would",
+      "shall|should|may|might|must|use|try|run|fix|hold|pause|keep|leave|skip|stop|assign|give",
+      "send|put|pick|choose|go|let|make|start|finish|merge|close|review|rebase|push|move|switch",
+      "wait|stay|get|take|check|verify|confirm|ensure|add|remove|delete|drop|write|read|edit",
+      "update|test|build|deploy|publish|open|post|tell|ask|want|need",
+      WORKERS,
+    ].join("|")
+  })$`,
   "i",
 );
+/** Words ending in -s that are verbs, adverbs or pronouns rather than counted plural objects. */
+const NOT_PLURAL_NOUN = new RegExp(
+  `^(?:${
+    [
+      "afterwards|nowadays|meanwhile|whereas|regardless|nonetheless|nevertheless|hers|ours|yours",
+      "theirs|goes|runs|waits|stays|uses|gets|moves|fixes|takes|handles|owns|finishes|repairs",
+      "reviews|passes|merges|closes|lands|changes|belongs|needs|wants|keeps|starts|stops|works",
+      "fails|breaks|builds|checks|pushes|tries|retries|tests|makes|gives|sends|puts|sets|cuts|caps",
+      "lets|helps|looks|seems|comes|means|says|tells|shows|leaves|opens|posts|picks|skips|holds",
+      "pauses|assigns|includes|adds|removes|applies|commits|updates|deletes|writes|reads|calls",
+      "blocks|allows|grants|permits|requires",
+    ].join("|")
+  })$`,
+  "i",
+);
+const PLURAL_OBJECT = /^[a-z][a-z-]*(?:[^sui]s|es)$/i;
+
+/** Whether a small number right before these words counts plural objects, as in "3 new endpoints". */
+function countsObjects(number: number, after: string): boolean {
+  if (number < 2 || number >= 100) return false;
+  let offset = 0;
+  for (let words = 0; words < 3; words++) {
+    const match = /^(\s+)([a-z][a-z-]*)(?=$|[\s.,;:!?()[\]"'–—])/i.exec(after.slice(offset));
+    if (!match) return false;
+    const word = match[2].toLowerCase();
+    if (STOP_COUNT.test(word)) return false;
+    if (PLURAL_OBJECT.test(word) && !NOT_PLURAL_NOUN.test(word)) return true;
+    if (/ly$/i.test(word)) return false;
+    offset += match[0].length;
+  }
+  return false;
+}
+
 /** "For 3 switch to Terra" goes on with an order, and "for 3 new endpoints" with what is counted. */
 const ORDER_FOLLOWS = new RegExp(
   String
@@ -544,9 +594,32 @@ const WORK_ACTS = new RegExp(
 );
 const STARTS_ORDER =
   /(?:^|[.,;:!?(\n–—]|\b(?:and|but|then|so|also|please|sure|ensure|that|let|have))\s*$/i;
-/** How many run together, as in "start 3 at a time". */
-const TOGETHER =
-  /^[^.,;!?\n]*\b(?:at\s+(?:a\s+time|once|most|least)|in\s+(?:parallel|total)|each)\b/i;
+/** Phrases that immediately turn a preceding small number into a quantity, as in "start 3 at a time". */
+const QUANTITY_NEXT = /^\s+(?:at\s+(?:a\s+time|most|least)|in\s+total|each)\b/i;
+/** "In parallel" and "at once" count only after a concurrency verb, not after "for 2681". */
+const CONCURRENT_NEXT = /^\s+(?:in\s+parallel|at\s+once)\b/i;
+const CONCURRENT_VERB =
+  /\b(?:start|run|do|keep|allow|launch|queue|schedule|execute|process|try|limit|cap)\s+$/i;
+
+function countsTogether(number: number, before: string, after: string): boolean {
+  if (number < 1 || number >= 100 || FOR_WORK.test(before) || LEADS_TO_WORK.test(before)) {
+    return false;
+  }
+  return QUANTITY_NEXT.test(after) ||
+    number >= 2 && CONCURRENT_VERB.test(before) && CONCURRENT_NEXT.test(after);
+}
+
+/** Whether his words rule out this question's own work by its bare number, as in "not 2692". */
+function excludesOwnNumber(text: string, own: string[], choices: number[]): boolean {
+  const words = text.replace(NAMED, blank);
+  const named = spans(text).map(({ start }) => start);
+  return [...words.matchAll(PLAIN_NUMBER)].some(({ 0: digits, index }) => {
+    const number = Number(digits);
+    return !named.includes(index) && !choices.includes(number) &&
+      EXCLUDED.test(words.slice(0, index)) &&
+      own.some((target) => about({ numbers: [number] }, target));
+  });
+}
 
 /**
  * Whether his words direct other work by its number alone, as in "use Terra for 2681", and never
@@ -567,9 +640,11 @@ function numbersElsewhere(
   }
   return found.some(({ number, start, end }) => {
     const before = text.slice(0, start), after = text.slice(end);
-    if (known(number) || TOGETHER.test(after)) return false;
+    if (known(number) || countsTogether(number, before, after) || countsObjects(number, after)) {
+      return false;
+    }
     return LEADS_TO_WORK.test(before) && ORDER_FOLLOWS.test(after) ||
-      (FOR_WORK.test(before) || ACTS_ON_WORK.test(before)) && WORK_ENDS.test(after) ||
+      FOR_WORK.test(before) || ACTS_ON_WORK.test(before) ||
       THE.test(before) && ITS_WORK.test(after) ||
       STARTS_ORDER.test(before) && WORK_ACTS.test(after);
   });
@@ -638,7 +713,7 @@ function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
       ? !sharedOrder(text, all, item)
       : list.flatMap(({ numbers }) => numbers).length > 1 && PART_OF_LIST.test(masked(text));
   });
-  if (unclear) return true;
+  if (unclear || own.length > 0 && excludesOwnNumber(text, own, choices)) return true;
   const mine = said.filter((item) => !item.excluded && own.some((target) => about(item, target)));
   if (mine.length) return directsOther(text, mine, all, evidence);
   // A question about the whole run has no work of its own. His words can still be for one other.

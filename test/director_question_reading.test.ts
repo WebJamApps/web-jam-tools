@@ -899,6 +899,16 @@ Deno.test("a number that directs other work never settles this one, with or with
     "Use Terra to fix =",
     "Use Terra for number =",
     "Use Terra for the = fix",
+    "Use Terra for = not 2692",
+    "Use Terra for =, not 2692",
+    "Use Terra for = right now",
+    "Use Terra for =, right now",
+    "Use Terra for = immediately",
+    "Use Terra for = and run the tests",
+    "Use Terra for = and run the tests in parallel",
+    "Use Terra for = and start 3 at a time",
+    "Use Terra for = in parallel",
+    "Use Terra for = at once",
   ];
   const replies = (number: string | number) => other.map((text) => text.replace("=", `${number}`));
   for (const number of [3, 2681]) {
@@ -909,9 +919,60 @@ Deno.test("a number that directs other work never settles this one, with or with
       assertEquals(wrong, []);
     }
   }
+  // Also refuse when 2692 is the only open question, including bare exclusions of 2692.
+  const onlyQuestion = (text: string): boolean => {
+    const solo: ReplyEvidence = {
+      ...evidence(2, text, [1, 2692]),
+      open: [evidence(2, text, [1, 2692]).open[1]],
+    };
+    try {
+      return judgeReply(solo, {
+        digest: "d",
+        reply: "codex/s/2",
+        fits: ["q2"],
+        reading: "Terra.",
+      }, AT)?.answer?.text === text;
+    } catch {
+      return false;
+    }
+  };
+  for (
+    const refuseSolo of [
+      "Use Terra for 2681 not 2692",
+      "Use Terra for 2681, not 2692",
+      "Use Terra, not 2692",
+      "Use Terra not 2692",
+      "Use Terra for 2681 right now",
+      "Use Terra for 2681, right now",
+      "Use Terra for 2681 and run the tests in parallel",
+      "Use Terra for 2681 and start 3 at a time",
+      "Use Terra for 2681 in parallel",
+      "Use Terra for 2681 at once",
+    ]
+  ) {
+    assertEquals(onlyQuestion(refuseSolo), false, refuseSolo);
+  }
+  for (
+    const acceptSolo of [
+      "Use Terra for 2692 right now",
+      "Use Terra for 2692, right now",
+      "Use Terra for 2692 not 2681",
+      "Use Terra for 2692, not 2681",
+      "Use Terra for 2692 and run the tests in parallel",
+      "Use Terra and start 3 at a time",
+      "Use Terra and run 3 in parallel",
+    ]
+  ) {
+    assertEquals(onlyQuestion(acceptSolo), true, acceptSolo);
+  }
   check([2], [
-    ...replies(2692),
-    ...replies("#2692"),
+    ...replies(2692).filter((text) => !/not 2692/.test(text)),
+    ...replies("#2692").filter((text) => !/not 2692/.test(text)),
+    "Use Terra for 2692 not 2681",
+    "Use Terra for 2692, not 2681",
+    "Use Terra for 2692 right now",
+    "Use Terra for 2692, right now",
+    "Use Terra for 2692 and run the tests in parallel",
     "Use Terra for 2692 and hold 3",
     "For 3 and 2692 use Terra",
     "Use Terra, not 3",
@@ -925,6 +986,7 @@ Deno.test("a number that directs other work never settles this one, with or with
     "Use Terra on 3 machines",
     "Use Terra with 3 tests",
     "Use Terra and start 3 at a time",
+    "Use Terra and run 3 in parallel",
     "Use Terra and keep 3 lanes open",
     "Use Terra in tab 3",
     "Use Terra at level 3",
