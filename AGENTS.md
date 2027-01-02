@@ -281,5 +281,10 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   `100644` blob on `refs/heads/dev` (failing closed when zero or multiple files match). Match
   drafts (`checkedSkillDraft`), outgoing commit history (`checkMoveHistory`), and issue citations
   by shared owner across both plain and versioned filename forms so version bumps or moves to plain
-  filenames neither break tooling nor bypass private-material screening.
+  filenames neither break tooling nor bypass private-material screening. Remap earlier public paths
+  for the same verified shared owner in in-memory run snapshots and revision histories
+  (`mapPublishedRevisions`) without altering fingerprints so existing design runs span renames
+  cleanly while still flagging unrecorded edits, and tokenize issue-body publication references as
+  complete filenames with trailing prose punctuation stripped (`[.,;:!?]+$`) consistently with
+  `designPathsInBody` so `;`, `:`, `?`, `!` never drop a path and `.md.bak` never matches `.md`.
 
