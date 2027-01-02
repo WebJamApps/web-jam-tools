@@ -402,3 +402,44 @@ Deno.test("Terra handoff keeps the lock and interrupts abandoned consumption", a
     await assertRejects(() => contender, Error, "already reserved");
   });
 });
+
+Deno.test("Terra handoff drains consumption after the launcher throws", async () => {
+  await fixture(async ({ root, context }) => {
+    let entered!: () => void;
+    let release!: () => void;
+    let attempt!: Promise<void>;
+    let finished = false;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ctx = context({
+      verifyLauncherAndConsumer: async () => {
+        entered();
+        await waiting;
+        return true;
+      },
+    });
+    const outer = withTerraClaim(root, binding, ctx, async ({ consume }) => {
+      attempt = consume(1234);
+      await started;
+      throw new Error("launcher interrupted");
+    });
+    const outcome = assertRejects(() => outer, Error, "launcher interrupted").then(() => {
+      finished = true;
+    });
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assertEquals(finished, false);
+    release();
+    await outcome;
+    await assertRejects(() => attempt, Error, "consumer changed");
+    await assertRejects(
+      () => withTerraClaim(root, binding, context(), () => Promise.resolve()),
+      Error,
+      "already reserved",
+    );
+  });
+});
