@@ -15,13 +15,15 @@ import {
   fixPrInstructions,
   NAMES_MORE_THAN_ONE,
   NAMES_NO_PULL_REQUEST,
+  parseFixPrAssignment,
   parseFixPrTarget,
   readTypedSkillCall,
   resolveFixPrTarget,
   type TargetResolution,
 } from "../hooks/lib/fix_run.ts";
-import { runPush } from "../scripts/push.ts";
+import { resolveFixRun, runPush } from "../scripts/push.ts";
 import { resolveTargetCli } from "../scripts/resolve-fix-pr-target.ts";
+import { findTerraRepairWorker } from "../src/shared/codex_running_model.ts";
 import { resolveAntigravityWriteContext } from "../scripts/write_issue_approval_token.ts";
 
 const DENO_CONFIG_PATH = new URL("../deno.json", import.meta.url).pathname;
@@ -680,6 +682,253 @@ function outcomeOf(args: string): Outcome {
 const PR = (pr: number): Outcome => ({ pr, repo: CHECKOUT });
 const MORE = { refused: NAMES_MORE_THAN_ONE };
 const NONE = { refused: NAMES_NO_PULL_REQUEST };
+
+Deno.test("Terra assignment parses both target orders and refuses ambiguous directions", () => {
+  const url = "https://github.com/WebJamApps/web-jam-tools/pull/1907";
+  for (
+    const args of [
+      `${url} use Terra xhigh`,
+      `with   TERRA XHIGH ${url}`,
+      `to Terra xhigh to fix ${url}`,
+      `${url} use Terra xhigh; reviewer Astra`,
+      `use Terra xhigh, reviewed by Astra ${url}`,
+    ]
+  ) {
+    assertEquals(parseFixPrAssignment(args), { kind: "terra", effort: "xhigh" }, args);
+  }
+  assertEquals(parseFixPrTarget("use Terra xhigh 1907"), {
+    ok: true,
+    target: { kind: "pull-request", repo: null, number: 1907 },
+  });
+  for (
+    const args of [
+      `${url} do not use Terra xhigh`,
+      `${url} use Terra`,
+      `${url} use Terra high`,
+      `${url} use Terra xhigh to review`,
+      `${url} use Terra xhigh for review`,
+      `${url} use Terra xhigh and have it review`,
+      `${url} use Terra xhigh but set effort high`,
+      `${url} use Terra xhigh with high reasoning`,
+      `${url} use Terra xhigh-fast`,
+      `${url} use Terra xhighé`,
+      `${url} use Terra xhigh/high`,
+      `${url} Should I use Terra xhigh?`,
+      `${url} avoid assigning this to Terra xhigh`,
+      `${url} use Terra xhigh for tests only, I will fix it`,
+      `${url} cannot use Terra xhigh`,
+      `${url} dont use Terra xhigh`,
+      `${url} use Terra xhigh only if you get stuck`,
+      `${url} use Carbon, with Terra xhigh for tests`,
+      `${url} use Terra xhigh max`,
+      `${url} use Terra xhigh and use Opus`,
+      `${url} "use Terra xhigh"`,
+      `${url} use Terra xhigh or Terra high`,
+    ]
+  ) {
+    assertEquals(parseFixPrAssignment(args).kind, "refused", args);
+  }
+  assertEquals(parseFixPrAssignment(`${url} use Sonnet to fix`).kind, "ordinary");
+  for (
+    const args of [
+      `${url} use Terra xhigh to address the review`,
+      `${url} use Terra xhigh and do not wait for the build`,
+    ]
+  ) assertEquals(parseFixPrAssignment(args).kind, "terra", args);
+});
+
+Deno.test("Terra assignment resolver refuses questions, negations and non-repair roles", async () => {
+  const url = "https://github.com/WebJamApps/web-jam-tools/pull/1907";
+  for (
+    const direction of [
+      "Should I use Terra xhigh?",
+      "avoid assigning this to Terra xhigh",
+      "use Terra xhigh for tests only, I will fix it",
+      "cannot use Terra xhigh",
+      "dont use Terra xhigh",
+      "use Terra xhigh only if you get stuck",
+      "use Carbon, with Terra xhigh for tests",
+      "use Terra xhigh max",
+    ]
+  ) {
+    for (const args of [`${url} ${direction}`, `${direction} ${url}`]) {
+      const call = {
+        name: "fix-pr",
+        arguments: args,
+        text: `$fix-pr ${args}`,
+        messageRef: "human-1",
+        timestamp: "2026-12-31T12:00:00Z",
+      };
+      const result = await resolveTargetCli(["--from-session"], {
+        ...fakeDeps({}),
+        readSkillCall: () => Promise.resolve(call),
+      });
+      assertEquals(result.ok, false, args);
+      assertEquals(checkFixRun(call, CHECKOUT, BRANCH_1907, null).kind, "refused", args);
+    }
+  }
+  for (
+    const args of [
+      `${url} use Terra xhigh`,
+      `use Terra xhigh ${url}`,
+      `${url} use Terra xhigh; reviewer Astra`,
+      `use Terra xhigh, reviewed by Astra ${url}`,
+    ]
+  ) {
+    const call = {
+      name: "fix-pr",
+      arguments: args,
+      text: `$fix-pr ${args}`,
+      messageRef: "human-1",
+      timestamp: "2026-12-31T12:00:00Z",
+    };
+    const result = await resolveTargetCli(["--from-session"], {
+      ...fakeDeps({}),
+      readSkillCall: () => Promise.resolve(call),
+    });
+    assertEquals(result.ok, true, args);
+  }
+});
+
+Deno.test("Terra assignment exposes verified origin and prevents parent push", async () => {
+  const args = "web-jam-tools#1907 use Terra xhigh";
+  const call = {
+    name: "fix-pr",
+    arguments: args,
+    text: `$fix-pr ${args}`,
+    messageRef: "human-1",
+    timestamp: "2026-12-31T12:00:00Z",
+  };
+  const result = await resolveTargetCli(["--from-session"], {
+    ...fakeDeps({}),
+    readSkillCall: () => Promise.resolve(call),
+  });
+  assertEquals(result.ok, true);
+  if (result.ok) {
+    assertEquals(result.target.assignment, {
+      model: "Terra",
+      effort: "xhigh",
+      messageRef: "human-1",
+      timestamp: call.timestamp,
+    });
+  }
+  const missing = await resolveTargetCli(["--from-session"], {
+    ...fakeDeps({}),
+    readSkillCall: () => Promise.resolve({ ...call, messageRef: undefined }),
+  });
+  assertEquals(missing.ok, false);
+  assertEquals(checkFixRun(call, CHECKOUT, BRANCH_1907, null).kind, "refused");
+  const guard = await resolveFixRun(BRANCH_1907, undefined, {
+    readSkillCall: () => Promise.resolve(call),
+    runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${CHECKOUT}.git` }),
+    lookupPullRequest: () => Promise.resolve(openPr(1907)),
+  });
+  assertEquals(guard.kind, "refused");
+});
+
+Deno.test("Terra assignment resolves a direct worker from disposable native sessions", async () => {
+  const home = await Deno.makeTempDir({ prefix: "terra-target-" });
+  const directory = join(home, "sessions");
+  const parent = "01a10611-a947-7b00-87b3-414e9e2085eb";
+  const worker = "01a10611-a947-7b00-87b3-414e9e2085ec";
+  const time = Date.parse("2026-12-31T12:00:00Z");
+  const taskPath = "/root/fix_1907";
+  const serialize = (records: unknown[]) => records.map((r) => JSON.stringify(r)).join("\n") + "\n";
+  try {
+    emptyHistory(home);
+    await Deno.mkdir(directory, { recursive: true });
+    const human = {
+      type: "response_item",
+      timestamp: new Date(time).toISOString(),
+      payload: {
+        type: "message",
+        role: "user",
+        id: "01a10611-a947-7b00-87b3-414e9e2085ed",
+        internal_chat_message_metadata_passthrough: { content_item_kinds: ["user.text"] },
+        content: [{ type: "input_text", text: "$fix-pr web-jam-tools#1907 use Terra xhigh" }],
+      },
+    };
+    const parentPath = join(directory, `rollout-${parent}.jsonl`);
+    const parentText = serialize([
+      {
+        type: "session_meta",
+        payload: { id: parent, source: "cli", originator: "codex-tui", thread_source: "user" },
+      },
+      human,
+    ]);
+    await Deno.writeTextFile(parentPath, parentText);
+    const workerText = serialize([
+      {
+        type: "session_meta",
+        timestamp: new Date(time + 1000).toISOString(),
+        payload: {
+          id: worker,
+          source: {
+            subagent: {
+              thread_spawn: { parent_thread_id: parent, agent_path: taskPath, depth: 1 },
+            },
+          },
+        },
+      },
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+      {
+        type: "turn_context",
+        payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" },
+      },
+    ]);
+    await Deno.writeTextFile(join(directory, `rollout-${worker}.jsonl`), workerText);
+    const envValues: Record<string, string> = {
+      HOME: home,
+      CODEX_HOME: home,
+      CODEX_THREAD_ID: parent,
+    };
+    const deps = { ...fakeDeps({}), env: (name: string) => envValues[name] };
+    const result = await resolveTargetCli(["--from-session", "--worker-task", taskPath], deps);
+    assertEquals(result.ok, true, JSON.stringify(result));
+    if (result.ok) assertEquals(result.target.worker?.threadId, worker);
+    const superseded = await resolveTargetCli(["--from-session", "--worker-task", taskPath], {
+      ...deps,
+      findTerraWorker: async (expected, options) => {
+        const selected = await findTerraRepairWorker(expected, options);
+        const newer = {
+          ...human,
+          timestamp: new Date(time + 2000).toISOString(),
+          payload: {
+            ...human.payload,
+            id: "01a10611-a947-7b00-87b3-414e9e2085ee",
+            content: [{ type: "input_text", text: "$fix-pr web-jam-tools#1908" }],
+          },
+        };
+        await Deno.writeTextFile(parentPath, serialize([newer]), { append: true });
+        return selected;
+      },
+    });
+    assertEquals(superseded.ok, false);
+    await Deno.writeTextFile(parentPath, parentText);
+    let views = 0;
+    const moved = await resolveTargetCli(["--from-session", "--worker-task", taskPath], {
+      ...deps,
+      runGh: (args) => {
+        if (args[1] === "view" && ++views === 2) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify(openPr(1907, { headRefName: "changed" })),
+          });
+        }
+        return deps.runGh(args);
+      },
+    });
+    assertEquals(moved.ok, false);
+    await Deno.mkdir(join(directory, "copy"));
+    await Deno.writeTextFile(join(directory, "copy", `rollout-${worker}.jsonl`), workerText);
+    assertEquals(
+      (await resolveTargetCli(["--from-session", "--worker-task", taskPath], deps)).ok,
+      false,
+    );
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
 
 Deno.test("target parser: all 22 literal cases of 'Parsing the pull request target anywhere in the call'", () => {
   const cases: [string, Outcome][] = [

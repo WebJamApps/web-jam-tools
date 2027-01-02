@@ -1,10 +1,372 @@
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import {
+  findTerraRepairWorker,
   readAuthorRoster,
   resolveSigningAuthor,
   type RunningModelOptions,
+  selectTerraRepairWorker,
 } from "../src/shared/codex_running_model.ts";
+
+Deno.test("Terra assignment ignores unrelated native children but validates relevant identities", () => {
+  const parent = "01a10611-a947-7b00-87b3-414e9e2085eb";
+  const otherParent = "01a10611-a947-7b00-87b3-414e9e2085ed";
+  const workerId = "01a10611-a947-7b00-87b3-414e9e2085ec";
+  const otherId = "01a10611-a947-7b00-87b3-414e9e2085ef";
+  const expected = { parent, taskPath: "/root/fix_1907", after: "2026-12-31T12:00:00Z" };
+  const meta = (id: string, parentId: string, task: string, originator: string) => ({
+    type: "session_meta",
+    timestamp: "2026-12-31T12:00:01Z",
+    payload: {
+      id,
+      originator,
+      thread_source: "subagent",
+      parent_thread_id: parentId,
+      source: {
+        subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: task, depth: 1 } },
+      },
+    },
+  });
+  const snapshot = (id: string, rows: unknown[]) => ({
+    path: `rollout-${id}.jsonl`,
+    text: rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+  });
+  const workerMeta = meta(workerId, parent, expected.taskPath, "codex-tui");
+  const worker = snapshot(workerId, [
+    workerMeta,
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+    { type: "turn_context", payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" } },
+  ]);
+  const otherMeta = meta(otherId, otherParent, "/root/other_task", "codex_exec");
+  const other = snapshot(otherId, [otherMeta]);
+  assertEquals(selectTerraRepairWorker([other, worker], expected).threadId, workerId);
+  const plainFragment = { ...other, text: other.text + "plain-text-fragment" };
+  assertEquals(selectTerraRepairWorker([plainFragment, worker], expected).threadId, workerId);
+  const guardian = {
+    type: "session_meta",
+    payload: {
+      id: otherId,
+      thread_source: "guardian_review",
+      parent_thread_id: otherParent,
+      source: { subagent: { other: "guardian" } },
+    },
+  };
+  assertEquals(
+    selectTerraRepairWorker([snapshot(otherId, [guardian]), worker], expected).threadId,
+    workerId,
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...guardian,
+        payload: { ...guardian.payload, parent_thread_id: parent },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...guardian,
+        payload: { ...guardian.payload, parent_thread_id: undefined },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...guardian,
+        payload: {
+          ...guardian.payload,
+          source: {
+            subagent: {
+              other: "guardian",
+              thread_spawn: { parent_thread_id: parent, agent_path: expected.taskPath },
+            },
+          },
+        },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([snapshot(otherId, [guardian, workerMeta]), worker], expected)
+  );
+  assertEquals(
+    selectTerraRepairWorker([
+      snapshot(otherId, [meta(otherId, parent, "/root/other_task", "codex_exec")]),
+      worker,
+    ], expected).threadId,
+    workerId,
+  );
+  assertThrows(
+    () =>
+      selectTerraRepairWorker([snapshot(workerId, [
+        meta(workerId, parent, expected.taskPath, "codex_exec"),
+        { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+        {
+          type: "turn_context",
+          payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" },
+        },
+      ])], expected),
+    Error,
+    "Invalid Terra worker metadata",
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...otherMeta,
+        payload: { ...otherMeta.payload, parent_thread_id: parent },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([snapshot(otherId, [otherMeta, workerMeta]), worker], expected)
+  );
+  assertThrows(() => selectTerraRepairWorker([other, worker, worker], expected));
+});
+
+Deno.test("Terra assignment selects one active direct worker and refuses copied or changed records", () => {
+  const expected = {
+    parent: "01a10611-a947-7b00-87b3-414e9e2085eb",
+    taskPath: "/root/fix_1907",
+    after: "2026-12-31T12:00:00Z",
+  };
+  const id = "01a10611-a947-7b00-87b3-414e9e2085ec";
+  const meta = {
+    type: "session_meta",
+    timestamp: "2026-12-31T12:00:01Z",
+    payload: {
+      id,
+      thread_source: "subagent",
+      source: {
+        subagent: {
+          thread_spawn: {
+            parent_thread_id: expected.parent,
+            agent_path: "/root/fix_1907",
+            depth: 1,
+          },
+        },
+      },
+    },
+  };
+  const start = { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } };
+  const context = {
+    type: "turn_context",
+    payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" },
+  };
+  const snapshot = (records: unknown[]) => ({
+    path: `rollout-${id}.jsonl`,
+    text: records.map((r) => JSON.stringify(r)).join("\n") + "\n",
+  });
+  const worker = snapshot([meta, start, context]);
+  assertEquals(selectTerraRepairWorker([worker], expected), {
+    threadId: id,
+    path: worker.path,
+    turnId: "turn",
+  });
+  const unrelatedId = "01a10611-a947-7b00-87b3-414e9e2085ef";
+  const unrelated = {
+    path: `rollout-${unrelatedId}.jsonl`,
+    text: JSON.stringify({ type: "session_meta", payload: { id: unrelatedId, source: "cli" } }) +
+      '\n{"timestamp":"2026-12-31T12:00:02Z","type":"response_item","payload":',
+  };
+  assertEquals(selectTerraRepairWorker([unrelated, worker], expected).threadId, id);
+  const unreadableRow = {
+    ...unrelated,
+    text: unrelated.text.split("\n")[0] + '\n{"type":"response_item","payload":bad}\n',
+  };
+  assertEquals(selectTerraRepairWorker([unreadableRow, worker], expected).threadId, id);
+  for (
+    const suspect of [
+      { ...unrelated, text: '{"type":"session_meta","payload":' },
+      {
+        ...unrelated,
+        text: JSON.stringify({ type: "session_meta", payload: { id: unrelatedId } }) + "\n",
+      },
+      {
+        ...unrelated,
+        text: JSON.stringify({
+          type: "session_meta",
+          payload: { id: unrelatedId, source: "cli", thread_source: "subagent" },
+        }) + "\n",
+      },
+      {
+        ...unrelated,
+        text: JSON.stringify({
+          type: "session_meta",
+          payload: { id: unrelatedId, source: "cli", parent_thread_id: expected.parent },
+        }) + "\n",
+      },
+      {
+        ...unrelated,
+        text: JSON.stringify({
+          type: "session_meta",
+          payload: { id: unrelatedId, source: "cli", originator: "codex_exec" },
+        }) + "\n",
+      },
+      { ...unrelated, text: unrelated.text.split("\n")[0] + '\n{"type":"session_meta","payload":' },
+      { ...unrelated, text: unrelated.text.split("\n")[0] + "\n" + JSON.stringify(meta) + "\n" },
+      { ...unrelated, text: unrelated.text.split("\n")[0] + '\n{"unknown":' },
+      {
+        ...unrelated,
+        text: unrelated.text.split("\n")[0] + '\n{"type":"response_item","type":"session_m',
+      },
+      {
+        ...unrelated,
+        text: unrelated.text.split("\n")[0] + '\n{"type":"session_meta","payload":{"source":',
+      },
+    ]
+  ) {
+    let refused = false;
+    try {
+      selectTerraRepairWorker([suspect, worker], expected);
+    } catch {
+      refused = true;
+    }
+    assertEquals(refused, true);
+  }
+  for (
+    const records of [
+      [meta, meta, start, context],
+      [meta, start, { ...context, payload: { ...context.payload, effort: "high" } }],
+      [meta, start],
+      [meta, start, context, { ...context, payload: { ...context.payload, effort: "high" } }],
+    ]
+  ) {
+    let refused = false;
+    try {
+      selectTerraRepairWorker([snapshot(records)], expected);
+    } catch {
+      refused = true;
+    }
+    assertEquals(refused, true);
+  }
+  let refused = false;
+  try {
+    selectTerraRepairWorker([worker, worker], expected);
+  } catch {
+    refused = true;
+  }
+  assertEquals(refused, true);
+  refused = false;
+  try {
+    selectTerraRepairWorker([{ ...worker, text: worker.text.slice(0, -1) }], expected);
+  } catch {
+    refused = true;
+  }
+  assertEquals(refused, true);
+});
+
+Deno.test("Terra assignment discovers workers only in the native session store", async () => {
+  const home = await Deno.makeTempDir({ prefix: "terra-assignment-" });
+  const directory = join(home, "sessions");
+  const parent = "01a10611-a947-7b00-87b3-414e9e2085eb";
+  const id = "01a10611-a947-7b00-87b3-414e9e2085ec";
+  const expected = { parent, taskPath: "/root/fix_1907", after: "2026-12-31T12:00:00Z" };
+  const rows = [
+    {
+      type: "session_meta",
+      timestamp: "2026-12-31T12:00:01Z",
+      payload: {
+        id,
+        source: {
+          subagent: {
+            thread_spawn: { parent_thread_id: parent, agent_path: expected.taskPath, depth: 1 },
+          },
+        },
+      },
+    },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+    { type: "turn_context", payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" } },
+  ];
+  try {
+    await Deno.mkdir(directory);
+    const path = join(directory, `rollout-${id}.jsonl`);
+    const text = rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+    await Deno.writeTextFile(path, text);
+    const options = { env: (name: string) => name === "CODEX_HOME" ? home : undefined };
+    assertEquals((await findTerraRepairWorker(expected, options)).threadId, id);
+    const unrelatedId = "01a10611-a947-7b00-87b3-414e9e2085ef";
+    const unrelatedPath = join(directory, `rollout-${unrelatedId}.jsonl`);
+    const unrelatedText =
+      JSON.stringify({ type: "session_meta", payload: { id: unrelatedId, source: "cli" } }) +
+      '\n{"type":"event_msg","payload":';
+    const selectedWithNewUnrelated = await findTerraRepairWorker(expected, {
+      ...options,
+      readSession: async (file) => {
+        if (file === path) await Deno.writeTextFile(unrelatedPath, unrelatedText);
+        return await Deno.readTextFile(file);
+      },
+    });
+    assertEquals(selectedWithNewUnrelated.threadId, id);
+    await Deno.remove(unrelatedPath);
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            if (file === path) {
+              await Deno.writeTextFile(unrelatedPath, '{"type":"session_meta","payload":');
+            }
+            return await Deno.readTextFile(file);
+          },
+        }),
+      Error,
+      "identity",
+    );
+    await Deno.remove(unrelatedPath);
+    let reads = 0;
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            const value = await Deno.readTextFile(file);
+            if (file === path && ++reads === 2) {
+              return value.replace('"effort":"xhigh"', '"effort":"high"');
+            }
+            return value;
+          },
+        }),
+      Error,
+      "effort",
+    );
+    await Deno.mkdir(join(directory, "copy"));
+    const duplicate = join(directory, "copy", `rollout-${id}.jsonl`);
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            if (file === path) await Deno.writeTextFile(duplicate, text);
+            return await Deno.readTextFile(file);
+          },
+        }),
+      Error,
+      "exactly one",
+    );
+    await Deno.remove(duplicate);
+    let workerReads = 0;
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            if (file === path && ++workerReads === 2) await Deno.writeTextFile(duplicate, text);
+            return await Deno.readTextFile(file);
+          },
+        }),
+      Error,
+      "session set changed",
+    );
+    await assertRejects(() => findTerraRepairWorker(expected, options), Error, "exactly one");
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
 import {
   LUNA_SIGNATURE,
   SIGNING_SESSION_ID,

@@ -19,7 +19,7 @@ import {
   resolveClaudeCodeWriteContext,
   type ResolvedWriteContext,
 } from "../../scripts/write_issue_approval_token.ts";
-import { parseFixPrTarget } from "./fix_pr_target.ts";
+import { parseFixPrAssignment, parseFixPrTarget } from "./fix_pr_target.ts";
 
 export {
   fixPrInstructions,
@@ -27,6 +27,7 @@ export {
   type FixPrTargetParse,
   NAMES_MORE_THAN_ONE,
   NAMES_NO_PULL_REQUEST,
+  parseFixPrAssignment,
   parseFixPrTarget,
   trimTargetToken,
 } from "./fix_pr_target.ts";
@@ -478,11 +479,21 @@ export function checkFixRun(
   resolution?: TargetResolution,
 ): FixRun {
   if (!call || !isFixPrSkill(call.name)) return { kind: "none" };
+  const assignment = parseFixPrAssignment(call.arguments);
+  if (assignment.kind === "refused") return assignment;
   const target = resolution ?? resolveSynchronously(call.arguments, checkoutRepo);
   if (target.kind === "refused") return { kind: "refused", reason: target.reason };
-  if (target.kind === "unknown") return { kind: "none" };
+  if (target.kind === "unknown") {
+    return assignment.kind === "terra"
+      ? { kind: "refused", reason: target.reason }
+      : { kind: "none" };
+  }
   const ref = target.ref;
-  if (!pr) return { kind: "none" };
+  if (!pr) {
+    return assignment.kind === "terra"
+      ? { kind: "refused", reason: "the Terra repair target could not be verified" }
+      : { kind: "none" };
+  }
   if (pr.number !== ref.number) {
     return {
       kind: "refused",
@@ -490,6 +501,12 @@ export function checkFixRun(
     };
   }
   if (pr.state === "MERGED" || pr.state === "CLOSED") return { kind: "none" };
+  if (assignment.kind === "terra") {
+    return {
+      kind: "refused",
+      reason: "Terra was assigned this repair; the parent cannot publish it",
+    };
+  }
   if (pr.state !== "OPEN") {
     return { kind: "refused", reason: "GitHub returned an unexpected pull request state" };
   }

@@ -274,6 +274,14 @@ function scan(args: string): Scan {
 
   // Source 3: a bare number only first, or right after leading lead-in words.
   let at = 0;
+  // A direct Terra assignment may precede the target, without turning arbitrary prose into a target.
+  if (
+    /^(?:use|with|to)$/i.test(tokens[0] ?? "") && /^terra$/i.test(tokens[1] ?? "") &&
+    /^xhigh$/i.test(tokens[2] ?? "")
+  ) {
+    at = 3;
+    if (/^to$/i.test(tokens[at] ?? "") && /^fix$/i.test(tokens[at + 1] ?? "")) at += 2;
+  }
   while (at < tokens.length && LEAD_IN_WORDS.has(tokens[at].toLowerCase())) at++;
   const bare = tokens[at]?.match(BARE);
   if (!bare) return refused(NAMES_NO_PULL_REQUEST);
@@ -308,4 +316,27 @@ export function fixPrInstructions(args: string): string {
   const { mentions } = scan(args);
   return args.split(/\s+/).filter((token) => token.length > 0)
     .filter((_, index) => !mentions.includes(index)).join(" ");
+}
+
+export type FixPrAssignment =
+  | { kind: "ordinary" }
+  | { kind: "terra"; effort: "xhigh" }
+  | { kind: "refused"; reason: string };
+
+/** Interpret the entire direction conservatively; a mention is not itself an assignment. */
+export function parseFixPrAssignment(args: string): FixPrAssignment {
+  const direction = fixPrInstructions(args).trim();
+  if (!/\bterra\b/i.test(direction)) return { kind: "ordinary" };
+  const reason = "name the fixer unambiguously, for example 'use Terra xhigh'";
+  // Accept only complete affirmative repair directions. Unknown trailing clauses could change the
+  // requested role or effort, so they cannot be interpreted as authorization to start a worker.
+  const repair = direction.replace(
+    /(?:\s*[,;]\s*|\s+)(?:reviewer\s*:?\s*|reviewed\s+by\s+)(?:astra|opus|sonnet|haiku|neon|helium|fable|luna|carbon)[.!]?$/i,
+    "",
+  );
+  const affirmative =
+    /^(?:(?:for|on|pr|pull|request|fix|rebase)\s+)*(?:please\s+)?(?:(?:use|with)\s+terra\s+xhigh(?:\s+to\s+(?:(?:fix|repair)(?:\s+(?:it|this|the\s+(?:pr|pull\s+request)))?|address\s+the\s+review))?|to\s+terra\s+xhigh\s+to\s+(?:fix|repair)(?:\s+(?:it|this|the\s+(?:pr|pull\s+request)))?)(?:(?:\s+|\s*,\s*)and\s+(?:(?:do\s+not|don't)\s+)?wait\s+for\s+(?:the\s+)?(?:build|ci))?[.!]?$/i;
+  return affirmative.test(repair)
+    ? { kind: "terra", effort: "xhigh" }
+    : { kind: "refused", reason };
 }

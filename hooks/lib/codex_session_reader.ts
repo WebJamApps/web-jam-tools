@@ -17,6 +17,7 @@ export interface CodexSkillCall {
   arguments: string;
   text: string;
   timestamp?: string;
+  messageRef?: string;
 }
 
 export interface CodexTypedSession {
@@ -340,6 +341,7 @@ export async function readCodexTypedSession(
   const latestSkillCall = selected
     ? {
       ...selected.call,
+      messageRef: selected.ref,
       timestamp: records.find((row) =>
         row.type === "response_item" && isRecord(row.payload) && row.payload.role === "user" &&
         row.payload.id === selected.ref
