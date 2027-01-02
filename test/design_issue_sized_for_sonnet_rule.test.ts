@@ -2,8 +2,8 @@
 import { assert, assertFalse, assertStringIncludes } from "@std/assert";
 
 const skill = await Deno.readTextFile(new URL("../skills/design-issue/SKILL.md", import.meta.url));
-const sizingLink = "../../publications/design-issue-2.56.0.md#sizing";
-const triageLink = "../../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets";
+const sizingLink = "../../publications/design-issue.md#sizing";
+const triageLink = "../../publications/model-tier-order.md#triage-which-label-an-issue-gets";
 
 async function section(link: string, heading: string) {
   const file = new URL(link, new URL("../skills/design-issue/SKILL.md", import.meta.url));

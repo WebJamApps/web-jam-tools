@@ -20,7 +20,7 @@ interface EpicAssessment {
 }
 
 const TOOLS = "WebJamApps/web-jam-tools";
-const PUBLISHED = /^(?:skills\/[a-z0-9-]+\/design|publications\/[a-z0-9-]+-\d+\.\d+\.\d+)\.md$/;
+const PUBLISHED = /^(?:skills\/[a-z0-9-]+\/design|publications\/[a-z0-9-]+)\.md$/;
 
 /** Every way an issue can name this design. A published one also has a home path and a GitHub link. */
 async function designNames(home: string, design: string, actual: string): Promise<string[]> {

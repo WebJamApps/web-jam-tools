@@ -106,7 +106,7 @@ Deno.test("Epic assessment reads a published design from the installed tools che
       await Deno.writeTextFile(join(tools, rel), text);
       return join(tools, rel);
     };
-    const shared = "publications/design-issue-2.56.0.md", skill = "skills/director/design.md";
+    const shared = "publications/design-issue.md", skill = "skills/director/design.md";
     // The Dropbox design folder does not exist here, as after the move to GitHub.
     for (const rel of [shared, skill]) {
       const design = await write(rel);
@@ -126,12 +126,12 @@ Deno.test("Epic assessment reads a published design from the installed tools che
 
     const outside = join(home, "private.md");
     await Deno.writeTextFile(outside, "Not a design");
-    const escape = join(tools, "publications/model-tier-order-1.32.0.md");
+    const escape = join(tools, "publications/model-tier-order.md");
     await Deno.symlink(outside, escape);
-    const others = ["README.md", "publications/draft.md", "skills/director/SKILL.md"];
+    const others = ["README.md", "publications/old/design-issue.md", "skills/director/SKILL.md"];
     for (const path of [outside, escape, ...await Promise.all(others.map((rel) => write(rel)))]) {
       await assertRejects(() => challenge(path, path), Error, "outside the design root");
     }
-    const large = await write("publications/pr-review-2.14.0.md", "x".repeat(8 * 1024 * 1024 + 1));
+    const large = await write("publications/pr-review.md", "x".repeat(8 * 1024 * 1024 + 1));
     await assertRejects(() => challenge(large, large), Error, "bounded regular file");
   }));

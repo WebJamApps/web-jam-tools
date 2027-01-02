@@ -1,6 +1,6 @@
 # Designing and filing issues
 
-**WebJamApps · Public edition · 2.56.0 · December 31, 2026**
+**WebJamApps · Public edition · 2.57.0 · December 31, 2026**
 
 Use `/design-issue` to turn a problem into an approved design and a plan for GitHub issues.
 Use `/file-issue` to file one issue. Both paths apply the same checks before writing to GitHub.
@@ -451,7 +451,7 @@ design document that needs it names the master and the section, and never restat
 body, not in its tool-by-tool table, not in its premises. Guard and hook behaviour on every tool is
 owned by `~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md`; how the filing tools apply
 the model-label policy, and everything the two skills themselves do, by this document; the
-model-label policy itself by [Model tier order](model-tier-order-1.32.0.md).
+model-label policy itself by [Model tier order](model-tier-order.md).
 Before a run writes a rule into a document, it searches the other design documents for the same
 rule; where one already states it, the run revises it there and points at it, and where two
 documents already state it, the run keeps one as the master, turns the other into a pointer, and
@@ -1006,7 +1006,7 @@ GitHub-write guards design (`~/Dropbox/web-jam-llms/AI_Misbehaves/github-write-g
 "Filing from an Antigravity helper") owns parent approval-token binding on agy.
 
 A session already running on an everyday-lane or shared-lane coding model (see
-[How the order is used](model-tier-order-1.32.0.md#how-the-order-is-used)) files directly with no
+[How the order is used](model-tier-order.md#how-the-order-is-used)) files directly with no
 self-delegation. The filing agent receives the approved plan and its
 design paths. It files and reports.
 
@@ -1432,7 +1432,7 @@ the plan table is the gate, so a wrong call is caught there.
 
 ### Sizing
 
-A non-epic issue takes its model label from the [triage table](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets), which names the label
+A non-epic issue takes its model label from the [triage table](model-tier-order.md#triage-which-label-an-issue-gets), which names the label
 for each kind and size of work; this document does not restate that table. Sizing is governed by the
 reviewer's burden in one sitting rather than raw file count. An issue is sized correctly when all
 of these hold: one repository; one layer, frontend or backend, not both; roughly 600 changed lines
@@ -1473,7 +1473,7 @@ acceptance criteria enumerate every adversarial input case the fix has to handle
 "handle edge cases," the actual list. Where that list splits along tested behaviors, file one issue
 per behavior, each with its own closed case list. Where the fix is a single, non-decomposable
 change whose case list cannot be pinned down at design time, file it under the row for coding whose
-case list cannot be closed in [the triage table](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets)
+case list cannot be closed in [the triage table](model-tier-order.md#triage-which-label-an-issue-gets)
 instead, and say why it could not be split.
 
 **A case list counts as closed only when it enumerates input strings, never categories.** The rule
@@ -2099,7 +2099,7 @@ Chrome presentation. The case list is in "Case Lists" under "Chrome launch detac
 
 ### The model-label rule
 
-[How the order is used](model-tier-order-1.32.0.md#how-the-order-is-used) defines the permitted
+[How the order is used](model-tier-order.md#how-the-order-is-used) defines the permitted
 model-label sets and what work each single label permits. This
 document designs how the filing tools apply that policy, not a second policy list. The shared
 module `src/shared/model_label_rule.ts` provides two readers:
@@ -2125,7 +2125,7 @@ its widening is sequenced with the shared policy before a plan depends on newly 
 - **The high-consequence floor check.** `src/shared/model_label_rule.ts` exports a deterministic
   floor check (`highConsequenceFloorViolation`) called by `design:lint-plan`, `design:file-plan`,
   and `create-issue` to enforce the top-lane path, size, lower-lane refusal, and required-lane rules
-  defined in [Triage](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets).
+  defined in [Triage](model-tier-order.md#triage-which-label-an-issue-gets).
   - The check inspects a non-Epic coding row or issue's `Size` estimate, title prefix, and
     `## Files changed` section against the high-consequence criteria in the tier-order design,
     refusing any lower-lane label set and naming the triggering path or size. Human-only manual
@@ -2811,7 +2811,7 @@ the day its check last ran.
 | A Gate 1 record is found by the document's absolute path, so a renamed document has no record until the record moves | Read `hashDocPath` in `src/design-issue/gate1_record.ts`, lines 74 to 77: the record's file name is the SHA-256 of the absolute path | 2026-10-10 |
 | The tooling already recognises a design document whose name has no date | Read `src/design-issue/gate1.ts`, line 486: a name counts as a design document when it contains `-design-` or ends with `-design.md` | 2026-10-10 |
 | The renderer writes a version and date line under the title of every rendered design document today | Read `scripts/render_design_doc.ts`, lines 352 to 374, and searched the five documents rendered on 2026-10-10: the script writes a `Version:` span and a `Revised:` span from the newest row of the revision table, and all five rendered pages carry both | 2026-10-10 |
-| The tier-order design labels guard, hook and matcher work, and code that writes outside the repository, `Sol` or `Sonnet`, and keeps one Flash level | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`: the table under "Triage: which label an issue gets" gives "Logic- and safety-heavy coding" the label `Sol` or `Sonnet`; the definition beside it lists a change to "a guard, hook, matcher, filter, regular expression or permission rule" and code that "sends, writes or deletes something outside the repo"; and "One Flash level" says the medium level is retired | 2026-10-10 |
+| The tier-order design labels guard, hook and matcher work, and code that writes outside the repository, `Sol` or `Sonnet`, and keeps one Flash level | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`: the table under "Triage: which label an issue gets" gives "Logic- and safety-heavy coding" the label `Sol` or `Sonnet`; the definition beside it lists a change to "a guard, hook, matcher, filter, regular expression or permission rule" and code that "sends, writes or deletes something outside the repo"; and "One Flash level" says the medium level is retired | 2026-10-10 |
 | The rendered page pages every table today, at 5 rows with sizes 5, 10, 25 and All, shows rows in the order the file holds them, and prints every row | Read `scripts/render_design_doc.ts` on `dev` at `fd7f6d5`: the table script sets `DEFAULT_PAGE_SIZE = 5` and `sizeOptions = ["5", "10", "25", "All"]` and skips a table with 5 rows or fewer; the table builder at lines 425 to 453 writes body rows in file order; and the `@media print` block hides the pager and shows every hidden row | 2026-10-10 |
 | The document checker fails a revision table written newest first in the file | Read the order check in `src/design-issue/lint_doc.ts` on `dev` at `fd7f6d5`, lines 1027 to 1059: it compares each row's version and date with the next row's and reports "rows must run oldest to newest" | 2026-10-10 |
 | Twelve design documents carry a revision table, and the Gate 1 records of nine of them still match the file as it stands | Searched every `*-design*.md` under `~/Dropbox/web-jam-llms/` for the revision table's heading and ran `deno task design:gate1-status` on each match: twelve files; nine records match their file, this document's record does not, and two files have no record | 2026-10-10 |
@@ -3012,7 +3012,7 @@ the day its check last ran.
 | A lock file lists the commands each top-level package installs under its `bin` entry | Read web-jam-back's `package-lock.json` on `dev`: `lockfileVersion` 3; `packages["node_modules/vitest"].bin` is `{"vitest": "vitest.mjs"}`, `packages["node_modules/typescript"].bin` is `{"tsc": "bin/tsc"}`, and it holds no `node_modules/mocha` record | 2026-11-27 |
 | `npm t` runs the `test` script, `npm run-script` is `npm run`, and `deno task` takes `--config`, `-c` and `--cwd` with a value before the task name | `npm help test` lists aliases `tst, t`; `npm help run-script` lists `run-script, rum, urn`; `deno task --help` on deno 2.9.8 lists `--cwd <VALUE>` and `-c, --config <VALUE>` | 2026-11-27 |
 | `deno task edit-issue` already reads an issue's current body before it replaces it, and refuses when it cannot | Read `scripts/edit-issue.ts` on `dev` at `ebad70de`, lines 505 to 522: it runs `gh issue view <issue> --json body`, throws "could not read the current issue body" on a failure, and passes the current body to `checkDesignBody(bodyText, parsed.body)` | 2026-11-27 |
-| The setup-argument bug found beside this one is already designed in the tier-order design | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, revision 1.18.0, "Issue labels follow the working model": its "Setup command arguments" bullet has the setup script read its flags in any order, refuse an unknown flag, an empty value or a stray argument, show `--author` in its usage line, and the work-issue skill show the full Claude Code setup call, with a ten-row literal table | 2026-11-27 |
+| The setup-argument bug found beside this one is already designed in the tier-order design | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`, revision 1.18.0, "Issue labels follow the working model": its "Setup command arguments" bullet has the setup script read its flags in any order, refuse an unknown flag, an empty value or a stray argument, show `--author` in its usage line, and the work-issue skill show the full Claude Code setup call, with a ten-row literal table | 2026-11-27 |
 | No earlier ruling covers checking an issue's test commands against its repository | `deno task design:search-rulings "test runner"` printed `Task not found: design:search-rulings` on `dev` at `ebad70de`, so ran `grep -rn --include='*.md' -i -E '^\|.*(test runner\|how to test locally\|npm script\|package\.json\|vitest\|mocha).*\|'` over every theme folder of `~/Dropbox/web-jam-llms` except `claude-backup`, `resume-records`, `financial` and `songwriting`: the hits are premises that name a `package.json`, version-check cases in the draft-pr design and plan rows, none a ruling on this; the personal-numbers guard refused to read `songwriting` | 2026-11-27 |
 | No design claims `src/shared/test_commands.ts`, `src/shared/` or `scripts/edit-issue.ts` | Ran `grep -n 'Implemented in'` over the Markdown files of every readable theme folder of `~/Dropbox/web-jam-llms`: only the draft-pr and CircleCI pull-request checks designs name files under `scripts/`, and neither names these | 2026-11-27 |
 | The required skill opener trips the shared checker with different design paths | Ran the whole-file CLI against the live design library in an isolated repository for fix-pr and a second skill named example. Both exited 1 and reported the same 16 words in this design. The shared extractor processes both the indexed design and the checked file. | 2026-11-29 |
@@ -3099,7 +3099,7 @@ the day its check last ran.
 - The merge workflow that sets `Workflow Status`: `.github/workflows/issue-status-on-merge.yml` in each active repository.
 - The `Workflow Status` and `Priority` issue fields: the WebJamApps organization's issue fields, listed by `gh api orgs/WebJamApps/issue-fields`.
 - The personnel names and repository selection live in `skills/fix-labels/labels.yaml`. The label comparison and model list generation use `src/fix-labels/diff.ts`. The generated personnel list is `skills/fix-labels/personnel-labels.json`. The active inventory is `src/shared/repos.ts`.
-- The model-label rule's shared check and plan-cell reader: `src/shared/model_label_rule.ts`, reading the model-tier list from `skills/fix-labels/model-labels.json`; the rule itself is set by the tier-order design at `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`.
+- The model-label rule's shared check and plan-cell reader: `src/shared/model_label_rule.ts`, reading the model-tier list from `skills/fix-labels/model-labels.json`; the rule itself is set by the tier-order design at `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`.
 - The rendered Gate 2 plan: an HTML file beside the plan file, `~/Dropbox/web-jam-llms/<Theme>/<plan>.html`.
 - Codex's links to the skills: `~/.codex/skills`, and Codex session transcripts read for Gate 1 and removal verification: `~/.codex/sessions`.
 - Claude Code session transcripts read for Gate 1 and removal verification: `~/.claude/projects/`.
@@ -3520,7 +3520,7 @@ Run every row of Model-label cases against the shared module and the issue-creat
 
 Missing or malformed model vocabulary refuses in the shared filing tools, naming the path. For an unreadable vocabulary the hook uses its workflow default and reports the read failure.
 
-| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from [Model-label cases](model-tier-order-1.32.0.md#model-label-cases)) |
+| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from [Model-label cases](model-tier-order.md#model-label-cases)) |
 |---|---|
 | `Helium` | Helium (single known model label from `model-labels.json`) |
 | `Terra / Sonnet` | Terra, Sonnet (slash-separated pair) |

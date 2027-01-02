@@ -109,7 +109,7 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
     const tierDir = join(home, "WebJamApps/web-jam-tools/publications");
     await Deno.mkdir(tierDir, { recursive: true });
     await Deno.writeTextFile(
-      join(tierDir, "model-tier-order-1.32.0.md"),
+      join(tierDir, "model-tier-order.md"),
       INSTALLED_TIER_ORDER,
     );
     const bin = join(fx.root, "bin");
@@ -575,7 +575,7 @@ for (
       );
       const tier = join(
         home,
-        "WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md",
+        "WebJamApps/web-jam-tools/publications/model-tier-order.md",
       );
       await Deno.mkdir(dirname(tier), { recursive: true });
       await Deno.mkdir(join(home, "Dropbox/web-jam-llms"), { recursive: true });

@@ -302,7 +302,7 @@ async function independentReview(fx: DirectorFixture, head: string) {
   const design = join(fx.root, "home", "WebJamApps/web-jam-tools/publications");
   await Deno.mkdir(design, { recursive: true });
   await Deno.writeTextFile(
-    join(design, "model-tier-order-1.32.0.md"),
+    join(design, "model-tier-order.md"),
     "## The tier order\n\n**Luna = Haiku → Terra = Sonnet → Sol = Opus → Helium → Neon → Carbon → Astra → Fable**\n\n## Next\n",
   );
   return {

@@ -74,7 +74,7 @@ for (
         const designDir = join(home, "WebJamApps/web-jam-tools/publications");
         await Deno.mkdir(designDir, { recursive: true });
         await Deno.writeTextFile(
-          join(designDir, "model-tier-order-1.32.0.md"),
+          join(designDir, "model-tier-order.md"),
           "## The tier order\n\n**Luna = Haiku → Terra = Sonnet → Sol = Opus → Helium → Neon → Carbon → Astra → Fable**\n\n## Next\n",
         );
 

@@ -33,7 +33,7 @@ Deno.test("old and new installations agree once the rank line changes, and a bad
         return result.code === 0 ? JSON.parse(result.stdout) : result.stderr;
       };
       const install = async (line: string) => {
-        await Deno.writeTextFile(join(folder, "model-tier-order-1.32.0.md"), line);
+        await Deno.writeTextFile(join(folder, "model-tier-order.md"), line);
         return await Promise.all([oldRun, newRun].map(ask));
       };
       const helium = INSTALLED_TIER_ORDER.replace("Hydrogen", "Helium");

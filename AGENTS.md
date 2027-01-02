@@ -115,7 +115,7 @@ rules and do not reconstruct them from memory or from this file.
     `deno task post-pr-review`, `deno task running-model`) verifies the calling conversation's
     private identity record (`hooks/lib/agy_identity.ts`, `~/.claude/state/agy-identities/<conversationId>.json`)
     rather than `/tmp/agy-hook-invocations.jsonl` — see "Signing from agy’s model record" in
-    `publications/model-tier-order-1.32.0.md` and "The agy conversation record" in
+    `publications/model-tier-order.md` and "The agy conversation record" in
     `~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md` (no manual log
     deletion is needed). Always
     run `deno task test` / `deno task coverage:check` with `AGY_HOOK_RECORD_PATH=off` in agy
@@ -160,10 +160,10 @@ JSR deps are not covered. SAST findings are **refactored, not suppressed**.
 
 ## Quota & Token Hygiene
 
-- **Model Tier Order** follows [the published ranking](publications/model-tier-order-1.32.0.md#the-tier-order) and
-  [triage table](publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets).
+- **Model Tier Order** follows [the published ranking](publications/model-tier-order.md#the-tier-order) and
+  [triage table](publications/model-tier-order.md#triage-which-label-an-issue-gets).
   Automatic reviewer selection follows “How the order is used”, item 3, in
-  `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`.
+  `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`.
   - **Subagent PR Author Accuracy:** When delegating execution tasks down to a subagent, instruct
     the subagent to pass `--author` matching its actual model tier (e.g.
     `--author "Claude Code — Haiku 5.5"` for Haiku subagents) when calling `create-draft-pr.sh`.

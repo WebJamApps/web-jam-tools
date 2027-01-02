@@ -99,7 +99,7 @@ cat '${root}/history'
       assertEquals(err.message.includes("PRIVATE_ERROR_DETAIL"), false);
       const design = `${root}/WebJamApps/web-jam-tools/publications`;
       await Deno.mkdir(design, { recursive: true });
-      const path = `${design}/model-tier-order-1.32.0.md`;
+      const path = `${design}/model-tier-order.md`;
       await Deno.writeTextFile(path, INSTALLED_TIER_ORDER.replace("Hydrogen", "Helium"));
       const ranks = await readReviewRanks((name) => name === "HOME" ? root : undefined);
       assertEquals(
