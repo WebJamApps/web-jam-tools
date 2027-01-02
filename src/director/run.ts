@@ -153,6 +153,7 @@ import {
 import { codexSnapshotEnd, readCodexSnapshot } from "./codex_capacity.ts";
 import { type Capacity, readAgyBalances } from "./quota.ts";
 import {
+  directorStateDir,
   listRuns,
   newRunId,
   ownershipLockPath,
@@ -2663,6 +2664,16 @@ export function claimAssignment(
     const call = await invocation(identity, options);
     const key = assignmentKey(request.repository, request.number, request.targetKind);
     return await withFileLock(ownershipLockPath(options), async () => {
+      if (request.targetKind !== "pr") {
+        const { readStandaloneClaim } = await import("../work-issue/claims.ts");
+        const standalone = await readStandaloneClaim(directorStateDir(options), {
+          repo: request.repository,
+          number: request.number,
+        });
+        if (standalone) {
+          throw new DirectorRefusal("conflict", `${key} has an active standalone work claim`);
+        }
+      }
       const allRuns = await listRuns(options);
       const otherRunRecords: RunRecord[] = [];
       for (const run of allRuns) {

@@ -17,6 +17,8 @@ export interface QueueItemEvidence {
   /** A saved, verified author has stopped with an unchanged worktree and may be resumed. */
   resumeAuthor?: boolean;
   obstacle?: string;
+  /** A dependent claim remains held until its final base and independent review are reconciled. */
+  dependentCondition?: "waiting" | "unknown";
   repairAccess: "allowed" | "denied" | "unknown";
   /** Fresh ancestry and repository-specific version checks, each bound to both current refs. */
   branch?: {
@@ -288,6 +290,25 @@ export function reviewQueue(items: readonly QueueItemEvidence[], limit: number |
       continue;
     }
     if (decision.kind === "ready") {
+      if (item.dependentCondition) {
+        if (item.dependentCondition === "unknown") unknown++;
+        decisions.push({
+          ...target,
+          action: "blocked",
+          reason: item.dependentCondition === "waiting"
+            ? "Dependent delivery conditions and the final comparison need reconciliation"
+            : "Dependent delivery conditions are unreadable",
+        });
+        continue;
+      }
+      if (pr.baseBranch !== "dev" && pr.baseBranch !== "main") {
+        decisions.push({
+          ...target,
+          action: "blocked",
+          reason: `The target ${pr.baseBranch} must land and the final comparison needs review`,
+        });
+        continue;
+      }
       ready++;
       decisions.push({
         ...target,

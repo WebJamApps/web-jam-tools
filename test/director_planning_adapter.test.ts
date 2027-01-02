@@ -101,7 +101,7 @@ cat '${root}/history'
       await Deno.mkdir(design, { recursive: true });
       const path = `${design}/model-tier-order-design-2026-10-02.md`;
       await Deno.writeTextFile(path, INSTALLED_TIER_ORDER.replace("Hydrogen", "Helium"));
-      const ranks = await readReviewRanks((name) => name === "HOME" ? root : undefined);
+      const ranks = await readReviewRanks(undefined, path);
       assertEquals(
         Object.keys(ranks).sort(),
         [...loadModelLabels()].map((s) => s.toLowerCase()).sort(),
@@ -109,7 +109,7 @@ cat '${root}/history'
       assertEquals(ranks.luna, 0);
       assertEquals(ranks.helium, ranks.hydrogen);
       await Deno.writeTextFile(path, "## The tier order\n\n**Unknown → Unknown**\n");
-      await assertRejects(() => readReviewRanks((name) => name === "HOME" ? root : undefined));
+      await assertRejects(() => readReviewRanks(undefined, path));
     } finally {
       if (oldPath === undefined) Deno.env.delete("PATH");
       else Deno.env.set("PATH", oldPath);

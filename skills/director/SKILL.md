@@ -285,6 +285,13 @@ installed command lacks that transition or the outcome is uncertain, preserve th
 blocker and continue independent work. Never bypass the checks with a standalone write. Notify Josh
 only after verifying readiness for the approved head and target. Only Josh merges.
 
+A draft based on a prerequisite branch can receive an early independent review. Keep its delivery
+condition visible and exclude it from the ready count until the prerequisite has landed and the
+final comparison has a fresh independent review. A saved standalone dependent claim continues to
+hold the draft if GitHub retargets it to `dev`. Reconcile the existing owner and checkout instead of
+starting another worker. Director and headless dispatch currently hold new dependent starts until
+their assessment and recovery path is available; do not bypass that hold with a standalone setup.
+
 Before a review, run `challenge-pr-authors <run-id> <repo> <pr>` and establish the named model
 responsible for every commit in the review range using the PR, signed fix comments and any other
 verified conversation evidence. Do not infer all contributors from the original PR footer. Send

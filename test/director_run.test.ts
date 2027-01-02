@@ -11,6 +11,7 @@ import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import { githubQueueSource } from "../src/director/queue_source.ts";
 import { type QueueItemEvidence, reviewQueue } from "../src/director/review_queue.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
+import { reserveStandaloneClaim } from "../src/work-issue/claims.ts";
 import {
   assert,
   assertEquals,
@@ -50,6 +51,7 @@ import {
   directorStateDir,
   listRuns,
   newRunId,
+  ownershipLockPath,
   readRun,
   runPaths,
   saveRecord,
@@ -800,6 +802,30 @@ Deno.test("refused coordinators leave the state folder untouched", () =>
       "CODEX_THREAD_ID",
     );
     assertEquals(await snapshot(fx.stateDir), before);
+  }));
+
+Deno.test("Director refuses an issue already claimed by standalone setup", () =>
+  withDirectorFixture(async (fx) => {
+    const record = await started(fx);
+    const options = fx.options(SESSION_A);
+    await withFileLock(
+      ownershipLockPath(options),
+      () =>
+        reserveStandaloneClaim(
+          fx.stateDir,
+          { repo: OPUS.repository, number: OPUS.number },
+          OPUS.repository,
+          "fixture-session",
+          "a".repeat(32),
+          "gpt-6.3-astra",
+          "Terra",
+        ),
+    );
+    await refused(
+      () => claimAssignment(record.runId, OPUS, options),
+      "conflict",
+      "standalone work claim",
+    );
   }));
 
 Deno.test("a coordinator whose model changes mid-run can no longer change it", () =>

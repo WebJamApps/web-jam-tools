@@ -711,7 +711,7 @@ async function createFixtureRepo(): Promise<FixtureEnv> {
     {
       tasks: {
         push:
-          `deno run --allow-env=WJT_SURFACE,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,FORCED_PR_AUTHOR --allow-run=git "${SCRIPT_PATH}"`,
+          `deno run --allow-env=HOME,WJT_SURFACE,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,FORCED_PR_AUTHOR --allow-read --allow-sys=uid --allow-run=git "${SCRIPT_PATH}"`,
       },
     },
     null,
@@ -987,7 +987,9 @@ for (const form of ["canonical", "repo-dir", "shared-config", "short-config", "d
       } else if (form === "direct-script") {
         args = [
           "run",
-          "--allow-env=WJT_SURFACE,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,FORCED_PR_AUTHOR",
+          "--allow-env=HOME,WJT_SURFACE,AGY_CONVERSATION_ID,AGY_MODEL_NAME,AGY_TRANSCRIPT_PATH,FORCED_PR_AUTHOR",
+          "--allow-read",
+          "--allow-sys=uid",
           "--allow-run=git",
           SCRIPT_PATH,
           "--force-with-lease",
@@ -1313,6 +1315,35 @@ Deno.test("runPush: pushes an explicit refs/heads refspec", async () => {
     `--force-with-lease=refs/heads/probe-branch:${fixtureCommit}`,
     "refs/heads/probe-branch:refs/heads/probe-branch",
   ]);
+});
+
+Deno.test("dependent push refuses stale evidence before spawning a write", async () => {
+  let writes = 0;
+  const code = await runPush([], undefined, {
+    branch: "codex/12-child",
+    dependentGuard: () => Promise.reject(new Error("Prerequisite evidence changed")),
+    spawnPush: () => {
+      writes++;
+      return Promise.resolve(0);
+    },
+  });
+  assertEquals(code, 1);
+  assertEquals(writes, 0);
+});
+
+Deno.test("dependent push reports a landed write when its ownership disappears afterward", async () => {
+  let checks = 0, writes = 0;
+  const code = await runPush([], undefined, {
+    branch: "codex/12-child",
+    dependentGuard: () => Promise.resolve(++checks === 1),
+    spawnPush: () => {
+      writes++;
+      return Promise.resolve(0);
+    },
+  });
+  assertEquals(code, 1);
+  assertEquals(writes, 1);
+  assertEquals(checks, 2);
 });
 
 Deno.test("refusal messages do not echo the arguments", () => {

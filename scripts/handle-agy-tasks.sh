@@ -268,6 +268,7 @@ fi
 #   --setup-only      do the issue + git-branch setup, print the task, and
 #                     STOP without launching agy. Used by the `/work-issue` skill:
 #                     the active agent does the coding itself.
+#   --validate-only   with --setup-only, inspect issue status without starting or changing work
 #   --dry-run         do the issue fetch + git-branch setup, print the
 #                     composed prompt, and STOP without launching agy. For
 #                     testing prompt composition (comments folded in, BLOCKED
@@ -276,21 +277,33 @@ fi
 #   --no-land         skip checking the branch out into the main clone after PR creation (web-jam-tools#513; wins if both passed)
 #   --repo <Name>     override target repository directory (web-jam-tools#517)
 #   --author <Author> setup author for Claude Code runs (web-jam-tools#1468)
+#   --assessment-id <ID> use a session-bound prerequisite assessment for isolated setup
 HEADLESS=0
 DIRECTOR_TURN=0
 SETUP_ONLY=0
+VALIDATE_ONLY=0
 DRY_RUN=0
 FORCE_LAND=0
 NO_LAND=0
 SETUP_AUTHOR=""
+ASSESSMENT_ID=""
 TARGET_REPO_OVERRIDE="${AGY_TARGET_REPO:-}"
 TASK_ARG=""
-USAGE_LINE="Usage: $(basename "$0") [--headless|-H] [--setup-only|--dry-run] [--land] [--no-land] [--repo <Name>] [--author <Author>] <Repo>#<issue-num>"
+USAGE_LINE="Usage: $(basename "$0") [--headless|-H] [--setup-only [--validate-only|--assessment-id ID]|--dry-run] [--land] [--no-land] [--repo <Name>] [--author <Author>] <Repo>#<issue-num>"
 while [ $# -gt 0 ]; do
   case "${1:-}" in
     --headless|-H) HEADLESS=1; shift ;;
     --director-turn) DIRECTOR_TURN=1; NO_LAND=1; shift ;;
     --setup-only)  SETUP_ONLY=1; shift ;;
+    --validate-only) VALIDATE_ONLY=1; shift ;;
+    --assessment-id)
+      if [ $# -lt 2 ] || [[ ! "${2:-}" =~ ^[0-9a-f]{32}$ ]]; then
+        echo "ERROR: --assessment-id requires a valid attempt ID." >&2
+        exit 1
+      fi
+      ASSESSMENT_ID="$2"
+      shift 2
+      ;;
     --dry-run)     DRY_RUN=1; shift ;;
     --land)        FORCE_LAND=1; shift ;;
     --no-land)     NO_LAND=1; shift ;;
@@ -346,6 +359,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$VALIDATE_ONLY" -eq 1 ] && { [ "$SETUP_ONLY" -ne 1 ] || [ "$DIRECTOR_TURN" -eq 1 ] || [ "$HEADLESS" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || [ "$FORCE_LAND" -eq 1 ]; }; then
+  echo "ERROR: --validate-only requires --setup-only and cannot launch work." >&2
+  exit 1
+fi
+
 if [ "$DIRECTOR_TURN" -eq 1 ]; then
   if [ "$HEADLESS" -eq 1 ] || [ "$SETUP_ONLY" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || [ "$FORCE_LAND" -eq 1 ]; then
     echo "ERROR: Director turns cannot be combined with headless, setup, dry-run or land." >&2
@@ -373,6 +391,18 @@ if [[ ! "$TASK_ARG" =~ ^([A-Za-z0-9._-]+)#([0-9]+)$ ]]; then
 fi
 REPO="${BASH_REMATCH[1]}"
 ISSUE_NUM="${BASH_REMATCH[2]}"
+
+if [ -n "$ASSESSMENT_ID" ]; then
+  if [ "$SETUP_ONLY" -ne 1 ] || [ "$HEADLESS" -eq 1 ] || [ "$DIRECTOR_TURN" -eq 1 ] ||
+    [ "$DRY_RUN" -eq 1 ] || [ "$VALIDATE_ONLY" -eq 1 ] || [ "$FORCE_LAND" -eq 1 ]; then
+    echo "ERROR: assessed setup currently requires --setup-only; no worker was launched." >&2
+    exit 1
+  fi
+  ASSESSED_TARGET="${TARGET_REPO_OVERRIDE:-$REPO}"
+  ASSESSED_ARGS=(setup "WebJamApps/$REPO#$ISSUE_NUM" "WebJamApps/$ASSESSED_TARGET" --assessment-id "$ASSESSMENT_ID")
+  if [ -n "$SETUP_AUTHOR" ]; then ASSESSED_ARGS+=(--author "$SETUP_AUTHOR"); fi
+  exec deno task --config "$SCRIPT_DIR/../deno.json" work-issue:prerequisites "${ASSESSED_ARGS[@]}"
+fi
 
 # Setup runs in the caller's model, without launching agy or selecting its chain.
 if [ "$SETUP_ONLY" -eq 0 ]; then
@@ -479,7 +509,7 @@ if [ -n "$DEP_FAILURE" ]; then
   exit 1
 fi
 
-if [ -n "$OPEN_BLOCKERS" ]; then
+if [ -n "$OPEN_BLOCKERS" ] && [ "$VALIDATE_ONLY" -ne 1 ]; then
   echo "" >&2
   echo "ERROR: issue $REPO#$ISSUE_NUM has an OPEN native blocked_by dependency —" >&2
   echo "refusing to dispatch agy against it. Still open:" >&2
@@ -610,6 +640,13 @@ if [ -n "$MARKER_LINES" ] && grep -qviE '^[^A-Za-z0-9]*BLOCKED[[:space:]]+BY[^A-
   exit 1
 fi
 
+# Read-only callers may inspect the external status marker without claiming or creating work.
+# This result grants no permission to start; the native dependency reader and setup checks still do.
+if [ "$VALIDATE_ONLY" -eq 1 ]; then
+  echo "READ_ONLY_PREFLIGHT_OK"
+  exit 0
+fi
+
 # --- fold comments into the task text (web-jam-tools#154) ---
 # Locked decisions/spec changes keep accumulating as comments after an issue
 # is filed; handle-agy-tasks.sh used to feed Flash title+body only, so it
@@ -639,6 +676,26 @@ if [ ! -d "$REPO_DIR" ]; then
   exit 1
 fi
 cd "$REPO_DIR"
+
+# Serialize legacy setup with Director and verified standalone setup. The lock remains held through
+# branch creation; read-only validation exits before reaching this point.
+DIRECTOR_STATE_DIR="$HOME/.local/state/web-jam-tools/director"
+if ! command -v flock >/dev/null; then
+  echo "ERROR: setup cannot verify the shared ownership lock (flock unavailable)." >&2
+  exit 1
+fi
+mkdir -p -m 700 "$DIRECTOR_STATE_DIR"
+(umask 077; touch "$DIRECTOR_STATE_DIR/ownership.lock")
+exec 9>>"$DIRECTOR_STATE_DIR/ownership.lock"
+if ! flock -w 10 9; then
+  echo "ERROR: another setup or Director owns the shared ownership lock." >&2
+  exit 1
+fi
+if ! deno run --quiet --config "$SCRIPT_DIR/../deno.json" --allow-env=HOME --allow-read --allow-sys=uid \
+  "$SCRIPT_DIR/work-issue-claim-check.ts" "$REPO" "$ISSUE_NUM"; then
+  echo "ERROR: standalone issue ownership could not be cleared." >&2
+  exit 1
+fi
 
 if [ "$SETUP_ONLY" -eq 1 ]; then
   SETUP_AUTHOR=$(deno run --config "$SCRIPT_DIR/../deno.json" --allow-env --allow-read --allow-run=gh,bash,deno \
@@ -810,6 +867,10 @@ else
   cd "$WORKTREE_DIR"
   echo "Working on branch: $BRANCH (worktree: $WORKTREE_DIR)"
 fi
+
+# Setup no longer mutates issue ownership or branches after this point.
+flock -u 9
+exec 9>&-
 
 # --- per-repo instructions presence (agy reads AGENTS.md and GEMINI.md) ---
 if [ ! -f "GEMINI.md" ] && [ ! -f "AGENTS.md" ]; then

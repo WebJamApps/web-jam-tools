@@ -67,6 +67,11 @@ export interface Deps {
   runCmd: RunCmd;
   sleep?: (ms: number) => Promise<void>;
   createPrScriptPath?: string;
+  dependentReviewGuard?: (
+    repository: string,
+    number: number,
+    head: string | undefined,
+  ) => Promise<boolean>;
   directorPost?: {
     capture: typeof import("../src/director/review_post.ts").captureReviewPost;
     save: typeof import("../src/director/review_post.ts").saveReviewPost;
@@ -93,6 +98,18 @@ export async function run(args: string[], deps: Deps): Promise<number> {
   if (!!opts.directorRun !== !!opts.directorHandoff || (opts.directorRun && !opts.headSha)) {
     console.error(
       "refusing to post: a Director review requires its run, handoff and captured head SHA",
+    );
+    return 1;
+  }
+  try {
+    const guard = deps.dependentReviewGuard ??
+      (await import("../src/work-issue/dependent_guard.ts")).guardDependentReview;
+    await guard(opts.repo, opts.pr, opts.headSha);
+  } catch (error) {
+    console.error(
+      `refusing to post: dependent review evidence is unverified: ${
+        error instanceof Error ? error.message : "unreadable"
+      }`,
     );
     return 1;
   }

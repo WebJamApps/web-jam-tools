@@ -470,6 +470,7 @@ export async function runPush(
     prepareComment?: (path: string, call: CodexSkillCall | null) => Promise<void>;
     postComment?: (pr: PullRequestRef, path: string) => Promise<number>;
     director?: DirectorPushDeps;
+    dependentGuard?: (cwd: string, branch: string) => Promise<unknown>;
   },
 ): Promise<number> {
   if (
@@ -486,6 +487,26 @@ export async function runPush(
       ].includes(arg)
     )
   ) {
+    try {
+      const branch = options?.branch !== undefined
+        ? options.branch
+        : await getCurrentBranch(cwd, options?.runGit);
+      const guard = options?.dependentGuard ??
+        (await import("../src/work-issue/dependent_guard.ts")).guardDependentPublication;
+      if (branch && await guard(cwd ?? Deno.cwd(), branch)) {
+        console.error(
+          "Refused (dependent publication): Director handoff must reconcile the standalone owner first.",
+        );
+        return 1;
+      }
+    } catch (error) {
+      console.error(
+        `Refused (dependent publication): ${
+          error instanceof Error ? error.message : "unreadable evidence"
+        }`,
+      );
+      return 1;
+    }
     return await runDirectorRepairPush(args, cwd, options?.director);
   }
   const branch = options?.branch !== undefined
@@ -509,6 +530,20 @@ export async function runPush(
 
   if (decision.outcome !== "allowed") {
     console.error(`Refused (${decision.rule}): ${decision.reason}`);
+    return 1;
+  }
+
+  let dependent = false;
+  try {
+    const guard = options?.dependentGuard ??
+      (await import("../src/work-issue/dependent_guard.ts")).guardDependentPublication;
+    dependent = Boolean(await guard(cwd ?? Deno.cwd(), decision.branch!));
+  } catch (error) {
+    console.error(
+      `Refused (dependent publication): ${
+        error instanceof Error ? error.message : "unreadable evidence"
+      }`,
+    );
     return 1;
   }
 
@@ -575,6 +610,20 @@ export async function runPush(
       stdout: options?.stdout ?? "inherit",
       stderr: options?.stderr ?? "inherit",
     });
+    if (pushed === 0 && dependent) {
+      try {
+        const guard = options?.dependentGuard ??
+          (await import("../src/work-issue/dependent_guard.ts")).guardDependentPublication;
+        if (!await guard(cwd ?? Deno.cwd(), decision.branch!)) {
+          throw new Error("Dependent ownership disappeared");
+        }
+      } catch {
+        console.error(
+          "Push landed, but prerequisite evidence changed or became unreadable. Preserve the branch and reassess; do not repeat the push.",
+        );
+        return 1;
+      }
+    }
     if (pushed !== 0 || !commentPath || fixRun.kind !== "active") return pushed;
     try {
       if (await (options?.postComment ?? postFixComment)(fixRun.pullRequest, commentPath) === 0) {

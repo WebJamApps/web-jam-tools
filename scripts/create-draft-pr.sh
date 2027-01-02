@@ -397,6 +397,19 @@ if [ "$BRANCH" = "$BASE" ]; then
   exit 1
 fi
 
+# Only claimed dependent checkouts need the additional live prerequisite check. The helper derives
+# the claim from the actual checkout and refuses an unverified or incorrectly targeted draft.
+DEPENDENT_META="false"
+CLAIM_DIR="$HOME/.local/state/web-jam-tools/director/standalone-claims"
+if [ -e "$CLAIM_DIR" ] || [ -L "$CLAIM_DIR" ]; then
+  if ! DEPENDENT_META="$(deno run --quiet --no-prompt --allow-env --allow-read --allow-write=/tmp --allow-sys=uid \
+    --allow-run=git,gh,bash,/bin/bash,deno,agy,claude,codex,pgrep,tmux,gdbus,notify-send,lsof,/usr/bin/setsid \
+    "$SIGNING_SCRIPT_DIR/dependent-draft-check.ts" "$BASE")"; then
+    echo "ERROR: dependent draft evidence or target could not be verified." >&2
+    exit 1
+  fi
+fi
+
 # --- working tree must be clean (everything committed) ---
 if [ -n "$(git status --porcelain)" ]; then
   echo "ERROR: working tree is dirty — commit everything first." >&2
@@ -482,6 +495,16 @@ else
 
   TARGET_LOWER="$(printf '%s' "$TARGET_OWNER_REPO" | tr '[:upper:]' '[:lower:]')"
   CURRENT_LOWER="$(printf '%s' "$CURRENT_REPO" | tr '[:upper:]' '[:lower:]')"
+
+  if [ "$DEPENDENT_META" != "false" ]; then
+    CLAIM_REPO="$(jq -r '.issue.repository | ascii_downcase' <<< "$DEPENDENT_META")"
+    CLAIM_NUMBER="$(jq -r '.issue.number' <<< "$DEPENDENT_META")"
+    ACTUAL_REPO="${TARGET_LOWER:-$CURRENT_LOWER}"
+    if [ "$CLAIM_REPO" != "$ACTUAL_REPO" ] || [ "$CLAIM_NUMBER" != "$ISSUE_NUM" ]; then
+      echo "ERROR: dependent draft must reference the assessed source issue." >&2
+      exit 1
+    fi
+  fi
 
   if [ -n "$TARGET_OWNER_REPO" ] && [ -n "$CURRENT_LOWER" ] && [ "$TARGET_LOWER" != "$CURRENT_LOWER" ]; then
     FORMATTED_ISSUE="$TARGET_OWNER_REPO#$ISSUE_NUM"
@@ -1003,6 +1026,17 @@ $ISSUE_REF
 $TEST_PLAN
 EOF
 )"
+if [ "$DEPENDENT_META" != "false" ]; then
+  DEPENDENT_NOTE="$(jq -r '
+    def safe: gsub("[^A-Za-z0-9 .,_:()/-]"; " ") | gsub(" +"; " ");
+    "## Prerequisite\n- Starts from `" + .base + "` at `" + .start + "`. Delivery waits for the prerequisites below and a new review of the final comparison.\n" +
+    ([.prerequisites[] | "- [" + (.repository | split("/")[1]) + "#" + (.number | tostring) + " \"" + (.title | safe) + "\"](https://github.com/" + .repository + "/issues/" + (.number | tostring) + ")"] | join("\n")) +
+    (if (.upstreams | length) > 0 then "\n" + ([.upstreams[] | "- [" + (.repository | split("/")[1]) + "#" + (.number | tostring) + " \"" + (.title | safe) + "\"](https://github.com/" + .repository + "/pull/" + (.number | tostring) + ")"] | join("\n")) else "" end)
+  ' <<< "$DEPENDENT_META")"
+  BODY="$BODY
+
+$DEPENDENT_NOTE"
+fi
 if [ -n "$TEST_EVIDENCE" ]; then
   BODY="$BODY
 
@@ -1098,7 +1132,11 @@ if [ "$DIRECTOR_HANDOFF" -eq 1 ]; then
   fi
 else
   echo "Pushing branch '$BRANCH' to origin..."
-  git push -u origin HEAD
+  if [ "$DEPENDENT_META" != "false" ]; then
+    deno task --config "$SIGNING_SCRIPT_DIR/../deno.json" push --repo-dir "$PWD"
+  else
+    git push -u origin HEAD
+  fi
 fi
 
 if [ "$UPDATE" -eq 1 ]; then

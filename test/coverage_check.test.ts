@@ -129,6 +129,7 @@ Deno.test("Case 3: non-zero worker failure preserves full stdout/stderr and exit
       files: ["test/pass.test.ts", "test/fail.test.ts"],
       executeWorker: (args) => {
         assert(args.includes("--no-prompt"));
+        assert(args.includes("--allow-sys=uid"));
         assert(args.includes("--no-check"));
         if (args.some((a) => a.includes("fail.test.ts"))) {
           return Promise.resolve({

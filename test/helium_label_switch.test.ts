@@ -21,9 +21,8 @@ Deno.test("old and new installations agree once the rank line changes, and a bad
   withStagedList([], (oldRun, oldRoot) =>
     withStagedList(["Hydrogen"], async (newRun, newRoot) => {
       const home = join(oldRoot, "home");
-      const folder = join(home, "Dropbox/web-jam-llms/Token_Savings");
-      await Deno.mkdir(folder, { recursive: true });
       for (const root of [oldRoot, newRoot]) {
+        await Deno.mkdir(join(root, "publications"), { recursive: true });
         await Deno.writeTextFile(join(root, "probe.ts"), PROBE);
       }
       const cache = Deno.env.get("DENO_DIR") ?? join(Deno.env.get("HOME")!, ".cache/deno");
@@ -33,7 +32,9 @@ Deno.test("old and new installations agree once the rank line changes, and a bad
         return result.code === 0 ? JSON.parse(result.stdout) : result.stderr;
       };
       const install = async (line: string) => {
-        await Deno.writeTextFile(join(folder, "model-tier-order-design-2026-10-02.md"), line);
+        for (const root of [oldRoot, newRoot]) {
+          await Deno.writeTextFile(join(root, "publications", "model-tier-order-1.32.0.md"), line);
+        }
         return await Promise.all([oldRun, newRun].map(ask));
       };
       const helium = INSTALLED_TIER_ORDER.replace("Hydrogen", "Helium");

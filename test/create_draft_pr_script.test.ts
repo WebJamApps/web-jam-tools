@@ -1567,6 +1567,51 @@ async function withModelLabelFixture(
   }
 }
 
+Deno.test("dependent draft includes the verified merge condition and rejects another issue", () =>
+  withModelLabelFixture(async ({ repo, dir, env }) => {
+    const home = `${dir}/home`;
+    await Deno.mkdir(`${home}/.local/state/web-jam-tools/director/standalone-claims`, {
+      recursive: true,
+    });
+    await Deno.writeTextFile(
+      `${dir}/deno`,
+      `#!/bin/sh
+case "$*" in *dependent-draft-check.ts*) printf '%s\\n' "$TEST_DEPENDENT_META"; exit 0;; esac
+exec "$REAL_DENO" "$@"
+`,
+    );
+    await Deno.chmod(`${dir}/deno`, 0o755);
+    const meta = {
+      base: "dev",
+      start: "a".repeat(40),
+      issue: { repository: "WebJamApps/web-jam-tools", number: 1 },
+      prerequisites: [{ repository: "WebJamApps/web-jam-tools", number: 2, title: "Parent work" }],
+      upstreams: [{ repository: "WebJamApps/web-jam-tools", number: 20, title: "Parent draft" }],
+    };
+    const runEnv = {
+      ...env,
+      HOME: home,
+      REAL_DENO: Deno.execPath(),
+      TEST_DEPENDENT_META: JSON.stringify(meta),
+    };
+    const plain = baseArgs({
+      author: "Claude Code — Opus",
+      summary: "- Implement the dependent task",
+      testPlan: "Run the focused verification and expect success.",
+      evidence: "Tests: one passed.",
+    });
+    const args = [...plain, "--issue", "1", "--base", "dev"];
+    const result = await runScript(repo, args, runEnv);
+    assertEquals(result.code, 0, result.stderr);
+    assertStringIncludes(result.stdout, "## Prerequisite");
+    assertStringIncludes(result.stdout, 'web-jam-tools#2 "Parent work"');
+    assertStringIncludes(result.stdout, 'web-jam-tools#20 "Parent draft"');
+    assertStringIncludes(result.stdout, "final comparison");
+    const wrong = await runScript(repo, [...plain, "--issue", "3"], runEnv);
+    assertEquals(wrong.code, 1);
+    assertStringIncludes(wrong.stderr, "must reference the assessed source issue");
+  }));
+
 const MODEL_LABEL_CASES = [
   ["Claude Code — Claude Haiku 5.5", "Haiku"],
   ["Codex — GPT-6 Luna", "Luna"],
