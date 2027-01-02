@@ -275,4 +275,16 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   reservation/claim pair as valid when an allowance is required, and post-save rechecks for
   skipped allowances with unknown reset times (`endUnknown`) must be enforced fail-closed across
   every sibling launch path (CLI, wrapper, and native handoff).
+- **Fail-Closed Bare-Target & Takeover-Timing Guards in Reply Parsers**: When classifying work
+  references in natural-language reply guards (`src/director/question_reading.ts`), evaluate bare
+  and named targets, `or`-alternatives, background parentheticals, and governing negations
+  (`do not start`, `don't use Terra for`, `For <own>, don't …`) uniformly so naming the open
+  question (`PR <own>`) never bypasses bare-target holds. Never allow-list trailing words
+  (`WORK_ENDS`), never let a concurrency/quantity exemption scan across clause joiners like `and`,
+  and keep singular compound-noun modifiers (`test`, `build`, `review`, `check`, `pr`, `pull`,
+  `issue`) out of `STOP_COUNT` (retaining plural `prs`/`issues`) so phrases like `3 PR jobs` or
+  `3 pull request jobs` still count. Explicitly refuse replies that exclude the open question's own
+  bare number (`not <own>`), and check coordinator-term membership (`sentIn`) against the verified
+  typing time (`typedTime`) rather than delivery time so delayed corrections across coordinator
+  handovers are preserved and uncertain timestamps keep the hold.
 

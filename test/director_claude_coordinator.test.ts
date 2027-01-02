@@ -1,5 +1,12 @@
 /** Claude Code coordinators: "Starting Director with Astra or Opus" and "Questions and approvals". */
-import { assert, assertEquals, assertMatch, assertObjectMatch, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertObjectMatch,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import { join } from "@std/path";
 import {
   type CoordinatorIdentity,
@@ -13,6 +20,7 @@ import { invocationDigest, readDirectorInvocation } from "../src/director/invoca
 import {
   claudeHumanMessages,
   latestHumanSkillCall,
+  readConversation,
   readHumanMessages,
 } from "../src/director/human_messages.ts";
 import { readClaudeRecord } from "../src/director/claude_session.ts";
@@ -23,6 +31,8 @@ import {
   operatorCapacity,
 } from "../src/director/operator_capacity.ts";
 import {
+  attestReply,
+  challengeReply,
   claimAssignment,
   recordAnswer,
   recordQuestion,
@@ -35,7 +45,9 @@ import type { DirectorOptions } from "../src/director/run.ts";
 import { preparePrHandoff } from "../src/director/pr_handoff.ts";
 import { refreshReviewQueue } from "../src/director/queue_run.ts";
 import {
+  newRunRecord,
   type PendingQuestion,
+  type RunRecord,
   type RunScope,
   unansweredQuestions,
 } from "../src/director/record.ts";
@@ -43,7 +55,6 @@ import { readRun, runPaths, saveRecord } from "../src/director/store.ts";
 import { directorCommand } from "../scripts/director.ts";
 import { attestPlan, challengePlan, readAssessedPlan } from "../src/director/plan_assessment.ts";
 import { discoverFixture } from "./support/director_discovery_fixture.ts";
-import { confirmAnswer } from "../src/director/question_reply.ts";
 import { approveUrgentEpic } from "../src/director/urgent_epic_approval.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
 import { readAuthorRoster } from "../src/shared/codex_running_model.ts";
@@ -68,6 +79,7 @@ import {
   URGENT_SCOPE,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
+import { judgeReply, replyEvidence } from "../src/director/question_reading.ts";
 import { ORDERED_REPO, orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
 import {
   QUESTION_HOSTS,
@@ -1283,18 +1295,16 @@ for (const tool of ["claude-code", "codex"] as const) {
       await refused(await say("No"), "second");
       await refused(push, "second");
       await show("Force-push the repaired branch?");
-      const denial = await say("No, do not push it");
-      await refused(denial, "second");
-      await show(confirmAnswer("Force-push the repaired branch?", "No, do not push it"));
-      const confirmation = await say("yeah");
-      await refused(confirmation, "second");
+      await refused(await say("No, do not push it"), "second");
+      await show("Force-push the repaired branch?");
+      const denial = await say("No, don't do it");
       await show("Move web-jam-back#7 to Ready for review?");
       const ready = await say("Yes please");
 
       // The queue wait survives a retry, and a new owner can repeat an answer that is still on record.
       const answered = await recordAnswer(run.runId, "second", denial, options);
       assertObjectMatch(answered.pendingQuestions[1].answer!, {
-        text: "No, do not push it",
+        text: "No, don't do it",
         reply: { tool, sessionId: SESSION_A, messageId: denial },
       });
       await recordAnswer(run.runId, "first", ready, options);
@@ -1314,11 +1324,11 @@ for (const tool of ["claude-code", "codex"] as const) {
       const path = tool === "codex" ? fx.sessionPath(SESSION_A) : claude.path;
       const original = await Deno.readTextFile(path);
       const row = original.split("\n").find((line) =>
-        line.includes(denial) && line.includes("No, do not push it")
+        line.includes(denial) && line.includes("No, don't do it")
       )!;
       for (
         const changed of [
-          original + row.replace("No, do not push it", "Yes") + "\n",
+          original + row.replace("No, don't do it", "Yes") + "\n",
           original.replaceAll(SESSION_A, SESSION_C),
           "",
         ]
@@ -1335,7 +1345,7 @@ for (const tool of ["claude-code", "codex"] as const) {
   );
 
   opus(`an answer needs a clear match to its question (${tool})`, async (claude, fx) => {
-    const { options, say, show, showAs, showAt } = await urgentHost(tool, claude, fx);
+    const { options, say, show, showAs } = await urgentHost(tool, claude, fx);
     const run = await startRun(URGENT_SCOPE, options);
     const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
     let count = 0;
@@ -1422,19 +1432,11 @@ for (const tool of ["claude-code", "codex"] as const) {
         await showAs("claude-sonnet-5-6", question);
         return await say("Yes");
       },
-      "a confirmation of other words": async (question) => {
+      "a request to save his words": async (question) => {
         await show(question);
-        const id = await say("Yes, but tomorrow");
-        await show(confirmAnswer(question, "Yes"));
-        await say("Yes");
-        return id;
-      },
-      "a refused confirmation": async (question) => {
-        await show(question);
-        const id = await say("Yes, but tomorrow");
-        await show(confirmAnswer(question, "Yes, but tomorrow"));
-        await say("No");
-        return id;
+        await say("Only after tests");
+        await show(`${question}\n\nSave this answer: "Only after tests"?`);
+        return await say("Yes");
       },
       ...Object.fromEntries(
         [
@@ -1447,76 +1449,6 @@ for (const tool of ["claude-code", "codex"] as const) {
           return await say("Yes");
         }]),
       ),
-      ...Object.fromEntries(
-        ["yes please", "ok yeah thanks", "y'e's", "yes yes"].map((text): [string, Steps] => [
-          `confirmed with "${text}"`,
-          async (question) => {
-            await show(question);
-            const id = await say("Only after tests");
-            await show(confirmAnswer(question, "Only after tests"));
-            await say(text);
-            return id;
-          },
-        ]),
-      ),
-      ...Object.fromEntries(
-        [["    ", ""], ["", "\n"]].map(([before, after]): [string, Steps] => [
-          `confirmation inside ${JSON.stringify([before, after])}`,
-          async (question) => {
-            await show(question);
-            const id = await say("Only after tests");
-            await show(before + confirmAnswer(question, "Only after tests") + after);
-            await say("yes");
-            return id;
-          },
-        ]),
-      ),
-      "words that answered another question": async (question) => {
-        await show("Review PR 7 now?");
-        const id = await say("Only after tests");
-        await show(confirmAnswer(question, "Only after tests"));
-        await say("Yes");
-        return id;
-      },
-      "a confirmation dated before the words": async (question) => {
-        await show(question);
-        await tick();
-        const sent = Date.now();
-        await tick();
-        const id = await say("Only after tests");
-        await showAt(sent, confirmAnswer(question, "Only after tests"));
-        await say("Yes");
-        return id;
-      },
-      "a confirmation shown with other text": async (question) => {
-        await show(question);
-        const id = await say("Only after tests");
-        await show("CI passed.");
-        await show(confirmAnswer(question, "Only after tests"));
-        await say("Yes");
-        return id;
-      },
-      "a confirmation with different spacing": async (question) => {
-        await show(question);
-        const id = await say("a:\n  b: 1");
-        await show(confirmAnswer(question, "a:\nb: 1"));
-        await say("Yes");
-        return id;
-      },
-      "an instruction in place of a confirmation": async (question) => {
-        await show(question);
-        const id = await say("Only after tests");
-        await show(confirmAnswer(question, "Only after tests"));
-        await say("do it");
-        return id;
-      },
-      "a confirmation for another question": async (question) => {
-        await show(question);
-        const id = await say("Yes, but tomorrow");
-        await show(confirmAnswer("Delete the branch?", "Yes, but tomorrow"));
-        await say("Yes");
-        return id;
-      },
     };
     for (const [name, steps] of Object.entries(unclear)) {
       assertEquals(await saves(after(steps)), false, name);
@@ -1572,37 +1504,12 @@ for (const tool of ["claude-code", "codex"] as const) {
       ),
       false,
     );
-    assertEquals(
-      await saves(after(async (question) => {
-        await show("Tests passed, so I need your decision.");
-        await show(question);
-        const id = await say("Yes");
-        await show(confirmAnswer(question, "Yes"));
-        await say("yep");
-        return id;
-      })),
-      true,
-    );
-    // Josh can use any words once he has confirmed them.
-    assertEquals(
-      await saves(
-        after(async (question) => {
-          await show(question);
-          const id = await say('Call it "main hall", with two microphones');
-          await show(confirmAnswer(question, 'Call it "main hall", with two microphones'));
-          await say("yes");
-          return id;
-        }),
-        "What should the venue be called?",
-      ),
-      true,
-    );
     // An empty original holds the entire conversation. Exercise it last.
     assertEquals(await saves(answer(" ")), false);
   });
 }
 
-opus("both messages behind a confirmed answer must be unique in Codex", async (_, fx) => {
+opus("the message behind a reading must be unique in Codex", async (_, fx) => {
   await fx.session(SESSION_A);
   await fx.invocation(SESSION_A, "urgent issues web-jam-back");
   const options = fx.options(SESSION_A);
@@ -1620,17 +1527,20 @@ opus("both messages behind a confirmed answer must be unique in Codex", async (_
   await new Promise((resolve) => setTimeout(resolve, 2));
   await fx.shown(SESSION_A, text);
   const reply = await fx.human(SESSION_A, "Only after tests");
-  await fx.shown(SESSION_A, confirmAnswer(text, "Only after tests"));
-  const yes = await fx.human(SESSION_A, "Yes");
   const path = fx.sessionPath(SESSION_A), rollout = await Deno.readTextFile(path);
-  await Deno.writeTextFile(path, rollout.replace(yes, early));
-  await assertRejects(
-    () => recordAnswer(run.runId, "q", reply, options),
-    DirectorRefusal,
-    "cannot be verified",
-  );
+  const save = async (id: string) => {
+    const { digest } = await challengeReply(run.runId, "q", options);
+    return await attestReply(run.runId, "q", {
+      digest,
+      reply: `codex/${SESSION_A}/${id}`,
+      fits: ["q"],
+      reading: "Push once the tests pass.",
+    }, options);
+  };
+  await Deno.writeTextFile(path, rollout.replace(reply, early));
+  await assertRejects(() => save(early), DirectorRefusal);
   await Deno.writeTextFile(path, rollout);
-  await recordAnswer(run.runId, "q", reply, options);
+  assertEquals((await save(reply)).answer?.text, "Only after tests");
 });
 
 opus("a Codex question counts only in a turn that Astra ran", async (_, fx) => {
@@ -2129,10 +2039,14 @@ for (const tool of ["claude-code", "codex"] as const) {
 }
 
 const ORDERED = "prs web-jam-tools oldest first";
+/** The same next action for every pull request in the run. */
+function every(action: string, count = 3) {
+  return Array.from({ length: count }, (_, index) => [index + 1, action]);
+}
 const PR_QUESTION = "Update the branch?\n1. Rebase\n2. Hold";
 
-/** An oldest-first run over three open pull requests, asked and answered with the commands. */
-async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
+/** An oldest-first run over open pull requests, three by default, asked and answered with the commands. */
+async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture, count = 3) {
   const reads: number[] = [];
   const host = await questionHost(tool, fx, ORDERED, {
     allowanceMinimums: { codex: 0.1 },
@@ -2142,7 +2056,7 @@ async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
       return Promise.resolve(openPullRequest(repository, number));
     },
   });
-  const { source } = orderedQueueSource();
+  const { source } = orderedQueueSource(count);
   const { runId } = await startRun({
     kind: "prs",
     repository: ORDERED_REPO,
@@ -2168,7 +2082,7 @@ async function questionTrial(tool: QuestionHostTool, fx: DirectorFixture) {
     }
     assertEquals(await snapshot(fx.stateDir), before);
   };
-  assertEquals(await actions(), [[1, "review"], [2, "review"], [3, "review"]]);
+  assertEquals(await actions(), every("review", count));
   return { ...host, runId, source, reads, actions, command, ask, mismatched };
 }
 
@@ -2341,6 +2255,1387 @@ for (const tool of QUESTION_HOSTS) {
       assert(created);
     }));
 }
+
+interface Reading {
+  question: PendingQuestion;
+  open: { id: string }[];
+  messages: { ref: string; text: string; asked: string[] }[];
+  unreadable: string[];
+  digest: string;
+}
+
+/** The question from December 25. It named no pull request and mentioned a force push in passing. */
+const HAIKU_QUESTION = [
+  "I resumed the **web-jam-tools** queue oldest first, including necessary rebases.",
+  "**Which option do you want for the saved-commits PR?**",
+  [
+    "1. **Recommended.** Allow Haiku High to rebase this PR only. You confirm any guarded force-push.",
+    "2. Keep Opus High only and leave the branch update on hold.",
+  ].join("\n"),
+].join("\n\n");
+const LUNA_OR_TERRA = "option 3 -- i said to use luna or terra, why are you asking for haiku!?";
+const NEITHER = "i do not agree with either of those choices";
+const held = every("blocked");
+const moving = every("review");
+
+/** A question trial with the commands that read a reply in Josh's own words. */
+async function readingTrial(tool: QuestionHostTool, fx: DirectorFixture, count?: number) {
+  const run = await questionTrial(tool, fx, count);
+  let director = run.options;
+  const command = (args: string[], assessmentInput?: unknown) =>
+    directorCommand([args[0], run.runId, ...args.slice(1)], { director, assessmentInput });
+  const challenge = (id: string) => command(["challenge-reply", id]) as Promise<Reading>;
+  const attest = async (id: string, reply: string | undefined, rest: Record<string, unknown>) => {
+    const { digest, messages } = await challenge(id);
+    const ref = messages.find((message) => message.ref.endsWith(`/${reply}`))?.ref;
+    const direction = messages.find((message) => message.ref.endsWith(`/${rest.direction}`))?.ref;
+    return await command(["attest-reply", id], {
+      digest,
+      fits: [id],
+      ...(ref ? { reply: ref } : {}),
+      ...rest,
+      ...(direction ? { direction } : {}),
+    }) as PendingQuestion;
+  };
+  const refused = async (
+    message: string,
+    id: string,
+    reply: string | undefined,
+    rest: Record<string, unknown>,
+  ) => {
+    const before = await snapshot(fx.stateDir);
+    await assertRejects(() => attest(id, reply, rest), Error, message);
+    assertEquals(await snapshot(fx.stateDir), before);
+  };
+  /** Save a question as an older Director did, with no word on what it holds. */
+  const legacy = async (text: string) => {
+    const read = await readRun(run.runId, director);
+    assert("record" in read);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    const question = {
+      id: "49259a6c-0000-4000-8000-000000000000",
+      text,
+      from: "coordinator",
+      askedAt: new Date().toISOString(),
+    };
+    read.record.pendingQuestions.push(question);
+    await saveRecord(read.record, director);
+    return question;
+  };
+  /** Another Codex session takes the run over. Josh can have been talking to it before that. */
+  const takeOver = async (earlier?: string, next = SESSION_B) => {
+    await fx.session(next);
+    if (earlier) {
+      await fx.human(next, earlier);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    await fx.invocation(next, `resume ${run.runId}`);
+    const first = run.options.readConversation ?? readConversation;
+    director = fx.options(next, {
+      allowanceMinimums: run.options.allowanceMinimums,
+      readAllowanceBalances: run.options.readAllowanceBalances,
+      readPullRequest: run.options.readPullRequest,
+      readConversation: (session, options) =>
+        (session.sessionId === SESSION_A ? first : readConversation)(session, options),
+    });
+    await resumeRun(run.runId, director);
+  };
+  /** Josh writes to a later Codex coordinator, clearly after it took the run over. */
+  const sayTo = async (session: string, text: string) => {
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    return await fx.human(session, text);
+  };
+  /** One session's conversation is gone. */
+  const lose = (lost: string) => {
+    const read = director.readConversation!;
+    director.readConversation = (session, options) =>
+      session.sessionId === lost ? Promise.reject(new Error("gone")) : read(session, options);
+  };
+  /** Change the saved run as an incomplete record would have it. */
+  const damage = async (change: (record: RunRecord) => void) => {
+    const read = await readRun(run.runId, director);
+    assert("record" in read);
+    change(read.record);
+    await saveRecord(read.record, director);
+  };
+  /** The same coordinator has a second run, with its own open question. */
+  const secondRun = async (text: string, askedAt: string) => {
+    const read = await readRun(run.runId, director);
+    assert("record" in read);
+    const id = "other", runId = "20260101T000000Z-0000000a";
+    const pendingQuestions = [{ id, text, from: "coordinator", askedAt }];
+    await Deno.mkdir(runPaths(runId, director).dir, { recursive: true });
+    await saveRecord({ ...read.record, runId, pendingQuestions }, director);
+    const change = async (change: (record: RunRecord) => void) => {
+      const saved = await readRun(runId, director);
+      assert("record" in saved);
+      change(saved.record);
+      await saveRecord(saved.record, director);
+    };
+    /** Read the evidence for one judgment, and save it when called. */
+    const judge = async (reply: string, rest: Record<string, unknown>) => {
+      const { digest, messages } = await challengeReply(runId, id, director);
+      const { ref } = messages.find((message) => message.ref.endsWith(`/${reply}`))!;
+      return () => attestReply(runId, id, { digest, reply: ref, ...rest }, director);
+    };
+    const settle = async (reply: string, rest: Record<string, unknown>) =>
+      await (await judge(reply, rest))();
+    return { id, runId, change, judge, settle };
+  };
+  const actions = async () =>
+    (await refreshReviewQueue(run.runId, run.source, undefined, director)).items
+      .map((item) => [item.number, item.action]);
+  return {
+    ...run,
+    stateDir: fx.stateDir,
+    actions,
+    attest,
+    challenge,
+    damage,
+    legacy,
+    lose,
+    refused,
+    sayTo,
+    secondRun,
+    takeOver,
+    using: () => director,
+  };
+}
+
+for (const tool of QUESTION_HOSTS) {
+  const reads = (
+    name: string,
+    test: (run: Awaited<ReturnType<typeof readingTrial>>) => Promise<void>,
+    count?: number,
+  ) =>
+    Deno.test(`${name} (${tool})`, () =>
+      withDirectorFixture(async (fx) => await test(await readingTrial(tool, fx, count))));
+
+  reads("a reply that names another worker is saved as the answer", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    const { question } = await run.ask("--pr", pr, "Who updates it?\n1. Haiku\n2. Hold");
+    await run.show(question.text);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await assertRejects(
+      () => run.command("answer", "--pr", pr, question.id, reply),
+      DirectorRefusal,
+      "cannot be verified",
+    );
+    assertEquals(await run.actions(), [[1, "blocked"], ...moving.slice(1)]);
+    const reading = "Luna or Terra updates the branch.";
+    const saved = await run.attest(question.id, reply, { reading });
+    assertObjectMatch(saved, { answer: { text: LUNA_OR_TERRA, reading } });
+    assertEquals(saved.answer!.reply!.messageId, reply);
+    assertEquals(await run.actions(), moving);
+    // Repeating the save or the question changes nothing and asks nothing.
+    const after = await readRun(run.runId, run.options);
+    assertEquals(await run.attest(question.id, reply, { reading }), saved);
+    assertEquals(await run.ask("--pr", pr, question.text), { question: saved, created: false });
+    await run.refused("already answered", question.id, reply, { reading: "Hold everything." });
+    await run.refused("already answered", question.id, reply, {
+      reading,
+      direction: (await run.challenge(question.id)).messages[0].ref.split("/").at(-1),
+    });
+    await assertRejects(
+      () => run.ask("--pr", pr, "Which one updates the branch?\n1. Haiku\n2. Hold"),
+      DirectorRefusal,
+      "already replied to these choices",
+    );
+    assertEquals(await readRun(run.runId, run.options), after);
+  });
+
+  reads("replies before a change of coordinator settle an older question", async (run) => {
+    const direction = await run.say("use luna for simple rebases and terra for conflicts");
+    const question = await run.legacy(HAIKU_QUESTION);
+    assertEquals(await run.actions(), every("blocked", 6));
+    await run.show(HAIKU_QUESTION);
+    const first = await run.say(LUNA_OR_TERRA);
+    await run.show(HAIKU_QUESTION);
+    const second = await run.say(NEITHER);
+    await run.show(HAIKU_QUESTION);
+    await run.takeOver();
+    assertEquals(await run.actions(), every("blocked", 6));
+
+    const { messages, unreadable } = await run.challenge(question.id);
+    assertEquals(unreadable, []);
+    assertEquals(
+      messages.filter(({ asked }) => asked.includes(question.id)).map(({ text }) => text),
+      [LUNA_OR_TERRA, NEITHER],
+    );
+    const reading = "Luna does simple rebases and Terra does conflicts.";
+    await run.refused("sent more after that reply", question.id, first, { reading });
+    await run.refused("sent before this question", question.id, direction, { reading });
+    await run.refused("name his earlier direction", question.id, second, {
+      reading,
+      rejects: true,
+      noLaterCorrection: true,
+    });
+    await run.refused("a reply cannot be its own", question.id, second, {
+      reading,
+      rejects: true,
+      direction: second,
+      noLaterCorrection: true,
+    });
+    const saved = await run.attest(question.id, second, {
+      reading,
+      rejects: true,
+      direction,
+      noLaterCorrection: true,
+    });
+    assertObjectMatch(saved, {
+      answer: { text: NEITHER, reading, reply: { sessionId: SESSION_A } },
+    });
+    assertEquals(saved.answer!.direction!.reply.messageId, direction);
+    assertEquals(await run.actions(), every("review", 6));
+  }, 6);
+
+  reads("a plain rejection gets one follow-up without the rejected choices", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(NEITHER);
+    for (
+      const [followUp, message] of [
+        [HAIKU_QUESTION, "already seen that question"],
+        ["Why? ".repeat(70), "Ask one short question"],
+        [`Save this answer: "${NEITHER}"?`, "Never offer to save"],
+        ["Force push it?", "exact reply"],
+        ["Tell me what you want.", "Ask one short question"],
+        [
+          "What now?\n1. Keep Opus High only and leave the branch update on hold.\n2. Something else",
+          "turned down",
+        ],
+      ]
+    ) {
+      await run.refused(message, question.id, reply, { followUp, rejects: true });
+    }
+    const followUp = "Which model should update that branch instead?";
+    const asked = await run.attest(question.id, reply, { followUp, rejects: true });
+    assertObjectMatch(asked, { followUp: { text: followUp, about: [question.id] } });
+    assertEquals(await run.actions(), held);
+    await run.refused("already had one follow-up", question.id, reply, {
+      followUp: "Which model do you prefer?",
+    });
+    // What was unclear before the follow-up is still unclear after it.
+    await run.refused("asked to clear this up", question.id, reply, { reading: "Luna." });
+    await run.show(followUp);
+    const answer = await run.say("use luna");
+    assertObjectMatch(
+      await run.attest(question.id, answer, { reading: "Luna updates the branch." }),
+      { answer: { text: "use luna" }, followUp: { text: followUp } },
+    );
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a reply that fits two questions is asked about once", async (run) => {
+    const one = `${ORDERED_REPO}#1`, two = `${ORDERED_REPO}#2`;
+    const { question: first } = await run.ask("--pr", one, "Who fixes one?\n1. Haiku\n2. Hold");
+    const { question: second } = await run.ask("--pr", two, "Who fixes two?\n1. Luna\n2. Hold");
+    await run.show(`${first.text}\n\n${second.text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [first.id, second.id];
+    await run.refused("more than one question", first.id, reply, { fits, reading: "Terra." });
+    await run.refused("every other open question", first.id, reply, {
+      fits: [second.id],
+      reading: "Terra.",
+    });
+    const followUp = "Should Terra take pull request 1 or pull request 2?";
+    await run.attest(first.id, reply, { fits, followUp });
+    // The follow-up is about both, so the unclear words settle neither.
+    await run.refused("asked to clear this up", second.id, reply, { reading: "Terra." });
+    await run.show(followUp);
+    const named = await run.say("the second");
+    await run.attest(second.id, named, { reading: "Terra fixes pull request 2." });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+    // One message settles one question.
+    await run.refused("already", first.id, named, { reading: "Terra." });
+  });
+
+  reads("a second unclear reply holds only its own work", async (run) => {
+    const { question } = await run.ask("--pr", `${ORDERED_REPO}#1`, PR_QUESTION);
+    await run.show(question.text);
+    const reply = await run.say("hmm not sure about that");
+    const missing = "Whether to update the branch at all.";
+    await run.refused("Ask Josh one follow-up", question.id, reply, { missing });
+    const followUp = "What should happen to this branch?";
+    const asked = await run.attest(question.id, reply, { followUp });
+    assertEquals(await run.ask("--pr", `${ORDERED_REPO}#1`, PR_QUESTION), {
+      question: asked,
+      created: false,
+    });
+    await run.show(followUp);
+    const again = await run.say("whatever works");
+    assertObjectMatch(await run.attest(question.id, again, { missing }), {
+      missing: { text: missing },
+    });
+    await run.refused("asked to clear this up", question.id, again, { reading: "Rebase it." });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+    const clear = await run.say("ok rebase it with terra");
+    await run.attest(question.id, clear, { reading: "Terra rebases it." });
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("only what Josh sent to the coordinator of that time counts", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await run.takeOver("use sol for everything");
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    const late = await run.say("use terra");
+    const { messages } = await run.challenge(question.id);
+    const texts = messages.map(({ text }) => text);
+    assert(texts.includes(LUNA_OR_TERRA));
+    assert(!texts.includes("use terra") && !texts.includes("use sol for everything"));
+    const before = await readRun(run.runId, run.using());
+    await run.refused("Name the message", question.id, late, { reading: "Terra." });
+    assertEquals(await readRun(run.runId, run.using()), before);
+    await run.attest(question.id, reply, { reading: "Luna or Terra.", noLaterCorrection: true });
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a message sent before the question was saved is no reply", async (run) => {
+    const read = run.options.readPullRequest!;
+    let early = "";
+    run.options.readPullRequest = async (...pr) => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      early = await run.say("use terra");
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return await read(...pr);
+    };
+    const { question } = await run.ask("--pr", `${ORDERED_REPO}#1`, PR_QUESTION);
+    assertEquals(question.savedAt, question.askedAt);
+    await run.refused("sent before this question", question.id, early, { reading: "Terra." });
+  });
+
+  reads("saving an older question again keeps the replies to it", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    assertEquals(await run.actions(), held);
+    const saved = await run.attest(question.id, reply, { reading: "Luna or Terra." });
+    assertEquals(saved.askedAt, question.askedAt);
+    assert(saved.savedAt! > saved.answer!.reply!.timestamp);
+    assertEquals(await run.actions(), moving);
+  });
+
+  const COSMETIC = [
+    "update the branch?\n1. rebase\n2. hold",
+    "Update the branch?\n1. Rebase.\n2. Hold.",
+    "**Update the branch:**\n1) Rebase;\n2) Hold!",
+  ];
+  for (const target of [["--whole-run", "--about", "none"], ["--pr", `${ORDERED_REPO}#1`]]) {
+    const form = target[0] === "--pr" ? target : ["--whole-run"];
+    for (const how of ["a listed choice", "his own words", "no answer yet"]) {
+      reads(`a cosmetic edit asks nothing new after ${how} (${target[0]})`, async (run) => {
+        let { question } = await run.ask(...target, PR_QUESTION);
+        await run.show(PR_QUESTION);
+        if (how === "a listed choice") {
+          const reply = await run.say("1");
+          question = await run.command("answer", ...form, question.id, reply) as PendingQuestion;
+        } else if (how === "his own words") {
+          const reply = await run.say("Let Terra handle that update.");
+          question = await run.attest(question.id, reply, { reading: "Terra updates it." });
+        }
+        // Nothing is saved, so nothing is held and there is no new question to alert about.
+        const before = await snapshot(run.stateDir);
+        for (const text of [PR_QUESTION, ...COSMETIC]) {
+          assertEquals(await run.ask(...target, text), { question, created: false }, text);
+        }
+        const two = ["--pr", `${ORDERED_REPO}#2`];
+        if (how === "no answer yet") {
+          // His reply could not be told apart from one to the same words about other work.
+          for (const text of COSMETIC) {
+            const twin = () => run.ask(...two, text);
+            await assertRejects(twin, DirectorRefusal, "unanswered question with this wording");
+          }
+          assertEquals(await snapshot(run.stateDir), before);
+          return;
+        }
+        assertEquals(await snapshot(run.stateDir), before);
+        assertEquals(await run.actions(), moving);
+        // Another pull request can ask the same thing. Words about the whole run cover it already.
+        const again = () => run.ask(...two, COSMETIC[1]);
+        if (target[0] === "--pr" || how === "a listed choice") assert((await again()).created);
+        else await assertRejects(again, DirectorRefusal, "already replied to these choices");
+        // Different choices are a different decision.
+        assert((await run.ask(...target, "Update the branch?\n1. Merge\n2. Hold")).created);
+      });
+    }
+  }
+
+  reads("a question answered with a listed choice is not asked again", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    for (
+      const [target, text, choice] of [
+        [["--pr", pr], PR_QUESTION, "1"],
+        [["--whole-run", "--about", "none"], "Pause new work?", "no"],
+        [["--whole-run", "--about", pr], "Start now?\n1. Start\n2. Wait", "2"],
+      ] as const
+    ) {
+      const { question, created } = await run.ask(...target, text);
+      assert(created);
+      await run.show(text);
+      const reply = await run.say(choice);
+      const form = target[0] === "--pr" ? target : ["--whole-run"];
+      const answered = await run.command("answer", ...form, question.id, reply);
+      const before = await snapshot(run.stateDir);
+      assertEquals(await run.ask(...target, text), { question: answered, created: false });
+      assertEquals(await snapshot(run.stateDir), before);
+      assertEquals(await run.actions(), moving);
+    }
+    // The same question about other work is a new decision.
+    assert((await run.ask("--pr", `${ORDERED_REPO}#2`, PR_QUESTION)).created);
+  });
+
+  reads("a yes about one file never covers another", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`];
+    const texts = ["Keep the file `config_prod.ts`?", "Keep the file `configprod.ts`?"];
+    const { question: first } = await run.ask(...pr, texts[0]);
+    await run.show(texts[0]);
+    const yes = await run.say("yes");
+    await run.command("answer", ...pr, first.id, yes);
+    assertEquals(await run.actions(), moving);
+    const { question: second, created } = await run.ask(...pr, texts[1]);
+    assert(created);
+    assertEquals(await run.actions(), [[1, "blocked"], ...moving.slice(1)]);
+    // The earlier yes cannot settle it, and his own answer does.
+    const reuse = () => run.command("answer", ...pr, second.id, yes);
+    await assertRejects(reuse, DirectorRefusal);
+    await run.show(texts[1]);
+    await run.command("answer", ...pr, second.id, await run.say("no"));
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("two open questions about similar file names each take their own reply", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`];
+    const texts = ["Keep the file `config_prod.ts`?", "Keep the file `configprod.ts`?"];
+    const questions = [];
+    for (const text of texts) questions.push((await run.ask(...pr, text)).question);
+    for (const [index, reply] of ["yes", "no"].entries()) {
+      await run.show(texts[index]);
+      const sent = await run.say(reply);
+      const { messages } = await run.challenge(questions[index].id);
+      assertEquals(messages.at(-1)!.asked, [questions[index].id]);
+      const other = questions[1 - index];
+      if (index === 0) {
+        await assertRejects(() => run.command("answer", ...pr, other.id, sent), DirectorRefusal);
+      }
+      await run.command("answer", ...pr, questions[index].id, sent);
+    }
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a follow-up never offers a rejected choice that is a name", async (run) => {
+    const pr = `${ORDERED_REPO}#1`, text = "Which file?\n1. `config_prod.ts`\n2. JaMmusic";
+    const { question } = await run.ask("--pr", pr, text);
+    await run.show(text);
+    const reply = await run.say("neither of those");
+    for (const name of ["config_prod.ts", "JaMmusic"]) {
+      const followUp = `Is it ${name} after all?`;
+      await run.refused("turned down", question.id, reply, { rejects: true, followUp });
+    }
+    const followUp = "Which file do you mean?";
+    await run.attest(question.id, reply, { rejects: true, followUp });
+  });
+
+  reads("the same decision in other words keeps a listed choice", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`], choices = "\n1. Rebase\n2. Hold";
+    const { question } = await run.ask(...pr, PR_QUESTION);
+    await run.show(PR_QUESTION);
+    const answered = await run.command("answer", ...pr, question.id, await run.say("1"));
+    const before = await snapshot(run.stateDir);
+    for (
+      const text of [
+        "Should I update the branch?",
+        "Do you want me to update the branch of PR 1?",
+        "Which option do you want for updating the branch?",
+        "Should the branch be updated now?",
+      ]
+    ) {
+      const again = await run.ask(...pr, text + choices);
+      assertEquals(again, { question: answered, created: false }, text);
+    }
+    // Nothing is saved, so nothing is held and there is nothing to alert about.
+    assertEquals(await snapshot(run.stateDir), before);
+    assertEquals(await run.actions(), moving);
+    // Other work, and another decision with the same choices, still need an answer.
+    const reworded = `Should I update the branch?${choices}`;
+    assert((await run.ask("--pr", `${ORDERED_REPO}#2`, reworded)).created);
+    assert((await run.ask(...pr, `Update the release notes?${choices}`)).created);
+  });
+
+  reads("a reply that names an earlier pull request settles that one", async (run) => {
+    const ask = async (number: number) =>
+      (await run.ask("--pr", `${ORDERED_REPO}#${number}`, `Who fixes PR ${number}?`)).question;
+    const first = await ask(1);
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const second = await ask(2);
+    await run.show(second.text);
+    const reading = "Terra fixes pull request 1.";
+    // None of these says plainly that it is about the first one alone.
+    for (
+      const text of [
+        "use Terra instead",
+        "1",
+        "option 1",
+        "#1",
+        "For PR 1 and PR 2 use Terra",
+        "PRs 1 and 2 go to Terra",
+        "For PR 1 use Terra and hold 2",
+        "For PR 2 use Terra",
+        "For issue 1 use Terra",
+        "JaMmusic#1 goes to Terra",
+        "not PR 1, use Terra",
+      ]
+    ) {
+      await run.show(second.text);
+      await run.refused("answered another question", first.id, await run.say(text), { reading });
+    }
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    await run.show(second.text);
+    const named = await run.say("For PR 1 use Terra instead.");
+    await run.attest(first.id, named, { reading });
+    assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+    await run.refused("already replied to question", second.id, named, { reading });
+  });
+
+  reads("a reply that names another pull request never settles the one shown", async (run) => {
+    const ask = async (number: number) =>
+      (await run.ask("--pr", `${ORDERED_REPO}#${number}`, `Who fixes PR ${number}?`)).question;
+    const first = await ask(1);
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const second = await ask(2);
+    const reading = "Terra fixes it.";
+    for (
+      const text of [
+        "For PR 3 use Terra",
+        "For 3 use Terra",
+        "Use Terra for 3",
+        "For 1 use Terra",
+        "As for PR 1, use Terra",
+        "web-jam-tools#1 goes to Terra",
+        `https://github.com/${ORDERED_REPO}/pull/1 goes to Terra`,
+        "JaMmusic#2 goes to Terra",
+        "For PR 1 use Terra, not PR 2",
+        "For issue 1 use Terra",
+        "For PR 1 use Terra instead.",
+      ]
+    ) {
+      await run.show(second.text);
+      await run.refused("names other work", second.id, await run.say(text), { reading });
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]], text);
+    }
+    // The same message still settles the one it names.
+    const named = (await run.challenge(first.id)).messages.at(-1)!.ref.split("/").at(-1)!;
+    await run.attest(first.id, named, { reading });
+    assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+    // An earlier direction about other work is no direction for this one.
+    await run.show(second.text);
+    const neither = await run.say("neither of those");
+    const direction = { reading, rejects: true, direction: named };
+    await run.refused("names other work", second.id, neither, direction);
+  });
+
+  // Each reply is for one of two open questions. Trying it on the other one first uses nothing up.
+  for (
+    const [text, number, refusal] of [
+      ["Use Terra for this PR once PR 1 is merged.", 2, "answered another question"],
+      ["For PR 1 use Terra, not PR 2", 1, "names other work"],
+      [`For PR 1 use Terra, not https://github.com/${ORDERED_REPO}/pull/2`, 1, "names other work"],
+      [`Use Terra after https://github.com/${ORDERED_REPO}/pull/1`, 2, "answered another question"],
+      [
+        `For PR 1 use Terra, not PR 2 (https://github.com/${ORDERED_REPO}/pull/2)`,
+        1,
+        "names other work",
+      ],
+      [
+        `Use Terra after PR 1 (https://github.com/${ORDERED_REPO}/pull/1)`,
+        2,
+        "answered another question",
+      ],
+      ["If possible use Terra for PR 1", 1, "names other work"],
+      ["If possible, use Terra for PR 1", 1, "names other work"],
+    ] as const
+  ) {
+    reads(`"${text}" settles only pull request ${number}`, async (run) => {
+      const ids: string[] = [];
+      for (const item of [1, 2]) {
+        const asked = `Who fixes PR ${item}?`;
+        const { question } = await run.ask("--pr", `${ORDERED_REPO}#${item}`, asked);
+        ids.push(question.id);
+        await run.show(question.text);
+        if (item === 1) await run.say("I need a moment");
+      }
+      const reply = await run.say(text), reading = "Terra fixes it.";
+      await run.refused(refusal, ids[2 - number], reply, { reading });
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+      await run.attest(ids[number - 1], reply, { reading });
+      const state = (item: number) => item === number ? "review" : "blocked";
+      assertEquals(await run.actions(), [[1, state(1)], [2, state(2)], [3, "review"]]);
+    });
+  }
+
+  reads("one reply that directs both pull requests releases neither", async (run) => {
+    const ids: string[] = [];
+    for (const item of [1, 2]) {
+      const asked = `Who fixes PR ${item}?`;
+      const { question } = await run.ask("--pr", `${ORDERED_REPO}#${item}`, asked);
+      ids.push(question.id);
+      await run.show(question.text);
+      if (item === 1) await run.say("I need a moment");
+    }
+    for (
+      const text of [
+        "If possible use Terra for PR 1 and hold this PR",
+        "If possible, use Terra for PR 1 and hold this PR",
+        "If possible use Terra for PR 1 and hold PR 2",
+        "Use Terra for PR 1 and put PR 2 on hold",
+        "Use Terra for PR 1 and use Luna for PR 2",
+        "For PR 1 and PR 2, use Terra for the first and hold the second",
+        "Use Terra for PR 1 or PR 2",
+        "Use Terra for PR 1 **or** PR 2",
+        "Use Terra for **PR 1** or **PR 2**",
+        // The number and the link name different pull requests.
+        `Use Terra for [PR 2](https://github.com/${ORDERED_REPO}/pull/1)`,
+        "For 1 change the fixer to Luna",
+        // The link's label leaves a choice.
+        `Use Terra for [PRs 2 (or 1)](https://github.com/${ORDERED_REPO}/pull/2)`,
+      ]
+    ) {
+      const reply = await run.say(text), reading = "Terra fixes it.";
+      await run.refused("names other work", ids[1], reply, { reading });
+      await run.refused("answered another question", ids[0], reply, { reading });
+      // Neither attempt used the reply up.
+      const latest = (await run.challenge(ids[1])).messages.at(-1)!;
+      assertEquals([latest.text, "settled" in latest, "unclear" in latest], [text, false, false]);
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]], text);
+      await run.show("Who fixes PR 2?");
+    }
+  });
+
+  reads("a reply that names the question's own work, or none, settles it", async (run) => {
+    for (
+      const text of [
+        "For PR 2 use Terra",
+        "Use Terra for PR 2 in 1 to 2 hours",
+        "Use Terra for PR 2 with 1 retry",
+        "Use Terra for PR 2 and do 1 more test",
+        "web-jam-tools#2 goes to Terra",
+        "Terra, same as PR 1",
+        "use Terra once PR 1 is merged",
+        "Terra for PR 2, and PR 1 can wait",
+        "Terra, because issue 9 is hers too",
+        "option 1",
+        "#1",
+      ]
+    ) {
+      const asked = `Who fixes this after "${text.replace(/\W/g, "")}"?`;
+      const { question } = await run.ask("--pr", `${ORDERED_REPO}#2`, asked);
+      await run.show(question.text);
+      await run.attest(question.id, await run.say(text), { reading: "Terra fixes it." });
+      assertEquals(await run.actions(), moving, text);
+    }
+    // The question itself can bring up another pull request.
+    const { question } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Hold this for PR 1?");
+    await run.show(question.text);
+    const reply = await run.say("yes, PR 1 goes first");
+    await run.attest(question.id, reply, { reading: "It waits for pull request 1." });
+  });
+
+  reads("a labeled option is not another pull request", async (run) => {
+    const ask = async (number: number, text: string) =>
+      (await run.ask("--pr", `${ORDERED_REPO}#${number}`, text)).question;
+    const reading = "Terra fixes pull request 1.";
+    const first = await ask(1, "Who fixes PR 1?\n1. Luna\n2. Terra");
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const second = await ask(2, "Who fixes PR 2?\n1. Luna\n2. Hold");
+    for (
+      const text of [
+        "For PR 1 use 2",
+        "For PR 1 use Terra and hold 2",
+        "For PR 1 use option 2 and hold 2",
+        "For PR 1 use option 2 and hold #2",
+        "For PR 1 use option 2 and hold PR 2",
+        "For PR 1 use option 1 and 2",
+        "For PR 1 use option 1, hold 2",
+      ]
+    ) {
+      await run.show(second.text);
+      await run.refused("answered another question", first.id, await run.say(text), { reading });
+    }
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    await run.show(second.text);
+    const named = await run.say("For PR 1 use option 2 (Terra).");
+    await run.refused("names other work", second.id, named, { reading });
+    await run.attest(first.id, named, { reading });
+    assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+  });
+
+  for (const text of ["Option #2 for PR 1", "PR 1: choice 2"]) {
+    reads(`"${text}" reaches the earlier pull request`, async (run) => {
+      const ask = async (number: number, text: string) =>
+        (await run.ask("--pr", `${ORDERED_REPO}#${number}`, text)).question;
+      const first = await ask(1, "Who fixes PR 1?\n1. Luna\n2. Terra");
+      await run.show(first.text);
+      await run.say("I need a moment");
+      const second = await ask(2, "Who fixes PR 2?");
+      await run.show(second.text);
+      await run.attest(first.id, await run.say(text), { reading: "Terra fixes it." });
+      assertEquals(await run.actions(), [[1, "review"], [2, "blocked"], [3, "review"]]);
+    });
+  }
+
+  reads("a numbered answer about one branch never covers another", async (run) => {
+    const pr = ["--pr", `${ORDERED_REPO}#1`], choices = "\n1. Rebase\n2. Hold";
+    const { question } = await run.ask(...pr, `Update the branch \`stage\`?${choices}`);
+    await run.show(question.text);
+    const answered = await run.command("answer", ...pr, question.id, await run.say("1"));
+    assertEquals(await run.actions(), moving);
+    for (const text of ["Should I update the branch `stage`?", "Update the branch stage now?"]) {
+      const again = await run.ask(...pr, text + choices);
+      assertEquals(again, { question: answered, created: false }, text);
+    }
+    assert((await run.ask(...pr, `Update the branch \`staging\`?${choices}`)).created);
+    assertEquals(await run.actions(), [[1, "blocked"], ...moving.slice(1)]);
+  });
+
+  reads("a named pull request still leaves doubt when two questions are about it", async (run) => {
+    const pr = `${ORDERED_REPO}#1`, reading = "Terra.";
+    const { question: first } = await run.ask("--pr", pr, "Who fixes PR 1?");
+    await run.show(first.text);
+    await run.say("I need a moment");
+    const { question: second } = await run.ask("--pr", pr, "Who reviews it?");
+    await run.show(second.text);
+    const both = await run.say("For PR 1 use Terra instead.");
+    await run.refused("answered another question", first.id, both, { reading });
+    await run.attest(second.id, both, { reading: "Terra reviews it." });
+    // A question that only mentions it in passing counts too.
+    const { question: third } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Hold this for PR 1?");
+    await run.show(third.text);
+    const named = await run.say("PR 1 goes to Terra.");
+    await run.refused("answered another question", first.id, named, { reading });
+  });
+
+  reads(
+    "a pull request that Josh was never asked about is not settled by its name",
+    async (run) => {
+      const { question: first } = await run.ask("--pr", `${ORDERED_REPO}#1`, "Who fixes PR 1?");
+      const { question: second } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Who fixes PR 2?");
+      await run.show(second.text);
+      const named = await run.say("For PR 1 use Terra instead.");
+      await run.refused("answered another question", first.id, named, { reading: "Terra." });
+    },
+  );
+
+  reads("an unreadable session leads to one question and no guess", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    await run.say(LUNA_OR_TERRA);
+    await run.takeOver();
+    run.lose(SESSION_A);
+    const { unreadable, messages } = await run.challenge(question.id);
+    assertEquals(unreadable.length, 1);
+    assert(unreadable[0].endsWith(SESSION_A));
+    const early = messages.at(-1)!.ref.split("/").at(-1)!;
+    await run.refused("not a reply", question.id, early, { reading: "Luna." });
+    await run.refused("Name the message", question.id, undefined, { reading: "Luna." });
+    await run.attest(question.id, undefined, { followUp: "Which model should update it?" });
+    assertEquals(await run.actions(), held);
+  });
+
+  reads("a former coordinator without an end time is read only until the next one", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await run.takeOver();
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    const late = await run.say("use sol for everything");
+    await run.damage((record) => delete record.previousCoordinators[0].endedAt);
+    const { messages, unreadable } = await run.challenge(question.id);
+    assertEquals(unreadable, []);
+    assertEquals(messages.filter(({ text }) => text === "use sol for everything"), []);
+    await run.refused("Name the message", question.id, late, { reading: "Sol." });
+    await run.attest(question.id, reply, { reading: "Luna or Terra.", noLaterCorrection: true });
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("a former coordinator whose end is unknown keeps the hold", async (run) => {
+    const question = await run.legacy(HAIKU_QUESTION);
+    await run.show(HAIKU_QUESTION);
+    const reply = await run.say(LUNA_OR_TERRA);
+    await run.takeOver();
+    // An owner between these two is missing, so nobody knows when the first one lost the run.
+    await run.damage((record) => {
+      delete record.previousCoordinators[0].endedAt;
+      record.coordinator.generation = 3;
+    });
+    const { messages, unreadable } = await run.challenge(question.id);
+    assertEquals(unreadable.length, 1);
+    assert(unreadable[0].includes(SESSION_A));
+    assertEquals(messages.filter(({ text }) => text === LUNA_OR_TERRA), []);
+    await run.refused("Name the message", question.id, reply, { reading: "Luna or Terra." });
+    await run.attest(question.id, undefined, { followUp: "Which model should update it?" });
+    const answer = await run.sayTo(SESSION_B, "use luna");
+    await run.refused("may hold a later correction", question.id, answer, { reading: "Luna." });
+    assertEquals(await run.actions(), held);
+  });
+
+  reads("a follow-up never covers for a session that was lost after it", async (run) => {
+    const one = `${ORDERED_REPO}#1`, two = `${ORDERED_REPO}#2`;
+    const { question: first } = await run.ask("--pr", one, "Who fixes one?\n1. Haiku\n2. Hold");
+    const { question: second } = await run.ask("--pr", two, "Who fixes two?\n1. Luna\n2. Hold");
+    await run.show(`${first.text}\n\n${second.text}`);
+    const reply = await run.say("use terra for that one");
+    const followUp = "Should Terra take pull request 1 or pull request 2?";
+    await run.attest(first.id, reply, { fits: [first.id, second.id], followUp });
+    await run.show(followUp);
+    const named = await run.say("the second");
+    await run.takeOver();
+    await run.sayTo(SESSION_B, "no, leave the second alone");
+    await run.takeOver(undefined, SESSION_C);
+    run.lose(SESSION_B);
+    const { unreadable } = await run.challenge(second.id);
+    assertEquals(unreadable.length, 1);
+    assert(unreadable[0].endsWith(SESSION_B));
+    await run.refused("may hold a later correction", second.id, named, {
+      reading: "Terra fixes pull request 2.",
+      noLaterCorrection: true,
+    });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    // Nothing in the lost session can be later than what he sends after it lost the run.
+    const latest = await run.sayTo(SESSION_C, "terra takes the second");
+    await run.attest(second.id, latest, { reading: "Terra fixes pull request 2." });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+  });
+
+  reads("a follow-up about two questions is the only one for both", async (run) => {
+    const one = `${ORDERED_REPO}#1`, two = `${ORDERED_REPO}#2`;
+    const { question: first } = await run.ask("--pr", one, "Who fixes one?\n1. Haiku\n2. Hold");
+    const { question: second } = await run.ask("--pr", two, "Who fixes two?\n1. Luna\n2. Hold");
+    await run.show(`${first.text}\n\n${second.text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [first.id, second.id];
+    const followUp = "Should Terra take pull request 1 or pull request 2?";
+    const { followUp: asked } = await run.attest(first.id, reply, { fits, followUp });
+    // Repeating it from the other question saves nothing.
+    const before = await snapshot(run.stateDir);
+    await run.attest(second.id, reply, { fits, followUp });
+    assertEquals(await snapshot(run.stateDir), before);
+    await assertRejects(
+      () => run.ask("--pr", two, "Which one fixes two?\n1. Luna\n2. Hold"),
+      DirectorRefusal,
+      "already replied to these choices",
+    );
+    await run.show(followUp);
+    const again = await run.say("whichever");
+    await run.refused("already had one follow-up", second.id, again, {
+      fits,
+      followUp: "Which pull request did you mean?",
+    });
+    const missing = "Which pull request Terra takes.";
+    const saved = await run.attest(second.id, again, { fits, missing });
+    assertObjectMatch(saved, { followUp: asked!, missing: { text: missing } });
+    // It is saved once for both, and neither can be settled by the unclear words.
+    const after = await snapshot(run.stateDir);
+    await run.attest(first.id, again, { fits, missing });
+    assertEquals(await snapshot(run.stateDir), after);
+    for (const { id } of [first, second]) {
+      await run.refused("already had one follow-up", id, again, { fits, followUp: "Which?" });
+      await run.refused("asked to clear this up", id, again, { reading: "Terra." });
+    }
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "blocked"], [3, "review"]]);
+    const clear = await run.say("terra takes the second");
+    await run.attest(second.id, clear, { reading: "Terra fixes pull request 2." });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+  });
+
+  reads("a follow-up saved in another run still counts once that run finishes", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");
+    const text = "Who fixes the old branch?\n1. Haiku\n2. Hold";
+    const { settle, change } = await run.secondRun(text, question.askedAt);
+    await run.show(`${question.text}\n\n${text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [question.id, "other"], followUp = "Do you mean pull request 1 or the old branch?";
+    await settle(reply, { fits, followUp });
+    const again = async () => {
+      await assertRejects(
+        () => run.ask("--pr", pr, "Which one fixes it?\n1. Luna\n2. Hold"),
+        DirectorRefusal,
+        "already replied to these choices",
+      );
+      await run.refused("already had one follow-up", question.id, reply, {
+        followUp: "Which pull request?",
+      });
+      await run.refused("asked to clear this up", question.id, reply, {
+        reading: "Terra.",
+        noLaterCorrection: true,
+      });
+    };
+    await again();
+    await run.show(followUp);
+    const named = await run.say("the old branch");
+    await settle(named, { fits: ["other"], reading: "Terra fixes the old branch." });
+    await change((record) => record.status = "complete");
+    await again();
+    // Its questions are closed, but his next reply still settles this one.
+    const { open } = await run.challenge(question.id);
+    assertEquals(open.map(({ id }) => id), [question.id]);
+    await run.refused("every other open question", question.id, named, {
+      fits,
+      reading: "Terra.",
+    });
+    const unclear = await run.say("whichever");
+    const missing = "Who updates pull request 1.";
+    assertObjectMatch(await run.attest(question.id, unclear, { missing }), {
+      followUp: { text: followUp },
+      missing: { text: missing },
+    });
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+    const clear = await run.say("luna takes pull request 1");
+    await run.attest(question.id, clear, { reading: "Luna fixes pull request 1." });
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads("one reply never settles questions in two runs", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");
+    const text = "Who fixes the old branch?\n1. Haiku\n2. Hold";
+    const other = await run.secondRun(text, question.askedAt);
+    await run.show(`${question.text}\n\n${text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [question.id, other.id], followUp = "Pull request 1 or the old branch?";
+    await other.settle(reply, { fits, followUp });
+    await run.show(followUp);
+    const named = await run.say("the old branch");
+    const answer = { fits: [other.id], reading: "Terra fixes the old branch." };
+    await other.settle(named, answer);
+    // The same save again is the same answer, and no other question can use that message.
+    const before = await snapshot(run.stateDir);
+    await other.settle(named, answer);
+    assertEquals(await snapshot(run.stateDir), before);
+    const reused = async () => {
+      const { messages } = await run.challenge(question.id);
+      assertObjectMatch(messages.at(-1)!, { text: "the old branch", settled: other.id });
+      for (const rest of [{ reading: "Terra fixes it." }, { missing: "Who fixes it." }]) {
+        await run.refused("already replied to question other", question.id, named, rest);
+      }
+    };
+    await reused();
+    await other.change((record) => record.status = "complete");
+    await reused();
+    assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+    const next = await run.say("luna takes pull request 1");
+    await run.attest(question.id, next, { reading: "Luna fixes pull request 1." });
+    assertEquals(await run.actions(), moving);
+  });
+
+  reads(
+    "a listed choice is refused when its message settled another run's question",
+    async (run) => {
+      const pr = `${ORDERED_REPO}#1`;
+      const { question } = await run.ask("--pr", pr, PR_QUESTION);
+      const other = await run.secondRun("Who fixes the old branch?", question.askedAt);
+      await run.show(question.text);
+      const reply = await run.say("1");
+      const { messages } = await run.challenge(question.id);
+      const [replyTool, sessionId, messageId] = messages.at(-1)!.ref.split("/");
+      const answeredFrom = (sessionId: string) =>
+        other.change((record) => {
+          record.status = "complete";
+          record.pendingQuestions[0].answer = {
+            text: "1",
+            answeredAt: new Date().toISOString(),
+            reply: {
+              tool: replyTool as "codex",
+              sessionId,
+              messageId,
+              timestamp: new Date().toISOString(),
+            },
+          };
+        });
+      await answeredFrom(sessionId);
+      const before = await snapshot(run.stateDir);
+      const answer = () => run.command("answer", "--pr", pr, question.id, reply);
+      await assertRejects(answer, DirectorRefusal, "already replied to question other");
+      assertEquals(await snapshot(run.stateDir), before);
+      // A message with the same number in another session is a different message.
+      await answeredFrom("another-session");
+      await answer();
+      assertEquals(await run.actions(), moving);
+    },
+  );
+
+  reads("a second unclear reply holds one question and still asks about another", async (run) => {
+    const ask = async (number: number, text: string) =>
+      (await run.ask("--pr", `${ORDERED_REPO}#${number}`, text)).question;
+    const first = await ask(1, "Who fixes one?\n1. Haiku\n2. Hold");
+    const second = await ask(2, "Who fixes two?\n1. Luna\n2. Hold");
+    const third = await ask(3, "Who fixes three?\n1. Sonnet\n2. Hold");
+    await run.show(`${first.text}\n\n${second.text}\n\n${third.text}`);
+    const followUp = "Should Terra take pull request 1 or pull request 2?";
+    await run.attest(first.id, await run.say("use terra for that one"), {
+      fits: [first.id, second.id],
+      followUp,
+    });
+    await run.show(followUp);
+    const unclear = await run.say("maybe two or three");
+    const fits = [second.id, third.id], again = { fits, followUp: "Two, or three?" };
+    await run.refused("already had one follow-up", second.id, unclear, again);
+    await run.refused(`one follow-up about question ${second.id}`, third.id, unclear, again);
+    const missing = "Whether Terra takes pull request 2.";
+    await run.attest(second.id, unclear, { fits, missing });
+    // The third question has had no follow-up yet, so it can still have its own.
+    const own = "Should Terra take pull request 3 as well?";
+    const { followUp: asked } = await run.attest(third.id, unclear, { followUp: own });
+    assertEquals(asked!.about, [third.id]);
+    const blocked = [[1, "blocked"], [2, "blocked"], [3, "blocked"], [4, "review"]];
+    assertEquals(await run.actions(), blocked);
+    await run.show(own);
+    const clear = await run.say("yes, terra takes three");
+    await run.attest(third.id, clear, { reading: "Terra fixes pull request 3." });
+    assertEquals(await run.actions(), [...blocked.slice(0, 2), [3, "review"], [4, "review"]]);
+  }, 4);
+
+  reads("a follow-up saved while a question is checked stops the repeat", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");
+    const text = "Who fixes the old branch?\n1. Haiku\n2. Hold";
+    const other = await run.secondRun(text, question.askedAt);
+    await run.show(`${question.text}\n\n${text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [question.id, other.id], followUp = "Pull request 1 or the old branch?";
+    const readPullRequest = run.options.readPullRequest!;
+    let after: unknown;
+    run.options.readPullRequest = async (...args) => {
+      await other.settle(reply, { fits, followUp });
+      after = await snapshot(run.stateDir);
+      return await readPullRequest(...args);
+    };
+    await assertRejects(
+      () => run.ask("--pr", pr, "Which one fixes it?\n1. Luna\n2. Hold"),
+      DirectorRefusal,
+      "already replied to these choices",
+    );
+    assert(after);
+    assertEquals(await snapshot(run.stateDir), after);
+  });
+
+  for (const owner of ["this run", "another run"]) {
+    reads(`a choice sent before a follow-up in ${owner} settles nothing`, async (run) => {
+      const pr = `${ORDERED_REPO}#1`;
+      const { question } = await run.ask("--pr", pr, PR_QUESTION);
+      const other = await run.secondRun("Who fixes the old branch?", question.askedAt);
+      await run.show(question.text);
+      const early = await run.say("1");
+      const judged = {
+        fits: [question.id, other.id],
+        followUp: "Is that about pull request 1 or the old branch?",
+      };
+      if (owner === "this run") await run.attest(question.id, early, judged);
+      else await other.settle(early, judged);
+      const answer = (reply: string) => run.command("answer", "--pr", pr, question.id, reply);
+      const refused = async (reply: string) => {
+        const before = await snapshot(run.stateDir);
+        await assertRejects(() => answer(reply), DirectorRefusal, "asked to clear this up");
+        assertEquals(await snapshot(run.stateDir), before);
+      };
+      await refused(early);
+      await run.show(judged.followUp);
+      await refused(early);
+      assertEquals(await run.actions(), [[1, "blocked"], [2, "review"], [3, "review"]]);
+
+      // Only what he sends after the follow-up counts, and saving that again changes nothing.
+      await run.say("pull request 1, show me its choices");
+      await run.show(question.text);
+      // Antigravity cannot tell two identical messages apart when they come seconds apart.
+      const fresh = await run.say("option 1");
+      const answered = await answer(fresh);
+      assertObjectMatch(answered as PendingQuestion, { answer: { text: "option 1" } });
+      const after = await snapshot(run.stateDir);
+      assertEquals(await answer(fresh), answered);
+      assertEquals(await snapshot(run.stateDir), after);
+      assertEquals(await run.actions(), moving);
+    });
+  }
+
+  for (const when of ["before the question", "while the question is checked"]) {
+    reads(`a run that becomes unreadable ${when} stops a repeat`, async (run) => {
+      const pr = `${ORDERED_REPO}#1`;
+      const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");
+      const text = "Who fixes the old branch?\n1. Haiku\n2. Hold";
+      const other = await run.secondRun(text, question.askedAt);
+      await run.show(`${question.text}\n\n${text}`);
+      const reply = await run.say("use terra for that one");
+      let after: unknown;
+      const lose = async () => {
+        const fits = [question.id, other.id];
+        await other.settle(reply, { fits, followUp: "Pull request 1 or the old branch?" });
+        await Deno.writeTextFile(runPaths(other.runId, run.using()).state, "{");
+        after = await snapshot(run.stateDir);
+      };
+      const readPullRequest = run.options.readPullRequest!;
+      if (when === "before the question") await lose();
+      else {
+        run.options.readPullRequest = async (...args) => {
+          await lose();
+          return await readPullRequest(...args);
+        };
+      }
+      await assertRejects(
+        () => run.ask("--pr", pr, "Which one fixes it?\n1. Luna\n2. Hold"),
+        DirectorRefusal,
+        `Run ${other.runId} cannot be read`,
+      );
+      assert(after);
+      assertEquals(await snapshot(run.stateDir), after);
+      // A new question repeats nothing, so the lost run does not hold it back.
+      run.options.readPullRequest = readPullRequest;
+      const { created } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Close this one?");
+      assert(created);
+    });
+  }
+
+  reads("only one of a competing question and follow-up is saved", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    const { question } = await run.ask("--pr", pr, "Who fixes one?\n1. Luna\n2. Hold");
+    const text = "Who fixes the old branch?\n1. Haiku\n2. Hold";
+    const other = await run.secondRun(text, question.askedAt);
+    await run.show(`${question.text}\n\n${text}`);
+    const reply = await run.say("use terra for that one");
+    const fits = [question.id, other.id], followUp = "Pull request 1 or the old branch?";
+    const save = await other.judge(reply, { fits, followUp });
+    // Both have passed their first checks when the saves start together.
+    const readPullRequest = run.options.readPullRequest!;
+    let following: Promise<unknown> | undefined;
+    run.options.readPullRequest = async (...args) => {
+      const live = await readPullRequest(...args);
+      following = save();
+      following.catch(() => {});
+      return live;
+    };
+    const [asked] = await Promise.allSettled([
+      run.ask("--pr", pr, "Which one fixes it?\n1. Luna\n2. Hold"),
+    ]);
+    const [followed] = await Promise.allSettled([following!]);
+    assertEquals([asked.status, followed.status].sort(), ["fulfilled", "rejected"]);
+  });
+
+  reads("a reading never gives permission to force push", async (run) => {
+    const pr = `${ORDERED_REPO}#1`;
+    const { question } = await run.ask("--pr", pr, PR_QUESTION);
+    await run.show(question.text);
+    const reply = await run.say(`force push ${pr}`);
+    await run.refused("exact reply", question.id, reply, { reading: "Push it." });
+    const { question: push } = await run.ask("--pr", `${ORDERED_REPO}#2`, "Force-push it?");
+    await run.show(push.text);
+    await run.say("sure, whatever you think");
+    await assertRejects(() => run.challenge(push.id), DirectorRefusal, "exact reply");
+  });
+
+  reads("a correction sent while the reply was judged stops the save", async (run) => {
+    const { question } = await run.ask("--pr", `${ORDERED_REPO}#1`, PR_QUESTION);
+    await run.show(question.text);
+    await run.say("let terra do it");
+    const { digest, messages } = await run.challenge(question.id);
+    const judged = {
+      digest,
+      reply: messages.at(-1)!.ref,
+      fits: [question.id],
+      reading: "Terra does it.",
+    };
+    const later = await run.say("no wait, luna");
+    await assertRejects(
+      () => attestReply(run.runId, question.id, judged, run.options),
+      DirectorRefusal,
+      "changed; read them again",
+    );
+    await run.attest(question.id, later, { reading: "Luna does it." });
+  });
+}
+
+Deno.test("a coordinator that returns is read only for the times it held the run", async () => {
+  const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+  const owner = (sessionId: string, generation: number, from: number, to?: number) => ({
+    tool: "codex" as const,
+    sessionId,
+    author: "Codex — GPT-6.3 Astra",
+    generation,
+    // Josh's request comes a minute before the run changes hands.
+    invocation: { messageId: `${generation}`, timestamp: at(from), digest: "d".repeat(64) },
+    since: at(from + 1),
+    ...(to === undefined ? {} : { endedAt: at(to) }),
+  });
+  const record = newRunRecord({
+    runId: "20260101T000000Z-00000000",
+    scope: { kind: "prs", repository: ORDERED_REPO, goal: "PRs" },
+    coordinator: owner(SESSION_A, 3, 20),
+    now: at(0),
+  });
+  record.coordinator = owner(SESSION_A, 3, 20);
+  record.previousCoordinators = [owner(SESSION_A, 1, 0, 11), owner(SESSION_B, 2, 10, 21)];
+  record.pendingQuestions = [{ id: "q", text: "Which?", from: "coordinator", askedAt: at(2) }];
+  const sent = (minute: number) => ({
+    josh: { messageId: `m${minute}`, timestamp: at(minute), text: `minute ${minute}` },
+  });
+  const rows = { [SESSION_A]: [5, 11, 15, 20, 25], [SESSION_B]: [5, 10, 15, 21, 25] };
+  const { messages } = await replyEvidence(
+    record,
+    [],
+    "q",
+    (session) => Promise.resolve(rows[session.sessionId as keyof typeof rows].map(sent)),
+  );
+  assertEquals(
+    messages.map(({ ref }) => ref.replace(/^codex\//, "")),
+    [
+      `${SESSION_A}/m5`,
+      `${SESSION_B}/m10`,
+      `${SESSION_A}/m11`,
+      `${SESSION_B}/m15`,
+      `${SESSION_A}/m20`,
+      `${SESSION_B}/m21`,
+      `${SESSION_A}/m25`,
+    ],
+  );
+});
+
+Deno.test("delayed delivery checks verified typing time against coordinator terms across both ends", async () => {
+  const sec = (s: number) => Date.UTC(2026, 0, 1, 0, 0, s);
+  const iso = (s: number) => new Date(sec(s)).toISOString();
+  const agyOwner = {
+    tool: "agy" as const,
+    sessionId: SESSION_A,
+    author: "agy — Gemini Neon",
+    generation: 1,
+    invocation: { messageId: "1", timestamp: iso(0), digest: "d".repeat(64) },
+    since: iso(0),
+    endedAt: iso(10),
+  };
+  const nextOwner = {
+    tool: "codex" as const,
+    sessionId: SESSION_B,
+    author: "Codex — GPT-6.3 Astra",
+    generation: 2,
+    invocation: { messageId: "2", timestamp: iso(10), digest: "d".repeat(64) },
+    since: iso(10),
+  };
+  const makeRecord = () => {
+    const record = newRunRecord({
+      runId: "20260101T000000Z-00000001",
+      scope: { kind: "prs", repository: ORDERED_REPO, goal: "PRs" },
+      coordinator: nextOwner,
+      now: iso(0),
+    });
+    record.coordinator = nextOwner;
+    record.previousCoordinators = [agyOwner];
+    record.pendingQuestions = [{
+      id: "q",
+      text: "Who fixes?",
+      from: "coordinator",
+      askedAt: iso(2),
+    }];
+    return record;
+  };
+
+  // End of term: typed at 8 (before takeover at 10), delivered at 11 -> kept and blocks stale "Use Terra".
+  const endEvidence = await replyEvidence(
+    makeRecord(),
+    [],
+    "q",
+    (session) =>
+      Promise.resolve(
+        session.sessionId === SESSION_A
+          ? [
+            { shown: "Who fixes?", sentAt: sec(2), coordinator: true },
+            { josh: { messageId: "m1", timestamp: iso(4), typedAt: sec(4), text: "Use Terra" } },
+            {
+              josh: {
+                messageId: "m2",
+                timestamp: iso(11),
+                typedAt: sec(8),
+                text: "Correction, use Luna",
+              },
+            },
+          ]
+          : [],
+      ),
+  );
+  assertEquals(endEvidence.messages.map((m) => m.text), ["Use Terra", "Correction, use Luna"]);
+  assertThrows(
+    () =>
+      judgeReply(
+        endEvidence,
+        {
+          digest: endEvidence.digest,
+          reply: `agy/${SESSION_A}/m1`,
+          fits: ["q"],
+          reading: "Terra.",
+        },
+        iso(12),
+      ),
+    DirectorRefusal,
+    "latest words",
+  );
+
+  // Start of term: typed at 8 (before nextOwner's term starts at 10), delivered at 11 -> excluded from nextOwner.
+  const startEvidence = await replyEvidence(
+    makeRecord(),
+    [],
+    "q",
+    (session) =>
+      Promise.resolve(
+        session.sessionId === SESSION_B
+          ? [
+            {
+              josh: {
+                messageId: "early",
+                timestamp: iso(11),
+                typedAt: sec(8),
+                text: "Use Terra",
+              },
+            },
+          ]
+          : [],
+      ),
+  );
+  assertEquals(startEvidence.messages, []);
+
+  // Uncertain message time keeps the hold via unreadable session tracking.
+  const uncertainEvidence = await replyEvidence(
+    makeRecord(),
+    [],
+    "q",
+    (session) =>
+      Promise.resolve(
+        session.sessionId === SESSION_A
+          ? [
+            { shown: "Who fixes?", sentAt: sec(2), coordinator: true },
+            { josh: { messageId: "m1", timestamp: iso(4), text: "Use Terra" } },
+            { josh: { messageId: "bad", timestamp: "not-a-date", text: "Correction, use Luna" } },
+          ]
+          : [],
+      ),
+  );
+  assertEquals(uncertainEvidence.unreadable, [`agy ${SESSION_A}`]);
+  assertThrows(
+    () =>
+      judgeReply(
+        uncertainEvidence,
+        {
+          digest: uncertainEvidence.digest,
+          reply: `agy/${SESSION_A}/m1`,
+          fits: ["q"],
+          reading: "Terra.",
+        },
+        iso(12),
+      ),
+    DirectorRefusal,
+    "cannot be read",
+  );
+});
 
 // Terminal ownership and sibling activity are proven through a shared Codex server only for a Codex
 // caller, so a Claude Code coordinator plans in its own pane without any Codex thread.

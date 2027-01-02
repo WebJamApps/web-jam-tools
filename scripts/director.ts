@@ -50,7 +50,9 @@ import { DirectorRefusal } from "../src/director/identity.ts";
 import {
   attestCodexOverride,
   attestOperationalBlocker,
+  attestReply,
   challengeOperationalBlocker,
+  challengeReply,
   completeIssueRun,
   completePrRun,
   defaultOperationalBlockerSource,
@@ -1319,6 +1321,12 @@ export async function directorCommand(
       options.prAttributionSource,
     );
   }
+  if (command === "challenge-reply" && rest.length === 2) {
+    return await challengeReply(rest[0], rest[1], options.director);
+  }
+  if (command === "attest-reply" && rest.length === 2) {
+    return await attestReply(rest[0], rest[1], options.assessmentInput, options.director);
+  }
   if (command === "challenge-draft-handover" && rest.length === 1) {
     return await challengeDraftHandover(rest[0], options.director, handoverSource());
   }
@@ -2520,6 +2528,8 @@ export async function directorCommand(
     'correct-limit <run-id> <allowance> (stdin: {"digest":"...","corrected":true[,"available":true|"resetUntil":"...","timeZone":"..."]})',
     'attest-availability <run-id> <allowance> (stdin: {"digest":"...","available":true})',
     "release-draft <repo> <pr> (the draft's own author)",
+    "challenge-reply <run-id> <question-id>",
+    'attest-reply <run-id> <question-id> (stdin: {"digest":"...","reply":"<ref>","fits":["<question-id>",...],"reading":"..."[,"rejects":true,"direction":"<ref>"][,"noLaterCorrection":true]}, or "followUp" or "missing" in place of "reading")',
     "challenge-draft-handover <run-id>",
     'attest-draft-handover <run-id> (stdin: {"digest":"...","messageId":"...","fits":[<pr>,...][,"several":true][,"question":"..."]})',
     "claude-usage",
@@ -2650,6 +2660,7 @@ if (import.meta.main) {
         "attest-repair-reassignment",
         "attest-pr-authors",
         "attest-draft-handover",
+        "attest-reply",
         "attest-small-fix",
       ]
         .includes(Deno.args[0])

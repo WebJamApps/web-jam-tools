@@ -62,6 +62,7 @@ import {
   beginContinuation,
   bindClaim,
   blocksRunningWork,
+  clarifying,
   consumeApproval,
   type ContinuationEvidenceSource,
   continuationHold,
@@ -98,6 +99,7 @@ import {
   recordNativeRead,
   recordPrFailedLaunchRecovery,
   RecordRuleError,
+  repliedElsewhere,
   reservationReleased,
   resolveUsageLimit,
   reviewObstacle,
@@ -115,6 +117,7 @@ import {
   type TerminalOrigin,
   type TransferIntent,
   transitionStale,
+  unclearUntil,
   type UsageLimit,
   type VerifiedRepairTarget,
   verifiedWorktreeTurn,
@@ -186,7 +189,9 @@ import { spelled } from "./pr_reading.ts";
 import { githubPullRequests } from "./pull_requests.ts";
 import { type PullRequestSource, refreshPullRequests } from "./pull_request_refresh.ts";
 import { latestHumanSkillCall, readConversation, readHumanMessages } from "./human_messages.ts";
-import { plainQuestion, replyToQuestion } from "./question_reply.ts";
+import { judgeReply, type ReplyEvidence, replyEvidence } from "./question_reading.ts";
+import { replyToQuestion, typedTime } from "./question_reply.ts";
+import { repeatsQuestion, sameDecision, sameWording } from "./question_wording.ts";
 import { parseDirectorRepairArgs, repairTargetFromArgs } from "./repair_args.ts";
 import {
   authorizesForcePush,
@@ -1938,6 +1943,8 @@ export function recordQueueSnapshot(
 /**
  * Change a run in a way that can restore what its finished work holds, such as a pull request that
  * reopened. Every capacity decision holds the ownership lock, so none of them can miss the change.
+ * Asking or settling a question uses it too, because one message can concern questions in several
+ * runs.
  */
 function changeCommitments(...change: Parameters<typeof changeRun>): Promise<RunRecord> {
   const options = change[3];
@@ -2003,7 +2010,7 @@ async function checkedQuestion(
   runId: string,
   question: NewQuestion,
   options: DirectorOptions,
-): Promise<(record: RunRecord) => RunRecord> {
+): Promise<(record: RunRecord, at?: string) => RunRecord> {
   const saved = await readRun(runId, options);
   if (!("record" in saved)) throw new DirectorRefusal("unreadable", "The run cannot be read");
   const about = questionPullRequest(addPendingQuestion(saved.record, question), question);
@@ -2028,11 +2035,11 @@ async function checkedQuestion(
       );
     }
   }
-  return (record) => {
+  return (record, at) => {
     if (JSON.stringify(questionPullRequest(record, question)) !== JSON.stringify(about)) {
       throw new DirectorRefusal("conflict", "The question's pull request changed; ask again");
     }
-    return addPendingQuestion(record, question);
+    return addPendingQuestion(record, at ? { ...question, askedAt: at, savedAt: at } : question);
   };
 }
 
@@ -2042,7 +2049,7 @@ export async function recordQuestion(
   options: DirectorOptions = {},
 ): Promise<RunRecord> {
   const add = await refusing(() => checkedQuestion(runId, question, options));
-  return await changeRun(runId, add, true, options);
+  return await changeRun(runId, (record) => add(record), true, options);
 }
 
 export interface RepairForcePushRequest {
@@ -2070,6 +2077,51 @@ export type QuestionTarget =
 const samePullRequest = (one: PendingQuestion["pullRequest"], other: typeof one) =>
   one?.number === other?.number &&
   one?.repository.toLowerCase() === other?.repository.toLowerCase();
+
+/** Whether a text puts a saved question's decision to Josh in other words. */
+const restates = ({ text, pullRequest, assignment }: PendingQuestion, other: string): boolean => {
+  const [, repository, number] = /^pr:(.+)#(\d+)$/.exec(assignment ?? "") ?? [];
+  const assigned = repository ? { repository, number: Number(number) } : undefined;
+  return sameDecision(text, other, pullRequest ?? assigned);
+};
+const asksAgain = (question: PendingQuestion, other: string): boolean =>
+  repeatsQuestion(question.text, other) || restates(question, other);
+
+/**
+ * Never ask again what Josh has answered, or what already has a follow-up. The same question for
+ * the same work returns the saved one, and so does the same decision in other words after a listed
+ * choice. The same choices are refused once he replied in his own words. After a listed choice,
+ * they can be a new decision.
+ */
+function alreadyReplied(
+  record: RunRecord,
+  target: QuestionTarget,
+  text: string,
+  /** The questions of every other run. A follow-up saved there can be about one of this run's. */
+  others: readonly PendingQuestion[],
+): PendingQuestion | undefined {
+  for (const question of record.pendingQuestions.toReversed()) {
+    const clarified = clarifying([...record.pendingQuestions, ...others], question.id).length > 0;
+    if ((!question.answer && !clarified) || !asksAgain(question, text)) continue;
+    const run = !question.assignment && !question.allowance && question.holds !== "pull-request";
+    const same = "assignment" in target
+      ? question.assignment === target.assignment
+      : target.holds === "run"
+      ? run && (question.pullRequest === undefined ||
+        samePullRequest(question.pullRequest, target.pullRequest))
+      : question.holds === "pull-request" &&
+        samePullRequest(question.pullRequest, target.pullRequest);
+    const ownWords = question.answer?.reading !== undefined || clarified;
+    if (same && sameWording(question.text, text)) return question;
+    if (same && !ownWords && restates(question, text)) return question;
+    if (ownWords && (same || (run && !question.pullRequest))) {
+      throw new DirectorRefusal(
+        "conflict",
+        `Josh has already replied to these choices in question ${question.id}; follow his words`,
+      );
+    }
+  }
+}
 
 /** A coordinator must name the actual decision separately, even on a blocked turn. */
 export function requestWorkerDecision(
@@ -2102,25 +2154,36 @@ export async function requestDecision(
   }
   const id = crypto.randomUUID();
   const matches = (question: PendingQuestion) =>
-    question.from === "coordinator" && question.text === text && !question.answer &&
+    question.from === "coordinator" && sameWording(question.text, text) && !question.answer &&
     ("assignment" in target
       ? question.assignment === target.assignment
       : question.holds === target.holds &&
         samePullRequest(question.pullRequest, target.pullRequest));
   const owned = await readOwned(runId, await verifyCoordinator(options), options);
+  // Only a repeat can have a follow-up in another run, so an unreadable run stops no new question.
+  const elsewhere = async (record: RunRecord) =>
+    record.pendingQuestions.some((question) => asksAgain(question, text))
+      ? (await otherRuns(runId, options)).flatMap((run) => run.pendingQuestions)
+      : [];
+  const replied = alreadyReplied(owned, target, text, await elsewhere(owned));
+  if (replied) return { question: replied, created: false };
   const question = { id, ...target, from: "coordinator", text, askedAt: nowIso(options) };
   // A question that is already saved needs no new check of its pull request.
   const add = owned.pendingQuestions.some(matches)
     ? undefined
     : await refusing(() => checkedQuestion(runId, question, options));
-  const record = await changeRun(
+  const record = await changeCommitments(
     runId,
-    (record) => {
+    async (record) => {
+      // Josh can have replied in another run while GitHub was read.
+      if (alreadyReplied(record, target, text, await elsewhere(record))) {
+        throw new DirectorRefusal("conflict", "Josh has just replied to this question; read it");
+      }
       if (record.pendingQuestions.some(matches)) return;
       if (!add) throw new DirectorRefusal("conflict", "The saved question changed; ask again");
       // Josh's reply could not be matched to either of two questions with the same wording.
       const twin = record.pendingQuestions.find((item) =>
-        plainQuestion(item.text) === plainQuestion(text) && !item.answer
+        sameWording(item.text, text) && !item.answer
       );
       if (twin) {
         throw new DirectorRefusal(
@@ -2130,7 +2193,8 @@ export async function requestDecision(
           }; say in the wording what this one is about`,
         );
       }
-      return add(record);
+      // Josh can answer only a saved question, so it counts as asked from now.
+      return add(record, nowIso(options));
     },
     true,
     { ...options, readUnder: options.readUnder ?? owned.coordinator },
@@ -2173,7 +2237,7 @@ export async function requestRepairForcePush(
   }
   const id = crypto.randomUUID();
   let result: RepairForcePushResult | undefined;
-  const saved = await changeRun(
+  const saved = await changeCommitments(
     runId,
     async (record) => {
       const assignment = activeAssignment(record, key);
@@ -2410,6 +2474,77 @@ function answersQuestion(target: AnswerTarget, question: PendingQuestion): boole
   return !question.assignment && !question.allowance && question.holds !== "pull-request";
 }
 
+/** Every other run. One conversation can show the questions of several. */
+async function otherRuns(runId: string, options: DirectorOptions): Promise<RunRecord[]> {
+  const others = (await listRuns(options)).filter((run) => run.runId !== runId);
+  const unreadable = others.find((run) => "unreadable" in run);
+  if (unreadable) {
+    throw new DirectorRefusal(
+      "unreadable",
+      `Run ${unreadable.runId} cannot be read, so whether Josh has already replied there is unknown`,
+    );
+  }
+  return others.flatMap((run) => "record" in run ? [run.record] : []);
+}
+
+const repliesTo = async (record: RunRecord, id: string, options: DirectorOptions) =>
+  await replyEvidence(
+    record,
+    await otherRuns(record.runId, options),
+    id,
+    options.readConversation ?? readConversation,
+    options.env,
+  );
+
+/**
+ * Show the coordinator everything Josh sent in this run, from every session that coordinated it, so
+ * it can judge a reply that picks none of a question's choices. Changes nothing.
+ */
+export function challengeReply(
+  runId: string,
+  id: string,
+  options: DirectorOptions = {},
+): Promise<ReplyEvidence> {
+  return refusing(async () => {
+    const record = await readOwned(runId, await verifyCoordinator(options), options);
+    await classifyWorkerNotices(record, options.env);
+    return await repliesTo(record, id, options);
+  });
+}
+
+/**
+ * Save the coordinator's reading of Josh's words as the answer, or the one follow-up they need. The
+ * messages are read again under the run lock, so a correction he has just sent is never missed.
+ */
+export async function attestReply(
+  runId: string,
+  id: string,
+  input: unknown,
+  options: DirectorOptions = {},
+): Promise<PendingQuestion> {
+  const saved = await changeCommitments(
+    runId,
+    async (record) => {
+      await classifyWorkerNotices(record, options.env);
+      const now = nowIso(options);
+      const change = judgeReply(await repliesTo(record, id, options), input, now);
+      if (!change) return undefined;
+      if (change.answer) {
+        const { text, reply, reading, direction } = change.answer;
+        return answerQuestion(record, id, text, now, reply, {
+          reading,
+          ...(direction ? { direction } : {}),
+        });
+      }
+      Object.assign(record.pendingQuestions.find((question) => question.id === id)!, change);
+      return record;
+    },
+    true,
+    options,
+  );
+  return saved.pendingQuestions.find((question) => question.id === id)!;
+}
+
 /**
  * Answer one question with a message from Josh in the current coordinator's conversation. The
  * message is matched under the run lock by the rules in question_reply.ts. Repeating it returns the
@@ -2426,9 +2561,9 @@ export function recordAnswer(
   const unverified = () =>
     new DirectorRefusal(
       "conflict",
-      "Josh's reply to this question cannot be verified in the coordinator's session",
+      "Josh's reply to this question cannot be verified in the coordinator's session; read it with challenge-reply",
     );
-  return changeRun(
+  return changeCommitments(
     runId,
     async (record) => {
       await classifyWorkerNotices(record, options.env);
@@ -2472,17 +2607,8 @@ export function recordAnswer(
         ) throw unverified();
         return undefined;
       }
-      const others = (await listRuns(options)).filter((run) => run.runId !== runId);
-      const unreadable = others.find((run) => "unreadable" in run);
-      if (unreadable) {
-        throw new DirectorRefusal(
-          "unreadable",
-          `Run ${unreadable.runId} cannot be read, so whether Josh answered its question is unknown`,
-        );
-      }
-      const open = others.flatMap((run) =>
-        "record" in run && run.record.status !== "complete" ? [run.record] : []
-      );
+      const others = await otherRuns(runId, options);
+      const open = others.filter(({ status }) => status !== "complete");
       if (!request) throw unverified();
       const since = Date.parse(request.timestamp);
       const conversation = await (options.readConversation ?? readConversation)({
@@ -2610,14 +2736,27 @@ export function recordAnswer(
       }
       if (
         !reply || latestHumanSkillCall([reply]) || !(Date.parse(reply.timestamp) >= since) ||
-        !((reply.typedAt ?? Date.parse(reply.timestamp)) >= since)
+        !(typedTime(reply) >= since)
       ) throw unverified();
-      return answerQuestion(record, id, reply.text, nowIso(options), {
-        tool,
-        sessionId,
-        messageId,
-        timestamp: reply.timestamp,
-      });
+      const ref = { tool, sessionId, messageId, timestamp: reply.timestamp };
+      const questions = [record, ...others].flatMap((run) => run.pendingQuestions);
+      // His words before a follow-up left this unclear, even when they now look like a choice.
+      const asked = unclearUntil(questions, id);
+      if (asked && !(typedTime(reply) > Date.parse(asked))) {
+        throw new DirectorRefusal(
+          "conflict",
+          "Josh was asked to clear this up; wait for what he sends after that",
+        );
+      }
+      const { settled, unclear } = repliedElsewhere(questions, id, ref);
+      const [used] = [...settled, ...unclear];
+      if (used) {
+        throw new DirectorRefusal(
+          "conflict",
+          `That message already replied to question ${used.id}; wait for what Josh sends about this one`,
+        );
+      }
+      return answerQuestion(record, id, reply.text, nowIso(options), ref);
     },
     true,
     options,

@@ -413,6 +413,27 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
       assertEquals((await answer(["--pr", `${repo}#7`])).answer.text, "yes");
       assertEquals((await execute(["queue", run.runId])).items[0].action, "review");
 
+      // A reply that picks no listed choice is read whole and settles the question the same way.
+      const { question: choice } = await execute([
+        "ask",
+        run.runId,
+        "--pr",
+        `${repo}#7`,
+        "Who fixes it?\n1. Haiku\n2. Hold",
+      ]);
+      await converse(fx.shown(SESSION_A, choice.text));
+      const words = "option 3 -- i said to use terra";
+      const said = await converse(fx.human(SESSION_A, words));
+      const evidence = await execute(["challenge-reply", run.runId, choice.id]);
+      const read = await execute(["attest-reply", run.runId, choice.id], {
+        digest: evidence.digest,
+        reply: evidence.messages.find(({ ref }: { ref: string }) => ref.endsWith(`/${said}`)).ref,
+        fits: [choice.id],
+        reading: "Terra fixes it.",
+      });
+      assertEquals([read.answer.text, read.answer.reading], [words, "Terra fixes it."]);
+      assertEquals((await execute(["queue", run.runId])).items[0].action, "review");
+
       const authors = await execute(["challenge-pr-authors", run.runId, repo, "7"]);
       await execute(["attest-pr-authors", run.runId, repo, "7"], {
         digest: authors.digest,

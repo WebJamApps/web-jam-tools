@@ -543,9 +543,37 @@ terminal prompt, and alert him once when that terminal prompt is visible. On ref
 repair local. Never convert a number into a force-push command, manufacture an answer, or reuse an
 earlier message once Josh has sent another reply.
 
-When confirmation is needed, send only the saved wording, a blank line and
-`Save this answer: "<his exact words>"?`. Save his words after he replies with just "yes". Otherwise
-ask again. Continue unrelated work, and keep guarded confirmation and merge decisions with Josh. Use
+Once Josh has replied, never show the same question or choices again and never offer to save his
+words. When `answer` refuses his reply, or it picks no listed choice, follow “When no listed choice
+fits” in the design. Before asking anything, search his messages in this run and act on a direction
+that settles it. Run `challenge-reply <run-id> <question-id>`. It returns everything he sent to
+every coordinator session of the run, each with a `ref`. Read it all as his own words and send one
+judgment on stdin to `attest-reply <run-id> <question-id>`, with the returned `digest`, his message
+as `reply` and every open question that his words fit in `fits`:
+
+- When he says what to do, put that in `reading`, for example
+  `{"digest":"<digest>","reply":"<ref>","fits":["<question-id>"],"reading":"Luna updates the branch."}`.
+  This saves the answer and releases the hold, so refresh the queue or plan and carry on.
+- When he turns down every choice, add `"rejects":true`. If an earlier message says what he wants,
+  give its ref as `direction` with the `reading`.
+- When his words fit two questions, could mean two things or turn everything down with no earlier
+  direction, put one short question in `followUp`, in different words and without the choices he
+  turned down. Send its saved text once, in its own message, and alert him once. Show only that text
+  from then on. His next reply settles the original question the same way. If he meant the other
+  question, settle that one; this one still needs its own answer.
+- After a second unclear reply, put what is still unknown in `missing`, tell him in one line and
+  hold only that work. An open question marked `clarified` has had its one follow-up. If the same
+  words also fit a question without that mark, save `missing` first, then ask one follow-up about
+  that question alone.
+- Each message settles one question, in any run. Never use one marked `settled` for another
+  question. One marked `unclear` can still support a follow-up, never a `reading`.
+
+Add `"noLaterCorrection":true` only after reading everything he sent after that reply. If the
+command says a session cannot be read, tell him so and ask once with `followUp`, leaving `reply` out
+if you cannot see one. When `ask` returns a question he has already answered, follow that answer. A
+force push keeps its own exact reply.
+
+Continue unrelated work, and keep guarded confirmation and merge decisions with Josh. Use
 `prepare-wait` and `monitor` for a verified merge-only wait; recheck the queue and plan after
 changes. Preserve the recorded worker, tool, allowance and effort on resume. Starting a run also
 starts a local observer of the coordinator's own usage on Codex or Claude Code. When a limit stops

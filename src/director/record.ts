@@ -578,7 +578,71 @@ export interface PendingQuestion {
   /** When Director saved the question. Josh can answer it only after that. */
   savedAt?: string;
   /** `reply` is the message from Josh that supplied the text. */
-  answer?: { text: string; answeredAt: string; reply?: ReplyRef };
+  answer?: {
+    text: string;
+    answeredAt: string;
+    reply?: ReplyRef;
+    /** What the coordinator read in words that pick none of the choices. */
+    reading?: string;
+    /** The earlier message from Josh that the reading follows. */
+    direction?: { text: string; reply: ReplyRef };
+  };
+  /** The one follow-up after an unclear reply. Show it in place of the question. */
+  followUp?: {
+    text: string;
+    askedAt: string;
+    /** Every question that the unclear reply could have been about. */
+    about: string[];
+    reply?: ReplyRef;
+  };
+  /** What is still unknown after an unclear reply to the follow-up. */
+  missing?: { text: string; reply: ReplyRef };
+}
+
+/** The questions whose one follow-up also covers this one. A follow-up can be about several. */
+export const clarifying = <Q extends PendingQuestion>(questions: readonly Q[], id: string): Q[] =>
+  questions.filter(({ followUp }) => followUp?.about.includes(id));
+
+/**
+ * When Josh was last asked to clear this question up, or last left it unclear. Only what he sends
+ * after that can settle it, whichever question the follow-up was saved under.
+ */
+export const unclearUntil = (
+  questions: readonly PendingQuestion[],
+  id: string,
+): string | undefined =>
+  clarifying(questions, id)
+    .flatMap((
+      { followUp, missing },
+    ) => [followUp!.askedAt, ...missing ? [missing.reply.timestamp] : []])
+    .sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
+
+/**
+ * Whether two reply references identify the exact same message in the same tool and session. Two
+ * sessions or tools can number their messages alike.
+ */
+function sameReplyRef(
+  a: Omit<ReplyRef, "timestamp"> | undefined,
+  b: Omit<ReplyRef, "timestamp"> | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return a.tool === b.tool && a.sessionId === b.sessionId && a.messageId === b.messageId;
+}
+
+/** The other questions that one message from Josh already replied to, in any run. */
+export function repliedElsewhere<Q extends PendingQuestion>(
+  questions: readonly Q[],
+  id: string,
+  reply: Omit<ReplyRef, "timestamp">,
+): { settled: Q[]; unclear: Q[] } {
+  const same = (ref?: ReplyRef) => sameReplyRef(ref, reply);
+  const others = questions.filter((question) => question.id !== id);
+  return {
+    settled: others.filter(({ answer }) => same(answer?.reply)),
+    unclear: others.filter(({ followUp, missing }) =>
+      same(followUp?.reply) || same(missing?.reply)
+    ),
+  };
 }
 
 export function sameRepairPushBinding(
@@ -1277,6 +1341,14 @@ function checkScope(value: unknown): void {
       )
     ) fail("scope.workerRestriction", "must name known model labels");
   }
+}
+
+function checkReply(value: unknown, where: string): void {
+  if (!isObj(value)) fail(where, "must be an object");
+  oneOf(value.tool, COORDINATOR_TOOLS, `${where}.tool`);
+  text(value.sessionId, `${where}.sessionId`);
+  text(value.messageId, `${where}.messageId`);
+  text(value.timestamp, `${where}.timestamp`);
 }
 
 function checkCoordinator(value: unknown, where: string): void {
@@ -2796,14 +2868,34 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       if (!isObj(item.answer)) fail(`pendingQuestions[${index}].answer`, "must be an object");
       text(item.answer.text, `pendingQuestions[${index}].answer.text`);
       text(item.answer.answeredAt, `pendingQuestions[${index}].answer.answeredAt`);
-      const reply = item.answer.reply, where = `pendingQuestions[${index}].answer.reply`;
-      if (reply !== undefined) {
-        if (!isObj(reply)) fail(where, "must be an object");
-        oneOf(reply.tool, COORDINATOR_TOOLS, `${where}.tool`);
-        text(reply.sessionId, `${where}.sessionId`);
-        text(reply.messageId, `${where}.messageId`);
-        text(reply.timestamp, `${where}.timestamp`);
+      const { reply, reading, direction } = item.answer,
+        where = `pendingQuestions[${index}].answer`;
+      if (reply !== undefined) checkReply(reply, `${where}.reply`);
+      optionalText(reading, `${where}.reading`);
+      if (reading !== undefined && reply === undefined) fail(`${where}.reading`, "needs a reply");
+      if (direction !== undefined) {
+        if (!isObj(direction)) fail(`${where}.direction`, "must be an object");
+        text(direction.text, `${where}.direction.text`);
+        checkReply(direction.reply, `${where}.direction.reply`);
       }
+    }
+    if (item.followUp !== undefined) {
+      const where = `pendingQuestions[${index}].followUp`;
+      if (!isObj(item.followUp)) fail(where, "must be an object");
+      text(item.followUp.text, `${where}.text`);
+      text(item.followUp.askedAt, `${where}.askedAt`);
+      const { about, reply } = item.followUp;
+      if (!Array.isArray(about) || !about.includes(item.id)) {
+        fail(`${where}.about`, "must name this question");
+      }
+      about.forEach((id) => text(id, `${where}.about`));
+      if (reply !== undefined) checkReply(reply, `${where}.reply`);
+    }
+    if (item.missing !== undefined) {
+      const where = `pendingQuestions[${index}].missing`;
+      if (!isObj(item.missing) || item.followUp === undefined) fail(where, "needs a follow-up");
+      text(item.missing.text, `${where}.text`);
+      checkReply(item.missing.reply, `${where}.reply`);
     }
   });
   objects(value.decisions, "decisions").forEach((item, index) => {
@@ -5072,6 +5164,7 @@ export function addPendingQuestion(
     ...(question.allowance ? { allowance: question.allowance } : {}),
     ...(question.repairPush ? { repairPush: { ...question.repairPush } } : {}),
     askedAt: question.askedAt,
+    ...(question.savedAt ? { savedAt: question.savedAt } : {}),
   });
   return next;
 }
@@ -5378,12 +5471,6 @@ export function resolveUsageLimit(record: RunRecord, id: string, now: string): R
   return next;
 }
 
-/** Whether two reply references identify the exact same message in the same tool and session. */
-export function sameReplyRef(a: ReplyRef | undefined, b: ReplyRef | undefined): boolean {
-  if (!a || !b) return false;
-  return a.tool === b.tool && a.sessionId === b.sessionId && a.messageId === b.messageId;
-}
-
 /** Record Josh's answer as the coordinator received it. Nothing a worker sends is an answer. */
 export function answerQuestion(
   record: RunRecord,
@@ -5391,6 +5478,8 @@ export function answerQuestion(
   answer: string,
   now: string,
   reply?: ReplyRef,
+  /** The coordinator's reading of words that pick none of the choices. */
+  read: Pick<NonNullable<PendingQuestion["answer"]>, "reading" | "direction"> = {},
 ): RunRecord {
   const next = copy(record);
   const question = next.pendingQuestions.find((item) => item.id === id);
@@ -5401,11 +5490,11 @@ export function answerQuestion(
     if (!(sent >= Date.parse(question.askedAt))) {
       throw new RecordRuleError(`That reply was sent before question ${id} was asked`);
     }
-    if (next.pendingQuestions.some((item) => sameReplyRef(item.answer?.reply, reply))) {
+    if (repliedElsewhere(next.pendingQuestions, id, reply).settled.length) {
       throw new RecordRuleError("That reply already answered another question");
     }
   }
-  question.answer = { text: answer, answeredAt: now, ...(reply ? { reply } : {}) };
+  question.answer = { text: answer, answeredAt: now, ...(reply ? { reply } : {}), ...read };
   return next;
 }
 
