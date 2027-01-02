@@ -7,7 +7,10 @@ import { modelIdentity } from "../director/model_identity.ts";
 import { readAgyBalances } from "../director/quota.ts";
 import { readReviewRanks, reviewerEligible } from "../director/reviewer_eligibility.ts";
 
-export async function availableIndependentReviewer(workerLabel: string): Promise<string> {
+export async function availableIndependentReviewer(
+  workerLabel: string,
+  required?: string,
+): Promise<string> {
   const [ranks, codex, claude, agy] = await Promise.all([
     readReviewRanks(),
     readCodexBalances(),
@@ -21,6 +24,7 @@ export async function availableIndependentReviewer(workerLabel: string): Promise
     "agy-claude-gpt": agy.claude.status,
   };
   for (const { model } of directorModels()) {
+    if (required && model !== required) continue;
     const identity = modelIdentity(model);
     const allowance = reviewerAllowanceFor(model);
     if (

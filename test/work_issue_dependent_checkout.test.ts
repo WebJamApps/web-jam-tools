@@ -21,6 +21,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
   let checkout: string | undefined;
   let crossCheckout: string | undefined;
   let mergedCheckout: string | undefined;
+  let directorCheckout: string | undefined;
   const git = async (cwd: string, ...args: string[]) => {
     const result = await new Deno.Command("git", {
       cwd,
@@ -380,6 +381,88 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       fresh: () => Promise.resolve(crossEvidence),
     });
     assertEquals(crossGuard && crossGuard.start, dev);
+    const directorTarget = { repo: target.repo, number: 5 };
+    const directorEvidence = {
+      ...evidence,
+      target: { ...targetIssue, ref: directorTarget, title: "Director work" },
+      edges: [{ issue: directorTarget, blockedBy: upstream }],
+    };
+    const directorJudgment = {
+      ...judgment,
+      fingerprint: await prerequisiteFingerprint(directorEvidence),
+      external: [
+        { issue: directorTarget, reason: "No external hold", clear: true },
+        { issue: upstream, reason: "No external hold", clear: true },
+      ],
+    };
+    const directorIdentity = { ...guardIdentity, session: "codex:verified-worker:fixture-model" };
+    const assigned = {
+      status: "active",
+      assignments: [{
+        key: "WebJamApps/example#5",
+        status: "dispatched",
+        skill: "work-issue",
+        worker: { tool: "codex", sessionRef: "verified-worker", model: "gpt-6.1-terra" },
+        issueReviewer: "gpt-6.3-astra",
+      }],
+    };
+    const directorRunId = "20270102T120000Z-12345678";
+    await Deno.mkdir(join(stateDir, "runs", directorRunId), { recursive: true });
+    const directorRuns = () =>
+      Promise.resolve([{ runId: directorRunId, record: assigned }]) as ReturnType<
+        NonNullable<import("../src/work-issue/standalone_setup.ts").SetupDependencies["runs"]>
+      >;
+    const directorId = await saveAssessment(
+      root,
+      directorIdentity.session,
+      directorEvidence,
+      directorJudgment,
+      verify,
+    );
+    const directorOptions = {
+      home: root,
+      stateDir,
+      repoDir: main,
+      worktreeRoot: join(root, "checkouts"),
+      fresh: () => Promise.resolve(directorEvidence),
+      reviewer: (_worker: string, required?: string) =>
+        Promise.resolve(required ?? "gpt-6.3-astra"),
+      existingWork: () => Promise.resolve(false),
+      recordModel: () => Promise.resolve(),
+      verifyOrigin: (url: string) => url === remote,
+      verifyDirectorWorker: () => Promise.resolve(directorIdentity.author),
+      runs: directorRuns,
+    };
+    await assertRejects(
+      () =>
+        setupAssessedIssue(
+          directorTarget,
+          target.repo,
+          directorId,
+          directorIdentity,
+          () => Promise.resolve(directorIdentity),
+          verify,
+          () => Promise.resolve(),
+          { ...directorOptions, verifyDirectorWorker: () => Promise.resolve("Wrong worker") },
+        ),
+      Error,
+      "Director assignment already owns",
+    );
+    const directorChild = await setupAssessedIssue(
+      directorTarget,
+      target.repo,
+      directorId,
+      directorIdentity,
+      () => Promise.resolve(directorIdentity),
+      verify,
+      () => Promise.resolve(),
+      directorOptions,
+    );
+    directorCheckout = directorChild.path;
+    assertEquals(directorChild.reviewer, "gpt-6.3-astra");
+    assertEquals(await git(directorCheckout, "rev-parse", "HEAD"), parent);
+    await Deno.remove(join(stateDir, "runs", directorRunId, "run.lock"));
+    await Deno.remove(join(stateDir, "runs", directorRunId));
     const mergeTarget = { repo: target.repo, number: 4 };
     const mergeEvidence: PrerequisiteEvidence = {
       ...evidence,
@@ -654,6 +737,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
     if (checkout) await git(main, "worktree", "remove", checkout);
     if (crossCheckout) await git(main, "worktree", "remove", crossCheckout);
     if (mergedCheckout) await git(main, "worktree", "remove", mergedCheckout);
+    if (directorCheckout) await git(main, "worktree", "remove", directorCheckout);
     const mainExists = await Deno.stat(main).then(() => true, () => false);
     let safeToRemove = true;
     if (mainExists) {

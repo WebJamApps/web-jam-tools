@@ -197,7 +197,8 @@ export async function guardDependentPublication(
     : identity.session === claim.session && identity.label === claim.worker;
   if (
     !authorized ||
-    await (deps.reviewer ?? availableIndependentReviewer)(claim.worker) !== claim.reviewer
+    await (deps.reviewer ?? availableIndependentReviewer)(claim.worker, claim.reviewer) !==
+      claim.reviewer
   ) {
     throw new Error("Dependent author or independent reviewer is no longer verified");
   }

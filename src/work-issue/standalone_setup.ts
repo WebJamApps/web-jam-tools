@@ -4,7 +4,13 @@ import { loadModelLabels } from "../shared/model_label_rule.ts";
 import { checkIssueEligibility } from "../director/eligibility.ts";
 import { hasPostMergeManualStep } from "../director/readiness.ts";
 import { activeAssignment, assignmentKey } from "../director/record.ts";
-import { directorStateDir, listRuns, ownershipLockPath, withFileLock } from "../director/store.ts";
+import {
+  directorStateDir,
+  listRuns,
+  ownershipLockPath,
+  runPaths,
+  withFileLock,
+} from "../director/store.ts";
 import { matchingPullRequests, openPrHistory } from "../director/pr_history.ts";
 import { issueKey, type IssueRef } from "../director/discovery.ts";
 import { recordWorkingModel } from "../../scripts/work-issue-setup.ts";
@@ -14,6 +20,8 @@ import { createDependentCheckout, verifyDependentDestination } from "./dependent
 import { availableIndependentReviewer } from "./reviewer.ts";
 import { type PrerequisiteEvidence, readPrerequisites } from "./prerequisite.ts";
 import { githubPrerequisites } from "./prerequisite_github.ts";
+import { verifiedWorkerAuthor } from "../director/repair_worker.ts";
+import { type WorkerRef } from "../director/record.ts";
 
 export interface SetupIdentity {
   session: string;
@@ -30,10 +38,12 @@ export interface SetupDependencies {
   repoDir?: string;
   worktreeRoot?: string;
   fresh?: () => Promise<PrerequisiteEvidence>;
-  reviewer?: (workerLabel: string) => Promise<string>;
+  reviewer?: (workerLabel: string, required?: string) => Promise<string>;
   existingWork?: () => Promise<boolean>;
   recordModel?: () => Promise<unknown>;
   verifyOrigin?: (url: string, repository: string) => boolean;
+  verifyDirectorWorker?: (worker: WorkerRef) => Promise<string>;
+  runs?: typeof listRuns;
 }
 
 /** All untrusted data is read again while the ownership and per-issue locks are held. */
@@ -76,15 +86,27 @@ export async function setupAssessedIssue(
       throw new Error("The working session or model changed");
     }
   };
-  async function checkOwnership() {
+  async function checkOwnership(): Promise<{ runId: string; reviewer: string } | undefined> {
     const claim = await readStandaloneClaim(stateDir, ref);
     if (claim) throw new Error("An existing standalone claim needs reconciliation");
-    for (const run of await listRuns(store)) {
+    let owner: { runId: string; reviewer: string } | undefined;
+    for (const run of await (deps.runs ?? listRuns)(store)) {
       if (!("record" in run)) throw new Error("Director ownership is unreadable");
-      if (activeAssignment(run.record, assignmentKey(ref.repo, ref.number))) {
-        throw new Error("A Director assignment already owns this issue");
-      }
+      const assignment = activeAssignment(run.record, assignmentKey(ref.repo, ref.number));
+      if (!assignment) continue;
+      const worker = assignment.worker;
+      const tool = identity.surface === "claude" ? "claude-code" : identity.surface;
+      if (
+        owner || run.record.status !== "active" || assignment.skill !== "work-issue" ||
+        assignment.status !== "dispatched" ||
+        !worker.sessionRef || worker.tool !== tool || worker.model !== identity.model ||
+        !identity.session.startsWith(`${identity.surface}:${worker.sessionRef}:`) ||
+        !assignment.issueReviewer ||
+        await (deps.verifyDirectorWorker ?? verifiedWorkerAuthor)(worker) !== identity.author
+      ) throw new Error("A Director assignment already owns this issue");
+      owner = { runId: run.runId, reviewer: assignment.issueReviewer };
     }
+    return owner;
   }
   async function checkExistingWork() {
     if (deps.existingWork) {
@@ -130,52 +152,70 @@ export async function setupAssessedIssue(
   }
   return await withFileLock(ownershipLockPath(store), async () => {
     await sameIdentity();
-    await checkOwnership();
-    const first = await fresh();
-    await checkIssue(first);
-    const reviewer = await reviewerFor(identity.label);
-    return await consumeAssessment(
-      home,
-      identity.session,
-      attempt,
-      key,
-      fresh,
-      verifySource,
-      async (current) => {
-        await sameIdentity();
-        await checkOwnership();
-        await checkIssue(current);
-        const recheckedReviewer = await reviewerFor(identity.label);
-        if (reviewer !== recheckedReviewer) {
-          throw new Error("Independent reviewer changed before setup");
-        }
-        await reserveStandaloneClaim(
-          stateDir,
-          ref,
-          repository,
-          identity.session,
-          attempt,
-          reviewer,
-          identity.label,
-        );
-        if (deps.recordModel) await deps.recordModel();
-        else await recordWorkingModel(ref.repo.split("/")[1], String(ref.number), identity.author);
-        const created = await createDependentCheckout(
-          current,
-          repoDir,
-          deps.worktreeRoot ?? "/tmp/agy-worktrees",
-          identity.surface,
-          { verifyOrigin: deps.verifyOrigin },
-        );
-        await recordStandaloneCheckout(stateDir, ref, identity.session, attempt, created);
-        return {
-          ...created,
-          reviewer,
-          ...(current.candidate
-            ? { upstream: { number: current.candidate.number, title: current.candidate.title } }
-            : {}),
-        };
-      },
-    );
+    const assigned = await checkOwnership();
+    const underRunLock = async () => {
+      if (JSON.stringify(await checkOwnership()) !== JSON.stringify(assigned)) {
+        throw new Error("Director ownership changed before setup");
+      }
+      const assignedReviewer = assigned?.reviewer;
+      const first = await fresh();
+      await checkIssue(first);
+      const reviewer = await reviewerFor(identity.label, assignedReviewer);
+      if (assignedReviewer && reviewer !== assignedReviewer) {
+        throw new Error("The Director's independent reviewer is unavailable");
+      }
+      return await consumeAssessment(
+        home,
+        identity.session,
+        attempt,
+        key,
+        fresh,
+        verifySource,
+        async (current) => {
+          await sameIdentity();
+          if (JSON.stringify(await checkOwnership()) !== JSON.stringify(assigned)) {
+            throw new Error("Director ownership changed before setup");
+          }
+          await checkIssue(current);
+          const recheckedReviewer = await reviewerFor(identity.label, assignedReviewer);
+          if (reviewer !== recheckedReviewer) {
+            throw new Error("Independent reviewer changed before setup");
+          }
+          await reserveStandaloneClaim(
+            stateDir,
+            ref,
+            repository,
+            identity.session,
+            attempt,
+            reviewer,
+            identity.label,
+          );
+          if (deps.recordModel) await deps.recordModel();
+          else {await recordWorkingModel(
+              ref.repo.split("/")[1],
+              String(ref.number),
+              identity.author,
+            );}
+          const created = await createDependentCheckout(
+            current,
+            repoDir,
+            deps.worktreeRoot ?? "/tmp/agy-worktrees",
+            identity.surface,
+            { verifyOrigin: deps.verifyOrigin },
+          );
+          await recordStandaloneCheckout(stateDir, ref, identity.session, attempt, created);
+          return {
+            ...created,
+            reviewer,
+            ...(current.candidate
+              ? { upstream: { number: current.candidate.number, title: current.candidate.title } }
+              : {}),
+          };
+        },
+      );
+    };
+    return assigned
+      ? await withFileLock(runPaths(assigned.runId, store).lock, underRunLock, store)
+      : await underRunLock();
   }, store);
 }
