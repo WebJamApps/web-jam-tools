@@ -539,7 +539,7 @@ const STOP_COUNT = new RegExp(
       "whose|is|are|was|were|be|been|being|am|do|does|did|have|has|had|can|could|will|would",
       "shall|should|may|might|must|use|try|hold|pause|keep|leave|skip|stop|assign|give|send|put",
       "pick|choose|go|let|make|finish|rebase|wait|stay|get|take|verify|confirm|ensure|add|remove",
-      "delete|drop|tell|ask|want|need|handle|pr|prs|pull|issue|issues",
+      "delete|drop|tell|ask|want|need|handle|prs|issues",
       WORKERS,
     ].join("|")
   })$`,
@@ -566,7 +566,7 @@ const PLURAL_OBJECT = /^[a-z][a-z-]*(?:[^sui]s|es)$/i;
 function countsObjects(number: number, after: string): boolean {
   if (number < 2 || number >= 100) return false;
   let offset = 0;
-  for (let words = 0; words < 3; words++) {
+  for (let words = 0; words < 4; words++) {
     const match = /^(\s+)([a-z][a-z-]*)(?=$|[\s.,;:!?()[\]"'–—])/i.exec(after.slice(offset));
     if (!match) return false;
     const word = match[2].toLowerCase();
@@ -634,11 +634,128 @@ function inParens(before: string): boolean {
 
 const AND_JOIN = /^\s*(?:,\s*)?(?:and|&)\s*$/i;
 const CHOICE_JOIN = new RegExp(`^[^.;!?\\n]*(?:${OR.source}|(?<!\\S)/(?!\\S))[^.;!?\\n]*$`, "i");
+/** Negation governing an instruction before or immediately after a target number or mention. */
+const NEGATED_BEFORE =
+  /\b(?:do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|never|cannot|can['’]t|won['’]t|will\s+not|should\s+not|shouldn['’]t|must\s+not|mustn['’]t|not\s+to|no\s+longer|avoid|refrain\s+from)\b|^\s*(?:no|not)\b/i;
+const NEGATED_AFTER =
+  /^\s*(?:[:–—-]\s*|\s+)(?:(?:should|must|will|can|could|does|do|did|is|are)\s+(?:not|never)\b|(?:shouldn|mustn|won|can|couldn|doesn|don|didn|isn|aren)['’]t\b|never\s+\w+)/i;
+
+function governingClause(text: string, start: number): string {
+  const before = masked(text.slice(0, start)).replace(COURTESY, " ");
+  return before.split(/[.,;:!?(\n–—]|\b(?:and|but|then|so|while|whereas)\b/i).at(-1)!;
+}
+
+function isNegated(text: string, start: number, end: number): boolean {
+  const before = text.slice(0, start), after = text.slice(end);
+  return NEGATED_BEFORE.test(governingClause(text, start)) ||
+    NEGATED_AFTER.test(after) ||
+    LEADS_TO_WORK.test(before) && NEGATED_AFTER.test(after.replace(/^\s*,\s*/, " "));
+}
+
+const LIST_WORK_ACTS = new RegExp(
+  String.raw`^\s+(?:(?:can|could|should|must|will|has\s+to|needs\s+to)\s+)?(?:both\s+)?` +
+    String.raw`(?:goes|go|waits?|stays?|runs?|uses?|gets?|moves?|switch(?:es)?|belongs|` +
+    String.raw`is\s+(?:for|done\s+by)|to\s+go\s+to)\b|` +
+    String.raw`^\s*[:–—-]\s*(?:${ANY_ORDER}|(?:${WORKERS})\b)`,
+  "i",
+);
+
+/** Whether a named mention of this question's own work carries a positive direction, not a side note or prohibition. */
+function activeOwnMention(text: string, item: Mention, all: Mention[]): boolean {
+  if (item.background) return false;
+  const listItems = all.filter((other) =>
+    other.list === item.list && !other.excluded && !other.aside
+  );
+  const head = listItems[0] ?? item, tail = listItems.at(-1) ?? item;
+  const before = text.slice(0, item.start), after = text.slice(item.end);
+  const headBefore = text.slice(0, head.start), tailAfter = text.slice(tail.end);
+  if (
+    inParens(before) || REPORT.test(after) || CAN_WAIT.test(after) ||
+    isNegated(text, item.start, item.end) ||
+    head !== item && isNegated(text, head.start, tail.end)
+  ) {
+    return false;
+  }
+  return item.ordered || head.ordered ||
+    FOR_WORK.test(before) || FOR_WORK.test(headBefore) ||
+    ACTS_ON_WORK.test(before) || ACTS_ON_WORK.test(headBefore) ||
+    THE.test(before) && ITS_WORK.test(after) ||
+    LEADS_TO_WORK.test(headBefore) && ORDER_FOLLOWS.test(tailAfter) ||
+    STARTS_ORDER.test(headBefore) && LIST_WORK_ACTS.test(tailAfter) ||
+    LIST_WORK_ACTS.test(after);
+}
+
+/**
+ * Whether his words leave an `or`-alternative between this work and another target across bare and
+ * named references alike, as in "2681 or PR 2692" or "PR 2692 or PR 2681".
+ */
+function hasAlternativeTarget(
+  text: string,
+  all: Mention[],
+  own: string[],
+  choices: number[],
+  known: (number: number) => boolean,
+  asked: (item: Mention) => boolean,
+  broughtUp: string[],
+): boolean {
+  const isOwnNumber = (number: number) =>
+    own.some((target) => about({ numbers: [number] }, target));
+  const active = all.filter((item) =>
+    !item.excluded && !item.aside &&
+    (item.repo || item.kind || !item.numbers.every((number) => choices.includes(number)))
+  );
+  const isOtherMention = (item: Mention) =>
+    asked(item) ||
+    !own.some((target) => about(item, target)) && !broughtUp.some((target) => about(item, target));
+  if (
+    active.some((item) =>
+      item.choice && (
+        active.some((other) =>
+          other.list === item.list && own.some((target) => about(other, target))
+        ) ||
+        item.numbers.some((number) => !isOwnNumber(number) && !known(number))
+      )
+    )
+  ) {
+    return true;
+  }
+  type RefToken = {
+    start: number;
+    end: number;
+    numbers: number[];
+    mention?: Mention;
+  };
+  const plain: RefToken[] = plainNumbers(text).filter(({ number, start, end }) =>
+    !countsTogether(number, text.slice(0, start), text.slice(end)) &&
+    !countsObjects(number, text.slice(end))
+  ).map(({ number, start, end }) => ({ start, end, numbers: [number] }));
+  const tokens: RefToken[] = [
+    ...plain,
+    ...active.map((mention) => ({
+      start: mention.start,
+      end: mention.end,
+      numbers: mention.numbers,
+      mention,
+    })),
+  ].sort((a, b) => a.start - b.start);
+  const isOther = (tok: RefToken) =>
+    tok.mention
+      ? isOtherMention(tok.mention)
+      : tok.numbers.some((number) => !isOwnNumber(number) && !known(number));
+  for (let i = 1; i < tokens.length; i++) {
+    const prev = tokens[i - 1], curr = tokens[i];
+    if (prev.end > curr.start) continue;
+    if (CHOICE_JOIN.test(text.slice(prev.end, curr.start)) && (isOther(prev) || isOther(curr))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Whether his words direct other work by its number alone, as in "use Terra for 2681", without
- * directly assigning this question's own. Background mentions or alternatives ("2681 or 2692")
- * never cancel another direct target.
+ * directly assigning this question's own. Background mentions, prohibitions, or alternatives
+ * ("2681 or 2692") never cancel another direct target.
  */
 function numbersElsewhere(
   text: string,
@@ -650,28 +767,20 @@ function numbersElsewhere(
   const bareMentions = all.filter(({ repo, kind, excluded, aside }) =>
     !repo && !kind && !excluded && !aside
   );
-  if (
-    bareMentions.some(({ choice, numbers }) =>
-      choice && numbers.some((number) => !isOwn(number) && !known(number))
-    )
-  ) {
-    return true;
-  }
   const bare = bareMentions.flatMap(({ numbers, start, end }) =>
     numbers.map((number) => ({ number, start, end }))
   );
   const sorted = [...plainNumbers(text), ...bare].sort((a, b) => a.start - b.start);
-  for (let i = 1; i < sorted.length; i++) {
-    const prev = sorted[i - 1], curr = sorted[i];
-    if (prev.end > curr.start) continue;
-    const gap = text.slice(prev.end, curr.start);
-    if (
-      CHOICE_JOIN.test(gap) &&
-      (!isOwn(prev.number) && !known(prev.number) || !isOwn(curr.number) && !known(curr.number))
+  const listHead = (index: number): number => {
+    let head = index;
+    while (
+      head > 0 && sorted[head - 1].end <= sorted[head].start &&
+      AND_JOIN.test(text.slice(sorted[head - 1].end, sorted[head].start))
     ) {
-      return true;
+      head--;
     }
-  }
+    return head;
+  };
   const directedAt = (index: number): boolean => {
     const { number, start, end } = sorted[index];
     const before = text.slice(0, start), after = text.slice(end);
@@ -700,7 +809,14 @@ function numbersElsewhere(
   const assignsOwn = sorted.some((item, index) => {
     if (!isOwn(item.number)) return false;
     const before = text.slice(0, item.start), after = text.slice(item.end);
-    if (inParens(before) || REPORT.test(after) || CAN_WAIT.test(after)) return false;
+    const head = sorted[listHead(index)];
+    if (
+      inParens(before) || REPORT.test(after) || CAN_WAIT.test(after) ||
+      isNegated(text, item.start, item.end) ||
+      head !== item && isNegated(text, head.start, item.end)
+    ) {
+      return false;
+    }
     return directedAt(index);
   });
   return !assignsOwn;
@@ -770,9 +886,6 @@ function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
       : list.flatMap(({ numbers }) => numbers).length > 1 && PART_OF_LIST.test(masked(text));
   });
   if (unclear || own.length > 0 && excludesOwnNumber(text, own, choices)) return true;
-  const mine = said.filter((item) => !item.excluded && own.some((target) => about(item, target)));
-  if (mine.some(({ choice }) => choice)) return true;
-  if (mine.length) return directsOther(text, mine, all, evidence);
   // A question about the whole run has no work of its own. His words can still be for one other.
   if (!own.length) return said.length > 0 && said.every((item) => !item.excluded && asked(item));
   const [owner, name] = own[0].replace(/^pr:|#.*$/g, "").split("/");
@@ -783,10 +896,24 @@ function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
     choices.includes(number) ||
     [...broughtUp, ...plainNumbers(question.text).map((item) => `${owner}/${name}#${item.number}`)]
       .some((target) => about({ numbers: [number] }, target));
+  if (hasAlternativeTarget(text, all, own, choices, known, asked, broughtUp)) return true;
+  const rawMine = said.filter((item) =>
+    !item.excluded && own.some((target) => about(item, target))
+  );
+  if (rawMine.length && directsOther(text, rawMine, all, evidence)) return true;
+  const mine = rawMine.filter((item) => activeOwnMention(text, item, all));
+  if (mine.length) return false;
   if (numbersElsewhere(text, all, own, known)) return true;
   return said.some((item) => {
     if (item.excluded) return own.some((target) => about(item, target));
-    if (broughtUp.some((target) => about(item, target))) return false;
+    if (
+      item.numbers.every((number) =>
+        own.some((target) => about({ numbers: [number], repo: item.repo }, target)) ||
+        broughtUp.some((target) => about({ numbers: [number], repo: item.repo }, target))
+      )
+    ) {
+      return false;
+    }
     // An issue and its pull request can be the same work, and only the saved question links them.
     const comparable = !item.kind ||
       own.some((target) => target.startsWith("pr:") === (item.kind === "pr"));
