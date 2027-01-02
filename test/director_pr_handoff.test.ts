@@ -215,7 +215,11 @@ Deno.test("PR review reserves the exact run, worker, refs, checkout and skill", 
   }));
 
 Deno.test("Claude PR handoff rechecks a changed head and launches only once", () =>
-  withDirectorFixture(async (fixture) => {
+  claudeReview(false));
+Deno.test("Claude PR handoff saves the permission notice and usage rejection together", () =>
+  claudeReview(true));
+function claudeReview(interrupted: boolean) {
+  return withDirectorFixture(async (fixture) => {
     await fixture.session(SESSION_A);
     await fixture.invocation(SESSION_A, "prs web-jam-tools");
     let remaining = 0.9;
@@ -303,7 +307,8 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
           observedEffort: "high",
           observedUltracode: "unknown" as const,
         },
-        turn: "finished" as const,
+        turn: interrupted ? "blocked" as const : "finished" as const,
+        ...(interrupted ? { quota: { window: "five_hour" }, permissionBlocked: true } : {}),
       });
     };
     currentHead = "d".repeat(40);
@@ -353,13 +358,20 @@ Deno.test("Claude PR handoff rechecks a changed head and launches only once", ()
       launchClaude: launch,
     });
     assertEquals(calls, 1);
+    if (interrupted) {
+      const saved = await readRun(run.runId, options);
+      assert("record" in saved);
+      assertEquals(saved.record.usageLimits?.map((l) => l.window), ["five_hour"]);
+      assertEquals(saved.record.assignments[0].handoffs[0].notices?.length, 1);
+    }
     await assertRejects(() =>
       launchPrHandoff(run.runId, handoff.key, handoff.handoffId, handoff.prompt, source, {
         director: options,
         launchClaude: launch,
       })
     );
-  }));
+  });
+}
 
 Deno.test("Claude PR launch records pre-start busy refusal without consuming and holds post-consumption missing response", () =>
   withDirectorFixture(async (fixture) => {

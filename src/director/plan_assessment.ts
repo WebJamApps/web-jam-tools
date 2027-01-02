@@ -53,6 +53,7 @@ import {
   safeHistoryError,
 } from "./pr_history.ts";
 import { githubExistingBranches, hasPostMergeManualStep } from "./readiness.ts";
+import { type NeonExclusion, neonExclusion } from "./neon_exclusion.ts";
 import { modelIdentity } from "./model_identity.ts";
 import { allowanceForWorker, isActive, type WorkerTool } from "./record.ts";
 import { type DirectorOptions, updateRun } from "./run.ts";
@@ -123,6 +124,7 @@ async function planDigest(value: {
   work: unknown;
   nativeDigest: string;
   capacities: PlanningCapacities;
+  neonExclusion?: NeonExclusion;
   invocation: string;
 }) {
   const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
@@ -134,21 +136,36 @@ async function planDigest(value: {
     work: value.work,
     nativeDigest: value.nativeDigest,
     capacityStates: Object.fromEntries(names.map((name) => [name, value.capacities[name].status])),
+    neonExclusion: value.neonExclusion,
     arguments: value.invocation,
   }));
+}
+
+/** Treat an excluded provider as unmeasured in this decision. Never change its stored reading. */
+export function withoutGemini(capacities: PlanningCapacities): PlanningCapacities {
+  return {
+    codex: capacities.codex,
+    "claude-code": capacities["claude-code"],
+    "agy-claude-gpt": capacities["agy-claude-gpt"],
+    "agy-gemini": { status: "unknown", remaining: [] },
+  };
 }
 
 export async function planningCapacities(
   runId: string,
   options: DirectorOptions,
+  skipGemini = false,
 ): Promise<PlanningCapacities> {
   const [claude, codex, agy, reports] = await Promise.all([
     readClaudeCapacity(options),
     readCodexBalances(options),
-    readAgyBalances(options.now?.(), options.env),
+    // The agy command queries both groups at once. Do not invoke it for an excluded provider.
+    skipGemini ? undefined : readAgyBalances(options.now?.(), options.env),
     Promise.all(
       (["codex", "claude-code", "agy-gemini", "agy-claude-gpt"] as const).map((name) =>
-        inspectOperatorCapacity(runId, name, options)
+        skipGemini && name === "agy-gemini"
+          ? { status: "none" as const }
+          : inspectOperatorCapacity(runId, name, options)
       ),
     ),
   ]);
@@ -177,8 +194,12 @@ export async function planningCapacities(
   return {
     codex: merge(codex, reports[0], codex.remaining),
     "claude-code": merge(claude, reports[1], claude.remaining),
-    "agy-gemini": merge(agy.gemini, reports[2], windows(agy.gemini)),
-    "agy-claude-gpt": merge(agy.claude, reports[3], windows(agy.claude)),
+    "agy-gemini": agy
+      ? merge(agy.gemini, reports[2], windows(agy.gemini))
+      : { status: "unknown", remaining: [] },
+    "agy-claude-gpt": agy
+      ? merge(agy.claude, reports[3], windows(agy.claude))
+      : merge({ status: "unknown" }, reports[3], []),
   };
 }
 
@@ -271,8 +292,13 @@ function eligibleChoice(
   planDigest?: string,
   sessionId?: string,
   now = new Date(),
+  exclusion?: NeonExclusion,
 ): boolean {
   const label = modelLabel(choice);
+  if (
+    exclusion?.provider && (label === "Neon" || label === "Helium" ||
+      reviewerAllowanceFor(choice.reviewer) === "agy-gemini")
+  ) return false;
   if (!label) return false;
   if (checkIssueEligibility(issue.labels, loadModelLabels(), label, false).eligible) return true;
   const labels = issue.labels.filter((item) => loadModelLabels().has(item));
@@ -286,7 +312,8 @@ function eligibleChoice(
   ) return true;
   return labels.length === 1 && labels[0] === "Opus" && ["Neon", "Terra"].includes(label) &&
     capacities["claude-code"].status === "exhausted" &&
-    (label !== "Terra" || capacities["agy-gemini"].status === "exhausted");
+    (label !== "Terra" || ((!!exclusion || capacities["agy-gemini"].status === "exhausted") &&
+      choice.effort === "xhigh" && modelIdentity(choice.reviewer) === "astra"));
 }
 
 async function readPlanNativeListing(
@@ -476,7 +503,9 @@ export async function challengePlan(
   const provenance = assessmentProvenance(record);
   const call = await (options.readInvocation ?? readDirectorInvocation)(identity, options);
   const nativeListing = await readPlanNativeListing(identity.sessionId, source, options);
-  const capacities = await (source.capacities ?? planningCapacities)(runId, options);
+  const exclusion = await neonExclusion(record, options);
+  const raw = await (source.capacities ?? planningCapacities)(runId, options, exclusion?.provider);
+  const capacities = exclusion?.provider ? withoutGemini(raw) : raw;
   const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
   if (
     !capacities || names.some((name) =>
@@ -497,6 +526,7 @@ export async function challengePlan(
     work,
     nativeDigest,
     capacities,
+    neonExclusion: exclusion,
     invocation: call.arguments,
   });
   const allRuns = await listRuns(options);
@@ -536,6 +566,7 @@ export async function challengePlan(
     provenance,
     scope,
     ...(restriction ? { workerRestriction: restriction } : {}),
+    ...(exclusion ? { neonExclusion: exclusion } : {}),
     snapshot,
     work,
     ...(failures.size ? { historyFailures: [...failures.values()] } : {}),
@@ -718,6 +749,7 @@ async function matchExpiredAvailabilityDigest(
     | "snapshot"
     | "work"
     | "nativeDigest"
+    | "neonExclusion"
     | "capacities"
     | "invocation"
     | "digest"
@@ -726,8 +758,12 @@ async function matchExpiredAvailabilityDigest(
 ): Promise<PlanningCapacities | null> {
   if (await planDigest(current) === expectedDigest) return current.capacities;
   const names: Allowance[] = ["codex", "claude-code", "agy-gemini", "agy-claude-gpt"];
-  const states = await Promise.all(
-    names.map((name) => inspectOperatorCapacity(runId, name, options)),
+  const states: OperatorCapacityState[] = await Promise.all(
+    names.map((name) =>
+      current.neonExclusion?.provider && name === "agy-gemini"
+        ? { status: "none" as const }
+        : inspectOperatorCapacity(runId, name, options)
+    ),
   );
   const expiredAvailable = names.filter((name, index) =>
     states[index].kind === "available" && states[index].expired === true &&
@@ -787,6 +823,7 @@ export async function attestPlan(
         input.digest,
         record.coordinator.sessionId,
         options.now?.() ?? new Date(),
+        current.neonExclusion,
       ) || seen.has(id)
     ) {
       throw new Error("A planning choice is outside the live issue or model lane");
@@ -968,6 +1005,7 @@ export async function readAssessedPlan(
         saved.digest,
         record.coordinator.sessionId,
         options.now?.() ?? new Date(),
+        current.neonExclusion,
       )
     ) continue;
     const allowance = allowanceForWorker({

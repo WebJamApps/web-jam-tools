@@ -187,7 +187,23 @@ export interface VerifiedRepairTarget {
   verifiedAt: string;
 }
 
+export interface ClaudeRecovery {
+  turn: string;
+  recordedAt: string;
+  generation: number;
+  session: string;
+  event: string;
+  digest: string;
+  checkout: string;
+  remote: string;
+  notices: string[];
+  refusals: string[];
+  original: NonNullable<Handoff["outcome"] | ContinuationRecord["outcome"]>;
+  noReply: boolean;
+}
+
 export interface Handoff {
+  interruptions?: ClaudeRecovery[];
   /** Worker-reported paths only. Registration grants no permission to copy. */
   registeredPatches?: string[];
   /** Coordinator-recorded patch retirements after a patch was applied or discarded. */
@@ -232,6 +248,8 @@ export interface Handoff {
     observedUltracode?: "on" | "off" | "unknown";
     observedPermissionMode?: string | "unknown";
     turnStatus?: "finished" | "blocked" | "failed";
+    /** Stop-time evidence only. A later handoff must still verify this checkout. */
+    stoppedCheckout?: { path: string; digest: string };
     /** Observed even when the worker's identity could not be verified. */
     sessionRef?: string;
   };
@@ -463,6 +481,8 @@ export interface ContinuationRecord {
     attempted: boolean;
     observableChange?: boolean;
     obstacleReviewed?: boolean;
+    stoppedCheckout?: { path: string; digest: string };
+    exitCode?: number;
     observedEffort?: string | "unknown";
     observedUltracode?: "on" | "off" | "unknown";
     observedPermissionMode?: string | "unknown";
@@ -632,6 +652,7 @@ export interface ApprovalRef {
 }
 
 export interface UsageLimit {
+  window?: string;
   id: string;
   assignment: string;
   tool: WorkerTool;
@@ -1537,6 +1558,18 @@ function checkVerifiedRepairTarget(
   }
 }
 
+function checkStoppedCheckout(outcome: Obj, where: string) {
+  const checkout = outcome.stoppedCheckout;
+  if (
+    checkout !== undefined &&
+    (!isObj(checkout) || !text(checkout.path, where + ".path").startsWith("/") ||
+      !/^[a-f0-9]{64}$/.test(text(checkout.digest, where + ".digest")) ||
+      outcome.observedPermissionMode !== "auto")
+  ) {
+    fail(where, "invalid interrupted checkout");
+  }
+}
+
 function checkHandoff(
   value: Obj,
   where: string,
@@ -1551,6 +1584,37 @@ function checkHandoff(
   },
 ): void {
   const handoffId = text(value.id, `${where}.id`);
+  if (value.interruptions !== undefined) {
+    const turns = new Set<string>();
+    for (const finding of objects(value.interruptions, where + ".interruptions")) {
+      const turn = text(finding.turn, where + ".turn");
+      if (
+        turns.has(turn) || (turn !== "handoff:" + handoffId && !/^continuation:.+/.test(turn)) ||
+        context?.worker.tool !== "claude-code" || finding.session !== context.worker.sessionRef ||
+        typeof finding.noReply !== "boolean" || !isObj(finding.original) ||
+        !Array.isArray(finding.refusals) || !Array.isArray(finding.notices) ||
+        finding.refusals.some((id) => typeof id !== "string" || !id) ||
+        finding.notices.some((id) => typeof id !== "string" || !id) ||
+        (finding.noReply && !turn.startsWith("continuation:")) ||
+        finding.original.observedPermissionMode !== "auto" || finding.original.exitCode !== 1 ||
+        finding.notices.some((id) =>
+          !objects(value.notices, where + ".notices").some((n) =>
+            n.id === id && n.turn === turn && n.reason === "permission" && !n.original
+          )
+        ) ||
+        Boolean(finding.notices.length) !== Boolean(finding.refusals.length)
+      ) fail(where, "invalid interruption");
+      for (const field of ["digest", "checkout", "remote"]) {
+        if (!/^[0-9a-f]{64}$/.test(text(finding[field], where + "." + field))) {
+          fail(where, "invalid interruption digest");
+        }
+      }
+      text(finding.recordedAt, where + ".recordedAt");
+      text(finding.event, where + ".event");
+      positiveInt(finding.generation, where + ".generation");
+      turns.add(turn);
+    }
+  }
   text(value.intendedAt, `${where}.intendedAt`);
   if (value.coordinatorGeneration !== undefined) {
     positiveInt(value.coordinatorGeneration, `${where}.coordinatorGeneration`);
@@ -1686,6 +1750,7 @@ function checkHandoff(
       `${where}.outcome.turnStatus`,
     );
   }
+  checkStoppedCheckout(value.outcome, where);
   if (value.outcome.exitCode !== undefined && !Number.isInteger(value.outcome.exitCode)) {
     fail(`${where}.outcome.exitCode`, "must be an integer");
   }
@@ -1970,6 +2035,11 @@ function checkContinuation(
     oneOf(continuation.outcome.status, ["observed", "uncertain"], `${where}.outcome.status`);
     text(continuation.outcome.recordedAt, `${where}.outcome.recordedAt`);
     text(continuation.outcome.reason, `${where}.outcome.reason`);
+    checkStoppedCheckout(continuation.outcome, where);
+    if (
+      continuation.outcome.exitCode !== undefined &&
+      !Number.isInteger(continuation.outcome.exitCode)
+    ) fail(where, "invalid continuation exit");
     if (continuation.outcome.turnStatus !== undefined) {
       oneOf(
         continuation.outcome.turnStatus,
@@ -2835,6 +2905,7 @@ export function parseRunRecord(value: unknown, runId: string): RunRecord {
       text(item.model, `${where}.model`);
       text(item.sessionRef, `${where}.sessionRef`);
       text(item.recordedAt, `${where}.recordedAt`);
+      optionalText(item.window, `${where}.window`);
       optionalText(item.resetAt, `${where}.resetAt`);
       optionalText(item.resolvedAt, `${where}.resolvedAt`);
     });
@@ -3583,7 +3654,9 @@ export function reportedTurn(outcome: {
   quota?: unknown;
   permissionBlocked?: boolean;
 }): Pick<HandoffEvidence, "turnStatus" | "noticeReason"> {
-  if (outcome.turn === "unknown") return {};
+  if (outcome.turn === "unknown") {
+    return outcome.permissionBlocked ? { noticeReason: "permission" } : {};
+  }
   if (outcome.turn !== "blocked" || (outcome.quota && !outcome.permissionBlocked)) {
     return { turnStatus: outcome.turn };
   }
@@ -3625,7 +3698,15 @@ function saveWorkerNotice(
 
 /** A tool refusal never supplies permission to repeat an action, even on a different worker. */
 export function workerRestriction(assignment: Assignment): WorkerNotice | undefined {
-  return assignment.handoffs.at(-1)?.notices?.at(-1);
+  const handoff = assignment.handoffs.at(-1);
+  if (!handoff?.interruptions?.length) return handoff?.notices?.at(-1);
+  return handoff.notices?.findLast((notice) =>
+    !handoff.interruptions?.some((finding) =>
+      finding.session === assignment.worker.sessionRef && finding.turn === notice.turn &&
+      notice.reason === "permission" && finding.notices.includes(notice.id) &&
+      finding.refusals.length > 0
+    )
+  );
 }
 
 /** The mode of every Claude Code worker. Nobody is there to approve its commands. */
@@ -4229,6 +4310,10 @@ export function observeContinuation(
       ? "The saved worker session reported its identity after the turn"
       : modeHold ?? refusalNote ?? "Continuation outcome needs verification",
   };
+  if (
+    assignment.worker.tool === "claude-code" && evidence.turnStatus === "blocked" &&
+    evidence.exitCode !== undefined
+  ) continuation.outcome.exitCode = evidence.exitCode;
   continuation.outcome.observedEffort = evidence.observedEffort ?? "unknown";
   const handoff = assignment.handoffs.at(-1)!;
   saveWorkerNotice(next, assignment, handoff, `continuation:${id}`, evidence, now);

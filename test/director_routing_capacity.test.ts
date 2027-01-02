@@ -2,7 +2,15 @@ import { assert, assertEquals, assertRejects, assertStringIncludes } from "@std/
 import { attestPlan, challengePlan, readAssessedPlan } from "../src/director/plan_assessment.ts";
 import { chooseOpusRoute } from "../src/director/quota.ts";
 import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
-import { claimAssignment, startRun, updateRun } from "../src/director/run.ts";
+import { neonExclusion } from "../src/director/neon_exclusion.ts";
+import { urgentScopeFor } from "../src/director/urgent_selection.ts";
+import {
+  claimAssignment,
+  resumeRun,
+  startOrResumeRun,
+  startRun,
+  updateRun,
+} from "../src/director/run.ts";
 import type { Capacity } from "../src/director/quota.ts";
 import type { RunRecord } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
@@ -407,3 +415,229 @@ Deno.test("a fallback report is judged again by the allowances as they are, and 
     await assertRejects(() => read({}), Error, "The plan behind the fallback route changed");
   }
 });
+
+Deno.test("only an explicit exclusion passes over an unknown Gemini allowance in planning and pickup", () =>
+  withDirectorFixture(async (fixture) => {
+    await fixture.session(SESSION_A);
+    const options = fixture.options(SESSION_A);
+    const { runId } = await startRun(EPIC_SCOPE, options);
+    const discover = discoverWithLabels(["Opus"]);
+    const key = `${EPIC_SCOPE.repository.toLowerCase()}#2355`;
+    let codex = 0.4, geminiReads = 0;
+    const source = {
+      inspect: () => Promise.resolve("clean" as const),
+      nativeWorkers: () => Promise.resolve([]),
+      capacities: () =>
+        Promise.resolve({
+          codex: { status: "available" as const, remaining: [codex, 0.5] },
+          "claude-code": { status: "exhausted" as const, remaining: [0] },
+          get "agy-gemini"() {
+            ++geminiReads;
+            return { status: "unknown" as const, remaining: [] };
+          },
+          "agy-claude-gpt": { status: "unknown" as const, remaining: [] },
+        }),
+    };
+    const attest = (digest: string, effort = "xhigh", reviewer = "Astra") =>
+      attestPlan(
+        runId,
+        {
+          digest,
+          places: 2,
+          minimums: { codex: 0.1 },
+          choices: [{
+            key,
+            worker: "gpt-6.1-terra",
+            tool: "codex",
+            effort,
+            reviewer,
+            minutes: 30,
+            uncertain: true,
+            fitsCapacity: true,
+          }],
+        },
+        discover,
+        options,
+        source,
+      );
+    const challenge = () => challengePlan(runId, discover, options, source);
+    await fixture.human(SESSION_A, 'Was the instruction "do not use Gemini"?');
+    const initial = await challenge();
+    await assertRejects(() => attest(initial.digest), Error, "outside");
+    assert(geminiReads > 0);
+    geminiReads = 0;
+    await fixture.human(SESSION_A, "Do not use Gemini.");
+    const excluded = await challenge();
+    assert(excluded.neonExclusion?.provider);
+    await assertRejects(() => attest(initial.digest), Error, "changed");
+    await assertRejects(() => attest(excluded.digest, "medium"), Error, "outside");
+    await assertRejects(() => attest(excluded.digest, "xhigh", "Opus"), Error, "outside");
+    await attest(excluded.digest);
+    const read = (name: string) => {
+      assert(name !== "agy-gemini");
+      return Promise.resolve({
+        status: name === "codex" ? "available" as const : "exhausted" as const,
+      });
+    };
+    const report = () =>
+      routingCapacity(
+        runId,
+        key,
+        () => readAssessedPlan(runId, discover, options, source),
+        read,
+        options,
+      );
+    const decision = await report();
+    const saved = await readRun(runId, options);
+    assert("record" in saved);
+    const again = () => currentRoutingCapacity(decision, saved.record, read, options);
+    const expected = {
+      kind: "worker",
+      model: "Terra",
+      effort: "xhigh",
+      reviewer: "Astra",
+    } as const;
+    assertEquals(chooseOpusRoute(decision.evidence), expected);
+    assertEquals(chooseOpusRoute((await again()).evidence), expected);
+    codex = 0.09;
+    assertEquals(chooseOpusRoute((await report()).evidence).kind, "hold");
+    assertEquals(geminiReads, 0);
+    await fixture.human(SESSION_A, "Use Gemini again");
+    await assertRejects(again, Error, "restriction changed");
+    await assertRejects(() => attest(excluded.digest), Error, "changed");
+  }));
+
+Deno.test("an Epic exclusion survives a verified takeover, never a changed request", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    await fx.invocation(SESSION_A, "work on epic 2352, do not use Gemini");
+    const options = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    const direct = await neonExclusion(run, options);
+    assert(direct?.provider);
+    await fx.session(SESSION_B);
+    await fx.invocation(SESSION_B, `resume ${run.runId}`);
+    const other = fx.options(SESSION_B);
+    const resumed = await resumeRun(run.runId, other);
+    assert(resumed.kind === "resumed");
+    assertEquals(await neonExclusion(resumed.record, other), direct);
+    const forged = structuredClone(resumed.record);
+    forged.previousCoordinators[0].invocation!.digest = "0".repeat(64);
+    await assertRejects(() => neonExclusion(forged, other), Error, "Cannot verify");
+    await fx.human(SESSION_B, "Should we use Gemini now?");
+    await assertRejects(() => neonExclusion(resumed.record, other), Error, "may change");
+    await fx.human(SESSION_B, "Use Gemini again.");
+    assertEquals(await neonExclusion(resumed.record, other), undefined);
+  }));
+
+Deno.test("only a verified Urgent worker restriction excludes Neon, never a list filter", async () => {
+  for (const limit of ["", " use only Terra"]) {
+    await withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const repo = EPIC_SCOPE.repository;
+      const input =
+        `https://github.com/${repo}/issues?q=is%3Aissue+state%3Aopen+field.priority%3AUrgent+label%3ATerra${limit}`;
+      await fx.invocation(SESSION_A, input);
+      const options = fx.options(SESSION_A);
+      const run = await startRun(urgentScopeFor(repo, "filtered", input), options);
+      const restriction = await neonExclusion(run, options);
+      assertEquals(!!restriction, !!limit);
+      if (restriction) assertEquals(restriction.provider, false);
+    });
+  }
+});
+
+Deno.test("repeating the Director request carries a Gemini exclusion across generations until restored", async () => {
+  for (const source of ["request", "followup"] as const) {
+    for (const where of ["same-session", "new-session"] as const) {
+      await withDirectorFixture(async (fx) => {
+        const t0 = new Date("2026-12-28T10:00:00.000Z");
+        const t1 = new Date("2026-12-28T10:01:00.000Z");
+        const t2 = new Date("2026-12-28T10:02:00.000Z");
+        const t3 = new Date("2026-12-28T10:03:00.000Z");
+        await fx.session(SESSION_A, { at: t0 });
+        await fx.invocation(
+          SESSION_A,
+          source === "request" ? "work on epic 2352, do not use Gemini" : "work on epic 2352",
+          t0,
+        );
+        const optA = fx.options(SESSION_A, { now: () => t0 });
+        const started = await startOrResumeRun(EPIC_SCOPE, optA);
+        assertEquals(started.kind, "started");
+        if (source === "followup") {
+          await fx.human(SESSION_A, "Do not use Gemini.", t1);
+        }
+        const before = await neonExclusion(started.record, optA);
+        assert(before?.provider, `${source}/${where} initial exclusion`);
+
+        const repeatSession = where === "same-session" ? SESSION_A : SESSION_B;
+        if (where === "new-session") await fx.session(SESSION_B, { at: t2 });
+        await fx.invocation(repeatSession, "work on epic 2352 please", t2);
+        const optRepeat = fx.options(repeatSession, { now: () => t2 });
+        const repeated = await startOrResumeRun(EPIC_SCOPE, optRepeat);
+        assertEquals(repeated.kind, "resumed");
+        assertEquals(repeated.record.coordinator.generation, 2);
+        assertEquals(
+          await neonExclusion(repeated.record, optRepeat),
+          before,
+          `${source}/${where} must keep exclusion after repeat`,
+        );
+
+        await fx.human(repeatSession, "Use Gemini again.", t3);
+        assertEquals(await neonExclusion(repeated.record, optRepeat), undefined);
+      });
+    }
+  }
+});
+
+Deno.test("unrecognized Gemini or Neon prohibitions hold planning and quote the message", async () => {
+  for (
+    const phrasing of [
+      "Do not use Neon.",
+      "Do not use Gemini for anything",
+      "Don't use Gemini models",
+      "Please do not use Gemini until January 2.",
+      "Don't use Gemini or Neon.",
+      "Do not assign work to Neon.",
+      "Gemini must not be used.",
+      "Keep Neon out of this run.",
+    ]
+  ) {
+    await withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const options = fx.options(SESSION_A);
+      const run = await startRun(EPIC_SCOPE, options);
+      await fx.human(SESSION_A, phrasing);
+      const hold = await assertRejects(
+        () => neonExclusion(run, options),
+        Error,
+        phrasing,
+      );
+      assertStringIncludes(hold.message, 'Send "Do not use Gemini." or "Use Gemini again."');
+      await fx.human(SESSION_A, "Do not use Gemini.");
+      assert((await neonExclusion(run, options))?.provider);
+      await fx.human(SESSION_A, "Use Gemini again.");
+      assertEquals(await neonExclusion(run, options), undefined);
+    });
+  }
+});
+
+Deno.test("unrelated instructions beside a model name leave the provider available", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    for (
+      const message of [
+        "Neon finished the fix, do not merge it yet",
+        "Ask Neon to review it without waiting for the build",
+        "don't worry, Gemini has tokens",
+        "Skip the blocked ones and use Neon",
+        "Neon should not merge this.",
+        "Use Neon without waiting.",
+      ]
+    ) {
+      await fx.human(SESSION_A, message);
+      assertEquals(await neonExclusion(run, options), undefined, message);
+    }
+  }));

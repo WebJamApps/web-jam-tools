@@ -8,6 +8,8 @@ export interface OpusCapacityEvidence {
   contributors: string[] | undefined;
   allowedModels: string[] | undefined;
   explicitChoice?: string;
+  /** Digest of a verified operator restriction. Missing plan choices never populate it. */
+  neonExclusion?: string;
 }
 export type OpusRoute =
   | { kind: "worker"; model: "Opus" | "Neon" | "Terra"; effort: "high" | "xhigh"; reviewer: string }
@@ -20,6 +22,10 @@ export function chooseOpusRoute(evidence: OpusCapacityEvidence): OpusRoute {
     !["available", "exhausted", "unknown"].includes(evidence.neon) ||
     !["available", "exhausted", "unknown"].includes(evidence.codex) ||
     !Array.isArray(evidence.contributors) || !Array.isArray(evidence.allowedModels) ||
+    (evidence.neonExclusion !== undefined &&
+      (typeof evidence.neonExclusion !== "string" ||
+        !/^[a-f0-9]{64}$/.test(evidence.neonExclusion) ||
+        evidence.neon !== "unknown" || evidence.allowedModels.includes("Neon"))) ||
     !evidence.reviewer || evidence.reviewer.eligible !== true ||
     evidence.reviewer.capacity !== "available" ||
     evidence.reviewer.model !== "Astra" ||
@@ -33,7 +39,7 @@ export function chooseOpusRoute(evidence: OpusCapacityEvidence): OpusRoute {
   else if (evidence.opus !== "exhausted") {
     return { kind: "hold", reason: "Opus capacity is unknown" };
   } else if (evidence.neon === "available") model = "Neon";
-  else if (evidence.neon !== "exhausted") {
+  else if (!evidence.neonExclusion && evidence.neon !== "exhausted") {
     return { kind: "hold", reason: "Neon capacity is unknown" };
   } else if (evidence.codex === "available") model = "Terra";
   else return { kind: "hold", reason: "Codex capacity is unavailable or unknown" };

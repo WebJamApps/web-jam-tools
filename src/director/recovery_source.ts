@@ -1,3 +1,4 @@
+import { claudeSessionIdle, unchangedInterruption } from "./claude_interruption.ts";
 /** Re-read local worker identity, process state and saved checkout evidence on restart. */
 import { type Assignment, prestartRefusalReason } from "./record.ts";
 import { verifiedWorkerAuthor } from "./repair_worker.ts";
@@ -47,16 +48,10 @@ async function idle(assignment: Assignment, options: DirectorOptions): Promise<b
       options,
     );
   }
-  const args = ["-f", `claude.*${session}`];
-  const result = await new Deno.Command("pgrep", {
-    args,
-    stdin: "null",
-    stdout: "null",
-    stderr: "null",
-  }).output();
-  if (result.code === 1) return true;
-  if (result.code === 0) return false;
-  throw new Error("Worker process state is unavailable");
+  if (!await unchangedInterruption(assignment, options.env ?? Deno.env.get)) {
+    throw new Error("The interrupted conversation changed");
+  }
+  return await claudeSessionIdle(session);
 }
 
 async function prestartIdle(assignment: Assignment, options: DirectorOptions): Promise<boolean> {

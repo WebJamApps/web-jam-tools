@@ -1,4 +1,5 @@
 /** Bind an external continuation to an append-only verified conversation transcript. */
+import { savedLimit } from "./claude_limit.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
 import { invocationDigest } from "./invocation.ts";
 import { lastEndedTurn, onlyNewTurn, readCodexExecSession, recordedTurns } from "./codex_exec.ts";
@@ -74,6 +75,7 @@ export async function prepareExternalReceipt(
   sessionId: string,
   prompt: string,
   env: (name: string) => string | undefined,
+  interruption?: { event: string; digest: string; session: string },
 ): Promise<ExternalReceipt> {
   if (tool === "codex") {
     const { path, text, ...session } = await readCodexExecSession(sessionId, env);
@@ -105,8 +107,19 @@ export async function prepareExternalReceipt(
     transcriptPath = [...paths][0] as string;
   }
   const text = await Deno.readTextFile(transcriptPath), rows = entries(text);
-  const prior = tool === "claude-code" ? rows.findLast(relevantClaude) : rows.findLast(relevantAgy);
-  if (!(tool === "claude-code" ? terminalClaude(prior, sessionId) : terminalAgy(prior))) {
+  const prior = tool === "claude-code"
+    ? rows.findLast((row) =>
+      relevantClaude(row) ||
+      (row.type === "assistant" && row.isSidechain !== true)
+    )
+    : rows.findLast(relevantAgy);
+  const interrupted = tool === "claude-code" && interruption?.session === sessionId &&
+    prior?.uuid === interruption.event && savedLimit(prior, sessionId) &&
+    await invocationDigest(text) === interruption.digest;
+  if (
+    !interrupted && (interruption !== undefined ||
+      !(tool === "claude-code" ? terminalClaude(prior, sessionId) : terminalAgy(prior)))
+  ) {
     throw new Error("The previous worker turn is not terminal");
   }
   const priorTurn = tool === "claude-code" ? prior?.uuid : prior?.step_index;

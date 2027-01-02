@@ -393,6 +393,26 @@ followed by `launch-opus-fallback <run-id> <route-id> <repo-dir>`. The selected 
 independent reviewer must fit the current assessed plan and separate allowances. If the guarded
 label update is interrupted, use `reconcile-opus-fallback <run-id> <route-id> <repo-dir>`.
 
+**Claude stopped during work.** Run `observe-workers <run-id>` before choosing a successor.
+Follow [Recovering a saved Claude interruption](./design.md#recovering-a-saved-claude-interruption).
+A provider error can arrive in place of a reply. Check the saved worker, the rejected window and
+the permission notice separately. Never supply a missing identity, retry a refused command or
+repeat setup over existing edits. If any refusal came from Josh, its source is uncertain or a
+prompt remains open, keep the affected action on hold. A verified automatic refusal permits only
+a different step that already has its own authorization.
+
+Report the goal, verified work, local edits, failed checks and any publication. Explain what
+stopped, what you tried, who actually started, the remaining check and whether Josh needs to
+act. Report each limit separately, including the reset time when known. Do not wait for Opus.
+Check authorized replacements and independent review immediately. If a guard prevents the
+handoff, preserve the checkout and continue independent work.
+
+Apply explicit run restrictions before checking provider balances. Director recognizes the
+operator's direct instructions “Do not use Gemini.” and “Exclude Gemini for this run.” A later
+“Allow Gemini again.” requires reassessment. With Gemini excluded, assess Terra xhigh and an
+independent Astra reviewer against the available Codex allowance. Omit the Gemini minimum and
+set `neon` and `fitsNeon` to false. Never describe an unknown allowance as exhausted.
+
 To transfer already-started Opus work after a verified allowance interruption, first run
 `observe-issue-worktree <run-id> <assignment-key>` (or `observe-pr-worktree` for a PR repair) after
 the worker stops, and establish the PR's current contributor identities when a PR exists. Run

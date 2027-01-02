@@ -468,16 +468,17 @@ export async function directorCommand(
 ): Promise<unknown> {
   const [command, ...rest] = args;
   if ((command === "status" || command === "observe-workers") && rest.length === 1) {
+    const holds = new Map<string, string>();
     if (command === "observe-workers") {
       await reconcileWorkerNotices(rest[0], {
         ...options.director,
         inspectAllowanceWorker: options.recoveryInspect ?? options.director?.inspectAllowanceWorker,
-      });
+      }, holds);
     }
     const inspect = command === "observe-workers"
       ? options.recoveryInspect ?? localRecoverySource(options.director)
       : undefined;
-    return await workerStatus(rest[0], options.director, inspect);
+    return await workerStatus(rest[0], options.director, inspect, holds);
   }
   if (command === "ask" && !(rest.length > 3 && rest[2] === "--force-push")) {
     const { target, text } = askedQuestion(rest);
@@ -1978,7 +1979,7 @@ export async function directorCommand(
       ? {
         ...githubPickup(home, capacity),
         ...(options.capacity ? {} : {
-          recheck: (report, record) => currentTransferCapacity(report, record, liveReading),
+          recheck: (report, record) => currentTransferCapacity(report, record, liveReading, passDirectorOptions()),
         }),
       }
       : undefined);
@@ -2322,7 +2323,7 @@ export async function directorCommand(
           // The report was read from the plan, which cannot be read again while a start holds the
           // run's lock. The allowances can.
           ...(options.capacity ? {} : {
-            recheck: (report, record) => currentRoutingCapacity(report, record, liveReading),
+            recheck: (report, record) => currentRoutingCapacity(report, record, liveReading, passDirectorOptions()),
           }),
         }
         : undefined);

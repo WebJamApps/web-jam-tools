@@ -1,4 +1,11 @@
 /** Claude Code's stream is evidence of the main session, not proof that its task is complete. */
+import {
+  type ClaudeLimit,
+  matchingLimit,
+  providerError,
+  rejectedWindow,
+  savedLimit,
+} from "./claude_limit.ts";
 import { CLAUDE_WORKER_MODE, type HandoffEvidence } from "./record.ts";
 import { supportedNewLaunch } from "./launch_models.ts";
 import { claudeSessionRecord } from "../../scripts/running-model.ts";
@@ -24,7 +31,7 @@ export interface ClaudeOutcome {
   turn: "finished" | "blocked" | "failed" | "unknown";
   followUp?: "ask-obstacle";
   progressUnavailable?: boolean;
-  quota?: { resetAt?: string };
+  quota?: ClaudeLimit;
   permissionBlocked?: boolean;
 }
 
@@ -46,13 +53,34 @@ export async function observeClaudeSettings(
 ): Promise<{ effort: string | "unknown"; ultracode: "on" | "unknown" }> {
   const path = await claudeSessionRecord(session, home);
   const entries = parseTranscriptJsonl(await Deno.readTextFile(path), true);
-  const lastUser = entries.findLastIndex(isUserTurnBoundary);
+  const lastUser = entries.findLastIndex((e) => e.type === "user" && isUserTurnBoundary(e));
+  const tail = entries.slice(lastUser + 1).filter((e) =>
+    e.type === "assistant" && e.isSidechain !== true
+  );
+  if (lastUser > 0 && tail.length === 1 && savedLimit(tail[0], session)) {
+    // A rejected continuation contributes no settings. The delivery check separately
+    // verifies its receipt and unchanged checkout before the previous author can resume.
+    return await priorSettings(entries.slice(0, lastUser), session, model);
+  }
+  return await priorSettings(entries, session, model);
+}
+function priorSettings(
+  entries: ReturnType<typeof parseTranscriptJsonl>,
+  session: string,
+  model: string,
+): { effort: string; ultracode: "on" | "unknown" } {
+  const lastUser = entries.findLastIndex((e) => e.type === "user" && isUserTurnBoundary(e));
   const main = (lastUser < 0 ? [] : entries.slice(lastUser + 1)).filter((entry) =>
     entry.type === "assistant" && entry.isSidechain !== true && entry.isApiErrorMessage !== true
   );
   const latest = main.at(-1);
   const valid = !!latest && latest.sessionId === session &&
     main.every((entry) => entry.sessionId === undefined || entry.sessionId === session) &&
+    main.every((entry) =>
+      entry.message?.model === model &&
+      (entry.effort === undefined || entry.effort === latest.effort) &&
+      (entry.perTurnEffort === undefined || entry.perTurnEffort === latest.perTurnEffort)
+    ) &&
     selectSessionModel(main) === model;
   const effort =
     valid && typeof latest.effort === "string" && latest.effort === latest.perTurnEffort
@@ -117,7 +145,46 @@ export class ClaudeEvidence {
   private invalid = false;
   private turn: ClaudeOutcome["turn"] = "unknown";
   private resultSeen = false;
-  private quota?: { resetAt?: string };
+  private quota?: ClaudeLimit;
+  private conflicting = false;
+  private synthetic?: { uuid?: string; marked: boolean; replies: number };
+  private replies = 0;
+
+  private reject(limit: ClaudeLimit | undefined) {
+    if (!limit || (this.quota && !matchingLimit(this.quota, limit))) {
+      this.conflicting = true;
+      return;
+    }
+    this.quota = { ...this.quota, ...limit };
+  }
+
+  /** Some streams omit the API-error flag. Only the same final event in the current
+   * saved turn can supply it. Never accept the placeholder model as identity. */
+  async corroborate(home: string | undefined) {
+    const event = this.synthetic, session = this.session;
+    if (!event || !session || !event.uuid || this.invalid) return;
+    try {
+      const path = await claudeSessionRecord(session, home);
+      const entries = parseTranscriptJsonl(await Deno.readTextFile(path), true);
+      const start = entries.findLastIndex((e) => e.type === "user" && isUserTurnBoundary(e));
+      const replies = entries.slice(start + 1).filter((e) =>
+        e.type === "assistant" && e.isSidechain !== true
+      );
+      const last = replies.at(-1);
+      if (
+        start < 0 || entries[start].sessionId !== session || last?.uuid !== event.uuid ||
+        entries.filter((e) => e.uuid === event.uuid).length !== 1 ||
+        !providerError(last, session) ||
+        replies.length !== event.replies + 1 ||
+        replies.slice(0, -1).some((e) =>
+          e.sessionId !== session || e.message?.model !== this.model || e.isApiErrorMessage === true
+        )
+      ) return;
+      event.marked = true;
+      const limit = savedLimit(last, session);
+      if (limit) this.reject(limit);
+    } catch { /* An uncorroborated placeholder remains uncertain. */ }
+  }
 
   started(): { sessionRef: string; model: string } | undefined {
     return !this.invalid && this.session && this.model && this.mainModel === this.model
@@ -165,11 +232,37 @@ export class ClaudeEvidence {
     }
     if (value.type === "assistant") {
       if (!this.session || this.resultSeen) this.invalid = true;
-      if (value.parent_tool_use_id != null) return;
+      if (value.parent_tool_use_id != null || value.isSidechain === true) return;
       if (value.session_id !== undefined && value.session_id !== this.session) {
         this.invalid = true;
       }
       const message = value.message as Record<string, unknown> | undefined;
+      if (message?.model === "<synthetic>") {
+        if (
+          this.synthetic || value.session_id !== this.session || !this.session ||
+          value.isApiErrorMessage === false
+        ) {
+          this.invalid = true;
+          return;
+        }
+        const marked = value.isApiErrorMessage === true;
+        this.synthetic = {
+          marked,
+          replies: this.replies,
+          uuid: typeof value.uuid === "string" ? value.uuid : undefined,
+        };
+        if (marked && value.error === "rate_limit" && value.quotaLimits !== undefined) {
+          this.reject(rejectedWindow(value.quotaLimits));
+        }
+        return;
+      }
+      // A subsequent genuine reply supersedes the earlier rejection.
+      if (this.synthetic && !this.synthetic.marked) this.invalid = true;
+      this.synthetic = undefined;
+      this.quota = undefined;
+      this.conflicting = false;
+      this.replies++;
+      if (value.isApiErrorMessage === true) this.invalid = true;
       if (!message || typeof message.model !== "string" || !message.model.trim()) {
         this.invalid = true;
       } else if (this.mainModel && this.mainModel !== message.model) {
@@ -179,6 +272,8 @@ export class ClaudeEvidence {
       }
     }
     if (value.type === "rate_limit_event") {
+      if (value.parent_tool_use_id != null || value.isSidechain === true) return;
+      if (this.resultSeen) this.invalid = true;
       const info = value.rate_limit_info as Record<string, unknown> | undefined;
       if (
         !this.session || value.session_id !== this.session || !info ||
@@ -186,13 +281,7 @@ export class ClaudeEvidence {
       ) {
         this.invalid = true;
       } else if (info.status === "rejected") {
-        this.quota = {};
-        if (
-          typeof info.resetsAt === "number" && Number.isFinite(info.resetsAt) &&
-          info.resetsAt > 0 && info.resetsAt <= 8640000000000
-        ) {
-          this.quota.resetAt = new Date(info.resetsAt * 1000).toISOString();
-        }
+        this.reject(rejectedWindow(info));
       }
     }
     if (value.type === "result") {
@@ -219,7 +308,8 @@ export class ClaudeEvidence {
 
   evidence(exitCode: number, expectedSession?: string): HandoffEvidence {
     if (
-      this.invalid || !this.session || !this.model || !this.mainModel ||
+      this.invalid || (this.synthetic && !this.synthetic.marked) || !this.session || !this.model ||
+      !this.mainModel ||
       this.model !== this.mainModel || (expectedSession && expectedSession !== this.session)
     ) {
       return this.partialEvidence(exitCode);
@@ -229,11 +319,19 @@ export class ClaudeEvidence {
 
   outcome(exitCode: number, expectedSession?: string): ClaudeOutcome {
     const evidence = this.evidence(exitCode, expectedSession);
+    const quota = this.resultSeen && !this.invalid && !this.conflicting &&
+        (evidence.reportedModel || (expectedSession && !this.mainModel)) &&
+        (!this.synthetic || this.synthetic.marked) &&
+        (!expectedSession || expectedSession === this.session)
+      ? this.quota
+      : undefined;
     return {
       evidence,
-      ...(this.quota && !this.invalid ? { quota: this.quota } : {}),
+      ...(quota ? { quota } : {}),
       ...(this.turn === "blocked" ? { permissionBlocked: true } : {}),
-      turn: this.quota && !this.invalid
+      turn: this.conflicting
+        ? "unknown"
+        : quota
         ? "blocked"
         : this.turn === "blocked"
         ? "blocked"
@@ -279,7 +377,7 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
   result.evidence.observedEffort = "unknown";
   result.evidence.observedUltracode = "unknown";
   if (result.quota && !result.evidence.reportedModel) {
-    return { evidence: result.evidence, turn: "blocked" };
+    return { ...result, turn: "blocked" };
   }
   if (result.evidence.sessionRef && result.evidence.reportedModel) {
     try {
@@ -290,7 +388,13 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
       );
       result.evidence.observedEffort = observed.effort;
       result.evidence.observedUltracode = observed.ultracode;
-      if (observed.effort === turn.effort && !(observed.ultracode === "on" && !turn.ultracode)) {
+      if (result.quota && turn.ultracode && observed.ultracode !== "on") {
+        result.evidence.observedEffort = "unknown";
+      }
+      if (
+        result.evidence.observedEffort === turn.effort &&
+        !(observed.ultracode === "on" && !turn.ultracode)
+      ) {
         return result;
       }
       return { ...result, turn: "unknown" };
@@ -298,6 +402,7 @@ export async function runClaudeTurn(turn: ClaudeTurn): Promise<ClaudeOutcome> {
       // Missing or malformed worker evidence is indeterminate.
     }
     return {
+      ...result,
       evidence: {
         exitCode: result.evidence.exitCode,
         sessionRef: result.evidence.sessionRef,
@@ -363,5 +468,6 @@ export async function collectClaudeTurn(
     return { evidence: observed.partialEvidence(status.code), turn: "unknown" };
   }
   const status = await child.status;
+  await observed.corroborate(Deno.env.get("HOME"));
   return observed.outcome(status.code, expectedSession);
 }
