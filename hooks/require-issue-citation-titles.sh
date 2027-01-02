@@ -60,7 +60,12 @@ tp="$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/null || tr
 NOTE_FILE=$(mktemp)
 trap 'rm -f "$NOTE_FILE"' EXIT
 
-if [ -n "$tp" ]; then
+# Claude Code writes the transcript asynchronously, so at Stop time it can still end at an earlier
+# message of the same turn. Grade the reply the payload carries whenever it is there.
+reply="$(printf '%s' "$input" | jq -r '.last_assistant_message | strings' 2>/dev/null || true)"
+if [ -n "$reply" ]; then
+  msg="$reply"
+elif [ -n "$tp" ]; then
   [ -f "$tp" ] || exit 0
   # Last genuine assistant transcript entry's text content, selected via
   # hooks/lib/select_transcript_entry.ts (excludes isSidechain and
