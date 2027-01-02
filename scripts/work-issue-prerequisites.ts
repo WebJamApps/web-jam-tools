@@ -124,18 +124,32 @@ async function checkExternal(ref: { repo: string; number: number }): Promise<voi
 export async function main(args: string[]): Promise<void> {
   if (
     !(["inspect", "assess"].includes(args[0]) && args.length === 3) &&
-    !(args[0] === "setup" && (args.length === 5 || args.length === 7) &&
+    !(["setup", "reassess"].includes(args[0]) && (args.length === 5 || args.length === 7) &&
       args[3] === "--assessment-id" &&
-      (args.length === 5 || args[5] === "--author"))
+      (args.length === 5 || (args[0] === "setup" && args[5] === "--author")))
   ) {
     throw new Error(
-      "Usage: work-issue-prerequisites inspect|assess owner/repo#issue target-owner/repo, or setup owner/repo#issue target-owner/repo --assessment-id ID",
+      "Usage: work-issue-prerequisites inspect|assess owner/repo#issue target-owner/repo, or setup|reassess owner/repo#issue target-owner/repo --assessment-id ID",
     );
   }
   const [action, rawRef, repository] = args;
   const ref = parseIssueRef(rawRef);
   issueKey({ repo: repository, number: 1 });
   const identity = await currentAssessmentIdentity();
+  if (action === "reassess") {
+    const { reassessClaim } = await import("../src/work-issue/reassess.ts");
+    await reassessClaim(
+      ref,
+      repository,
+      args[4],
+      identity,
+      currentAssessmentIdentity,
+      (commit, path) => githubSourceExists(repository, commit, path),
+      () => checkExternal(ref),
+    );
+    console.log("Dependent assessment refreshed for the unchanged starting commit.");
+    return;
+  }
   if (action === "setup") {
     if (args.length === 7 && args[6] !== identity.author) {
       throw new Error("The supplied author does not match the recorded working model");

@@ -102,6 +102,15 @@ deno task --config ~/WebJamApps/web-jam-tools/deno.json work-issue:prerequisites
 
 The command prints an attempt ID. Pass it to `handle-agy-tasks.sh --setup-only --assessment-id <ID> <Repo>#<number>` (and `--repo <target-repo>` when needed). Setup rechecks and consumes it under the ownership locks, verifies the assigned model and independent reviewer, and reports the isolated checkout, exact starting commit and draft target. A stale or used attempt requires a fresh assessment. A cross-repository-only starting point is held until its delivery condition is tracked. The assessed path currently supports `--setup-only`; headless and Director dispatch do not yet start dependent work through it.
 
+If evidence changes while the same session owns an existing dependent checkout, inspect and assess again. When the starting commit and prerequisite PR identity are unchanged, bind the fresh attempt under the ownership lock:
+
+```sh
+deno task --config ~/WebJamApps/web-jam-tools/deno.json work-issue:prerequisites reassess \
+  WebJamApps/<issue-repo>#<number> WebJamApps/<target-repo> --assessment-id <ID>
+```
+
+This verifies the current checkout, model, reviewer, draft target and external conditions. A moved starting commit or changed prerequisite identity remains held for recovery; this command does not change branches or retarget a draft.
+
 ## No-argument mode — auto-pick worklist based on agent surface
 
 Use this when Josh types `/work-issue` with no argument and names no issue. The worklist depends on the agent surface:

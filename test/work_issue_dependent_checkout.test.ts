@@ -9,6 +9,7 @@ import { createDependentCheckout } from "../src/work-issue/dependent_checkout.ts
 import { readStandaloneClaim } from "../src/work-issue/claims.ts";
 import { setupAssessedIssue, type SetupIdentity } from "../src/work-issue/standalone_setup.ts";
 import { guardDependentPublication } from "../src/work-issue/dependent_guard.ts";
+import { reassessClaim } from "../src/work-issue/reassess.ts";
 
 Deno.test("locked assessment starts one isolated child at the published commit and preserves parent", async () => {
   const root = await Deno.makeTempDir({ prefix: "dependent-checkout-" });
@@ -221,6 +222,84 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       Error,
       "evidence changed",
     );
+    const refreshedJudgment = { ...judgment, fingerprint: await prerequisiteFingerprint(changed) };
+    const newId = await saveAssessment(
+      root,
+      savedClaim!.session,
+      changed,
+      refreshedJudgment,
+      verify,
+    );
+    await reassessClaim(
+      target,
+      target.repo,
+      newId,
+      guardIdentity,
+      () => Promise.resolve(guardIdentity),
+      verify,
+      () => Promise.resolve(),
+      {
+        home: root,
+        stateDir,
+        fresh: () => Promise.resolve(changed),
+        guard: (path, branch, base, opts) =>
+          guardDependentPublication(path, branch, base, {
+            ...guardDeps,
+            ...opts,
+            fresh: () => Promise.resolve(changed),
+          }),
+      },
+    );
+    assertEquals((await readStandaloneClaim(stateDir, target))?.attempt, newId);
+    assertEquals(
+      Boolean(
+        await guardDependentPublication(checkout!, savedClaim!.branch!, "topic/parent", {
+          ...guardDeps,
+          fresh: () => Promise.resolve(changed),
+        }),
+      ),
+      true,
+    );
+    await assertRejects(
+      () =>
+        reassessClaim(
+          target,
+          target.repo,
+          newId,
+          { ...guardIdentity, session: "other-session" },
+          () => Promise.resolve({ ...guardIdentity, session: "other-session" }),
+          verify,
+          () => Promise.resolve(),
+          { home: root, stateDir, fresh: () => Promise.resolve(changed) },
+        ),
+      Error,
+      "not owned",
+    );
+    const moved = structuredClone(changed);
+    moved.candidate!.head = "a".repeat(40);
+    moved.pulls[0].head = "a".repeat(40);
+    const movedJudgment = {
+      ...judgment,
+      fingerprint: await prerequisiteFingerprint(moved),
+      inputs: judgment.inputs.map((input) => ({ ...input, commit: "a".repeat(40) })),
+    };
+    const movedId = await saveAssessment(root, savedClaim!.session, moved, movedJudgment, verify);
+    await assertRejects(
+      () =>
+        reassessClaim(
+          target,
+          target.repo,
+          movedId,
+          guardIdentity,
+          () => Promise.resolve(guardIdentity),
+          verify,
+          () => Promise.resolve(),
+          { home: root, stateDir, fresh: () => Promise.resolve(moved) },
+        ),
+      Error,
+      "Starting commit or prerequisite identity changed",
+    );
+    assertEquals((await readStandaloneClaim(stateDir, target))?.attempt, newId);
     await assertRejects(() => create(), Error, "claim needs reconciliation");
     await git(source, "switch", "dev");
     await Deno.writeTextFile(join(source, "base.txt"), "new dev\n");

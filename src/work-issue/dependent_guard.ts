@@ -87,6 +87,8 @@ export async function guardDependentPublication(
     history?: ReturnType<typeof openPrHistory>;
     pulls?: ReturnType<typeof githubPullRequests>;
     mode?: "author" | "review";
+    /** A freshly consumed record used only during locked reassessment. */
+    assessmentAttempt?: string;
   } = {},
 ): Promise<
   false | {
@@ -127,7 +129,11 @@ export async function guardDependentPublication(
   }
   const home = deps.home ?? Deno.env.get("HOME");
   if (!home) throw new Error("Home directory unavailable");
-  const saved = await readConsumedAssessment(home, claim.session, claim.attempt);
+  const saved = await readConsumedAssessment(
+    home,
+    claim.session,
+    deps.assessmentAttempt ?? claim.attempt,
+  );
   const ref = parseIssueRef(claim.issue);
   const fresh =
     await (deps.fresh ?? (() => readPrerequisites(githubPrerequisites(), ref, claim.repository)))();

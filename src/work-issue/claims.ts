@@ -157,6 +157,35 @@ export async function recordStandaloneCheckout(
   await Deno.rename(pending, path);
 }
 
+/** Replace only the assessment of the same claimed checkout while its ownership lock is held. */
+export async function replaceStandaloneAssessment(
+  stateDir: string,
+  issue: IssueRef,
+  session: string,
+  priorAttempt: string,
+  nextAttempt: string,
+): Promise<void> {
+  const current = await readStandaloneClaim(stateDir, issue);
+  if (
+    !current || current.state !== "checkout" || current.session !== session ||
+    current.attempt !== priorAttempt || !/^[0-9a-f]{32}$/.test(nextAttempt)
+  ) throw new Error("Standalone assessment owner changed");
+  const path = await pathFor(stateDir, issue);
+  const pending = path + "." + crypto.randomUUID() + ".tmp";
+  const file = await Deno.open(pending, { write: true, createNew: true, mode: 0o600 });
+  try {
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ ...current, attempt: nextAttempt }) + "\n",
+    );
+    let offset = 0;
+    while (offset < bytes.length) offset += await file.write(bytes.subarray(offset));
+    await file.sync();
+  } finally {
+    file.close();
+  }
+  await Deno.rename(pending, path);
+}
+
 async function allClaims(stateDir: string): Promise<StandaloneClaim[]> {
   const directory = join(stateDir, "standalone-claims");
   const claims: StandaloneClaim[] = [];
