@@ -795,7 +795,7 @@ for (const control of AGY_NEGATIVE_CONTROLS) {
     }, NEON_XHIGH));
 }
 // web-jam-tools#2153: the post-pr-comment rows of "Review form case list" in
-// publications/pr-review-2.14.0.md, as literal inputs. A comment
+// publications/pr-review.md, as literal inputs. A comment
 // carrying the review header is checked as a Step 4 follow-up; any other
 // comment is posted as before.
 const FOLLOW_UP_FORM_CASES: ReadonlyArray<readonly [string, string, string | null]> = [

@@ -10,8 +10,8 @@ metadata:
 
 **HARD GATE:** Do you have Josh's (or other human's) explicit approval to file THIS issue, in this session? If not, STOP and ask.
 
-Requirements: `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`.
-Read the relevant sections of this [shared design](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/design-issue-2.56.0.md)
+Requirements: `~/WebJamApps/web-jam-tools/publications/design-issue.md`.
+Read the relevant sections of this [shared design](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/design-issue.md)
 from the local checkout. If a section is missing, unreadable or conflicts with this skill, stop and tell Josh.
 
 ## Execution model
@@ -31,7 +31,7 @@ issue rather than switching.
 ## Why a skill AND a hook
 
 Allowed model-label combinations are set by
-`~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, "How the order is used".
+`~/WebJamApps/web-jam-tools/publications/model-tier-order.md`, "How the order is used".
 The filing tools apply that rule through `src/shared/model_label_rule.ts`, reading the vocabulary
 from `skills/fix-labels/model-labels.json`. The issue-create hook keeps its own check while the
 guard freeze stands; a parity test verifies that it agrees with the shared rule.
@@ -77,7 +77,7 @@ that's what following this skill prevents.
    web-jam-tools#265 exists because of: web-jam-tools#263 shipped with only a `bug` label and no
    model label, because the label was going to be "added later." Decide the label as part of
    deciding what the issue IS — before you write the body — using the triage table in
-   `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. That table owns routing by kind of work; do not keep another list here.
+   `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`. That table owns routing by kind of work; do not keep another list here.
 
    **A prompt that hands filing to another agent never names the label.** A session that sends a
    subagent to file an issue tells it to choose the label under this rule, and names the default
@@ -111,7 +111,7 @@ that's what following this skill prevents.
 
    When genuinely unsure between two tiers, say so in the issue body and use the model-label
    combinations in "How the order is used" in the tier-order design cited above.
-   Verify [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy) before creating an issue or changing its type or parent.
+   Verify [Epic hierarchy](../../publications/design-issue.md#epic-hierarchy) before creating an issue or changing its type or parent.
 3. **Draft acceptance criteria that let the issue CLOSE (Epics close when children close).**
    Concrete, checkable conditions — not a standing tracker that never resolves. A non-epic closes
    when its work is done; **an epic closes when its children close** (epics are not implementable

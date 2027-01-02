@@ -174,7 +174,7 @@ for (const [name, condition, action] of costCases) {
 
 Deno.test("agy models that ask nothing are pointed to, never restated", async () => {
   const block = instructionBlock(await readSkill(), "every other allowed agy model");
-  assertStringIncludes(block, "model-tier-order-1.32.0.md`, “The agy model guard”");
+  assertStringIncludes(block, "model-tier-order.md`, “The agy model guard”");
   for (const name of ["Argon", "Hydrogen", "Neon", "Carbon"]) {
     assert(!block.includes(name), `the no-question bullet restates ${name}`);
   }

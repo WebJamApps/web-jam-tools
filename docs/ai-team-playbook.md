@@ -8,12 +8,12 @@
 
 ## The team
 
-Josh owns decisions and approvals. Check the [active roster](../publications/model-tier-order-1.32.0.md#the-tier-order) and [models on hold](../publications/model-tier-order-1.32.0.md#models-on-hold) before assigning work.
+Josh owns decisions and approvals. Check the [active roster](../publications/model-tier-order.md#the-tier-order) and [models on hold](../publications/model-tier-order.md#models-on-hold) before assigning work.
 
 | # | Member | Where | Role | Best at | Task queue |
 |---|--------|-------|------|---------|------------|
 | 1 | **Josh** | Everywhere | Product Owner | Decisions, approvals, sending the actual emails, talking to venues, final say on every workflow checkpoint | — |
-| 2 | Coding and design models | Claude Code, Antigravity and Codex | Implementation, design and review | [Assignments and handoffs](../publications/model-tier-order-1.32.0.md#how-the-order-is-used) | GitHub issues and pull requests |
+| 2 | Coding and design models | Claude Code, Antigravity and Codex | Implementation, design and review | [Assignments and handoffs](../publications/model-tier-order.md#how-the-order-is-used) | GitHub issues and pull requests |
 | 3 | **Sonnet** *(web, claude.ai)* | Web browser | Data Annotation / General tasks | Used mostly by **Maria** for data annotation and general Claude tasks. (Josh's web Sonnet is limited access; see row 4 for Josh's phone expansion.) | — |
 | 4 | **Claude Mobile** *(Sonnet)* | Phone (Claude Android app) | Mobile Strategist / GitHub Agent | On-the-go reading, thoughtful drafting, planning. **Expanding**: GitHub interaction (issues, PRs) via GitHub remote MCP connector (web-jam-tools#179/#112); moving Drive items to trash (web-jam-tools#180). Drops task files at Drive root for laptop pickup. | `claude-sonnet-tasks.txt` |
 | 5 | **Gemini Mobile** | Phone (Gemini app) | Field Assistant | Voice Q&A, Calendar/Tasks entries, Maps, Hotels/Flights lookups, capturing notes during a venue phone call. Not agentic. | — |
@@ -22,7 +22,7 @@ Josh owns decisions and approvals. Check the [active roster](../publications/mod
 ### How work flows
 
 1. A task originates from Josh — either typed at the laptop, dropped via phone (Claude Mobile or Gemini Mobile), or surfaced by `/drive-cleanup` or `/memory-cleanup`.
-2. Choose the issue label from the [triage table](../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets).
+2. Choose the issue label from the [triage table](../publications/model-tier-order.md#triage-which-label-an-issue-gets).
 3. If it came from the phone, Claude Mobile drops a task file at Drive root (`for-opus-<name>.txt` or `for-agy-<name>.txt`). Next laptop session, `/drive-cleanup` picks it up, appends it to the Dropbox-resident canonical queue, then renames the Drive original to `processed-YYYY-MM-DD-<name>.txt`.
 4. The owning tier executes the issue and opens a draft PR. Follow [draft-pr](../skills/draft-pr/SKILL.md) for the base branch, issue links and who handles readiness. Only Josh merges.
 5. Josh approves at the checkpoints listed in the [Human-in-the-loop](#human-in-the-loop--where-josh-approves) section. Only then does the task close and the next one start.
@@ -32,11 +32,11 @@ Josh owns decisions and approvals. Check the [active roster](../publications/mod
 - **Josh handles all venue contact.** No AI emails or calls a venue directly.
 - **Reviews are lean, not rewrites.** When Opus reviews a draft, the job is to flag specific issues — not redo the work.
 - **Phone apps drop only at Drive root.** They can't target a folder. Cleanup is the laptop's job via `/drive-cleanup`.
-- Use the [tier order](../publications/model-tier-order-1.32.0.md#the-tier-order), [model names](../publications/model-tier-order-1.32.0.md#label-to-model-names) and [triage table](../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets) for assignment.
-- Automatic reviewer selection follows “How the order is used”, item 3, in `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. See [review workflow](../publications/pr-review-2.14.0.md#review-workflow) for the review itself.
+- Use the [tier order](../publications/model-tier-order.md#the-tier-order), [model names](../publications/model-tier-order.md#label-to-model-names) and [triage table](../publications/model-tier-order.md#triage-which-label-an-issue-gets) for assignment.
+- Automatic reviewer selection follows “How the order is used”, item 3, in `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`. See [review workflow](../publications/pr-review.md#review-workflow) for the review itself.
 - **Dispatch vs. inline — judge by output volume and duration, not by task category.** **Dispatch** to a Haiku/Sonnet subagent when the job is long-running or produces heavy tool output: test suites, builds, migrations, multi-file scans or edits, anything log-noisy. This keeps that output out of the Opus session's context, which is the scarce resource. **Do it inline** when it is a handful of commands with trivial output (a few lines) — e.g. pruning a merged branch, removing a stray worktree, one `gh issue view`. A cold subagent pays its own system prompt, tool schemas and briefing before running anything, and still returns a report into the Opus context; for a job this small that fixed cost exceeds the work itself. The purpose is saving money and context. **If applying the rule would cost more than ignoring it, the rule does not apply** — say so plainly rather than following it into the more expensive path.
 - **Credential & MCP Server Authorization:** See [cross-ai-rules.md](cross-ai-rules.md) for the operational hard rule requiring Josh's explicit authorization before connecting any new account, credential, or MCP server.
-- For a handoff, follow [Starting helpers](../publications/model-tier-order-1.32.0.md#starting-helpers).
+- For a handoff, follow [Starting helpers](../publications/model-tier-order.md#starting-helpers).
 - **The issue BODY is the spec agy reads — comments are for humans.** `handle-agy-tasks.sh` composes the Flash/agy prompt from the issue title + body, and (since web-jam-tools#154) also folds in the issue's comments (chronological, newest last, clearly delimited). Comments still aren't a substitute: fold every locked decision into the BODY before dispatching, or Flash may miss it. If the BODY still contains a `BLOCKED` / `DO NOT START` marker, the script refuses to dispatch and exits non-zero — clear the marker in the body first.
 - **Laptop Dropbox Scope & Security Guardrails:** See [cross-ai-rules.md](cross-ai-rules.md) for the canonical list of approved Dropbox folders, denied paths, and operational hard rules.
 
@@ -201,7 +201,7 @@ Several workflows are built around **Josh approving each step** before the next 
 | Add a Google Task from voice | Gemini Mobile |
 | Draft a pitch email or careful text | Claude Mobile (then review later from laptop) |
 | Take notes during a venue phone call | Gemini Mobile |
-| Assign coding, design or maintenance work | [Triage](../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets) and [work-issue](../skills/work-issue/SKILL.md) |
+| Assign coding, design or maintenance work | [Triage](../publications/model-tier-order.md#triage-which-label-an-issue-gets) and [work-issue](../skills/work-issue/SKILL.md) |
 | Modify, move, or delete a Drive file | Claude Code on laptop (Drive MCP) or the web Drive app |
 | Save something into a Drive folder | Don't do this on phone — use the laptop |
 

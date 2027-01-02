@@ -47,7 +47,8 @@ For Terra, stop before edits if the required launcher or comment recovery is una
   - On Claude Code, start it with the Agent tool, naming the model.
   - Codex: ask for a helper on the named model.
   - agy: the run stays in this session, on a model "The agy model guard" in
-    `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md` permits. A request
+    `~/WebJamApps/web-jam-tools/publications/model-tier-order.md` permits. Until
+    [agy repair helpers](./design.md#agy-repair-helpers) are built and enabled, a request
     for a helper on a different model ends the run before any edit, saying fix-pr never opens a
     second agy process or hands its push right to another conversation.
 - Edits: the edit gate in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`, section
@@ -138,7 +139,7 @@ Design section: "What happens when the operator types it".
       ```
 
    Inside it, rebase onto `origin/dev`, settle conflicts, bump the version again under “The version
-   check” in `~/WebJamApps/web-jam-tools/publications/pr-review-2.14.0.md`,
+   check” in `~/WebJamApps/web-jam-tools/publications/pr-review.md`,
    repair formatting, lint and tests, answer every Must Fix item, and
    apply every actionable Suggestion. A Suggestion that cannot be applied safely within scope stays
    unchanged, and the comment records it with the reason.

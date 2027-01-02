@@ -24,7 +24,7 @@ Then check the model labels ("Model Label Check & Approval") and follow "## Step
 
 ## Model Label Check & Approval
 
-Lanes and working-model tracking follow `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, "How the order is used" and "Issue labels follow the working model". If that path cannot be read, STOP and say so.
+Lanes and working-model tracking follow `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`, "How the order is used" and "Issue labels follow the working model". If that path cannot be read, STOP and say so.
 
 1. Read the issue's known model labels and determine the executing model; use "How the order is used" in the tier-order design above for the eligible coding lanes and Josh's choice of Fable. Unknown labels grant no eligibility.
 2. Execute directly in an eligible current session. Claude Code may delegate to an eligible labeled tier; Sonnet work selected within agy stays in agy ("Sonnet work inside agy" in the tier-order design), never an Anthropic-billed Claude Code helper. Keep every surface’s approval and helper-ancestry checks.

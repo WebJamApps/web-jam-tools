@@ -1,6 +1,6 @@
 # Designing and filing issues
 
-**WebJamApps · Public edition · 2.56.0 · December 31, 2026**
+**WebJamApps · Public edition · 2.57.0 · December 31, 2026**
 
 Use `/design-issue` to turn a problem into an approved design and a plan for GitHub issues.
 Use `/file-issue` to file one issue. Both paths apply the same checks before writing to GitHub.
@@ -235,49 +235,52 @@ later.
 
 ### A second model's review at Gate 1
 
-Every Gate 1 presentation by Opus or Astra ends with two numbered choices for Josh:
+Every Gate 1 presentation by an architect model — Opus, Astra or Neon — ends with three numbered choices for Josh:
 
 1. Approve the design.
-2. Have the other model review it first: Astra when Opus presents, Opus when Astra presents.
+2. Have the first other architect review it first: Astra when Opus presents, Opus when Astra presents, Astra when Neon presents.
+3. Have the second other architect review it first: Neon when Opus presents, Neon when Astra presents, Opus when Neon presents.
 
-The review is optional. It starts only when Josh picks it, and the reviewer never approves in his
-place. A Neon presentation carries no offer. Every later presentation, one after a review included,
-offers the same two choices. `deno task design:gate1` prints them when the session runs on Opus or
-Astra, so the offer does not rest on the agent remembering it.
+The review is optional. It starts only when Josh picks one of the two peer architects, and the reviewer never approves in his place. Every later presentation, one after a review included, offers the same three choices for the presenting architect. `deno task design:gate1` mints a unique `presentationId`, records `presentingModel` and `offeredReviewers` (`[r1, r2]`) in the Gate 1 record, and prints the three numbered choices when the session runs on Opus, Astra or Neon, so the offer does not rest on the agent remembering it.
 
-**The review is delegated.** The presenting session starts a new one-off run of the other model in
-the background, and tells Josh when it starts and when it ends. It never types the request into an
-open tab and never opens a terminal. The run is part of checking the design, not build work, so the
-rule that this skill never dispatches is untouched.
+**Enforcing the three choices across tools.** On Claude Code and Codex, the end-of-turn presentation hook (`hooks/lib/detect_missing_gate1_choices.ts`, `skills/design-issue/SKILL.md` and `test/gate1_review_choices_hook.test.ts`) requires all three numbered choices for Opus (Astra, Neon) and Astra (Opus, Neon). On agy, blocking `Stop` hooks are not supported to hold a turn open (see the hooks design); therefore Neon’s three-choice presentation is enforced through `deno task design:gate1` printing the exact choices and recording `offeredReviewers: ["astra", "opus"]`, `skills/design-issue/SKILL.md` instructing Neon to emit them verbatim, and the approval/review choice parser below enforcing the distinction at command time.
 
-`deno task design:peer-review <doc.md> --run <run-id>` does it on both tools. It takes the presenting
-model from the session's own record, picks the other one, and starts it with leave to read files and
-nothing else: Codex in its read-only mode, Claude Code with only its reading tools. It passes full
-paths to the design and the repository. It **refuses** when the session runs on another model, when
-the document is not the one last presented, or when the document or the run record cannot be read.
-When the other model has no allowance left, its run fails or its findings file is empty, the command
-fails with the reason, the presenting session says so, and Josh can still approve or ask for changes.
-Before starting the reviewer it compares the file with the fingerprint in the active presentation.
-A mismatch stops the review. It checks both again when the reviewer returns. A change during the
-review leaves the findings attached to the older copy. Present the new copy through Gate 1 and
-offer the choice again. A new review requires a new request from Josh.
+**Distinguishing approval from a reviewer selection.** Neither `deno task design:gate1-approve` nor `deno task design:peer-review` may match part of a message or treat a reviewer selection (`2` or `3`) as approval. Both read the attributed human turn strictly after the active presentation’s `presentedAt`, bound to `(documentPath, presentationId, fingerprint, runId, presentingModel, offeredReviewers)`, and enforce this closed table:
 
-**What the reviewer is asked.** To read the presented document, with the sections changed since its
-last approval named, and what Josh asked for; to list each problem it can support from the text or
-the code; and to change nothing.
+| Josh's reply (after `presentedAt`) | Required outcome |
+|---|---|
+| `1` | Approves the active presentation only; never launches a reviewer. |
+| `2` | Authorizes only `offeredReviewers[0]` in `design:peer-review`; refused by `design:gate1-approve`. |
+| `3` | Authorizes only `offeredReviewers[1]` in `design:peer-review`; refused by `design:gate1-approve`. |
+| `2 and 3` | Ambiguous / multiple selection; refused by both commands until Josh picks one reviewer at a time. |
+| `Do not approve` (or any negated / mixed reply) | No approval; refused by `design:gate1-approve`. |
+| `Have Neon review it first` (naming an offered reviewer) | Authorizes only that named offered reviewer in `design:peer-review`; refused by `design:gate1-approve`. |
+| A previous presentation's `1` (before `presentedAt`) | No authority over the active presentation; refused. |
 
-**What comes back.** The findings come back in
-`~/.claude/state/design-gate1/runs/<run-id>/reviews/<document>-<number>.md`, one file per review.
-The presenting session checks each finding against the design and the code and corrects the design
-where the finding is right. It tells Josh what the reviewer found, which parts of the design it
-corrected, and which findings it set aside and why. A corrected design is presented again and needs
-a fresh approval, as "The Gate 1 record" sets.
+A reviewer’s output never acquires approval authority.
 
-**Check both directions.** Use a disposable design with a contradiction and a marked file the
-reader must leave untouched. From each presenting tool run the shared task, check the findings,
-verify that the reviewer cannot write and compare the files. Check an exhausted allowance, an
-empty report and a change before or during review. The Codex trial exercises the Deno entry
-point. A launch refusal leaves Josh's decision open.
+**The review is delegated.** The presenting session starts a new one-off run of the chosen other architect in the background, and tells Josh when it starts and when it ends. It never types the request into an open tab and never opens a terminal. The run is part of checking the design, not build work, so the rule that this skill never dispatches is untouched.
+
+`deno task design:peer-review <doc.md> --run <run-id> --reviewer <astra|opus|neon>` runs across all three tools. It reads the presenting model from the session's own record, verifies Josh's attributed turn authorized that `--reviewer`, refuses self-review, a non-architect presenting model, an unknown reviewer, a closed run, or a superseded presenting session, and serializes concurrent reviewer launches per `(runId, docHash)` under a lock. Before launch it checks that the document’s fingerprint and active `presentationId` match the Gate 1 record, and verifies each provider's read-only enforcement is installed and active:
+
+- **Astra (Codex):** `codex exec -m gpt-6.3-astra --effort high -s read-only -C <repo-dir> --add-dir <design-dir> -o <findings-file>`, permitting read-only inspection commands while Codex's read-only sandbox rejects all filesystem writes; verify executing model from session metadata and require exit 0 with non-empty findings.
+- **Opus (Claude Code):** `claude -p --model claude-opus-5-6 --allowedTools Read,Grep,Glob --add-dir <repo-dir> --add-dir <design-dir>`, capturing stdout to a private temp file and atomically writing `<findings-file>` only on exit 0 with non-empty findings and verified executing Opus model (`src/director/claude.ts`).
+- **Neon (agy):** `agy --no-server --sandbox --disable-slash-commands --model gemini-4-neon-high --add-dir <design-dir> --add-dir <repo-dir> --print=...` launched with an explicit minimal environment allowlist (preserving credential isolation and never leaking into `scripts/handle-agy-tasks.sh`) containing `WJT_PEER_REVIEW_READONLY=1`, capturing stdout atomically to `<findings-file>` on exit 0 with non-empty findings and verified `gemini-4-neon-high` identity. Using `--no-server` isolates the embedded server to that single invocation so concurrent shared-server agy sessions are unaffected. Before launching Neon, `design:peer-review` verifies that `~/.gemini/config/hooks.json`, `hooks/agy-hook-shim.sh` and `hooks/agy-skill-run-hook.sh` carry the active read-only fence (refusing to launch if missing or obsolete).
+
+**Enforced fail-closed read-only fence on agy.** Do not rely on the read-only options of `agy` itself. Both `hooks/agy-hook-shim.sh` (`hooks/lib/agy_hook_shim.ts`, evaluated on the original native `toolCall.name` **before** ordinary matcher filtering) and `hooks/agy-skill-run-hook.sh` enforce `WJT_PEER_REVIEW_READONLY=1` under `hooks/lib/run_hook.sh --group safety` (never `--group workflow`):
+
+- Only native `read_file` and `view_file` may proceed, and permitted reads continue through all applicable safety guards (including `block-personal-numbers-read.sh` and `block-private-folder-read.sh`).
+- Every other native tool (`write_file`, `edit_file`, `run_command`, `call_mcp_tool`, `invoke_subagent`, `swarm`, `run_workflow`, `schedule`, etc.), any malformed or unparseable payload, any missing tool name, any checker error and any timeout hard-deny with `{"decision":"deny",...}`.
+- `hooks/agy-skill-run-hook.sh` checks `WJT_PEER_REVIEW_READONLY=1` first and immediately returns `{"decision":"deny",...}` (failing closed on error, never falling back to `allow` or rewriting `CommandLine`).
+- Keep Neon disabled as a `design:peer-review` target until a live disposable probe with the complete installed hook chain proves that the fence blocks `write_file` and `run_command` (across an open skill run, an unrecognized skill run and a malformed skill-run context) while reading both a Dropbox design document and a repository file cleanly and leaving concurrent shared-server agy sessions unaffected.
+
+**Integrity, rechecks and findings storage.** Allocate each findings file exclusively (`createNew`) with monotonic numbering at `~/.claude/state/design-gate1/runs/<run-id>/reviews/<document>-<number>.md`. When the chosen reviewer has no allowance left, its run fails, or its findings file is empty, the command fails with the reason, leaves no partial findings file, the presenting session says so, and Josh can pick the other architect, ask for changes, or approve. Before and after the reviewer runs, compare both the document's SHA-256 fingerprint, its `mtime`/size metadata, and the Gate 1 record's active `presentationId`: if another presentation occurred (even with identical content) or the file changed during review (even if later reverted to the original content), attach the findings only to the superseded presentation and require a fresh Gate 1 presentation and three-choice offer before approval.
+
+**What the reviewer is asked.** To read the presented document, with the sections changed since its last approval named, and what Josh asked for; to list each problem it can support from the text or the code; and to change nothing.
+
+**What comes back.** The presenting session checks each finding against the design and the code and corrects the design where the finding is right. It tells Josh what the reviewer found, which parts of the design it corrected, and which findings it set aside and why. A corrected design is presented again and needs a fresh approval, as "The Gate 1 record" sets.
+
+**Check all six architect directions.** Use a disposable design with a contradiction and a marked file the reader must leave untouched. From each presenting architect (Opus, Astra, Neon) test launching each of the other two architects through the shared task, check the findings, verify that every reviewer cannot modify files (including Neon's hard-denial of both `write_file` and `run_command` through the full installed hook chain and Codex/Claude write rejection), and compare the files. Check choice-vs-approval disambiguation, self-review refusal, closed-run/superseded-session refusal, concurrent launch locking, re-presentation with identical content, mid-review edit-and-revert, an exhausted allowance, an empty report and a change before or during review. The Codex trial exercises the Deno entry point. A launch refusal leaves Josh's decision open.
 
 ### The Gate 1 record
 
@@ -448,7 +451,7 @@ design document that needs it names the master and the section, and never restat
 body, not in its tool-by-tool table, not in its premises. Guard and hook behaviour on every tool is
 owned by `~/Dropbox/web-jam-llms/AI_Misbehaves/hooks-design-2026-09-15.md`; how the filing tools apply
 the model-label policy, and everything the two skills themselves do, by this document; the
-model-label policy itself by [Model tier order](model-tier-order-1.32.0.md).
+model-label policy itself by [Model tier order](model-tier-order.md).
 Before a run writes a rule into a document, it searches the other design documents for the same
 rule; where one already states it, the run revises it there and points at it, and where two
 documents already state it, the run keeps one as the master, turns the other into a pointer, and
@@ -1003,7 +1006,7 @@ GitHub-write guards design (`~/Dropbox/web-jam-llms/AI_Misbehaves/github-write-g
 "Filing from an Antigravity helper") owns parent approval-token binding on agy.
 
 A session already running on an everyday-lane or shared-lane coding model (see
-[How the order is used](model-tier-order-1.32.0.md#how-the-order-is-used)) files directly with no
+[How the order is used](model-tier-order.md#how-the-order-is-used)) files directly with no
 self-delegation. The filing agent receives the approved plan and its
 design paths. It files and reports.
 
@@ -1429,7 +1432,7 @@ the plan table is the gate, so a wrong call is caught there.
 
 ### Sizing
 
-A non-epic issue takes its model label from the [triage table](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets), which names the label
+A non-epic issue takes its model label from the [triage table](model-tier-order.md#triage-which-label-an-issue-gets), which names the label
 for each kind and size of work; this document does not restate that table. Sizing is governed by the
 reviewer's burden in one sitting rather than raw file count. An issue is sized correctly when all
 of these hold: one repository; one layer, frontend or backend, not both; roughly 600 changed lines
@@ -1470,7 +1473,7 @@ acceptance criteria enumerate every adversarial input case the fix has to handle
 "handle edge cases," the actual list. Where that list splits along tested behaviors, file one issue
 per behavior, each with its own closed case list. Where the fix is a single, non-decomposable
 change whose case list cannot be pinned down at design time, file it under the row for coding whose
-case list cannot be closed in [the triage table](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets)
+case list cannot be closed in [the triage table](model-tier-order.md#triage-which-label-an-issue-gets)
 instead, and say why it could not be split.
 
 **A case list counts as closed only when it enumerates input strings, never categories.** The rule
@@ -2096,7 +2099,7 @@ Chrome presentation. The case list is in "Case Lists" under "Chrome launch detac
 
 ### The model-label rule
 
-[How the order is used](model-tier-order-1.32.0.md#how-the-order-is-used) defines the permitted
+[How the order is used](model-tier-order.md#how-the-order-is-used) defines the permitted
 model-label sets and what work each single label permits. This
 document designs how the filing tools apply that policy, not a second policy list. The shared
 module `src/shared/model_label_rule.ts` provides two readers:
@@ -2122,7 +2125,7 @@ its widening is sequenced with the shared policy before a plan depends on newly 
 - **The high-consequence floor check.** `src/shared/model_label_rule.ts` exports a deterministic
   floor check (`highConsequenceFloorViolation`) called by `design:lint-plan`, `design:file-plan`,
   and `create-issue` to enforce the top-lane path, size, lower-lane refusal, and required-lane rules
-  defined in [Triage](model-tier-order-1.32.0.md#triage-which-label-an-issue-gets).
+  defined in [Triage](model-tier-order.md#triage-which-label-an-issue-gets).
   - The check inspects a non-Epic coding row or issue's `Size` estimate, title prefix, and
     `## Files changed` section against the high-consequence criteria in the tier-order design,
     refusing any lower-lane label set and naming the triggering path or size. Human-only manual
@@ -2498,7 +2501,7 @@ the skill-body checker lints every skill, not just these two, so it lives in `sr
 | `deno task design:gate1-approve <doc.md> --reply <text>` | The run holding Gate 1 approval only in a conversation that compaction can drop. Records Josh's approving reply verbatim against the fingerprint of the document he approved; refuses with no open record, a changed document, an empty reply, a reply not found in Josh's own turns of the approving session, or an unreadable record, document or transcript. Stores the document's premise rows as approved, and its count of decision-record rows. Resets the document's record of worked content to the approved document's items, per "Keeping worked content". |
 | `deno task design:gate1-adopt <doc.md> --reply <text>` | Re-proving every premise of a document Josh approved before premise rows were kept, the first time it is revised. Stores the document's current premise rows, with their existing dates, against Josh's reply recorded verbatim; refuses when rows are already stored, on an empty reply, on a missing or malformed premises table or date, or on an unreadable record or document. Does not approve Gate 1. |
 | `deno task design:gate1-status <doc.md>` | The run trusting its own compaction summary about where Gate 1 stands. Prints not presented, open, approved with the quoted reply, or changed since approval. |
-| `deno task design:peer-review <doc.md> --run <run-id>` | Typing a review request into another tab by hand. Runs "A second model's review at Gate 1" and prints the path of the findings file. |
+| `deno task design:peer-review <doc.md> --run <run-id> --reviewer <astra\|opus\|neon>` | Typing a review request into another tab by hand. Runs "A second model's review at Gate 1" across all three architects and prints the path of the findings file. |
 | `deno task design:run finish --run <run-id>` | Remembering what was put off while a design was open. Closes the run and prints the queue of "Work that arrives during a run". |
 | `deno task design:approve-removal <doc.md> --item <text> --reply <text> --session-id <id>` | An agent deciding on its own that worked content can go. Records Josh's approval to remove one item the document's record holds, only when the reply appears word for word in one of his own turns of that session; refuses an item the record does not hold, a reply found anywhere else, and an unreadable record or transcript, per "Keeping worked content". |
 | `deno task design:lint-doc <doc.md>` | The agent policing its own design document for a status line, a gate or approval marker, a done-declaration, revision narration, and bare decision labels. Also fails a document with no `Both surfaces` section, an invalid `Load-bearing premises` table, or an invalid revision metadata table when present. See "Source addresses and inline examples" for the `no-revision-narration` check. A banned phrase that a document is quoting rather than using is a mention, not a violation. Also fails a document carrying an issue/PR citation anywhere other than the revision-tracking table or a verbatim quote block; a `#` code used as a colour value — right after `="` or `='` in an attribute, or after a colon in a style — is a colour, never a citation, while the same code in prose is still refused (case list in "Case Lists"). Reads the document's Gate 1 record to tell a premise row Josh already approved from one that is new or changed: a row dated before the presenting day passes only on an exact match with a stored row, and a record that cannot be read refuses. Fails a document whose revision table is not its first section, and a document whose "Where Things Live" names a front-end repository without the section "Screens and mockups" requires. Fails a body path "Where Things Live" does not cover, per "Paths the design names", a dated runbook filename in the body, per "Dated runbook names refused before filing", a new history row that names no section, and a newest revision summary carrying code-review tokens outside quoted headings, per "History tables point at the body". Fails a document whose "Load-bearing Premises" table carries no row whose proof holds a `deno task design:search-rulings` command with a non-empty double-quoted term, per rule 7 of the "Decision-Readiness Rule". Fails a design in the Access Controls folder with no ways-in section, and a ways-in row anywhere whose proof is neither the listing command nor Josh's word, per "Ways in to what a design protects". Fails a body sharing a run of 12 or more words with another design document's body, per "One document owns each rule". Adds the document's headings, list items and decision rows to its record each time it runs, per "Keeping worked content". |
@@ -2654,7 +2657,7 @@ How each mechanism in this document works on each tool:
 | The permission-prompt count announcement | prose only — the run's own accounting before its first write | identical; skill-body prose is not surface-specific | identical; skill-body prose is not surface-specific |
 | The Gate 1 record (`design:gate1`, `design:gate1-approve`, `design:gate1-status`) and its check in `design:lint-plan` | `deno task` entries reading and writing one JSON file per design document under `~/.claude/state/design-gate1/` | identical — the same `deno task` entries run through agy's shell tool and read and write the same file; no hook is involved, so no shim translation is needed | identical — the same `deno task` entries read and write the same file as the same user; writing under `~/.claude/state/design-gate1/` from Codex's shell tool needs the full-access sandbox setting the Codex installer writes |
 | [Skill designs at Gate 2](#skill-designs-at-gate-2) | The design session uses the shared plan checks, isolated draft workflow and verified move. | Same steps in the agy session, using the shared tasks and draft helper. | Same steps in the Codex session. Only issue filing goes to the filing helper. |
-| A second model's review (`design:peer-review`) | Opus presents and Astra reviews, through a one-off Codex run | No offer: the issue names Opus and Astra only | Astra presents and Opus reviews, through a one-off Claude Code run |
+| A second model's review (`design:peer-review`) | Opus presents and offers Astra (one-off read-only Codex run) or Neon (one-off `agy` run fenced by `hooks/agy-hook-shim.sh`) | Neon presents and offers Astra (one-off read-only Codex run) or Opus (one-off read-only Claude Code run); when acting as reviewer, `hooks/agy-hook-shim.sh` hard-denies all tools except `read_file`/`view_file` | Astra presents and offers Opus (one-off read-only Claude Code run) or Neon (one-off `agy` run fenced by `hooks/agy-hook-shim.sh`) |
 | Work that arrives during a run (`queue.md`, `design:run finish`) | the session writes the queue file and the same `deno task` closes the run | identical | identical |
 | Removing the history (`design:drop-history`) | a `deno task` entry editing the design documents under `~/Dropbox/web-jam-llms` | identical — the same `deno task` entry | identical — the same `deno task` entry |
 | Checking the other designs (`design:gate1 --changed`, `design:sweep-note`) | `deno task` entries searching the design documents and writing the result into the Gate 1 record | identical — the same `deno task` entries and record | identical — the same `deno task` entries and record |
@@ -2808,7 +2811,7 @@ the day its check last ran.
 | A Gate 1 record is found by the document's absolute path, so a renamed document has no record until the record moves | Read `hashDocPath` in `src/design-issue/gate1_record.ts`, lines 74 to 77: the record's file name is the SHA-256 of the absolute path | 2026-10-10 |
 | The tooling already recognises a design document whose name has no date | Read `src/design-issue/gate1.ts`, line 486: a name counts as a design document when it contains `-design-` or ends with `-design.md` | 2026-10-10 |
 | The renderer writes a version and date line under the title of every rendered design document today | Read `scripts/render_design_doc.ts`, lines 352 to 374, and searched the five documents rendered on 2026-10-10: the script writes a `Version:` span and a `Revised:` span from the newest row of the revision table, and all five rendered pages carry both | 2026-10-10 |
-| The tier-order design labels guard, hook and matcher work, and code that writes outside the repository, `Sol` or `Sonnet`, and keeps one Flash level | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`: the table under "Triage: which label an issue gets" gives "Logic- and safety-heavy coding" the label `Sol` or `Sonnet`; the definition beside it lists a change to "a guard, hook, matcher, filter, regular expression or permission rule" and code that "sends, writes or deletes something outside the repo"; and "One Flash level" says the medium level is retired | 2026-10-10 |
+| The tier-order design labels guard, hook and matcher work, and code that writes outside the repository, `Sol` or `Sonnet`, and keeps one Flash level | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`: the table under "Triage: which label an issue gets" gives "Logic- and safety-heavy coding" the label `Sol` or `Sonnet`; the definition beside it lists a change to "a guard, hook, matcher, filter, regular expression or permission rule" and code that "sends, writes or deletes something outside the repo"; and "One Flash level" says the medium level is retired | 2026-10-10 |
 | The rendered page pages every table today, at 5 rows with sizes 5, 10, 25 and All, shows rows in the order the file holds them, and prints every row | Read `scripts/render_design_doc.ts` on `dev` at `fd7f6d5`: the table script sets `DEFAULT_PAGE_SIZE = 5` and `sizeOptions = ["5", "10", "25", "All"]` and skips a table with 5 rows or fewer; the table builder at lines 425 to 453 writes body rows in file order; and the `@media print` block hides the pager and shows every hidden row | 2026-10-10 |
 | The document checker fails a revision table written newest first in the file | Read the order check in `src/design-issue/lint_doc.ts` on `dev` at `fd7f6d5`, lines 1027 to 1059: it compares each row's version and date with the next row's and reports "rows must run oldest to newest" | 2026-10-10 |
 | Twelve design documents carry a revision table, and the Gate 1 records of nine of them still match the file as it stands | Searched every `*-design*.md` under `~/Dropbox/web-jam-llms/` for the revision table's heading and ran `deno task design:gate1-status` on each match: twelve files; nine records match their file, this document's record does not, and two files have no record | 2026-10-10 |
@@ -3009,7 +3012,7 @@ the day its check last ran.
 | A lock file lists the commands each top-level package installs under its `bin` entry | Read web-jam-back's `package-lock.json` on `dev`: `lockfileVersion` 3; `packages["node_modules/vitest"].bin` is `{"vitest": "vitest.mjs"}`, `packages["node_modules/typescript"].bin` is `{"tsc": "bin/tsc"}`, and it holds no `node_modules/mocha` record | 2026-11-27 |
 | `npm t` runs the `test` script, `npm run-script` is `npm run`, and `deno task` takes `--config`, `-c` and `--cwd` with a value before the task name | `npm help test` lists aliases `tst, t`; `npm help run-script` lists `run-script, rum, urn`; `deno task --help` on deno 2.9.8 lists `--cwd <VALUE>` and `-c, --config <VALUE>` | 2026-11-27 |
 | `deno task edit-issue` already reads an issue's current body before it replaces it, and refuses when it cannot | Read `scripts/edit-issue.ts` on `dev` at `ebad70de`, lines 505 to 522: it runs `gh issue view <issue> --json body`, throws "could not read the current issue body" on a failure, and passes the current body to `checkDesignBody(bodyText, parsed.body)` | 2026-11-27 |
-| The setup-argument bug found beside this one is already designed in the tier-order design | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, revision 1.18.0, "Issue labels follow the working model": its "Setup command arguments" bullet has the setup script read its flags in any order, refuse an unknown flag, an empty value or a stray argument, show `--author` in its usage line, and the work-issue skill show the full Claude Code setup call, with a ten-row literal table | 2026-11-27 |
+| The setup-argument bug found beside this one is already designed in the tier-order design | Read `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`, revision 1.18.0, "Issue labels follow the working model": its "Setup command arguments" bullet has the setup script read its flags in any order, refuse an unknown flag, an empty value or a stray argument, show `--author` in its usage line, and the work-issue skill show the full Claude Code setup call, with a ten-row literal table | 2026-11-27 |
 | No earlier ruling covers checking an issue's test commands against its repository | `deno task design:search-rulings "test runner"` printed `Task not found: design:search-rulings` on `dev` at `ebad70de`, so ran `grep -rn --include='*.md' -i -E '^\|.*(test runner\|how to test locally\|npm script\|package\.json\|vitest\|mocha).*\|'` over every theme folder of `~/Dropbox/web-jam-llms` except `claude-backup`, `resume-records`, `financial` and `songwriting`: the hits are premises that name a `package.json`, version-check cases in the draft-pr design and plan rows, none a ruling on this; the personal-numbers guard refused to read `songwriting` | 2026-11-27 |
 | No design claims `src/shared/test_commands.ts`, `src/shared/` or `scripts/edit-issue.ts` | Ran `grep -n 'Implemented in'` over the Markdown files of every readable theme folder of `~/Dropbox/web-jam-llms`: only the draft-pr and CircleCI pull-request checks designs name files under `scripts/`, and neither names these | 2026-11-27 |
 | The required skill opener trips the shared checker with different design paths | Ran the whole-file CLI against the live design library in an isolated repository for fix-pr and a second skill named example. Both exited 1 and reported the same 16 words in this design. The shared extractor processes both the indexed design and the checked file. | 2026-11-29 |
@@ -3071,6 +3074,8 @@ the day its check last ran.
 | The other readers need the same set of design paths. | Searched `src/design-issue/` at `db054158`. `check_copies.ts` lists designs under the root, `sweep_other_designs.ts` searches it, `lint_doc.ts` uses the root for comparisons and `rename_doc.ts` resolves documents for renaming. The shared location rule must reach all four before a move. | 2026-12-24 |
 | Filing treats a position as an issue. | At `db054158`, `src/design-issue/plan_table.ts` reads table rows, `lint_plan.ts` takes design paths for approval, and `file_plan.ts` resolves child positions and compares the body's design with the supplied path. A draft belongs outside the issue table. | 2026-12-24 |
 | The existing draft workflow accepts an unnumbered branch. | At `db054158`, `scripts/create-draft-pr.sh` derives an issue from a numbered branch or an explicit argument. It accepts a branch without an issue and has an update mode for an existing PR. Independent review still uses the guarded review command. | 2026-12-24 |
+| `agy` can run Neon once with `--no-server` and `--model gemini-4-neon-high`, and passes that process’s environment to its tool hooks. Its own read-only options are not enough for a peer review. | Ran disposable live probes of the print mode, the offered read-only options and a recorded environment value. The result is the hook fence in [A second model's review at Gate 1](#a-second-models-review-at-gate-1). The combined probe of the installed hooks remains a gate before Neon can be a reviewer. | 2026-12-31 |
+| The installed Gate 1 tools predate the three reviewer choices. | Read the approval, choice-check and reviewer-launch code and compared it with [A second model's review at Gate 1](#a-second-models-review-at-gate-1). That section sets what each of them must do. | 2026-12-31 |
 
 
 ---
@@ -3081,7 +3086,7 @@ the day its check last ran.
 - A proposed revision to a published skill uses `~/.claude/state/design-gate1/runs/<run-id>/skills/<name>/design.md` and the adjacent `design.html` preview. The superseded Dropbox documents go to the operating system's trash through `gio trash`.
 - The shared path and issue checks live in `src/shared/design_body.ts` and `src/create-issue/lib.ts`. The skills check lives in `src/skills-lint/lint_skills.ts`.
 - The run inventory, revision associations and pending presentation live in `~/.claude/state/design-gate1/runs/<run-id>/run.json`. Each build-check measurement lives in `~/.claude/state/design-gate1/runs/<run-id>/measurements/<check-id>.json`.
-- Work put off during a run lives in `~/.claude/state/design-gate1/runs/<run-id>/queue.md`, and each second model's findings in `~/.claude/state/design-gate1/runs/<run-id>/reviews/<document>-<number>.md`.
+- Work put off during a run lives in `~/.claude/state/design-gate1/runs/<run-id>/queue.md`, and each second model's findings in `~/.claude/state/design-gate1/runs/<run-id>/reviews/<document>-<number>.md`. The fail-closed read-only Neon peer-review fence lives in `hooks/agy-hook-shim.sh`, `hooks/lib/agy_hook_shim.ts`, `hooks/agy-skill-run-hook.sh` and `hooks/lib/run_hook.sh` (`--group safety`, activated by `WJT_PEER_REVIEW_READONLY=1` under `agy --no-server`, with existing read guards `block-personal-numbers-read.sh` and `block-private-folder-read.sh` intact and `scripts/handle-agy-tasks.sh` isolated from the flag, plus `docs/agy-hooks.md` and `src/director/claude.ts` for provider model verification). Choice-vs-approval verification lives in `src/design-issue/gate1_reply.ts`, and the end-of-turn presentation check lives in `hooks/lib/detect_missing_gate1_choices.ts` and `test/gate1_review_choices_hook.test.ts`.
 - The skills: `skills/design-issue/SKILL.md` and `skills/file-issue/SKILL.md` in `WebJamApps/web-jam-tools`, installed to all three surfaces from the canonical clone at `/home/example/WebJamApps/web-jam-tools`.
 - Work-issue design lists the worker’s skill and setup files in “Where things live”.
 - The design-run helpers: `src/design-issue/`, `src/create-issue/`, and `hooks/lib/detect_duplicate_issue.ts`, with `deno task` entries in `deno.json`.
@@ -3094,7 +3099,7 @@ the day its check last ran.
 - The merge workflow that sets `Workflow Status`: `.github/workflows/issue-status-on-merge.yml` in each active repository.
 - The `Workflow Status` and `Priority` issue fields: the WebJamApps organization's issue fields, listed by `gh api orgs/WebJamApps/issue-fields`.
 - The personnel names and repository selection live in `skills/fix-labels/labels.yaml`. The label comparison and model list generation use `src/fix-labels/diff.ts`. The generated personnel list is `skills/fix-labels/personnel-labels.json`. The active inventory is `src/shared/repos.ts`.
-- The model-label rule's shared check and plan-cell reader: `src/shared/model_label_rule.ts`, reading the model-tier list from `skills/fix-labels/model-labels.json`; the rule itself is set by the tier-order design at `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`.
+- The model-label rule's shared check and plan-cell reader: `src/shared/model_label_rule.ts`, reading the model-tier list from `skills/fix-labels/model-labels.json`; the rule itself is set by the tier-order design at `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`.
 - The rendered Gate 2 plan: an HTML file beside the plan file, `~/Dropbox/web-jam-llms/<Theme>/<plan>.html`.
 - Codex's links to the skills: `~/.codex/skills`, and Codex session transcripts read for Gate 1 and removal verification: `~/.codex/sessions`.
 - Claude Code session transcripts read for Gate 1 and removal verification: `~/.claude/projects/`.
@@ -3234,6 +3239,7 @@ disappears.
 | 2.54.0 | 2026-12-24 | Josh’s Director request | The issue links need no special Codex permission. Keep the explanation of command rules in one place. | Modified: [Blocked-by links on existing issues](#blocked-by-links-on-existing-issues), [Both Surfaces](#both-surfaces), [Load-bearing Premises](#load-bearing-premises) |
 | 2.55.0 | 2026-12-24 | [design issue gate 1 optional review by AI](https://github.com/WebJamApps/web-jam-tools/issues/2531) | Josh wants the choice of a second model's opinion on a design before he approves it. Other work also kept pulling a run away from its design, and another agent's message could pass as his approval. Josh wants the skill and its design to change together when he approves the plan. | Added: [Skill designs at Gate 2](#skill-designs-at-gate-2), [A second model's review at Gate 1](#a-second-models-review-at-gate-1), [Work that arrives during a run](#work-that-arrives-during-a-run), Modified: [Phase 2 — The Issue Plan](#phase-2-the-issue-plan), [The Gate 1 record](#the-gate-1-record), [Helper Scripts](#helper-scripts), [Both Surfaces](#both-surfaces), [Load-bearing Premises](#load-bearing-premises), [Where Things Live](#where-things-live) |
 | 2.56.0 | 2026-12-31 | Epic hierarchy | Keep independent work separate and prevent an Epic from becoming another issue’s child. | Added: [Epic hierarchy](#epic-hierarchy), Modified: [Epic or Flat](#epic-or-flat), [Priority Levels](#priority-levels), [Epics, repositories and sub-issues](#epics-repositories-and-sub-issues), [Priority eligibility cases](#priority-eligibility-cases), [Load-bearing Premises](#load-bearing-premises) |
+| 2.57.0 | 2026-12-31 | [Design workflow: offer peer review and keep approvals with the person who decides](https://github.com/WebJamApps/web-jam-tools/issues/2531) | All three architect models need optional Gate 1 peer review from either of the other two architects, including an enforced read-only review mode for Antigravity Neon. | Modified: [A second model's review at Gate 1](#a-second-models-review-at-gate-1), [Helper Scripts](#helper-scripts), [Both Surfaces](#both-surfaces), [Load-bearing Premises](#load-bearing-premises), [Where Things Live](#where-things-live) |
 
 ## Verified Facts
 
@@ -3514,7 +3520,7 @@ Run every row of Model-label cases against the shared module and the issue-creat
 
 Missing or malformed model vocabulary refuses in the shared filing tools, naming the path. For an unreadable vocabulary the hook uses its workflow default and reports the read failure.
 
-| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from [Model-label cases](model-tier-order-1.32.0.md#model-label-cases)) |
+| Literal Model tier cell | Parsed labels or refusal (vocabulary and combination validity come from [Model-label cases](model-tier-order.md#model-label-cases)) |
 |---|---|
 | `Helium` | Helium (single known model label from `model-labels.json`) |
 | `Terra / Sonnet` | Terra, Sonnet (slash-separated pair) |

@@ -1,5 +1,6 @@
 /** Bind a coordinator's semantic design check to the current issue and design bytes. */
-import { isAbsolute, relative, resolve } from "@std/path";
+import { isAbsolute, join, relative } from "@std/path";
+import { hasDesignReference } from "./design_reference.ts";
 import { type DirectorIssue, issueKey, type IssueRef } from "./discovery.ts";
 import { githubDiscovery } from "./discovery_github.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -19,6 +20,29 @@ interface EpicAssessment {
   digest: string;
 }
 
+const TOOLS = "WebJamApps/web-jam-tools";
+const PUBLISHED = /^(?:skills\/[a-z0-9-]+\/design|publications\/[a-z0-9-]+)\.md$/;
+
+/** The path inside a root. A link to another file gives nothing, even if that file is a design. */
+async function pathInside(root: string, design: string): Promise<string | undefined> {
+  const actual = await Deno.realPath(design);
+  const real = await Deno.realPath(root).catch(() => undefined);
+  if (!real) return undefined;
+  return [root, real].map((base) => relative(base, design)).find((path) =>
+    path && !path.startsWith("..") && !isAbsolute(path) && join(real, path) === actual
+  );
+}
+
+/** Every way an issue can name this design. A published one also has a home path and a GitHub link. */
+async function designNames(home: string, design: string): Promise<string[]> {
+  const published = await pathInside(join(home, TOOLS), design);
+  if (published && PUBLISHED.test(published)) {
+    return [design, `~/${TOOLS}/${published}`, `https://github.com/${TOOLS}/blob/dev/${published}`];
+  }
+  if (await pathInside(join(home, "Dropbox", "web-jam-llms"), design)) return [design];
+  throw new DirectorRefusal("unreadable", "The design is outside the design root");
+}
+
 async function fingerprint(
   runId: string,
   provenance: AssessmentProvenance,
@@ -27,15 +51,13 @@ async function fingerprint(
   options: DirectorOptions,
 ): Promise<string> {
   const home = options.env?.("HOME") ?? Deno.env.get("HOME");
-  if (!home || !isAbsolute(design) || !issue.body.includes(design)) {
-    throw new DirectorRefusal("unreadable", "The issue must name the linked design path");
+  const unnamed = "The issue must name the linked design path";
+  if (!home || !isAbsolute(design)) throw new DirectorRefusal("unreadable", unnamed);
+  const names = await designNames(home, design);
+  if (!hasDesignReference(issue.body, names)) {
+    throw new DirectorRefusal("unreadable", unnamed);
   }
-  const root = await Deno.realPath(resolve(home, "Dropbox", "web-jam-llms"));
   const actual = await Deno.realPath(design);
-  const inside = relative(root, actual);
-  if (!inside || inside.startsWith("..") || isAbsolute(inside)) {
-    throw new DirectorRefusal("unreadable", "The design is outside the design root");
-  }
   const stat = await Deno.stat(actual);
   if (!stat.isFile || stat.size > 8 * 1024 * 1024) {
     throw new DirectorRefusal("unreadable", "The design is not a bounded regular file");

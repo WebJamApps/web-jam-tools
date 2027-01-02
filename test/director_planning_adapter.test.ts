@@ -97,9 +97,9 @@ cat '${root}/history'
         `PR history is unavailable for ${repo}`,
       );
       assertEquals(err.message.includes("PRIVATE_ERROR_DETAIL"), false);
-      const design = `${root}/Dropbox/web-jam-llms/Token_Savings`;
+      const design = `${root}/WebJamApps/web-jam-tools/publications`;
       await Deno.mkdir(design, { recursive: true });
-      const path = `${design}/model-tier-order-design-2026-10-02.md`;
+      const path = `${design}/model-tier-order.md`;
       await Deno.writeTextFile(path, INSTALLED_TIER_ORDER.replace("Hydrogen", "Helium"));
       const ranks = await readReviewRanks((name) => name === "HOME" ? root : undefined);
       assertEquals(
