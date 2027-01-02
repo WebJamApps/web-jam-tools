@@ -346,7 +346,7 @@ const READ_COMMITS = new RegExp(
 const OUTSIDE = new RegExp(
   String.raw`\b(?:outside|beyond|no part of|not (?:part of|in|within|covered by)) (?:it\b|` +
     String.raw`(?:this|the|my|our) (?:[\w-]+ )?(?:review|re-review|range|round|pass)\b)|` +
-    String.raw`^(?!.*\b(?:no|none|neither)\b).*\bout of scope\b(?! (?:for|of) )`,
+    String.raw`^(?!.*\b(?:no|none|neither)\b).*\bout of scope\b`,
   "iu",
 );
 const LEAVING = new RegExp(String.raw`\bleav(?:es|ing) [^.]*${COMMITS}[\s.)]*$`, "iu");

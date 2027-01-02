@@ -1969,6 +1969,8 @@ Deno.test("words about unread commits count the same in every section", () => {
   // A rebase, an earlier review, a reason or a count never excuses an exclusion beside it.
   const leftOut = [
     "the first commit is out of scope",
+    "the first commit is out of scope for me",
+    "the first commit is out of scope for this review after the rebase",
     "the last commit is outside this review",
     "the first of them is out of scope",
     "minus the last commit",
@@ -3010,6 +3012,11 @@ for (const tool of ["Codex", "Claude Code"]) {
           command: `${commit} && git commit -a -m Two`,
           output: "[fix-pr/7 0000000] Two",
         }],
+        ["a commit followed by a rebase with no named published commit", {
+          command: `${loud} && git rebase dev`,
+          output: "[fix-pr/7 0000000] Fix the findings\n" +
+            "Successfully rebased and updated refs/heads/fix-pr/7.",
+        }],
         ["a helper on another model", {
           ran: author.signature.includes("Codex") ? "gpt-6.2-sol" : OPUS_MODEL,
         }],
@@ -3026,11 +3033,6 @@ for (const tool of ["Codex", "Claude Code"]) {
       const shown: Array<[string, Parameters<typeof helper>[0]]> = [
         ["a commit that Git named", { command: loud, output: `${named}\n 1 file changed` }],
         ["a commit without any output", { command: loud }],
-        ["a commit that a rebase then moved", {
-          command: `${loud} && git rebase dev`,
-          output: "[fix-pr/7 0000000] Fix the findings\n" +
-            "Successfully rebased and updated refs/heads/fix-pr/7.",
-        }],
         ["a commit before tests that failed", {
           command: `${commit} && deno test`,
           failed: true,
@@ -3085,6 +3087,7 @@ const savedRepair = ({ pr }: RepairFixture, before: string, after: string) => ({
   targetKind: "pr",
   status: "completed",
   endedReason: "Verified PR action result",
+  worktree: REPAIR_FOLDER,
   worker: { tool: "codex", model: TERRA_WORKER.own, sessionRef: SESSION_C },
   pullRequest: { number: pr.number, verifiedHead: after },
   prAction: { head: before, headBranch: pr.headBranch, baseBranch: "dev" },
@@ -3124,7 +3127,7 @@ for (const tool of ["Codex", "Claude Code"]) {
       const given = await fixture.publish("delegated", addsLine("second.txt"), { signature });
       const at = given.after.slice(0, 8), pushed = given.at * 1000;
       const command = `deno task push --repo-dir ${REPAIR_FOLDER} --director-run ${RUN} ` +
-        `--assignment ${pr.repository}#${pr.number} --handoff handoff-1 ` +
+        `--assignment pr:${pr.repository}#${pr.number} --handoff handoff-1 ` +
         `--target ${pr.repository}#${pr.number} --expected-local ${given.after} ` +
         `--expected-remote ${given.before} --expected-base ${pr.base} ` +
         "--checks-file /tmp/checks.json --fix-comment /tmp/fix-7.md";
@@ -3167,6 +3170,26 @@ for (const tool of ["Codex", "Claude Code"]) {
       const result = await verify(fixture, savedRuns({ assignments, coordinator }));
       assertEquals(verdict(result), [`${signature}, delegated`]);
       assertEquals(await check(), [publisher]);
+
+      for (const read of [1, 2]) {
+        const trial = fixture.trial(() => {
+          let reads = 0;
+          fixture.github.respond = (path) => {
+            if (path === "pr view" && ++reads === read) {
+              Deno.writeTextFileSync(
+                author.path,
+                unfinished[tool](`cd ${REPAIR_FOLDER} && git rebase dev`),
+                { append: true },
+              );
+            }
+            return undefined;
+          };
+        }, check);
+        assertEquals(
+          await trial,
+          `session conflict at ${at}: the session that pushed is still working on this repair`,
+        );
+      }
 
       for (
         const [name, expected] of [
@@ -3311,6 +3334,34 @@ for (const tool of ["Codex", "Claude Code"]) {
         ["a push of another commit", [
           [command.replace(given.after, given.before), during],
         ], unseen],
+        ["a push of another target", [[
+          command.replace(`--target ${pr.repository}#7`, `--target ${pr.repository}#8`),
+          during,
+        ]], unseen],
+        [
+          "a push without a target",
+          [[command.replace(`--target ${pr.repository}#7 `, ""), during]],
+          unseen,
+        ],
+        ["a push of another assignment", [[
+          command.replace(
+            `--assignment pr:${pr.repository}#7`,
+            `--assignment pr:${pr.repository}#8`,
+          ),
+          during,
+        ]], unseen],
+        ["a push from another base", [[
+          command.replace(`--expected-base ${pr.base}`, `--expected-base ${given.after}`),
+          during,
+        ]], unseen],
+        ["a push from another worktree", [[
+          command.replace(REPAIR_FOLDER, "/tmp/fix-pr-8"),
+          during,
+        ]], unseen],
+        ["a normalized worktree path", [[
+          command.replace(REPAIR_FOLDER, `${REPAIR_FOLDER}/.`),
+          during,
+        ]], [publisher]],
         ["a push that shows another commit", [
           [command, { ...during, output: printed(given.before, pr.base) }],
         ], unseen],

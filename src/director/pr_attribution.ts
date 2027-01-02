@@ -2280,7 +2280,7 @@ async function delegatedPublisher(
     item.generation === snapshot.coordinatorGeneration
   );
   if (
-    others.length || !coordinator || snapshot.runId !== run.runId ||
+    others.length || !coordinator || !assignment.worktree || snapshot.runId !== run.runId ||
     snapshot.assignmentKey !== assignment.key ||
     snapshot.handoffId !== assignment.handoffs.at(-1)?.id ||
     snapshot.workerSession !== worker.sessionRef || snapshot.workerAuthor !== signed.author ||
@@ -2315,10 +2315,22 @@ async function delegatedPublisher(
       "the record of the coordinator that pushed cannot be found or read",
     );
   }
+  if (
+    stillRepairing(session.commands, session.pending, {
+      repository: pr.repository,
+      number: pr.number,
+      branch: pr.headBranch!,
+    })
+  ) {
+    throw new Gap("session", "conflict", "the session that pushed is still working on this repair");
+  }
   // A session can change its model, so only the command that pushed says which one it was.
   const pushes = directorPushes(session.commands, pushedAt, readEnv(options)("HOME") ?? "", {
     runId: run.runId,
     handoffId: snapshot.handoffId,
+    assignment: snapshot.assignmentKey,
+    base: snapshot.baseCommit,
+    worktree: assignment.worktree,
     repository: pr.repository,
     branch: pr.headBranch!,
     number: pr.number,

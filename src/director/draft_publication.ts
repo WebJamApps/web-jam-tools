@@ -15,6 +15,7 @@ import {
   splitShellTokens,
 } from "../../hooks/lib/normalize_command.ts";
 import { CodexTurns } from "./codex_turns.ts";
+import { parseDirectorPushArgs } from "./repair_args.ts";
 
 /** One command as the session that ran it recorded it. */
 export interface SessionCommand {
@@ -897,6 +898,9 @@ export function repairPushedBy(
 export interface DirectorPush extends RepairPush {
   runId: string;
   handoffId: string;
+  assignment: string;
+  base: string;
+  worktree: string;
 }
 
 /**
@@ -911,17 +915,23 @@ export function directorPushes(
   home: string,
   repair: DirectorPush,
 ): Array<{ command: SessionCommand; shown: boolean }> {
-  const names = {
-    "--director-run": repair.runId,
-    "--handoff": repair.handoffId,
-    "--expected-local": repair.head,
-    "--expected-remote": repair.before,
-  };
   return runningAt(commands, pushedAt).flatMap((command) => {
-    const pushes = programs(command.text, command.folder, home).some(({ argv }) => {
+    const pushes = programs(command.text, command.folder, home).some(({ argv, folder }) => {
       const task = denoTask(argv);
-      return task?.task === "push" && task.runs &&
-        Object.entries(names).every(([name, value]) => option(task.rest, name) === value);
+      if (task?.task !== "push" || !task.runs || task.rest[0] !== "--repo-dir") return false;
+      try {
+        const push = parseDirectorPushArgs(task.rest.slice(2), task.rest[1]);
+        const selector = push.selector;
+        const checkout = resolveCommandPath(selector.repoDir, folder, home);
+        return selector.runId === repair.runId && selector.handoffId === repair.handoffId &&
+          selector.assignment.toLowerCase() === repair.assignment.toLowerCase() &&
+          selector.target.toLowerCase() === `${repair.repository}#${repair.number}`.toLowerCase() &&
+          checkout !== null && checkout === resolveCommandPath(repair.worktree, null, home) &&
+          push.localCommit === repair.head && push.remoteCommit === repair.before &&
+          push.baseCommit === repair.base;
+      } catch {
+        return false;
+      }
     });
     const printed = printedResult(command.output, repair, false);
     if (!pushes || printed === false) return [];
@@ -1036,13 +1046,101 @@ export function wroteCommits(
   home: string,
   repair: RepairTarget,
 ): boolean {
-  return written.length > 0 &&
-    written.every(({ sha, at }) =>
-      commands.some((command) =>
-        ranDuring(command, at) &&
-        showsCommit(command, writingSteps(command, home, repair), sha, written)
-      )
+  if (!written.length || new Set(written.map(({ sha }) => sha)).size !== written.length) {
+    return false;
+  }
+  const slots: Array<Set<string>> = [];
+  for (const command of commands) {
+    const steps = writingSteps(command, home, repair);
+    const candidates = written.filter(({ at }) => ranDuring(command, at)).map(({ sha }) => sha);
+    if (!steps.length || !candidates.length) continue;
+    const named = command.output.split(/[\r\n]+/).flatMap((line) =>
+      /^\[[^\]]* ([0-9a-f]{4,40})\] /.exec(line)?.[1] ?? []
     );
+    const multi = steps.filter(({ name }) => name === "rebase" || name === "am");
+    if (multi.length) {
+      // Progress and named summaries can describe the same operation. With multiple writing
+      // steps their output cannot reliably be assigned to a particular step.
+      if (steps.length > 1) {
+        const marker = "Successfully rebased and updated ";
+        const boundary = command.output.indexOf(marker);
+        const summaries = [...command.output.matchAll(/^\[[^\]]* ([0-9a-f]{4,40})\] /gm)];
+        const orderedNames = steps.length === 2 && steps[0].name === "rebase" &&
+          steps[1].name === "commit" && command.succeeded && runsEverything(command.text) &&
+          named.length === 2 && boundary >= 0 && boundary === command.output.lastIndexOf(marker) &&
+          summaries.length === 2 && summaries[0].index < boundary && summaries[1].index > boundary;
+        if (named.length === 1 || orderedNames) {
+          for (const id of named) {
+            const matches = written.filter(({ sha }) => sha.startsWith(id));
+            if (matches.length === 1 && candidates.includes(matches[0].sha)) {
+              slots.push(new Set([matches[0].sha]));
+            }
+          }
+        } else if (!named.length && showsCommit(command, steps, candidates[0], written)) {
+          slots.push(new Set(candidates));
+        }
+        continue;
+      }
+      const step = multi[0];
+      const rebaseProgress = [...command.output.matchAll(/Rebasing \((\d+)\/(\d+)\)/g)];
+      const sequential = rebaseProgress.every((match, index) =>
+        Number(match[1]) === index + 1 && Number(match[2]) === Number(rebaseProgress[0][2])
+      );
+      const count = step.name === "rebase"
+        ? sequential ? rebaseProgress.length : 0
+        : [...command.output.matchAll(/^Applying: /gm)].length;
+      const completed = count - (command.succeeded ? 0 : 1);
+      const proven = Math.max(
+        0,
+        completed,
+        showsCommit(command, [step], candidates[0], written) ? 1 : 0,
+      );
+      const identified = named.map((id) => written.filter(({ sha }) => sha.startsWith(id)));
+      if (identified.some((matches) => matches.length !== 1) || named.length > proven) continue;
+      for (const [match] of identified) {
+        if (candidates.includes(match.sha)) slots.push(new Set([match.sha]));
+      }
+      for (let i = named.length; i < Math.min(proven, candidates.length); i++) {
+        slots.push(new Set(candidates));
+      }
+      continue;
+    }
+    // One commit/merge step cannot produce several summaries. Cherry-pick and revert can apply
+    // several commits in a single invocation and their individual summaries identify each one.
+    if (
+      named.length > steps.length &&
+      !steps.some(({ name }) => ["cherry-pick", "revert"].includes(name))
+    ) continue;
+    for (const id of named) {
+      const matches = written.filter(({ sha }) => sha.startsWith(id));
+      if (matches.length === 1 && candidates.includes(matches[0].sha)) {
+        slots.push(new Set([matches[0].sha]));
+      }
+    }
+    const quiet = named.every((id) => written.some(({ sha }) => sha.startsWith(id))) &&
+        command.succeeded && runsEverything(command.text)
+      ? Math.max(0, steps.length - named.length)
+      : 0;
+    for (let i = 0; i < quiet; i++) slots.push(new Set(candidates));
+    if (
+      !quiet && !named.length && steps.length === 1 && steps[0].name === "merge" &&
+      /^Merge made by the /m.test(command.output)
+    ) slots.push(new Set(candidates));
+  }
+  const owners = new Map<number, string>();
+  const assign = (sha: string, seen: Set<number>): boolean => {
+    for (let i = 0; i < slots.length; i++) {
+      if (seen.has(i) || !slots[i].has(sha)) continue;
+      seen.add(i);
+      const owner = owners.get(i);
+      if (!owner || assign(owner, seen)) {
+        owners.set(i, sha);
+        return true;
+      }
+    }
+    return false;
+  };
+  return written.every(({ sha }) => assign(sha, new Set()));
 }
 
 /** Whether this session could have written one of these commits, even when nothing shows that. */
