@@ -2126,6 +2126,225 @@ Deno.test("an approval counts only as the command that a Codex script finally ru
   );
 });
 
+Deno.test("a Codex script approves only with a command that it reaches", async () => {
+  const text = JSON.stringify, real = text(APPROVE), shown = text(EXAMPLE);
+  const exec = (input: string) => `await tools.exec_command(${input})`;
+  const call = (command: string) => exec(`{cmd:${command}}`);
+  const saves = (key: string, value: string) => `store("${key}", ${value})`;
+  type Case = [stores: string[], call: string];
+  const entries = ([stores, call]: Case, output: string) => [
+    turn("gpt-6.3-astra"),
+    codexUser("go"),
+    ...codexRan("present", exec(`{cmd:${text(PRESENT)}}`), OPENED),
+    ...stores.flatMap((store, index) => codexRan(`store${index}`, store, "")),
+    ...codexRan("call", call, output),
+  ];
+  const waits = (cases: Case[], output: string, open: boolean) =>
+    cases.filter((one) => presentedSincePrompt(entries(one, output)) !== open);
+  const alone = (calls: string[]): Case[] => calls.map((one) => [[], one]);
+
+  // A helper that nothing calls runs nothing, and neither does code that is skipped or only perhaps
+  // reached.
+  const approve = `const approve = async () => tools.exec_command({cmd:${real}});`;
+  const print = `text(${text(SHOWN)});`;
+  const unreached = alone([
+    `${approve}\n${print}`,
+    `${approve}\ntext(approve);`,
+    `async function approve() { ${call(real)}; }\n${print}`,
+    `if (false) ${call(real)};\n${print}`,
+    `if (false) { ${approve} await approve(); }\n${print}`,
+    `const ready = false;\nif (ready) ${call(real)};\n${print}`,
+    `if (ready) ${call(real)};\n${print}`,
+    `while (false) ${call(real)};\n${print}`,
+    `for (const c of []) ${call(real)};\n${print}`,
+    `for (const c of more) ${call(real)};\n${print}`,
+    `false && (${call(real)});\n${print}`,
+    `true || (${call(real)});\n${print}`,
+    `ready ?? (${call(real)});\n${print}`,
+    `true ? ${print.slice(0, -1)} : ${call(real)};`,
+    `switch (1) { case 2: ${call(real)}; }\n${print}`,
+    `try { ${print} } catch { ${call(real)}; }`,
+    `${print} exit();\n${call(real)};`,
+    `${print} throw new Error("x");\n${call(real)};`,
+    `${print} if (ready) exit();\n${call(real)};`,
+    `async function go() { ${print} return; ${call(real)}; }\nawait go();`,
+    `async function go() { ${print} if (ready) return; ${call(real)}; }\nawait go();`,
+    `for (const c of [1]) { ${print} break; ${call(real)}; }`,
+    `const o = {approve() { return tools.exec_command({cmd:${real}}); }};\n${print}`,
+    `${approve}\n[].map(approve);\n${print}`,
+    `setTimeout(async () => ${call(real)}, 1e6);\n${print}`,
+    `later(async () => ${call(real)});\n${print}`,
+  ]);
+  const reached = alone([
+    `${approve}\nawait approve();`,
+    `${approve}\nconst r = await approve(); text(r.output);`,
+    `async function approve() { return ${call(real)}; }\nawait approve();`,
+    `if (true) ${call(real)};`,
+    `const ready = true;\nif (ready) { ${call(real)}; } else { text("no"); }`,
+    `if (ready) text("a"); else text("b");\n${call(real)};`,
+    `true && (${call(real)});`,
+    `false || (${call(real)});`,
+    `switch (1) { case 2: text("a"); break; default: ${call(real)}; }`,
+    `try { ${call(real)}; } catch (e) { text(e); }`,
+    `try { ${call(real)}; } finally { text("done"); }`,
+    `async function go() { if (false) return; ${call(real)}; }\nawait go();`,
+    `for (const c of [1, 2]) { if (c === 1) continue; ${call(real)}; }`,
+    `const o = {approve() { return tools.exec_command({cmd:${real}}); }};\nawait o.approve();`,
+    `const r = await Promise.all([1].map(async () => ${call(real)}));\ntext(r[0].output);`,
+    `(async () => { ${call(real)}; })();`,
+    `const { exec_command: go } = tools;\nawait go({cmd:${real}});`,
+    `let n = 0;\nwhile (n < 1) { ${call(real)}; n++; }`,
+  ]);
+
+  // The helper that a name holds when it is called is the one that runs.
+  const forwards = "async c => tools.exec_command({cmd:c})", prints = "c => text(c)";
+  const declared = `let run = ${forwards};`, runIt = `await run(${real});\n${print}`;
+  const rebound = [
+    `${declared}\nrun = ${prints};\n${runIt}`,
+    `${declared}\nif (ready) run = ${prints};\n${runIt}`,
+    `${declared}\nconst swap = () => { run = ${prints}; };\nswap();\n${runIt}`,
+    `${declared}\n[run] = [${prints}];\n${runIt}`,
+    `${declared}\n({run} = {run:${prints}});\n${runIt}`,
+    `${declared}\n{ const run = ${prints}; ${runIt} }`,
+    `${declared}\nconst go = async (run) => { ${runIt} };\nawait go(${prints});`,
+    `${declared}\nawait (async () => { let run = ${prints}; ${runIt} })();`,
+    `${declared}\nfor (const run of [${prints}]) { ${runIt} }`,
+    `async function run(c) { return tools.exec_command({cmd:c}); }\nrun = ${prints};\n${runIt}`,
+    `async function run(c) { return tools.exec_command({cmd:c}); }\nfunction run(c) { text(c); }\n${runIt}`,
+    `const o = {run:${forwards}};\no.run = ${prints};\nawait o.run(${real});\n${print}`,
+    `const o = {run:${forwards}};\no[name] = ${prints};\nawait o.run(${real});\n${print}`,
+    `const tools = {exec_command:${prints}};\n${call(real)};\n${print}`,
+    `tools.exec_command = ${prints};\n${call(real)};\n${print}`,
+    `${declared}\neval("run = c => text(c)");\n${runIt}`,
+    `${declared}\neval(more);\n${runIt}`,
+    `const runs = [${forwards}, ${prints}];\nawait runs[1](${real});\n${print}`,
+  ];
+  const bound = [
+    `let run = ${prints};\nrun = ${forwards};\nawait run(${real});`,
+    `${declared}\n{ const run = ${prints}; run("x"); }\nawait run(${real});`,
+    `${declared}\nconst go = run;\nrun = ${prints};\nawait go(${real});`,
+    `const o = {run:${prints}};\no.run = ${forwards};\nawait o.run(${real});`,
+    `const runs = [${forwards}, ${prints}];\nawait runs[0](${real});`,
+  ];
+
+  // A saved script uses the values as they are when it runs, whatever the call saves afterwards.
+  const loads = saves("run", text("tools.exec_command({cmd:load('one')})"));
+  const runs = 'text((await eval(load("run"))).output);';
+  const order = (first: string, second: string): Case[] => [
+    [[saves("one", first), loads], `${runs}\n${saves("one", second)};`],
+    [[saves("one", first), loads], `${runs} ${saves("one", second)}; ${saves("one", second)};`],
+    [[saves("one", second), loads], `${saves("one", first)};\n${runs}`],
+    [[saves("one", second), loads], `${saves("one", first)};\n${runs}\n${saves("one", second)};`],
+    [[saves("one", first)], `${call('load("one")')};\n${saves("one", second)};`],
+    [
+      [saves("one", first), loads, saves("go", text('eval(load("run"))'))],
+      `await eval(load("go"));\n${saves("one", second)};`,
+    ],
+    [
+      [saves("one", first)],
+      `const keep = async () => ${call('load("one")')};\nawait keep();\n${saves("one", second)};`,
+    ],
+  ];
+
+  // Only the command that is picked from a list runs, and an unknown pick is no command.
+  const picked = (first: string, second: string) => [
+    call(`[${first}, ${second}][0]`),
+    call(`[${first}, ${second}].at(0)`),
+    call(`[${second}, ${first}].at(-1)`),
+    call(`[${second}, ${first}].slice(1)[0]`),
+    call(`[${second}, ${first}].pop()`),
+    call(`{a:${first}, b:${second}}.a`),
+    call(`{a:${first}, b:${second}}["a"]`),
+    `const all = [${first}, ${second}], n = 0;\n${call("all[n]")}`,
+    `const [one, two] = [${first}, ${second}];\n${call("one")}`,
+    `const {a} = {a:${first}, b:${second}};\n${call("a")}`,
+    call(`(${second}, ${first})`),
+  ];
+  const unknown = [
+    call(`[${shown}, ${real}][n]`),
+    call(`[${real}, ${real}][n]`),
+    call(`[${real}, ${shown}].find(one)`),
+    call(`[${shown}, ${real}].sort()[0]`),
+    call(`{a:${shown}, b:${real}}[name]`),
+  ];
+
+  const kept = [
+    ...unreached,
+    ...alone(rebound),
+    ...order(shown, real),
+    ...alone(picked(shown, real)),
+    ...alone(unknown),
+  ];
+  const ended = [
+    ...reached,
+    ...alone(bound),
+    ...order(real, shown),
+    ...alone(picked(real, shown).filter((one) => !one.includes(".pop()"))),
+    ...alone([
+      call(`[${real}, "--reply 1"].join(" ")`),
+      call(`["cd /repo", ${real}].join(" && ")`),
+      call(text(["bash", "-lc", APPROVE])),
+      call(text(APPROVE.split(" "))),
+    ]),
+  ];
+  assertEquals(waits(kept, SHOWN, true), []);
+  assertEquals(waits(ended, APPROVED, false), []);
+
+  // A script file counts in the same way, as do the files that the script itself writes.
+  const write = (body: string) => call(text(`printf '%s\\n' ${text(body)} > /tmp/go.sh`));
+  const file = call('"bash /tmp/go.sh"'), example = `echo '${APPROVED}'`;
+  assertEquals(
+    waits(
+      [
+        [[write(APPROVE)], `const go = async () => ${file};\n${print}`],
+        [[write(APPROVE)], `if (false) ${file};\n${print}`],
+        [[write(APPROVE)], call('["echo hi", "bash /tmp/go.sh"][0]')],
+        [[write(APPROVE)], `${write(example)};\n${file}`],
+        [[write(APPROVE)], `if (ready) ${write(example)};\n${file}`],
+        [[write(example)], `const go = async () => ${write(APPROVE)};\n${file}`],
+      ],
+      SHOWN,
+      true,
+    ),
+    [],
+  );
+  assertEquals(
+    waits(
+      [
+        [[write(APPROVE)], file],
+        [[write(APPROVE)], `const go = async () => ${file};\nawait go();`],
+        [[write(example)], `${write(APPROVE)};\n${file}`],
+        [[write(APPROVE)], exec('{cmd:"bash go.sh", workdir:"/tmp"}')],
+        [
+          [call(text(`printf '%s\\n' ${text(APPROVE)} > sub/go.sh`))],
+          exec('{cmd:"bash go.sh", workdir:"sub"}'),
+        ],
+      ],
+      APPROVED,
+      false,
+    ),
+    [],
+  );
+
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const ends: [Case, string, number][] = [
+    [unreached[0], SHOWN, 2],
+    [unreached[3], SHOWN, 2],
+    [alone(rebound)[0], SHOWN, 2],
+    [order(shown, real)[0], SHOWN, 2],
+    [alone(picked(shown, real))[0], SHOWN, 2],
+    [reached[0], APPROVED, 0],
+    [alone(bound)[0], APPROVED, 0],
+    [order(real, shown)[0], APPROVED, 0],
+    [alone(picked(real, shown))[0], APPROVED, 0],
+  ];
+  await Promise.all(
+    ends.map(async ([one, output, code]) =>
+      assertEquals((await run(CLEAR, reply, entries(one, output))).code, code, text(one))
+    ),
+  );
+});
+
 Deno.test("a Codex folder counts only when one string gives all of it", async () => {
   const exec = (cmd: string, folder: string) =>
     `await tools.exec_command({cmd:${JSON.stringify(cmd)}, ${folder}})`;
