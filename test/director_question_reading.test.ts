@@ -407,8 +407,9 @@ Deno.test("a list settles neither unless the whole reply is one direction for al
     "Use Terra once PR 1 and PR 3 are merged",
     "Not PR 1, PR 2 goes to Terra",
   ]);
-  // A number with no "PR" in front still names work that a question is open about.
+  // A number with no "PR" in front still names work, whether or not a question is open about it.
   check([], [
+    "Use Terra for #7",
     "Hold #1",
     "Hold 1",
     "Use Terra for #1",
@@ -424,7 +425,6 @@ Deno.test("a list settles neither unless the whole reply is one direction for al
     "Use Terra for #2, not #1",
     "Use Terra after #1",
     "Use Terra once #1 is merged",
-    "Use Terra for #7",
   ]);
   check([2], [
     ...lists.flatMap((list) => [
@@ -830,6 +830,109 @@ Deno.test("a number before a word such as runs is a count only where his words c
     acts.map((words) => `Use Terra for PR 2692 and ${words.replace("=", `${number}`)}`);
   check([], act(2681), [2681, 2692]);
   check([2], act(3), [3, 2692]);
+});
+
+Deno.test("a count does not depend on the verb that asks for it", () => {
+  const verbs = [
+    "run",
+    "execute",
+    "schedule",
+    "plan",
+    "queue",
+    "launch",
+    "trigger",
+    "conduct",
+    "arrange",
+    "carry out",
+    "kick off",
+    "line up",
+    "quickly repeat",
+    "have Luna execute",
+    "tell Luna to trigger",
+  ];
+  const counted = ["tests", "reviews", "checks", "builds first", "more tests"];
+  const orders = (items: string[], number: number, own: number) =>
+    items.flatMap((verb) =>
+      counted.map((thing) => `Use Terra for PR ${own} and ${verb} ${number} ${thing}`)
+    );
+  check([2], orders(verbs, 3, 2), [3, 2]);
+  check([2], ["Use Terra for PR 2 and execute 3 tests on Luna"], [3, 2]);
+  // Beside these words the number is the work, whatever it does next.
+  const states = ["make sure", "ensure", "guarantee", "hope", "I hope", "maybe", "now", "task"];
+  const does = ["runs on Luna", "runs", "tests with Luna", "passes", "builds first"];
+  check(
+    [],
+    states.flatMap((lead) => does.map((act) => `Use Terra for PR 2 and ${lead} 3 ${act}`)),
+    [3, 2],
+  );
+  // The tests can belong to work with a long number.
+  check([], ["Use Terra for PR 2692 and execute 2681 tests"], [2681, 2692]);
+});
+
+Deno.test("a number that directs other work never settles this one, with or without its own question", () => {
+  const other = [
+    "For = use Terra",
+    "For = use Terra.",
+    "As for =, use Terra",
+    "For =, use Terra",
+    "For = switch to Terra",
+    "For = let Terra fix it",
+    "On = use Terra",
+    "Use Terra for =",
+    "Use Terra for =.",
+    "Use Terra for = instead",
+    "Use Terra for = and hold the rest",
+    "Use Terra on =",
+    "Terra for =",
+    "= goes to Terra",
+    "= should go to Terra",
+    "Give = to Terra",
+    "Hold =",
+    "Let = run on Terra",
+    "Make sure = runs on Terra",
+    "=: Terra",
+    "= - use Terra",
+    "= is for Terra",
+    "Terra can take =",
+    "Terra should do =",
+    "Terra fixes =",
+    "Use Terra to fix =",
+    "Use Terra for number =",
+    "Use Terra for the = fix",
+  ];
+  const replies = (number: string | number) => other.map((text) => text.replace("=", `${number}`));
+  for (const number of [3, 2681]) {
+    // The first list has a question about that work, and the second has none.
+    for (const numbers of [[number, 2692], [1, 2692]]) {
+      const wrong = [...replies(number), ...replies(`#${number}`)]
+        .filter((text) => settles(text, numbers).includes(2));
+      assertEquals(wrong, []);
+    }
+  }
+  check([2], [
+    ...replies(2692),
+    ...replies("#2692"),
+    "Use Terra for 2692 and hold 3",
+    "For 3 and 2692 use Terra",
+    "Use Terra, not 3",
+    "Once 3 is merged, use Terra",
+    // These count something.
+    "Use Terra for 3 endpoints",
+    "Use Terra for 3 new endpoints",
+    "For 3 small endpoints use Terra",
+    "Use Terra for 45 minutes",
+    "Use Terra for 3 hours",
+    "Use Terra on 3 machines",
+    "Use Terra with 3 tests",
+    "Use Terra and start 3 at a time",
+    "Use Terra and keep 3 lanes open",
+    "Use Terra in tab 3",
+    "Use Terra at level 3",
+    "Use Terra at 3",
+    "Use Terra for the 3 endpoints",
+    "Use Terra for the 3 review comments",
+    "Use Terra, budget 5000 tokens",
+  ], [1, 2692]);
 });
 
 Deno.test("a count can say which kind of test, review or other thing it means", () => {

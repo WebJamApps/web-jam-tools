@@ -505,6 +505,76 @@ function numbersOther(text: string, evidence: ReplyEvidence): boolean {
   );
 }
 
+/** What leads up to a number that an order is about, as in "For 3 use Terra" or "hold 3". */
+const LEADS_TO_WORK =
+  /(?:^|[.,;:!?(\n–—]|\b(?:and|but|then|so|also|please))\s*(?:as\s+)?(?:for|on|in)\s+$/i;
+const FOR_WORK = /\b(?:for|on|about|regarding)\s+(?:the\s+)?(?:numbers?\s+)?$/i;
+/** An order, or what a worker does, as in "Terra should fix 2681". */
+const ACTS_ON_WORK = new RegExp(
+  `(?:${ANY_ORDER}|\\b(?:let|have|start|finish|merge|close|review|fix|rebase|push|move|switch)|` +
+    `\\b(?:${WORKERS})\\s+(?:(?:can|could|should|must|will)\\s+)?(?:takes?|do|does|fix(?:es)?|` +
+    String.raw`handles?|gets?|owns?|finish(?:es)?|repairs?|reviews?|runs?))\s+(?:numbers?\s+)?$`,
+  "i",
+);
+/** As in "the 2681 fix", but not "the 3 review comments". */
+const THE = /\bthe\s+$/i;
+const ITS_WORK =
+  /^\s+(?:fix|work|change|branch|build|review|repair|update|task|job|one)\b(?!\s+[a-z]*[^s]s\b)/i;
+/** The number ends the words about it, or more of the order follows. */
+const WORK_ENDS = new RegExp(
+  String
+    .raw`^\s*(?:$|[^\s\w'’]|(?:and|or|but|then|please|now|instead|today|too|only|with|at|in|on|` +
+    String.raw`to|when|once|if|until|after|before|because|since|it|you|we|I|this|first)\b)`,
+  "i",
+);
+/** "For 3 switch to Terra" goes on with an order, and "for 3 new endpoints" with what is counted. */
+const ORDER_FOLLOWS = new RegExp(
+  String
+    .raw`^\s+(?:${ANY_ORDER}|(?:let|have|the|${WORKERS})\b|(?![a-z]*[^s]s\b)[a-z]+(?:\s*(?:$|[.,;:!?])|` +
+    String.raw`\s+(?:the|an?|it|its|this|to|on|for|with|${WORKERS})\b))`,
+  "i",
+);
+/** As in "3 goes to Terra", "3 should wait" or "3: Terra". */
+const WORK_ACTS = new RegExp(
+  String
+    .raw`^\s+(?:(?:can|could|should|must|will|has\s+to|needs\s+to)\s+)?(?:goes|go|waits?|stays?|` +
+    String.raw`runs?|uses?|gets?|moves?|switch(?:es)?|belongs|is\s+for)\b|` +
+    String.raw`^\s*[:–—-]\s*(?:${ANY_ORDER}|(?:${WORKERS})\b)`,
+  "i",
+);
+const STARTS_ORDER =
+  /(?:^|[.,;:!?(\n–—]|\b(?:and|but|then|so|also|please|sure|ensure|that|let|have))\s*$/i;
+/** How many run together, as in "start 3 at a time". */
+const TOGETHER =
+  /^[^.,;!?\n]*\b(?:at\s+(?:a\s+time|once|most|least)|in\s+(?:parallel|total)|each)\b/i;
+
+/**
+ * Whether his words direct other work by its number alone, as in "use Terra for 2681", and never
+ * name this question's own. It does not matter whether that work has a question.
+ */
+function numbersElsewhere(
+  text: string,
+  all: Mention[],
+  own: string[],
+  known: (number: number) => boolean,
+): boolean {
+  const bare = all.filter(({ repo, kind, excluded, aside }) =>
+    !repo && !kind && !excluded && !aside
+  ).flatMap(({ numbers, start, end }) => numbers.map((number) => ({ number, start, end })));
+  const found = [...plainNumbers(text), ...bare];
+  if (found.some(({ number }) => own.some((target) => about({ numbers: [number] }, target)))) {
+    return false;
+  }
+  return found.some(({ number, start, end }) => {
+    const before = text.slice(0, start), after = text.slice(end);
+    if (known(number) || TOGETHER.test(after)) return false;
+    return LEADS_TO_WORK.test(before) && ORDER_FOLLOWS.test(after) ||
+      (FOR_WORK.test(before) || ACTS_ON_WORK.test(before)) && WORK_ENDS.test(after) ||
+      THE.test(before) && ITS_WORK.test(after) ||
+      STARTS_ORDER.test(before) && WORK_ACTS.test(after);
+  });
+}
+
 /**
  * Whether his words also say what to do with other work that an open question is about. One reading
  * cannot cover two orders, even when both start work or both hold it. Words that leave this unclear
@@ -577,6 +647,11 @@ function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
   const broughtUp = mentions(question.text).flatMap(({ repo = name, numbers }) =>
     numbers.map((number) => `${repo.includes("/") ? repo : `${owner}/${repo}`}#${number}`)
   );
+  const known = (number: number) =>
+    choices.includes(number) ||
+    [...broughtUp, ...plainNumbers(question.text).map((item) => `${owner}/${name}#${item.number}`)]
+      .some((target) => about({ numbers: [number] }, target));
+  if (numbersElsewhere(text, all, own, known)) return true;
   return said.some((item) => {
     if (item.excluded) return own.some((target) => about(item, target));
     if (broughtUp.some((target) => about(item, target))) return false;

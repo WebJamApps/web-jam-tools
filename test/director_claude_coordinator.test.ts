@@ -2804,6 +2804,9 @@ for (const tool of QUESTION_HOSTS) {
     for (
       const text of [
         "For PR 3 use Terra",
+        "For 3 use Terra",
+        "Use Terra for 3",
+        "For 1 use Terra",
         "As for PR 1, use Terra",
         "web-jam-tools#1 goes to Terra",
         `https://github.com/${ORDERED_REPO}/pull/1 goes to Terra`,

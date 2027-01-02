@@ -88,11 +88,45 @@ const COUNTS = new RegExp(
 const HANDLES = new RegExp(
   String.raw`\b(?:with|for|on|in|of|by|to|the|its|these|those|his|her|my|our|your|their|all|any|` +
     String
-      .raw`next|last|first|do|doing|perform|add|write|make|have|get|give|request|run|rerun|push|` +
+      .raw`next|last|first|do|doing|perform|execute|schedule|plan|queue|launch|` +
+    String.raw`add|write|make|have|get|give|request|run|rerun|push|` +
     String.raw`fix|review|merge|test|use|try|start|finish|complete|keep|open|post|send|include|` +
     String.raw`leave|skip|want|commit|apply|remove|change|limit|set)\s+` + ALSO,
   "i",
 );
+
+/** Words that no order starts with, or that a whole statement follows, as in "ensure 3 runs". */
+const NO_ORDER = new RegExp(
+  `^(?:${
+    [
+      "ensure|confirm|verify|check|see|hope|expect|assume|suppose|presume|say|tell|guess|think",
+      "believe|know|note|notice|remember|recall|pretend|imagine|bet|trust|understand|decide",
+      "insist|suggest|recommend|propose|prefer|wish|ask|pray|figure|find|feel|hear|learn|mean",
+      "mention|promise|prove|realize|realise|report|show|state|swear|warn|wonder|worry|agree",
+      "admit|explain|predict|doubt|fear|guarantee|watch|help|let|said|told|thought|knew|saw",
+      "found|felt|heard|meant|only|just|even|maybe|perhaps|again|still|later|otherwise|instead",
+      "no|ok|okay|sure|fine|great|right|next|last|here|there|where|because|since|though|although",
+      "unless|whether|what|who|how|why|like|both|all|each|either|neither|I|we|you|they|he|she",
+      "task|job|number|item|ticket|branch|work|one|about|around|another",
+      WORKER_LABELS.join("|"),
+    ].join("|")
+  })$`,
+  "i",
+);
+/** One word where an order has its verb, as in "and execute 3 tests" or "have Luna line up 3". */
+const VERB = new RegExp(
+  `(?:${CLAUSE}|\\b(?:to|can|could|should|will|would|must|may|might|let['’]?s|you|we|${WORKER})\\s+)` +
+    String.raw`(?:[a-z]+ly\s+)?([a-z]+)\s+(?:(?:out|off|up|in|through)\s+)?` + ALSO,
+  "i",
+);
+/** Who does it, as in "3 runs on Luna", which can also say where that work runs. */
+const BY_WORKER = new RegExp(String.raw`^\s+(?:on|to|with|by|via|using)\s+${WORKER}\b`, "i");
+
+/** Whether any other verb makes this a count, as in "schedule 3 reviews". */
+function ordersCount(before: string, rest: string): boolean {
+  const verb = VERB.exec(before)?.[1];
+  return !!verb && !NO_ORDER.test(verb) && !NO_KIND.test(verb) && !BY_WORKER.test(rest);
+}
 
 /** What can follow an amount. Any other word can be the rest of an order. */
 const ENDS =
@@ -195,7 +229,8 @@ function amountAt(before: string, text: string): number {
     // "2681 runs on Terra" says what that work does, and so does "make sure 2681 runs on Terra".
     if (
       many && !COUNTS.test(before) &&
-      (HANDLES.test(before) ? digits.length > 2 : DOES.test(one))
+      (digits.length > 2 || !HANDLES.test(before) && !ordersCount(before, rest)) &&
+      (HANDLES.test(before) || DOES.test(one))
     ) return false;
     if (many) return !starts && !LEADS.test(before) && (!FOR.test(before) || ENDS.test(rest));
     if (ACT.test(one) && (lets || gives)) return false;
