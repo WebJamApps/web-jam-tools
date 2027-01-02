@@ -275,11 +275,11 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   reservation/claim pair as valid when an allowance is required, and post-save rechecks for
   skipped allowances with unknown reset times (`endUnknown`) must be enforced fail-closed across
   every sibling launch path (CLI, wrapper, and native handoff).
-- **Versioned Shared Publication Resolution by Owner**: For version-suffixed shared publications
-  (`publications/<owner>-<version>.md`), verify the original recorded merge commit as provenance
-  and then resolve the owner to its single current `100644` blob on `refs/heads/dev` (failing
-  closed when zero or multiple files match). Match drafts (`checkedSkillDraft`), outgoing commit
-  history (`checkMoveHistory`), and older issue citations by shared owner rather than exact
-  recorded filename so future version bumps neither break tooling nor bypass private-material
-  screening.
+- **Shared Publication Resolution by Owner (Versioned and Plain Filenames)**: For shared
+  publications (`publications/<owner>.md` or `publications/<owner>-<version>.md`), verify the
+  original recorded merge commit as provenance and then resolve the owner to its single current
+  `100644` blob on `refs/heads/dev` (failing closed when zero or multiple files match). Match
+  drafts (`checkedSkillDraft`), outgoing commit history (`checkMoveHistory`), and issue citations
+  by shared owner across both plain and versioned filename forms so version bumps or moves to plain
+  filenames neither break tooling nor bypass private-material screening.
 
