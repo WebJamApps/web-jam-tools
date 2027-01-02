@@ -32,7 +32,17 @@ import {
 } from "./command_folder.ts";
 import { stripCode } from "./detect_bare_issue_refs.ts";
 import { findQuestionPositions, stripNonProse } from "./detect_clear_communication_violations.ts";
-import { mayReplace, ranValues, savedValues, showsOptions, unescaped } from "./script_values.ts";
+import {
+  type LoadAt,
+  loadsIn,
+  ranCommands,
+  reorders,
+  type Saved,
+  savedValues,
+  showsOptions,
+  textOf,
+  unescaped,
+} from "./script_values.ts";
 import {
   isHumanPrompt,
   parseTranscriptJsonl,
@@ -44,7 +54,7 @@ import { splitScript, type SplitText, splitWrittenText } from "./split_written_t
 // Where a shell command can start: a new line, after an operator or keyword, or at the opening of a
 // string that a Codex script passes on. A command that is only searched for follows a space instead.
 const START =
-  `(?:^|[;&|({!]|\\b(?:do|then|else|time)\\s|(?:^|[[(,:=>+?])\\s*["'\`]|\\s-\\w*c\\s+["']|\\beval\\s+["']?)\\s*` +
+  `(?:^|[;&|({!]|\\b(?:do|then|else|time)\\s|(?:^|[[(,:=>+?])\\s*(?:String\\.raw)?["'\`]|\\s-\\w*c\\s+["']|\\beval\\s+["']?)\\s*` +
   `(?:[A-Z_]\\w*=\\S*\\s+)*(?:(?:env|nohup|command|timeout(?:\\s+-\\S+)*\\s+\\w+)\\s+)*`;
 const TASK = `deno(?:\\s+-\\S+)*\\s+task(?:\\s+-\\S+(?:[ =](?!["']?design:)\\S+)?)*\\s+["']?`;
 const CLI = `deno\\s+run\\b[^\\n;|&]*design-issue/cli\\.ts["']?\\s+`;
@@ -312,9 +322,6 @@ const NAMES_PRESENT = /\bdesign:(?:gate1|cli)(?![\w-])|\bdesign-issue\/cli\.ts/;
 const FAILED =
   /^Script (?:failed|error)\b|\bexit(?:_code"?| code)\W{1,3}[1-9]|\bexited with code [1-9]|\bcd: .*: No such file/im;
 
-/** The approving command, however it is started. */
-const NAMES_APPROVE = /\bgate1-approve\b/;
-
 /** How many pieces one file is followed through before its text counts as unseen. */
 const MOST_PARTS = 50;
 
@@ -370,7 +377,17 @@ interface Runnable {
   command?: boolean;
   /** The saved value that its own command comes from, if it loads one. */
   loads?: string;
+  /** The text of its own command, if the script that saved it wrote it out. */
+  literal?: string;
+  /** What the values that it was made from held at that moment. */
+  held?: Held;
+  /** Tells it apart from another value under the same name. */
+  id?: number;
 }
+
+/** Saved values as they were at one moment. One that did not exist yet has no value. */
+type Held = ReadonlyMap<string, Runnable | undefined>;
+const NOTHING_HELD: Held = new Map();
 
 /** A change to a file, and where the text that makes it stands. */
 type Write = Change & { at: number };
@@ -409,6 +426,9 @@ class CommandTrace {
   /** What each call changed, until its result tells whether it ran. */
   #effects = new Map<string, Effects>();
   #saved = new Map<string, Runnable>();
+  /** The saved values that the text being read took at an earlier moment. */
+  #held: Held = NOTHING_HELD;
+  #lastId = 0;
   #scripts = new Map<string, Runnable>();
   #logs = new Map<string, Origin>();
   #running: { ids: Set<string>; origin: Origin }[] = [];
@@ -428,6 +448,82 @@ class CommandTrace {
   /** Notes the folder that the transcript gives for the commands that follow. */
   startIn(folder: unknown) {
     if (typeof folder === "string" && folder) this.#start = normalize(folder);
+  }
+
+  /** What a saved value holds for the text being read. */
+  #value(key: string): Runnable | undefined {
+    return this.#held.has(key) ? this.#held.get(key) : this.#saved.get(key);
+  }
+
+  /** What is known about the saved values, for the text being read. */
+  #known: Saved = {
+    names: (key) => {
+      const saved = this.#value(key);
+      return saved?.unknown || saved?.doubted ? undefined : saved?.command;
+    },
+    script: (key) => {
+      const saved = this.#value(key);
+      if (!saved || saved.unknown || saved.doubted || saved.parts.length !== 1) return undefined;
+      return saved.literal === undefined ? undefined : textOf(saved.literal);
+    },
+  };
+
+  /**
+   * Records each value that a script saves. One that is made from another keeps what that one held
+   * then, so it stays the same when the other is replaced. Returns what the script's own loads find,
+   * as one that stands before a `store` still gets the older value.
+   */
+  #store(own: string): { keys: Set<string>; before: Effects["values"]; held: Held } {
+    const before: Effects["values"] = new Map(), made: { key: string; at: number }[] = [];
+    const versions: (LoadAt & { value: Runnable })[] = [];
+    /** The value under `key` once the script reaches `at`. */
+    const asOf = (key: string, at: number): Runnable | undefined => {
+      const last = versions.findLast((one) => one.key === key && one.at < at)?.value;
+      return last ?? (before.has(key) ? before.get(key) : this.#saved.get(key));
+    };
+    const names: Saved["names"] = (key, at) => {
+      const saved = asOf(key, at);
+      return saved?.unknown || saved?.doubted ? undefined : saved?.command;
+    };
+    for (const { key, at, value, sure, changed, held, ...rest } of savedValues(own, names)) {
+      // A script that perhaps skips this leaves the older value, if there is one.
+      const older = this.#saved.get(key), kept = sure ? undefined : older;
+      const saved: Runnable = {
+        parts: [
+          ...kept?.parts.map(({ text }) => ({ text, altered: true })) ?? [],
+          { text: value, altered: !!kept },
+        ],
+        // The script shows every command that the value could have been changed to.
+        unknown: !!kept || (changed && NAMES_PRESENT.test(own)),
+        script: true,
+        doubted: changed,
+        ...rest,
+        held: new Map(held.map((one) => [one.key, asOf(one.key, one.at)])),
+        id: ++this.#lastId,
+      };
+      if (!before.has(key)) before.set(key, older);
+      versions.push({ key, at, value: saved });
+      made.push({ key, at });
+      this.#saved.set(key, saved);
+      this.#reads.clear();
+    }
+    const held = new Map<string, Runnable | undefined>();
+    const loads = made.length ? loadsIn(own) : [], unordered = reorders(own);
+    for (const key of before.keys()) {
+      const stores = made.filter((one) => one.key === key).map(({ at }) => at);
+      const found = new Set(
+        loads.filter((one) => one.key === key).map(({ at }) =>
+          unordered && at < stores.at(-1)! ? undefined : asOf(key, at)
+        ),
+      );
+      const [only] = found;
+      if (found.size === 1 && (only || !unordered)) held.set(key, only);
+      // It can hold either value, so neither is certain.
+      else if (found.size) {
+        held.set(key, { ...this.#saved.get(key)!, unknown: true, doubted: true });
+      }
+    }
+    return { keys: new Set(before.keys()), before, held };
   }
 
   /** Records what a script now holds. The same file under another path is no longer certain. */
@@ -496,24 +592,9 @@ class CommandTrace {
   call(id: unknown, name: unknown, input: unknown) {
     const { text: own, script } = callText(name, input);
     this.#readsLeft = MOST_READS;
-    const stored = script ? savedValues(own) : [], logs = new Map(this.#logs);
-    const values = new Map(stored.map(({ key }) => [key, this.#saved.get(key)]));
-    for (const { key, value, sure, changed, ...rest } of stored) {
-      // A script that perhaps skips this leaves the older value, if there is one.
-      const before = sure ? undefined : this.#saved.get(key);
-      this.#saved.set(key, {
-        parts: [
-          ...before?.parts.map(({ text }) => ({ text, altered: true })) ?? [],
-          { text: value, altered: !!before },
-        ],
-        // The script shows every command that the value could have been changed to.
-        unknown: !!before || (changed && NAMES_PRESENT.test(own)),
-        script: true,
-        doubted: changed,
-        ...rest,
-      });
-      this.#reads.clear();
-    }
+    const logs = new Map(this.#logs);
+    const { keys, before: values, held } = this.#store(script ? own : "");
+    this.#held = held;
     const runs = !RUNS_NOTHING.test(String(name));
     const parts: SplitText = runs
       ? split(own, script)
@@ -521,9 +602,7 @@ class CommandTrace {
     const { commands: text, written } = parts;
     const said = typeof input === "string" ? input : JSON.stringify(input) ?? "";
     const from = this.#moving.size ? undefined : this.#start;
-    const folder = runs
-      ? this.#folder(`${name}\n${said}`, script, from, new Set(stored.map(({ key }) => key)))
-      : from;
+    const folder = runs ? this.#folder(`${name}\n${said}`, script, from, keys) : from;
     const follow = (lead: string) => folderAt(lead, lead.length, folder);
     const happens = (at: number, path: string) => writeOrder(text, at, path) === "before";
     const writes: Write[] = [
@@ -545,7 +624,8 @@ class CommandTrace {
       if (!added) this.#log(follow(lead), path, happens(unescaped(lead).length, path));
     }
     if (!runs) { for (const write of writes) this.#apply(write); }
-    const origins = [runs ? this.#readParts(own, parts, folder, writes) : combine([])];
+    const origins = [runs ? this.#readParts(own, parts, folder, writes, script) : combine([])];
+    this.#held = NOTHING_HELD;
     for (const change of origins[0].changes) {
       if (!REPLACED.test(change.path)) this.#doubtLog(change.folder, change.path, true);
       // What is written to a path that the shell fills in says nothing about the other scripts.
@@ -599,9 +679,9 @@ class CommandTrace {
       if (!REPLACED.test(path)) this.#alter(folder, path);
     }
     for (const [key, before] of values) {
+      // A copy that was made from it since then is in the same doubt.
       const saved = this.#saved.get(key)!;
-      this.#saved.set(key, {
-        ...saved,
+      Object.assign(saved, {
         parts: [...before?.parts ?? [], ...saved.parts].slice(-MOST_PARTS),
         unknown: saved.unknown || !!before?.unknown,
         doubted: true,
@@ -647,7 +727,7 @@ class CommandTrace {
     const text = input.replace(
       /(\.\.\.\s*)?\bload\(\s*(["'`])(.+?)\2\s*\)(?=(\s*[,}])?)/g,
       (all, copied, _, key, whole) => {
-        const saved = this.#saved.get(key);
+        const saved = this.#value(key);
         if (!saved || saved.unknown || saved.doubted || again.has(key)) return all;
         const value = saved.parts.map((one) => one.text).join("\n");
         loaded.push(value);
@@ -655,7 +735,7 @@ class CommandTrace {
       },
     );
     const known = (key: string) => {
-      const saved = this.#saved.get(key);
+      const saved = this.#value(key);
       return !!saved?.shown && !saved.unknown && !saved.doubted && !again.has(key);
     };
     if (!showsOptions(input, known)) return undefined;
@@ -696,7 +776,8 @@ class CommandTrace {
     parts: SplitText,
     folder: Folder,
     writes: readonly Write[],
-    given?: string,
+    script: boolean,
+    value?: Runnable,
   ): Origin {
     const text = parts.commands, scripts = this.#ran(text, folder), loads = /\bload\(/.test(source);
     const readAt = (at: number, all: readonly Write[], read: () => Origin): Origin => {
@@ -714,7 +795,7 @@ class CommandTrace {
     const madeBy = (origin: Origin, at: number) => origin.changes.map((one) => ({ ...one, at }));
     /** The place where a saved value runs is unknown. */
     const readOwn = (all: readonly Write[]) =>
-      readAt(NaN, loads ? all : [], () => this.#readText(source, parts, folder, given));
+      readAt(NaN, loads ? all : [], () => this.#readText(source, parts, folder, script, value));
     let own = readOwn(writes);
     const ran = scripts.map(() => combine([])), repeats = anyOrder(text);
     const made = (but?: number) => [
@@ -749,26 +830,30 @@ class CommandTrace {
    * as they are by that time. One that runs itself has an end this cannot see.
    */
   #use(key: string, saved: Runnable | undefined, folder: Folder): Origin {
-    if (!saved || this.#reading.has(key)) return UNSEEN;
+    const name = JSON.stringify([key, saved?.id ?? null]);
+    if (!saved || this.#reading.has(name)) return UNSEEN;
     // Text that was added to a file runs after what the file held.
     const parts = saved.script || saved.parts.some(({ altered }) => altered)
       ? saved.parts
       : [{ text: saved.parts.map(({ text }) => text).join("\n"), altered: false }];
-    const id = JSON.stringify([key, folder ?? null]);
+    const id = JSON.stringify([name, folder ?? null]);
     let origin = this.#reads.get(id);
     if (!origin) {
       if (this.#readsLeft-- <= 0) return UNSEEN;
-      this.#reading.add(key);
+      this.#reading.add(name);
+      const held = this.#held;
+      this.#held = saved.held ?? NOTHING_HELD;
       origin = combine([
         ...parts.map(({ text, altered }) => {
           const from = saved.script ? this.#folder(text, true, folder) : folder;
-          const part = this.#read(text, saved.script, from, saved.loads);
+          const part = this.#read(text, saved.script, from, saved);
           return altered ? changed(part) : part;
         }),
         ...saved.unknown ? [UNSEEN] : [],
       ]);
       if (saved.doubted) origin = doubtful(origin);
-      this.#reading.delete(key);
+      this.#held = held;
+      this.#reading.delete(name);
       this.#reads.set(id, origin);
     }
     return origin;
@@ -784,43 +869,56 @@ class CommandTrace {
   }
 
   /** What `source` does in `folder`, with the saved values and script files it uses. */
-  #read(source: string, script: boolean, folder: Folder, given?: string): Origin {
+  #read(source: string, script: boolean, folder: Folder, value?: Runnable): Origin {
     const parts = split(source, script);
-    const origin = this.#readParts(source, parts, folder, this.#writes(parts, folder), given);
+    const origin = this.#readParts(
+      source,
+      parts,
+      folder,
+      this.#writes(parts, folder),
+      script,
+      value,
+    );
     return { ...origin, changes: origin.changes.filter(({ path }) => !REPLACED.test(path)) };
   }
 
   /**
-   * The same without the script files that it runs or writes. `given` is the saved value that gives
-   * the command of a saved `source`.
+   * The same without the script files that it runs or writes. `value` is the saved value whose text
+   * `source` is, if it is one.
    */
-  #readText(source: string, parts: SplitText, folder: Folder, given?: string): Origin {
+  #readText(
+    source: string,
+    parts: SplitText,
+    folder: Folder,
+    script: boolean,
+    value?: Runnable,
+  ): Origin {
     const { commands: text, possible, unknown } = parts;
     // Text that a program might run can have presented a design. It never counts as an approval.
     const mightPresent = possible.some((one) => {
       const { presents, unknown } = this.#read(one, false, undefined);
       return presents || unknown || NAMES_PRESENT.test(one);
     });
+    // A script approves only with a command that it surely runs. Its text can hold others.
+    const ran = script ? ranCommands(value?.literal ?? source, this.#known) : undefined;
+    if (value?.loads !== undefined) ran?.keys.add(value.loads);
+    const approves = (one: string) => RUNS_APPROVE.test(split(`(${one})`, true).commands);
     const origins: Origin[] = [{
       presents: RUNS_PRESENT.test(text),
-      approves: RUNS_APPROVE.test(text) && !mayReplace(source, NAMES_APPROVE),
+      approves: ran ? ran.literals.some(approves) : RUNS_APPROVE.test(text),
       waits: /\b(?:write_stdin|wait|TaskOutput|BashOutput)\b/.test(text),
       unknown: unknown || mightPresent || [...source.matchAll(/\bload\(\s*(["'`])(.+?)\1\s*\)/g)]
-        .some((match) => !this.#saved.has(match[2])),
+        .some((match) => !this.#value(match[2])),
       changes: [],
     }];
     if (/\bload\(/.test(source)) {
-      const ran = ranValues(source, (key) => {
-        const saved = this.#saved.get(key);
-        return saved?.unknown || saved?.doubted ? undefined : saved?.command;
-      });
-      if (given !== undefined) ran.add(given);
-      for (const match of source.matchAll(/(["'`])([^"'`\n]+)\1/g)) {
-        const saved = this.#saved.get(match[2]);
+      const named = [...source.matchAll(/(["'`])([^"'`\n]+)\1/g)].map((match) => match[2]);
+      for (const key of new Set([...named, ...ran?.keys ?? []])) {
+        const saved = this.#value(key);
         if (!saved) continue;
-        const origin = this.#use(`value ${match[2]}`, saved, folder);
+        const origin = this.#use(`value ${key}`, saved, folder);
         // An approval that another command replaced, or that was only loaded, never ran.
-        origins.push(ran.has(match[2]) ? origin : { ...origin, approves: false });
+        origins.push(ran?.keys.has(key) ? origin : { ...origin, approves: false });
       }
     }
     return combine(origins);

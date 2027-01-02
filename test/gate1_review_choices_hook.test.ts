@@ -313,6 +313,7 @@ Deno.test("a Codex presentation that asks nothing still needs Opus offered", asy
         ...start,
         ...present,
         ...codexRan("c", "store('ok', `deno task design:gate1-approve /d.md --reply 1`)", ""),
+        ...codexRan("r", "store('run', 'async c => tools.exec_command({cmd:c})')", ""),
         ...codexRan("d", "await eval(load('run'))(load('ok'))", approved),
       ],
       [...start, ...present, codexUser("thanks")],
@@ -1919,13 +1920,16 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
     [[one], 'const run = (c) => tools.exec_command({cmd:c});\nawait run(load("one"))'],
     [[opts], 'const run = async (o) => tools.exec_command(o);\nawait run(load("opts"))'],
     [
-      [one, 'store("run", "async c => 1")'],
+      [one, 'store("run", "async c => tools.exec_command({cmd:c})")'],
       'const run = eval(load("run"));\nawait run(load("one"))',
     ],
     [[one], `const c = load("one");\n${exec("{cmd:c}")}`],
     [[one], `const cmd = load("one");\n${exec("{cmd}")}`],
     [[one, 'store("again", {cmd:load("one")})'], exec('load("again")')],
-    [[one, 'store("run", "async c => 1")'], 'await eval(load("run"))(load("one"))'],
+    [
+      [one, 'store("run", "async c => tools.exec_command({cmd:c})")'],
+      'await eval(load("run"))(load("one"))',
+    ],
     [
       [one, 'store("run", "await tools.exec_command({cmd:load(\'one\')})")'],
       'await eval(load("run"))',
@@ -1957,6 +1961,169 @@ Deno.test("options copied into a Codex call can name its folder", async () => {
   ) {
     assertEquals((await run(CLEAR, reply, entries(ROOT, SUB, stores, call, SHOWN))).code, 2);
   }
+});
+
+Deno.test("an approval counts only as the command that a Codex script finally runs", async () => {
+  const text = JSON.stringify, real = text(APPROVE), shown = text(EXAMPLE);
+  const exec = (input: string) => `await tools.exec_command(${input})`;
+  const opts = (command: string, key = "opts") => `store("${key}", {cmd:${command}})`;
+  const one = `store("one", ${real})`, example = `store("one", ${shown})`;
+  const more = 'store("more", {yield_time_ms:1000})',
+    helper = (body: string) => `store("run", ${text(body)})`;
+  type Case = [stores: string[], call: string];
+  const entries = ([stores, call]: Case, output: string) => [
+    turn("gpt-6.3-astra"),
+    codexUser("go"),
+    ...codexRan("present", exec(`{cmd:${text(PRESENT)}}`), OPENED),
+    ...stores.flatMap((store, index) => codexRan(`store${index}`, store, "")),
+    ...codexRan("call", call, output),
+  ];
+  const open = (cases: Case[], output: string) =>
+    cases.filter((one) => presentedSincePrompt(entries(one, output)));
+  const closed = (cases: Case[], output: string) =>
+    cases.filter((one) => !presentedSincePrompt(entries(one, output)));
+
+  // The last option that names a command is the one that runs, written out or loaded.
+  const replaced: Case[] = [
+    [[opts(shown)], exec(`{cmd:${real}, ...load("opts")}`)],
+    [[opts(shown)], `const o = {cmd:${real}, ...load("opts")};\n${exec("o")}`],
+    [[opts(shown)], `const o = load("opts");\n${exec(`{cmd:${real}, ...o}`)}`],
+    [[opts(shown)], `const c = ${real};\n${exec('{cmd:c, ...load("opts")}')}`],
+    [[opts(shown)], exec(`{...{cmd:${real}}, ...load("opts")}`)],
+    [[], exec(`{cmd:${real}, ...other}`)],
+    [[], exec(`{cmd:${real}, cmd:${shown}}`)],
+    [[], exec(`{cmd:${shown}, note:${real}}`)],
+    [[opts(shown), `store("x", {cmd:${real}, ...load("opts")})`], exec('load("x")')],
+    [[opts(shown), `const c = ${real};\nstore("x", {cmd:c, ...load("opts")})`], exec('load("x")')],
+    [[opts(shown), 'store("x", {...load("opts")})'], exec(`{cmd:${real}, ...load("x")}`)],
+    [[], exec(`{cmd:${real}.replace("deno", "echo deno")}`)],
+    [[], exec(`{cmd:ready ? ${real} : ${shown}}`)],
+    [[], `text(${real});\n${exec(`{cmd:${shown}}`)}`],
+  ];
+  const last: Case[] = [
+    [[opts(shown)], exec(`{...load("opts"), cmd:${real}}`)],
+    [[opts(real)], exec(`{cmd:${shown}, ...load("opts")}`)],
+    [[more], exec(`{cmd:${real}, ...load("more")}`)],
+    [[more], `const o = load("more");\n${exec(`{cmd:${real}, ...o}`)}`],
+    [[more, 'store("x", {...load("more")})'], exec(`{cmd:${real}, ...load("x")}`)],
+    [[more, `store("x", {cmd:${real}, ...load("more")})`], exec('load("x")')],
+    [[opts(shown), `store("x", {...load("opts"), cmd:${real}})`], exec('load("x")')],
+    [[], exec("{cmd:String.raw`deno task design:gate1-approve /d.md`}")],
+    [[], exec(`{cmd:[${real}, "--reply 1"].join(" ")}`)],
+    [[], `for (const cmd of ["ls", ${real}]) ${exec("{cmd}")}`],
+  ];
+
+  // A copy keeps the value it was made from. A saved script loads its value when it runs.
+  const copies = (first: string, second: string): Case[] => [
+    [[opts(first), 'store("x", {...load("opts")})', opts(second)], exec('load("x")')],
+    [[opts(first), 'store("x", load("opts"))', opts(second)], exec('load("x")')],
+    [[opts(first), 'const o = load("opts");\nstore("x", o)', opts(second)], exec('load("x")')],
+    [[opts(first), 'store("x", {cmd:load("opts").cmd})', opts(second)], exec('load("x")')],
+    [
+      [
+        opts(first),
+        'store("x", {...load("opts")})',
+        'store("y", {...load("x")})',
+        opts(second),
+        opts(second, "x"),
+      ],
+      exec('load("y")'),
+    ],
+    [[opts(first), 'store("opts", {...load("opts"), yield_time_ms:1000})'], exec('load("opts")')],
+    [
+      [`${opts(first)};\nstore("x", {...load("opts")});\n${opts(second)}`],
+      exec('load("x")'),
+    ],
+    [
+      [opts(first), `const o = load("opts");\n${opts(second)};\nstore("x", o)`],
+      exec('load("x")'),
+    ],
+    [[opts(first)], `const o = load("opts");\n${opts(second)};\n${exec("o")}`],
+    [[opts(second)], `${opts(first)};\n${exec('load("opts")')}`],
+  ];
+  const later = (first: string, second: string): Case => [
+    [first, helper("await tools.exec_command({cmd:load('one')})"), second],
+    'await eval(load("run"))',
+  ];
+
+  // A helper counts only when it surely hands its value to the command.
+  const called = (body: string): Case[] => [
+    [[one, helper(body)], 'await eval(load("run"))(load("one"))'],
+    [[one, helper(body)], 'const run = eval(load("run"));\nawait run(load("one"))'],
+    [[one], `const run = ${body};\nawait run(load("one"))`],
+    [[helper(body)], `await eval(load("run"))(${real})`],
+    [[], `const run = ${body}\nawait run(${real})`],
+  ];
+  const forwards = [
+    "async c => tools.exec_command({cmd:c})",
+    "cmd => tools.exec_command({cmd})",
+    "async (c) =>\n  await tools.exec_command({cmd:c, workdir:'/repo', yield_time_ms:1000})",
+    "async (c) => { const r = await tools.exec_command({cmd:c}); text(r.output); return r; }",
+    "async c => { text(c); return await tools.exec_command({cmd:`cd /repo && ${c}`}); }",
+    "async c => text((await tools.exec_command({cmd:c})).output)",
+    "async function (c) { return await tools.exec_command({cmd:c}); }",
+  ];
+  const keeps = [
+    "async c => text(c)",
+    "async c => 1",
+    "c => 'tools.exec_command(c)'",
+    "c => `tools.exec_command({cmd:c})`",
+    "async c => { /* tools.exec_command({cmd:c}) */ text(c) }",
+    `async c => { c = ${shown}; await tools.exec_command({cmd:c}) }`,
+    `async c => tools.exec_command({cmd:c, cmd:${shown}})`,
+    "async c => tools.exec_command({cmd:c, ...other})",
+    `async c => { text(c); await tools.exec_command({cmd:${shown}}) }`,
+    "async c => tools.exec_command({cmd:'echo ' + c})",
+    "async c => false && tools.exec_command({cmd:c})",
+    "async c => { if (ready) await tools.exec_command({cmd:c}) }",
+    "async c => { return text(c); await tools.exec_command({cmd:c}) }",
+  ];
+  const named: [string, string][] = [
+    ["function run(c) { return tools.exec_command({cmd:c}); }", "function run(c) { text(c); }"],
+    ["const run = (c) => tools.exec_command({cmd:c});", "const run = (c) => text(c);"],
+  ];
+  const listed = (body: string): Case[] => [
+    [[], `${body}\nawait run(${real})`],
+    [[], `${body}\nawait Promise.all(["ls", ${real}].map(run))`],
+  ];
+
+  assertEquals(
+    closed([
+      ...replaced,
+      ...copies(shown, real),
+      later(one, example),
+      ...keeps.flatMap(called),
+      ...named.flatMap(([, prints]) => listed(prints)),
+      // Nothing shows what an unseen helper does.
+      [[one], 'await eval(load("run"))(load("one"))'],
+    ], SHOWN),
+    [],
+  );
+  assertEquals(
+    open([
+      ...last,
+      ...copies(real, shown),
+      later(example, one),
+      ...forwards.flatMap(called),
+      ...named.flatMap(([runs]) => listed(runs)),
+    ], APPROVED),
+    [],
+  );
+
+  const reply = { last_assistant_message: "The design is open in Chrome." };
+  const ends: [Case, string, number][] = [
+    [replaced[0], SHOWN, 2],
+    [copies(shown, real)[0], SHOWN, 2],
+    [called(keeps[0])[0], SHOWN, 2],
+    [last[0], APPROVED, 0],
+    [copies(real, shown)[0], APPROVED, 0],
+    [called(forwards[0])[0], APPROVED, 0],
+  ];
+  await Promise.all(
+    ends.map(async ([one, output, code]) =>
+      assertEquals((await run(CLEAR, reply, entries(one, output))).code, code, text(one))
+    ),
+  );
 });
 
 Deno.test("a Codex folder counts only when one string gives all of it", async () => {
