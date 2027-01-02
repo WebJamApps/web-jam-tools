@@ -274,6 +274,14 @@ function scan(args: string): Scan {
 
   // Source 3: a bare number only first, or right after leading lead-in words.
   let at = 0;
+  // A direct Terra assignment may precede the target, without turning arbitrary prose into a target.
+  if (
+    /^(?:use|with|to)$/i.test(tokens[0] ?? "") && /^terra$/i.test(tokens[1] ?? "") &&
+    /^xhigh$/i.test(tokens[2] ?? "")
+  ) {
+    at = 3;
+    if (/^to$/i.test(tokens[at] ?? "") && /^fix$/i.test(tokens[at + 1] ?? "")) at += 2;
+  }
   while (at < tokens.length && LEAD_IN_WORDS.has(tokens[at].toLowerCase())) at++;
   const bare = tokens[at]?.match(BARE);
   if (!bare) return refused(NAMES_NO_PULL_REQUEST);
@@ -308,4 +316,45 @@ export function fixPrInstructions(args: string): string {
   const { mentions } = scan(args);
   return args.split(/\s+/).filter((token) => token.length > 0)
     .filter((_, index) => !mentions.includes(index)).join(" ");
+}
+
+export type FixPrAssignment =
+  | { kind: "ordinary" }
+  | { kind: "terra"; effort: "xhigh" }
+  | { kind: "refused"; reason: string };
+
+/** Interpret the entire direction conservatively; a mention is not itself an assignment. */
+export function parseFixPrAssignment(args: string): FixPrAssignment {
+  const direction = fixPrInstructions(args);
+  if (!/\bterra\b/i.test(direction)) return { kind: "ordinary" };
+  const reason = "name the fixer unambiguously, for example 'use Terra xhigh'";
+  if ((direction.match(/\bterra\b/gi) ?? []).length !== 1) return { kind: "refused", reason };
+  if (
+    /["'“”‘’`]/u.test(direction) ||
+    /\b(?:not|never|no|don't|do not|instead|unless|except)\b/i.test(direction)
+  ) {
+    return { kind: "refused", reason };
+  }
+  const matches = [...direction.matchAll(/\b(?:use|with|to)\s+terra\s+xhigh\b/gi)];
+  if (matches.length !== 1) return { kind: "refused", reason };
+  if (
+    /^\s*(?:(?:to|as)\s+)?(?:review|reviewer|reviewing)\b/i.test(
+      direction.slice(matches[0].index! + matches[0][0].length),
+    )
+  ) {
+    return { kind: "refused", reason };
+  }
+  const remainder = direction.replace(matches[0][0], "").replace(
+    /\b(?:reviewer\s*:?\s*|reviewed\s+by\s+)(?:opus|astra|sonnet|haiku|neon|helium|fable|luna|sol)\b/gi,
+    "",
+  ).replace(/\breview\s+(?:findings|comments|suggestions)\b/gi, "");
+  if (
+    /\b(?:opus|astra|sonnet|haiku|neon|helium|fable|luna|sol|review|reviewer|reviewing)\b/i.test(
+      remainder,
+    ) ||
+    /\b(?:review|reviewer)\s+(?:by\s+)?$/i.test(direction.slice(0, matches[0].index))
+  ) {
+    return { kind: "refused", reason };
+  }
+  return { kind: "terra", effort: "xhigh" };
 }

@@ -1,10 +1,120 @@
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { join } from "@std/path";
 import {
+  findTerraRepairWorker,
   readAuthorRoster,
   resolveSigningAuthor,
   type RunningModelOptions,
+  selectTerraRepairWorker,
 } from "../src/shared/codex_running_model.ts";
+
+Deno.test("Terra assignment selects one active direct worker and refuses copied or changed records", () => {
+  const expected = {
+    parent: "01a10611-a947-7b00-87b3-414e9e2085eb",
+    taskPath: "/root/fix_1907",
+    after: "2026-12-31T12:00:00Z",
+  };
+  const id = "01a10611-a947-7b00-87b3-414e9e2085ec";
+  const meta = {
+    type: "session_meta",
+    timestamp: "2026-12-31T12:00:01Z",
+    payload: {
+      id,
+      thread_source: "subagent",
+      source: {
+        subagent: {
+          thread_spawn: {
+            parent_thread_id: expected.parent,
+            agent_path: "/root/fix_1907",
+            depth: 1,
+          },
+        },
+      },
+    },
+  };
+  const start = { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } };
+  const context = {
+    type: "turn_context",
+    payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" },
+  };
+  const snapshot = (records: unknown[]) => ({
+    path: `rollout-${id}.jsonl`,
+    text: records.map((r) => JSON.stringify(r)).join("\n") + "\n",
+  });
+  const worker = snapshot([meta, start, context]);
+  assertEquals(selectTerraRepairWorker([worker], expected), {
+    threadId: id,
+    path: worker.path,
+    turnId: "turn",
+  });
+  for (
+    const records of [
+      [meta, meta, start, context],
+      [meta, start, { ...context, payload: { ...context.payload, effort: "high" } }],
+      [meta, start],
+      [meta, start, context, { ...context, payload: { ...context.payload, effort: "high" } }],
+    ]
+  ) {
+    let refused = false;
+    try {
+      selectTerraRepairWorker([snapshot(records)], expected);
+    } catch {
+      refused = true;
+    }
+    assertEquals(refused, true);
+  }
+  let refused = false;
+  try {
+    selectTerraRepairWorker([worker, worker], expected);
+  } catch {
+    refused = true;
+  }
+  assertEquals(refused, true);
+  refused = false;
+  try {
+    selectTerraRepairWorker([{ ...worker, text: worker.text.slice(0, -1) }], expected);
+  } catch {
+    refused = true;
+  }
+  assertEquals(refused, true);
+});
+
+Deno.test("Terra assignment discovers workers only in the native session store", async () => {
+  const home = await Deno.makeTempDir({ prefix: "terra-assignment-" });
+  const directory = join(home, "sessions");
+  const parent = "01a10611-a947-7b00-87b3-414e9e2085eb";
+  const id = "01a10611-a947-7b00-87b3-414e9e2085ec";
+  const expected = { parent, taskPath: "/root/fix_1907", after: "2026-12-31T12:00:00Z" };
+  const rows = [
+    {
+      type: "session_meta",
+      timestamp: "2026-12-31T12:00:01Z",
+      payload: {
+        id,
+        source: {
+          subagent: {
+            thread_spawn: { parent_thread_id: parent, agent_path: expected.taskPath, depth: 1 },
+          },
+        },
+      },
+    },
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+    { type: "turn_context", payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" } },
+  ];
+  try {
+    await Deno.mkdir(directory);
+    const path = join(directory, `rollout-${id}.jsonl`);
+    const text = rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+    await Deno.writeTextFile(path, text);
+    const options = { env: (name: string) => name === "CODEX_HOME" ? home : undefined };
+    assertEquals((await findTerraRepairWorker(expected, options)).threadId, id);
+    await Deno.mkdir(join(directory, "copy"));
+    await Deno.writeTextFile(join(directory, "copy", `rollout-${id}.jsonl`), text);
+    await assertRejects(() => findTerraRepairWorker(expected, options), Error, "exactly one");
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
 import {
   LUNA_SIGNATURE,
   SIGNING_SESSION_ID,

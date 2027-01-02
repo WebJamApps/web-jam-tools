@@ -9,20 +9,22 @@ import { UncertainAuthorship } from "../hooks/lib/agent_messages.ts";
  *
  * Two modes:
  * - `<the call's arguments>` resolves arguments passed on the command line.
- * - `--from-session [--repo-dir <path>]` reads the call Josh typed in the live session through
+ * - `--from-session [--repo-dir <path>] [--worker-task /root/<task>]` reads the call Josh typed in the live session through
  *   `readTypedSkillCall()` (the reader `deno task push` uses), requires its newest typed skill call to
  *   be fix-pr, and resolves that call's arguments. `--repo-dir` names the checkout whose `origin` the
- *   pull request must belong to; without it the command's working directory is used.
+ *   pull request must belong to; without it a bare number is refused. `--worker-task` selects the
+ *   direct Terra child from native session records after the parent has started it.
  *
  * Prints `{ repo, number, branch, build }` as JSON on success; exits 1 with the refusal on stderr.
  * Design: ~/WebJamApps/web-jam-tools/skills/fix-pr/design.md, "Accepting CircleCI build
  * and job links" (Permissions and CLI).
  */
 
-import type { CodexSkillCall } from "../hooks/lib/codex_session_reader.ts";
+import { type CodexSkillCall, readCodexTypedSession } from "../hooks/lib/codex_session_reader.ts";
 import {
   githubRepository,
   isFixPrSkill,
+  parseFixPrAssignment,
   parseFixPrTarget,
   PR_FIELDS,
   type PullRequestState,
@@ -38,12 +40,15 @@ import { reassignedRepairHead } from "../src/director/reassigned_repair_target.t
 import { compareBaseToTip, isCommitSha } from "../src/director/branch_target.ts";
 import { gitLine, gitText, remoteCommit } from "../src/director/git_output.ts";
 import type { VerifiedRepairTarget, WorkerTool } from "../src/director/record.ts";
+import { findTerraRepairWorker } from "../src/shared/codex_running_model.ts";
 
 export interface ResolvedFixPrTarget {
   repo: string;
   number: number;
   branch: string;
   build: number | null;
+  assignment?: { model: "Terra"; effort: "xhigh"; messageRef: string; timestamp: string };
+  worker?: { threadId: string; path: string; turnId: string };
 }
 
 export interface DirectorRepairBinding {
@@ -405,7 +410,16 @@ async function verifyTarget(
   callArgs: string,
   checkoutRepo: string | null,
   deps: ResolveCliDeps,
+  call?: CodexSkillCall,
 ): Promise<ResolveCliResult> {
+  const assignment = parseFixPrAssignment(callArgs);
+  if (assignment.kind === "refused") return refuse(assignment.reason);
+  if (
+    assignment.kind === "terra" &&
+    (!call?.messageRef || !call.timestamp || !Number.isFinite(Date.parse(call.timestamp)))
+  ) {
+    return refuse("the Terra assignment requires a readable human message reference and time");
+  }
   // A link naming another repository is refused before any CircleCI or GitHub lookup.
   const parsed = parseFixPrTarget(callArgs);
   const named = parsed.ok ? parsed.target.repo : null;
@@ -462,6 +476,16 @@ async function verifyTarget(
       number: ref.number,
       branch: pr.headRefName,
       build: resolution.build ?? null,
+      ...(assignment.kind === "terra" && call?.messageRef && call.timestamp
+        ? {
+          assignment: {
+            model: "Terra" as const,
+            effort: "xhigh" as const,
+            messageRef: call.messageRef,
+            timestamp: call.timestamp,
+          },
+        }
+        : {}),
     },
   };
 }
@@ -494,6 +518,7 @@ async function resolveFromSession(
   deps: ResolveCliDeps,
 ): Promise<ResolveCliResult> {
   let repoDir: string | undefined;
+  let workerTask: string | undefined;
   let fromSession = 0;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -503,6 +528,12 @@ async function resolveFromSession(
       repoDir = arg === "--repo-dir" ? args[++i] : arg.slice("--repo-dir=".length);
       if (!repoDir || repoDir.startsWith("--")) {
         return refuse("--repo-dir requires a repository directory");
+      }
+    } else if (arg === "--worker-task") {
+      if (workerTask !== undefined) return refuse("--worker-task was given more than once");
+      workerTask = args[++i];
+      if (!workerTask || !/^\/root\/[a-z0-9_]+$/.test(workerTask)) {
+        return refuse("--worker-task requires a direct Codex task path");
       }
     } else {
       return refuse(`--from-session reads the call from the session; '${arg}' is not accepted`);
@@ -525,12 +556,33 @@ async function resolveFromSession(
   // working directory, so reading that origin without --repo-dir would bind every call to
   // web-jam-tools: a target in another repository would be refused and a bare number would
   // resolve there instead of being refused for lack of a checkout.
-  if (repoDir === undefined) return verifyTarget(call.arguments, null, deps);
-  const checkoutRepo = await (deps.checkoutRepo ?? originRepo)(repoDir);
-  if (!checkoutRepo) {
+  const checkoutRepo = repoDir === undefined
+    ? null
+    : await (deps.checkoutRepo ?? originRepo)(repoDir);
+  if (repoDir !== undefined && !checkoutRepo) {
     return refuse(`the GitHub repository of --repo-dir '${repoDir}' could not be read`);
   }
-  return verifyTarget(call.arguments, checkoutRepo, deps);
+  const result = await verifyTarget(call.arguments, checkoutRepo, deps, call);
+  if (!result.ok || workerTask === undefined) return result;
+  if (!result.target.assignment) return refuse("--worker-task requires a Terra assignment");
+  try {
+    const parent = await readCodexTypedSession({ env });
+    if (
+      !parent.latestSkillCall || parent.latestSkillCall.messageRef !== call.messageRef ||
+      parent.latestSkillCall.timestamp !== call.timestamp ||
+      parent.latestSkillCall.text !== call.text
+    ) {
+      return refuse("the originating Codex call changed during worker selection");
+    }
+    const worker = await findTerraRepairWorker({
+      parent: parent.threadId,
+      taskPath: workerTask,
+      after: result.target.assignment.timestamp,
+    }, { env });
+    return { ok: true, target: { ...result.target, worker } };
+  } catch {
+    return refuse("the direct Terra worker evidence could not be verified");
+  }
 }
 
 /** Explicit `<arguments>` or `--from-session [--repo-dir <path>]`; every failure is a refusal. */
@@ -553,7 +605,9 @@ export async function resolveTargetCli(
 if (import.meta.main) {
   if (Deno.args.length === 1 && Deno.args[0] === "--help") {
     console.log("usage: deno task fix-pr:resolve-target <the /fix-pr call's arguments>");
-    console.log("       deno task fix-pr:resolve-target --from-session [--repo-dir <path>]");
+    console.log(
+      "       deno task fix-pr:resolve-target --from-session [--repo-dir <path>] [--worker-task /root/<task>]",
+    );
     console.log(
       "       deno task director:resolve-repair --director-run <id> --assignment <repo#issue> --handoff <id> --target <repo#pr> --repo-dir <path>",
     );

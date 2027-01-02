@@ -1,5 +1,9 @@
-import { join } from "@std/path";
-import { readCodexSession as readCodexSessionFromHookLib } from "../../hooks/lib/codex_session_reader.ts";
+import { basename, isAbsolute, join, relative } from "@std/path";
+import {
+  CODEX_UUID_RE,
+  findSessionFiles as findCodexFiles,
+  readCodexSession as readCodexSessionFromHookLib,
+} from "../../hooks/lib/codex_session_reader.ts";
 
 export interface InvocationContext {
   conversationId?: string;
@@ -283,6 +287,102 @@ export function readCodexActiveTurn(text: string, path: string): CodexActiveTurn
     effort: activeContext.effort,
     completedTurns,
   };
+}
+
+function matchingTerraRepairWorkers(
+  sessions: { path: string; text: string }[],
+  expected: { parent: string; taskPath: string; after: string },
+): { threadId: string; path: string; turnId: string }[] {
+  const after = Date.parse(expected.after);
+  if (
+    !Number.isFinite(after) || !CODEX_UUID_RE.test(expected.parent) ||
+    !/^\/root\/[a-z0-9_]+$/.test(expected.taskPath)
+  ) {
+    throw new Error("Invalid Terra assignment evidence");
+  }
+  const candidates: { threadId: string; path: string; turnId: string }[] = [];
+  for (const session of sessions) {
+    if (session.text && !session.text.endsWith("\n")) {
+      throw new Error(`Incomplete session record in ${session.path}`);
+    }
+    const records = parseCompleteSessionRecords(session.text, session.path);
+    const metas = records.filter((r) => r.type === "session_meta");
+    const related = metas.some((r) => {
+      const payload = isRecord(r.payload) ? r.payload : {};
+      const source = isRecord(payload.source) ? payload.source : {};
+      const subagent = isRecord(source.subagent) ? source.subagent : {};
+      const spawn = isRecord(subagent.thread_spawn) ? subagent.thread_spawn : {};
+      return spawn.parent_thread_id === expected.parent && spawn.agent_path === expected.taskPath;
+    });
+    if (!related) continue;
+    const meta = soleSessionMeta(session.text, session.path);
+    const source = isRecord(meta.source) ? meta.source : {};
+    const subagent = isRecord(source.subagent) ? source.subagent : {};
+    const spawn = isRecord(subagent.thread_spawn) ? subagent.thread_spawn : {};
+    const started = Date.parse(String(metas[0].timestamp ?? ""));
+    if (
+      typeof meta.id !== "string" || !CODEX_UUID_RE.test(meta.id) || meta.id === expected.parent ||
+      !basename(session.path).endsWith(`-${meta.id}.jsonl`) ||
+      records[0] !== metas[0] ||
+      spawn.depth !== 1 || spawn.parent_thread_id !== expected.parent ||
+      spawn.agent_path !== expected.taskPath || !Number.isFinite(started) || started <= after ||
+      (meta.parent_thread_id != null && meta.parent_thread_id !== expected.parent) ||
+      (meta.thread_source !== undefined && meta.thread_source !== "subagent") ||
+      (meta.originator !== undefined && meta.originator !== "codex-tui")
+    ) {
+      throw new Error(`Invalid Terra worker metadata in ${session.path}`);
+    }
+    const active = readCodexActiveTurn(session.text, session.path);
+    for (const row of records.filter((r) => r.type === "turn_context")) {
+      if (
+        !isRecord(row.payload) || row.payload.model !== "gpt-6.1-terra" ||
+        row.payload.effort !== "xhigh"
+      ) {
+        throw new Error(`Terra worker model or effort changed in ${session.path}`);
+      }
+    }
+    if (active.model !== "gpt-6.1-terra" || active.effort !== "xhigh") {
+      throw new Error(`Terra worker model or effort does not match in ${session.path}`);
+    }
+    candidates.push({ threadId: meta.id, path: session.path, turnId: active.turnId });
+  }
+  return candidates;
+}
+
+/** Read-only selection from a complete, independently discovered set of session snapshots. */
+export function selectTerraRepairWorker(
+  sessions: { path: string; text: string }[],
+  expected: { parent: string; taskPath: string; after: string },
+): { threadId: string; path: string; turnId: string } {
+  const candidates = matchingTerraRepairWorkers(sessions, expected);
+  if (candidates.length !== 1) throw new Error("Expected exactly one direct Terra repair worker");
+  return candidates[0];
+}
+
+/** Discover the full session set from the configured native store; never accept a supplied list. */
+export async function findTerraRepairWorker(
+  expected: { parent: string; taskPath: string; after: string },
+  options: Pick<RunningModelOptions, "env"> = {},
+): Promise<{ threadId: string; path: string; turnId: string }> {
+  const env = options.env ?? ((name: string) => Deno.env.get(name));
+  const home = env("CODEX_HOME") || (env("HOME") ? join(env("HOME")!, ".codex") : undefined);
+  if (!home) throw new Error("Cannot locate Codex sessions");
+  const directory = await Deno.realPath(join(home, "sessions"));
+  const paths = await findCodexFiles(directory, ".jsonl");
+  const candidates: { threadId: string; path: string; turnId: string }[] = [];
+  for (const path of paths) {
+    const real = await Deno.realPath(path);
+    const rel = relative(directory, real);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+      throw new Error("Codex session is outside the session store");
+    }
+    candidates.push(
+      ...matchingTerraRepairWorkers([{ path, text: await Deno.readTextFile(real) }], expected),
+    );
+    if (candidates.length > 1) throw new Error("Expected exactly one direct Terra repair worker");
+  }
+  if (candidates.length !== 1) throw new Error("Expected exactly one direct Terra repair worker");
+  return candidates[0];
 }
 
 /** Read this Codex session's record and sole `session_meta`, without judging any turn's model. */

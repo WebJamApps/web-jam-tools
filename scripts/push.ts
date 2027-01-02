@@ -25,6 +25,7 @@ import {
   checkFixRun,
   type FixRun,
   githubRepository,
+  parseFixPrAssignment,
   type PullRequestRef,
   type PullRequestState,
   readTypedSkillCall,
@@ -305,15 +306,23 @@ export async function resolveFixRun(
   deps: FixRunDeps = {},
 ): Promise<FixRun> {
   if (!branch) return { kind: "none" };
+  let terraAssignment = false;
   try {
     const call = await (deps.readSkillCall ?? readTypedSkillCall)();
     if (call?.name.split(":").at(-1) !== "fix-pr") return { kind: "none" };
+    const assignment = parseFixPrAssignment(call.arguments);
+    if (assignment.kind === "refused") return assignment;
+    terraAssignment = assignment.kind === "terra";
     const remote = await (deps.runGit ?? defaultGitRunner)(
       ["remote", "get-url", "--push", "--all", "origin"],
       cwd,
     );
     const repo = remote.code === 0 ? githubRepository(remote.stdout) : null;
-    if (!repo) return { kind: "none" };
+    if (!repo) {
+      return assignment.kind === "terra"
+        ? { kind: "refused", reason: "the Terra repair repository could not be verified" }
+        : { kind: "none" };
+    }
     const resolution = await resolveFixPrTarget(call.arguments, repo, deps.targetResolver);
     const pr = resolution.kind === "resolved"
       ? await (deps.lookupPullRequest ?? lookupPullRequest)(resolution.ref)
@@ -321,6 +330,9 @@ export async function resolveFixRun(
     return checkFixRun(call, repo, branch, pr, resolution);
   } catch (error) {
     if (error instanceof UncertainAuthorship) return { kind: "refused", reason: error.message };
+    if (terraAssignment) {
+      return { kind: "refused", reason: "the Terra repair evidence could not be read" };
+    }
     return { kind: "none" };
   }
 }
