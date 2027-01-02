@@ -4,7 +4,13 @@ import { chooseOpusRoute } from "../src/director/quota.ts";
 import { currentRoutingCapacity, routingCapacity } from "../src/director/routing_capacity.ts";
 import { neonExclusion } from "../src/director/neon_exclusion.ts";
 import { urgentScopeFor } from "../src/director/urgent_selection.ts";
-import { claimAssignment, resumeRun, startRun, updateRun } from "../src/director/run.ts";
+import {
+  claimAssignment,
+  resumeRun,
+  startOrResumeRun,
+  startRun,
+  updateRun,
+} from "../src/director/run.ts";
 import type { Capacity } from "../src/director/quota.ts";
 import type { RunRecord } from "../src/director/record.ts";
 import { invocationDigest } from "../src/director/invocation.ts";
@@ -537,6 +543,76 @@ Deno.test("only a verified Urgent worker restriction excludes Neon, never a list
       const restriction = await neonExclusion(run, options);
       assertEquals(!!restriction, !!limit);
       if (restriction) assertEquals(restriction.provider, false);
+    });
+  }
+});
+
+Deno.test("repeating the Director request carries a Gemini exclusion across generations until restored", async () => {
+  for (const source of ["request", "followup"] as const) {
+    for (const where of ["same-session", "new-session"] as const) {
+      await withDirectorFixture(async (fx) => {
+        const t0 = new Date("2026-12-28T10:00:00.000Z");
+        const t1 = new Date("2026-12-28T10:01:00.000Z");
+        const t2 = new Date("2026-12-28T10:02:00.000Z");
+        const t3 = new Date("2026-12-28T10:03:00.000Z");
+        await fx.session(SESSION_A, { at: t0 });
+        await fx.invocation(
+          SESSION_A,
+          source === "request" ? "work on epic 2352, do not use Gemini" : "work on epic 2352",
+          t0,
+        );
+        const optA = fx.options(SESSION_A, { now: () => t0 });
+        const started = await startOrResumeRun(EPIC_SCOPE, optA);
+        assertEquals(started.kind, "started");
+        if (source === "followup") {
+          await fx.human(SESSION_A, "Do not use Gemini.", t1);
+        }
+        const before = await neonExclusion(started.record, optA);
+        assert(before?.provider, `${source}/${where} initial exclusion`);
+
+        const repeatSession = where === "same-session" ? SESSION_A : SESSION_B;
+        if (where === "new-session") await fx.session(SESSION_B, { at: t2 });
+        await fx.invocation(repeatSession, "work on epic 2352 please", t2);
+        const optRepeat = fx.options(repeatSession, { now: () => t2 });
+        const repeated = await startOrResumeRun(EPIC_SCOPE, optRepeat);
+        assertEquals(repeated.kind, "resumed");
+        assertEquals(repeated.record.coordinator.generation, 2);
+        assertEquals(
+          await neonExclusion(repeated.record, optRepeat),
+          before,
+          `${source}/${where} must keep exclusion after repeat`,
+        );
+
+        await fx.human(repeatSession, "Use Gemini again.", t3);
+        assertEquals(await neonExclusion(repeated.record, optRepeat), undefined);
+      });
+    }
+  }
+});
+
+Deno.test("unrecognized Gemini or Neon prohibitions hold planning and quote the message", async () => {
+  for (
+    const phrasing of [
+      "Do not use Neon.",
+      "Do not use Gemini for anything",
+      "Don't use Gemini models",
+      "Please do not use Gemini until January 2.",
+    ]
+  ) {
+    await withDirectorFixture(async (fx) => {
+      await fx.session(SESSION_A);
+      const options = fx.options(SESSION_A);
+      const run = await startRun(EPIC_SCOPE, options);
+      await fx.human(SESSION_A, phrasing);
+      await assertRejects(
+        () => neonExclusion(run, options),
+        Error,
+        phrasing,
+      );
+      await fx.human(SESSION_A, "Do not use Gemini.");
+      assert((await neonExclusion(run, options))?.provider);
+      await fx.human(SESSION_A, "Use Gemini again.");
+      assertEquals(await neonExclusion(run, options), undefined);
     });
   }
 });

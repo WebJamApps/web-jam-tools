@@ -232,6 +232,106 @@ Deno.test("the saved ordered turn verifies a synthetic event only by unique iden
   }
 });
 
+Deno.test("ordinary failed commands and Edit errors stay verified while human refusals still hold", async () => {
+  const home = await Deno.makeTempDir();
+  try {
+    const dir = home + "/.claude/projects/test";
+    await Deno.mkdir(dir, { recursive: true });
+    const file = dir + "/" + session + ".jsonl";
+    const env = () => home;
+    const command = "/work-issue web-jam-tools#2353\n\nDirector handoff: abc123\n\nDo the work.";
+    const denied = "PreToolUse:Bash hook error: [guard] blocked";
+    const failedTest = "Exit code 1\n1 failed";
+    const editInner = "String to replace not found in file.";
+    const editError = `<tool_use_error>${editInner}</tool_use_error>`;
+    const writeTurn = async (steps: Record<string, unknown>[]) => {
+      const rows = [
+        { type: "user", message: { content: command } },
+        ...steps,
+        error,
+      ].map((r, i) => ({
+        uuid: String(i),
+        parentUuid: i ? String(i - 1) : null,
+        sessionId: session,
+        timestamp: now,
+        cwd: home + "/WebJamApps/web-jam-tools",
+        ...r,
+      }));
+      await Deno.writeTextFile(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    };
+    const callRow = (id: string, name: string) => ({
+      type: "assistant",
+      effort: "high",
+      perTurnEffort: "high",
+      message: { model, content: [{ type: "tool_use", id, name }] },
+    });
+    const errorRow = (id: string, content: string, toolUseResult: unknown) => ({
+      type: "user",
+      message: {
+        content: [{ type: "tool_result", tool_use_id: id, is_error: true, content }],
+      },
+      toolUseResult,
+    });
+    const withoutNotice = recordHandoffOutcome(intentForWorker(), key, "abc123", {
+      observedPermissionMode: "auto",
+      sessionRef: session,
+      exitCode: 1,
+      turnStatus: "blocked",
+    }, now).assignments[0];
+    const withNotice = uncertain().assignments[0];
+
+    // One ordinary failed Bash test run with no guard refusal.
+    await writeTurn([
+      callRow("test-run", "Bash"),
+      errorRow("test-run", failedTest, "Error: " + failedTest),
+    ]);
+    assertEquals((await inspectInterruptedTurn(withoutNotice, env)).evidence.refusals, []);
+
+    // A failed Bash test run beside an automatic PreToolUse guard refusal.
+    await writeTurn([
+      callRow("test-run", "Bash"),
+      errorRow("test-run", failedTest, "Error: " + failedTest),
+      callRow("guarded", "Bash"),
+      errorRow("guarded", denied, "Error: " + denied),
+    ]);
+    assertEquals((await inspectInterruptedTurn(withNotice, env)).evidence.refusals, ["guarded"]);
+
+    // An ordinary failed Edit (<tool_use_error> matched with Claude Code's "Error: " + inner).
+    await writeTurn([
+      callRow("edit-1", "Edit"),
+      errorRow("edit-1", editError, "Error: " + editInner),
+    ]);
+    assertEquals((await inspectInterruptedTurn(withoutNotice, env)).evidence.refusals, []);
+
+    // Human refusal, mismatched toolUseResult, and unrecognized text still hold.
+    for (
+      const [name, content, toolUseResult] of [
+        ["Bash", "The user doesn't want to proceed with this tool use.", "User rejected tool use"],
+        ["Bash", failedTest, "User rejected tool use"],
+        ["Bash", failedTest, undefined],
+        ["Edit", editError, "User rejected tool use"],
+        [
+          "Bash",
+          "Unexpected failure without exit code",
+          "Error: Unexpected failure without exit code",
+        ],
+      ] as const
+    ) {
+      await writeTurn([
+        callRow("bad", name),
+        errorRow("bad", content, toolUseResult),
+      ]);
+      await assertRejects(
+        () => inspectInterruptedTurn(withoutNotice, env),
+        Error,
+        "unverified source of a refusal",
+      );
+    }
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
 Deno.test("legacy script edits need the setup and entire output patch", () => {
   const path = "/tmp/agy-worktrees/test", head = "b".repeat(40);
   const patch = Array.from(

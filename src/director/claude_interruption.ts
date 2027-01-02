@@ -48,6 +48,21 @@ export interface InterruptedTurn {
   noReply: boolean;
 }
 
+function ordinaryToolFailure(
+  name: string | undefined,
+  text: string,
+  toolUseResult: unknown,
+): boolean {
+  if (name === "Bash" && /^Exit code [1-9]\d*(?:\r?\n|$)/.test(text)) {
+    return toolUseResult === "Error: " + text;
+  }
+  const toolError = /^<tool_use_error>([\s\S]+)<\/tool_use_error>$/.exec(text);
+  if (toolError && !toolError[1].includes("</tool_use_error>") && toolError[1].trim()) {
+    return toolUseResult === "Error: " + toolError[1] || toolUseResult === "Error: " + text;
+  }
+  return false;
+}
+
 function toolResults(rows: TranscriptEntry[]) {
   const pending = new Map<string, string>(), seen = new Set<string>();
   const refusals: string[] = [];
@@ -72,13 +87,19 @@ function toolResults(rows: TranscriptEntry[]) {
       const name = pending.get(id);
       pending.delete(id);
       if (block.is_error === true) {
-        // Only a matching tool result and the CLI's own guard error identify an automated refusal.
         const text = block.content;
+        if (typeof text !== "string") {
+          throw new InterruptionHold("unverified source of a refusal");
+        }
+        // Only a matching tool result and the CLI's own guard error identify an automated refusal.
         if (
-          typeof text !== "string" || !text.startsWith("PreToolUse:" + name + " hook error: [") ||
-          row.toolUseResult !== "Error: " + text
-        ) throw new InterruptionHold("unverified source of a refusal");
-        refusals.push(id);
+          text.startsWith("PreToolUse:" + name + " hook error: [") &&
+          row.toolUseResult === "Error: " + text
+        ) {
+          refusals.push(id);
+        } else if (!ordinaryToolFailure(name, text, row.toolUseResult)) {
+          throw new InterruptionHold("unverified source of a refusal");
+        }
       }
     }
   }
