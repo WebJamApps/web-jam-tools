@@ -80,8 +80,8 @@ function git(cwd: string, ...args: string[]) {
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
-async function fixture(test: (f: Fixture) => Promise<void>, linked = false) {
-  const home = await Deno.makeTempDir();
+async function fixture(test: (f: Fixture) => Promise<void>, linked = false, homePrefix?: string) {
+  const home = await Deno.makeTempDir(homePrefix ? { prefix: homePrefix } : undefined);
   const env: Record<string, string> = {
     HOME: home,
     DESIGN_DOCS_ROOT: home + "/designs",
@@ -1216,87 +1216,124 @@ Deno.test("an existing design run spans a shared publication rename across snaps
   }));
 
 Deno.test("issue body matching preserves prose punctuation, rejects .md.bak, and deduplicates shared aliases", () =>
-  fixture(async (f) => {
-    const prRel = "publications/pr-review.md";
-    const prOldRel = "publications/pr-review-2.14.0.md";
-    const tierRel = "publications/model-tier-order.md";
-    const prDest = path.join(f.repo, prRel);
-    const tierDest = path.join(f.repo, tierRel);
-    const tierSource = f.root + "/Models/model-tier-order-design.md";
-    const tierText = published.replace("Fruit Basket", "Model Tier Order");
-    write(tierSource, tierText);
-    write(prDest, published);
-    write(tierDest, tierText);
-    git(f.repo, "add", prRel, tierRel);
-    git(f.repo, "commit", "-m", "publish pr-review and model-tier-order");
-    const mergeCommit = git(f.repo, "rev-parse", "HEAD");
-    for (
-      const [name, source, destination, content] of [
-        ["pr-review", f.source, prDest, published],
-        ["model-tier-order", tierSource, tierDest, tierText],
-      ]
-    ) {
-      const dir = path.join(f.privateDir, "publications", name);
-      write(
-        path.join(dir, "publication.json"),
-        JSON.stringify({
-          runId: f.runId,
-          root: f.root,
-          source,
-          destination,
-          sourceFingerprint: computeFingerprint(name === "pr-review" ? original : content),
-          publicFingerprint: computeFingerprint(content),
-          planFingerprint: computeFingerprint(f.planFor(content)),
-        }),
-      );
-      write(path.join(dir, "merge-commit"), mergeCommit);
-    }
-    Deno.removeSync(f.source);
-    Deno.removeSync(tierSource);
-
-    const other = f.root + "/More/other-design.md";
-    write(other, "# Other design\n\nSeparate requirements.\n");
-    const issue = (body: string) =>
-      resolveCanonicalDesignDoc({
-        topic: "#23",
-        runner: () =>
-          Promise.resolve({
-            code: 0,
-            stdout: JSON.stringify({ title: "Other", body }),
-            stderr: "",
+  fixture(
+    async (f) => {
+      const prRel = "publications/pr-review.md";
+      const prOldRel = "publications/pr-review-2.14.0.md";
+      const tierRel = "publications/model-tier-order.md";
+      const prDest = path.join(f.repo, prRel);
+      const tierDest = path.join(f.repo, tierRel);
+      const tierSource = f.root + "/Models/model-tier-order-design.md";
+      const tierText = published.replace("Fruit Basket", "Model Tier Order");
+      write(tierSource, tierText);
+      write(prDest, published);
+      write(tierDest, tierText);
+      git(f.repo, "add", prRel, tierRel);
+      git(f.repo, "commit", "-m", "publish pr-review and model-tier-order");
+      const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+      for (
+        const [name, source, destination, content] of [
+          ["pr-review", f.source, prDest, published],
+          ["model-tier-order", tierSource, tierDest, tierText],
+        ]
+      ) {
+        const dir = path.join(f.privateDir, "publications", name);
+        write(
+          path.join(dir, "publication.json"),
+          JSON.stringify({
+            runId: f.runId,
+            root: f.root,
+            source,
+            destination,
+            sourceFingerprint: computeFingerprint(name === "pr-review" ? original : content),
+            publicFingerprint: computeFingerprint(content),
+            planFingerprint: computeFingerprint(f.planFor(content)),
           }),
-      });
+        );
+        write(path.join(dir, "merge-commit"), mergeCommit);
+      }
+      Deno.removeSync(f.source);
+      Deno.removeSync(tierSource);
 
-    // Two distinct shared publications remain ambiguous across every prose punctuation mark.
-    const prHome = "~/WebJamApps/web-jam-tools/" + prRel;
-    const tierHome = "~/WebJamApps/web-jam-tools/" + tierRel;
-    for (const sep of ["; ", ": ", "? ", "! ", ", "]) {
-      const res = await issue(prHome + sep + tierHome);
-      assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
-      assertEquals(res.candidates?.map((c) => c.path), [tierDest, prDest].sort());
-    }
+      const other = f.root + "/More/other-design.md";
+      write(other, "# Other design\n\nSeparate requirements.\n");
+      const issue = (body: string, title = "Other") =>
+        resolveCanonicalDesignDoc({
+          topic: "#23",
+          runner: () =>
+            Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({ title, body }),
+              stderr: "",
+            }),
+        });
 
-    // A plain shared publication beside a private design remains ambiguous across prose punctuation.
-    for (const sep of ["; ", ": ", "? ", "! "]) {
-      const res = await issue(prHome + sep + other);
-      assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
-      assertEquals(res.candidates?.map((c) => c.path), [other, prDest].sort());
-    }
+      // Two distinct shared publications remain ambiguous across every prose punctuation mark.
+      const prHome = "~/WebJamApps/web-jam-tools/" + prRel;
+      const tierHome = "~/WebJamApps/web-jam-tools/" + tierRel;
+      for (const sep of ["; ", ": ", "? ", "! ", ", "]) {
+        const res = await issue(prHome + sep + tierHome);
+        assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
+        assertEquals(res.candidates?.map((c) => c.path), [tierDest, prDest].sort());
+      }
 
-    // Incomplete filename matches such as .md.bak never count as .md.
-    assertEquals((await issue(other + "; " + prHome + ".bak")).match?.path, other);
-    assertEquals((await issue(other + " and " + prRel + ".bak.")).match?.path, other);
-    assertEquals((await issue(other + " and skills/fix-pr/design.md.bak")).match?.path, other);
+      // A plain shared publication beside a private design remains ambiguous across prose punctuation.
+      for (const sep of ["; ", ": ", "? ", "! "]) {
+        const res = await issue(prHome + sep + other);
+        assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
+        assertEquals(res.candidates?.map((c) => c.path), [other, prDest].sort());
+      }
 
-    // Two aliases of the same publication resolve once.
-    for (
-      const body of [
-        prOldRel + "; " + prHome,
-        f.source + "; https://github.com/WebJamApps/web-jam-tools/blob/dev/" + prRel +
-        "#requirements!",
-        "Check `" + prRel + "`? Also see " + prOldRel + ":",
-      ]
-    ) {
-      assertEquals((await issue(body)).match?.path, prDest, `expected single match for: ${body}`);
-    }
-  }));
+      // Incomplete filename matches such as .md.bak never count as .md.
+      assertEquals((await issue(other + "; " + prHome + ".bak")).match?.path, other);
+      assertEquals((await issue(other + " and " + prRel + ".bak.")).match?.path, other);
+      assertEquals((await issue(other + " and skills/fix-pr/design.md.bak")).match?.path, other);
+
+      // Underscores inside filenames or directories are part of the path, never delimiters.
+      assertEquals(
+        (await issue(
+          "[Archive](https://github.com/WebJamApps/web-jam-tools/blob/dev/" + prRel + "_backup)",
+          "Unrelated",
+        )).outcome,
+        "could-not-tell",
+      );
+      assertEquals((await issue("See old_" + prRel, "Unrelated")).outcome, "could-not-tell");
+      assertEquals((await issue(other + " and old_" + prRel)).match?.path, other);
+      assertEquals((await issue(other + " and " + prRel + "_backup_")).match?.path, other);
+
+      // Absolute path under an underscored HOME stays intact beside a second publication.
+      const underscoredAmb = await issue(prDest + ", " + tierHome);
+      assertEquals(underscoredAmb.outcome, "could-not-tell");
+      assertEquals(underscoredAmb.candidates?.map((c) => c.path), [tierDest, prDest].sort());
+
+      // Matching emphasis wrapping the entire reference is stripped cleanly.
+      for (
+        const body of [
+          "_" + prRel + "_",
+          "__" + prHome + "__;",
+          "**" + prDest + "**!",
+          "_" + prDest + "_,",
+        ]
+      ) {
+        assertEquals(
+          (await issue(body)).match?.path,
+          prDest,
+          `expected wrapped match for: ${body}`,
+        );
+      }
+
+      // Two aliases of the same publication resolve once.
+      for (
+        const body of [
+          prOldRel + "; " + prHome,
+          f.source + "; https://github.com/WebJamApps/web-jam-tools/blob/dev/" + prRel +
+          "#requirements!",
+          "Check `" + prRel + "`? Also see " + prOldRel + ":",
+        ]
+      ) {
+        assertEquals((await issue(body)).match?.path, prDest, `expected single match for: ${body}`);
+      }
+    },
+    false,
+    "home_with_underscore-",
+  ));

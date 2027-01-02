@@ -1428,12 +1428,23 @@ export async function resolveCanonicalDesignDoc(
     const files = new Set<string>();
     const unreadable: string[] = [];
     const named = designPathsInBody(issue.body);
+    const unwrapEmphasis = (token: string) => {
+      let raw = token.replace(/[.,;:!?]+$/, "");
+      while (true) {
+        const wrapped = /^(\*{1,3}|_{1,3})(.+?)\1$/.exec(raw);
+        if (!wrapped) return raw;
+        raw = wrapped[2].replace(/[.,;:!?]+$/, "");
+      }
+    };
+    const publicationPrefix =
+      /^(?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|~\/|\/|skills\/|publications\/)/;
     for (
       const match of issue.body.matchAll(
-        /(?:^|[\s`"'(<[{|*_“‘])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|~\/|\/|skills\/|publications\/)[^\s`<>"')\]}|*_”’]+)/gm,
+        /(?:^|[\s`"'(<[{|“‘])([^\s`<>"')\]}|”’]+)/gm,
       )
     ) {
-      const raw = match[1].replace(/[.,;:!?]+$/, "").replace(/[?#].*$/, "");
+      const raw = unwrapEmphasis(match[1]).replace(/[?#].*$/, "");
+      if (!publicationPrefix.test(raw)) continue;
       const file = explicit(raw);
       const rel = path.relative(toolsClone(), file);
       if (!publicationOwner(rel)) continue;
