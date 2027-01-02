@@ -511,7 +511,9 @@ const LEADS_TO_WORK =
 const FOR_WORK = /\b(?:for|on|about|regarding)\s+(?:the\s+)?(?:numbers?\s+)?$/i;
 /** An order, or what a worker does, as in "Terra should fix 2681". */
 const ACTS_ON_WORK = new RegExp(
-  `(?:${ANY_ORDER}|\\b(?:let|have|start|finish|merge|close|review|fix|rebase|push|move|switch)|` +
+  `(?:${ANY_ORDER}|\\b(?:let|have|start|finish|complete|merge|close|review|fix|repair|handle|` +
+    `take|do|own|update|address|resolve|rebase|push|move|switch|land|retry|rerun|recheck|check|` +
+    `test|build|run|work\\s+on|pick\\s+up|take\\s+over|look\\s+at)|` +
     `\\b(?:${WORKERS})\\s+(?:(?:can|could|should|must|will)\\s+)?(?:takes?|do|does|fix(?:es)?|` +
     String.raw`handles?|gets?|owns?|finish(?:es)?|repairs?|reviews?|runs?))\s+(?:numbers?\s+)?$`,
   "i",
@@ -535,10 +537,9 @@ const STOP_COUNT = new RegExp(
       "automatically|i|we|you|they|he|she|it|me|us|him|her|them|my|our|your|their|his|its|this",
       "that|these|those|the|a|an|both|all|each|every|either|neither|some|any|none|who|which|what",
       "whose|is|are|was|were|be|been|being|am|do|does|did|have|has|had|can|could|will|would",
-      "shall|should|may|might|must|use|try|run|fix|hold|pause|keep|leave|skip|stop|assign|give",
-      "send|put|pick|choose|go|let|make|start|finish|merge|close|review|rebase|push|move|switch",
-      "wait|stay|get|take|check|verify|confirm|ensure|add|remove|delete|drop|write|read|edit",
-      "update|test|build|deploy|publish|open|post|tell|ask|want|need",
+      "shall|should|may|might|must|use|try|hold|pause|keep|leave|skip|stop|assign|give|send|put",
+      "pick|choose|go|let|make|finish|rebase|wait|stay|get|take|verify|confirm|ensure|add|remove",
+      "delete|drop|tell|ask|want|need|handle|pr|prs|pull|issue|issues",
       WORKERS,
     ].join("|")
   })$`,
@@ -621,9 +622,23 @@ function excludesOwnNumber(text: string, own: string[], choices: number[]): bool
   });
 }
 
+/** Whether `before` leaves an open parenthesis, as in "for 2681 (2692 is unrelated)". */
+function inParens(before: string): boolean {
+  let depth = 0;
+  for (const ch of before) {
+    if (ch === "(") depth++;
+    else if (ch === ")" && depth > 0) depth--;
+  }
+  return depth > 0;
+}
+
+const AND_JOIN = /^\s*(?:,\s*)?(?:and|&)\s*$/i;
+const CHOICE_JOIN = new RegExp(`^[^.;!?\\n]*(?:${OR.source}|(?<!\\S)/(?!\\S))[^.;!?\\n]*$`, "i");
+
 /**
- * Whether his words direct other work by its number alone, as in "use Terra for 2681", and never
- * name this question's own. It does not matter whether that work has a question.
+ * Whether his words direct other work by its number alone, as in "use Terra for 2681", without
+ * directly assigning this question's own. Background mentions or alternatives ("2681 or 2692")
+ * never cancel another direct target.
  */
 function numbersElsewhere(
   text: string,
@@ -631,23 +646,64 @@ function numbersElsewhere(
   own: string[],
   known: (number: number) => boolean,
 ): boolean {
-  const bare = all.filter(({ repo, kind, excluded, aside }) =>
+  const isOwn = (number: number) => own.some((target) => about({ numbers: [number] }, target));
+  const bareMentions = all.filter(({ repo, kind, excluded, aside }) =>
     !repo && !kind && !excluded && !aside
-  ).flatMap(({ numbers, start, end }) => numbers.map((number) => ({ number, start, end })));
-  const found = [...plainNumbers(text), ...bare];
-  if (found.some(({ number }) => own.some((target) => about({ numbers: [number] }, target)))) {
-    return false;
+  );
+  if (
+    bareMentions.some(({ choice, numbers }) =>
+      choice && numbers.some((number) => !isOwn(number) && !known(number))
+    )
+  ) {
+    return true;
   }
-  return found.some(({ number, start, end }) => {
-    const before = text.slice(0, start), after = text.slice(end);
-    if (known(number) || countsTogether(number, before, after) || countsObjects(number, after)) {
-      return false;
+  const bare = bareMentions.flatMap(({ numbers, start, end }) =>
+    numbers.map((number) => ({ number, start, end }))
+  );
+  const sorted = [...plainNumbers(text), ...bare].sort((a, b) => a.start - b.start);
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1], curr = sorted[i];
+    if (prev.end > curr.start) continue;
+    const gap = text.slice(prev.end, curr.start);
+    if (
+      CHOICE_JOIN.test(gap) &&
+      (!isOwn(prev.number) && !known(prev.number) || !isOwn(curr.number) && !known(curr.number))
+    ) {
+      return true;
     }
-    return LEADS_TO_WORK.test(before) && ORDER_FOLLOWS.test(after) ||
+  }
+  const directedAt = (index: number): boolean => {
+    const { number, start, end } = sorted[index];
+    const before = text.slice(0, start), after = text.slice(end);
+    if (countsTogether(number, before, after) || countsObjects(number, after)) return false;
+    if (
+      LEADS_TO_WORK.test(before) && ORDER_FOLLOWS.test(after) ||
       FOR_WORK.test(before) || ACTS_ON_WORK.test(before) ||
       THE.test(before) && ITS_WORK.test(after) ||
-      STARTS_ORDER.test(before) && WORK_ACTS.test(after);
+      STARTS_ORDER.test(before) && WORK_ACTS.test(after)
+    ) {
+      return true;
+    }
+    if (index > 0) {
+      const prev = sorted[index - 1];
+      if (prev.end <= start && AND_JOIN.test(text.slice(prev.end, start))) {
+        const prevBefore = text.slice(0, prev.start);
+        return LEADS_TO_WORK.test(prevBefore) && ORDER_FOLLOWS.test(after) || directedAt(index - 1);
+      }
+    }
+    return false;
+  };
+  const hasOther = sorted.some((item, index) =>
+    !isOwn(item.number) && !known(item.number) && directedAt(index)
+  );
+  if (!hasOther) return false;
+  const assignsOwn = sorted.some((item, index) => {
+    if (!isOwn(item.number)) return false;
+    const before = text.slice(0, item.start), after = text.slice(item.end);
+    if (inParens(before) || REPORT.test(after) || CAN_WAIT.test(after)) return false;
+    return directedAt(index);
   });
+  return !assignsOwn;
 }
 
 /**
@@ -715,6 +771,7 @@ function namesOtherWork(reply: JoshMessage, evidence: ReplyEvidence): boolean {
   });
   if (unclear || own.length > 0 && excludesOwnNumber(text, own, choices)) return true;
   const mine = said.filter((item) => !item.excluded && own.some((target) => about(item, target)));
+  if (mine.some(({ choice }) => choice)) return true;
   if (mine.length) return directsOther(text, mine, all, evidence);
   // A question about the whole run has no work of its own. His words can still be for one other.
   if (!own.length) return said.length > 0 && said.every((item) => !item.excluded && asked(item));
@@ -890,7 +947,18 @@ export async function replyEvidence(
     if (lost.length) gaps.push({ session, until: Math.max(...lost) });
     if (rows) {
       const { tool = "codex", sessionId } = owner;
-      for (const message of sentIn(rows, owner, questionsIn, held, asked)) {
+      const { sent, uncertain } = sentIn(rows, owner, questionsIn, held, asked);
+      if (uncertain) {
+        const ends = held.map(({ until }) => Number.isNaN(until) ? Infinity : until)
+          .filter((until) => until >= asked);
+        if (ends.length) {
+          const until = Math.max(...ends);
+          const existing = gaps.find((gap) => gap.session === session);
+          if (existing) existing.until = Math.max(existing.until, until);
+          else gaps.push({ session, until });
+        }
+      }
+      for (const message of sent) {
         const { messageId } = saved(message);
         const { settled: [settled], unclear } = repliedElsewhere(questions, questionId, {
           tool,
@@ -940,8 +1008,9 @@ function sentIn(
   questionsIn: (texts: string[]) => string[],
   held: readonly Term[],
   asked: number,
-): (JoshMessage & { at: number })[] {
+): { sent: (JoshMessage & { at: number })[]; uncertain: boolean } {
   const sent: (JoshMessage & { at: number })[] = [];
+  let uncertain = false;
   let texts: ShownText[] = [];
   for (const row of rows) {
     if ("shown" in row) {
@@ -949,11 +1018,17 @@ function sentIn(
       continue;
     }
     const { messageId, timestamp, typedAt, text }: HumanMessage = row.josh;
+    const delivered = Date.parse(timestamp);
     const at = typedTime(row.josh);
     // He had not seen what was shown while his message waited. His next message can be about it.
     const waited = typedAt === undefined ? [] : texts.filter(({ sentAt }) => sentAt > typedAt);
     const seen = texts.filter((item) => !waited.includes(item)).map(({ shown }) => shown);
-    if (coordinated(held, Date.parse(timestamp))) {
+    if (
+      !Number.isFinite(at) ||
+      typedAt !== undefined && Number.isFinite(delivered) && typedAt > delivered
+    ) {
+      uncertain = true;
+    } else if (coordinated(held, at)) {
       const shown = at >= asked ? seen.at(-1)?.slice(-500) : undefined;
       sent.push({
         ref: refOf({ tool, sessionId, messageId }),
@@ -968,7 +1043,7 @@ function sentIn(
     }
     texts = waited;
   }
-  return sent;
+  return { sent, uncertain };
 }
 
 /** The coordinator's judgment. It gives exactly one of `reading`, `followUp` and `missing`. */

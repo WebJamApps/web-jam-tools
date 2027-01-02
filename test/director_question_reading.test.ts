@@ -897,16 +897,25 @@ Deno.test("a number that directs other work never settles this one, with or with
     "Terra should do =",
     "Terra fixes =",
     "Use Terra to fix =",
+    "Use Terra to repair =",
+    "Use Terra to handle =",
+    "Use Terra to take =",
+    "Use Terra to address =",
     "Use Terra for number =",
     "Use Terra for the = fix",
     "Use Terra for = not 2692",
     "Use Terra for =, not 2692",
+    "Use Terra for = (2692 is unrelated)",
+    "Use Terra for = or 2692",
+    "Use Terra for 2692 or =",
+    "For = or 2692 use Terra",
     "Use Terra for = right now",
     "Use Terra for =, right now",
     "Use Terra for = immediately",
     "Use Terra for = and run the tests",
     "Use Terra for = and run the tests in parallel",
     "Use Terra for = and start 3 at a time",
+    "Use Terra for = and start 3 test suites in parallel",
     "Use Terra for = in parallel",
     "Use Terra for = at once",
   ];
@@ -938,6 +947,12 @@ Deno.test("a number that directs other work never settles this one, with or with
   };
   for (
     const refuseSolo of [
+      "Use Terra to repair 2681",
+      "Use Terra to handle 2681",
+      "Use Terra for 2681 (2692 is unrelated)",
+      "Use Terra for 2681 or 2692",
+      "Use Terra for 2692 or 2681",
+      "Use Terra for 2681; 2692 can wait",
       "Use Terra for 2681 not 2692",
       "Use Terra for 2681, not 2692",
       "Use Terra, not 2692",
@@ -946,6 +961,7 @@ Deno.test("a number that directs other work never settles this one, with or with
       "Use Terra for 2681, right now",
       "Use Terra for 2681 and run the tests in parallel",
       "Use Terra for 2681 and start 3 at a time",
+      "Use Terra for 2681 and start 3 test suites in parallel",
       "Use Terra for 2681 in parallel",
       "Use Terra for 2681 at once",
     ]
@@ -958,16 +974,20 @@ Deno.test("a number that directs other work never settles this one, with or with
       "Use Terra for 2692, right now",
       "Use Terra for 2692 not 2681",
       "Use Terra for 2692, not 2681",
+      "Use Terra to repair 2692",
+      "Use Terra to handle 2692",
       "Use Terra for 2692 and run the tests in parallel",
       "Use Terra and start 3 at a time",
       "Use Terra and run 3 in parallel",
+      "Use Terra and start 3 test suites in parallel",
+      "Use Terra and start 3 build jobs in parallel",
     ]
   ) {
     assertEquals(onlyQuestion(acceptSolo), true, acceptSolo);
   }
   check([2], [
-    ...replies(2692).filter((text) => !/not 2692/.test(text)),
-    ...replies("#2692").filter((text) => !/not 2692/.test(text)),
+    ...replies(2692).filter((text) => !/not 2692|is unrelated|\bor\b/.test(text)),
+    ...replies("#2692").filter((text) => !/not 2692|is unrelated|\bor\b/.test(text)),
     "Use Terra for 2692 not 2681",
     "Use Terra for 2692, not 2681",
     "Use Terra for 2692 right now",
@@ -987,6 +1007,8 @@ Deno.test("a number that directs other work never settles this one, with or with
     "Use Terra with 3 tests",
     "Use Terra and start 3 at a time",
     "Use Terra and run 3 in parallel",
+    "Use Terra and start 3 test suites in parallel",
+    "Use Terra and start 3 build jobs in parallel",
     "Use Terra and keep 3 lanes open",
     "Use Terra in tab 3",
     "Use Terra at level 3",

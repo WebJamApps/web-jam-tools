@@ -1,5 +1,12 @@
 /** Claude Code coordinators: "Starting Director with Astra or Opus" and "Questions and approvals". */
-import { assert, assertEquals, assertMatch, assertObjectMatch, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertObjectMatch,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import { join } from "@std/path";
 import {
   type CoordinatorIdentity,
@@ -72,7 +79,7 @@ import {
   URGENT_SCOPE,
   withDirectorFixture,
 } from "./support/director_fixture.ts";
-import { replyEvidence } from "../src/director/question_reading.ts";
+import { judgeReply, replyEvidence } from "../src/director/question_reading.ts";
 import { ORDERED_REPO, orderedQueueSource, reviewTarget } from "./support/ordered_queue_fixture.ts";
 import {
   QUESTION_HOSTS,
@@ -3492,6 +3499,141 @@ Deno.test("a coordinator that returns is read only for the times it held the run
       `${SESSION_B}/m21`,
       `${SESSION_A}/m25`,
     ],
+  );
+});
+
+Deno.test("delayed delivery checks verified typing time against coordinator terms across both ends", async () => {
+  const sec = (s: number) => Date.UTC(2026, 0, 1, 0, 0, s);
+  const iso = (s: number) => new Date(sec(s)).toISOString();
+  const agyOwner = {
+    tool: "agy" as const,
+    sessionId: SESSION_A,
+    author: "agy — Gemini Neon",
+    generation: 1,
+    invocation: { messageId: "1", timestamp: iso(0), digest: "d".repeat(64) },
+    since: iso(0),
+    endedAt: iso(10),
+  };
+  const nextOwner = {
+    tool: "codex" as const,
+    sessionId: SESSION_B,
+    author: "Codex — GPT-6.3 Astra",
+    generation: 2,
+    invocation: { messageId: "2", timestamp: iso(10), digest: "d".repeat(64) },
+    since: iso(10),
+  };
+  const makeRecord = () => {
+    const record = newRunRecord({
+      runId: "20260101T000000Z-00000001",
+      scope: { kind: "prs", repository: ORDERED_REPO, goal: "PRs" },
+      coordinator: nextOwner,
+      now: iso(0),
+    });
+    record.coordinator = nextOwner;
+    record.previousCoordinators = [agyOwner];
+    record.pendingQuestions = [{
+      id: "q",
+      text: "Who fixes?",
+      from: "coordinator",
+      askedAt: iso(2),
+    }];
+    return record;
+  };
+
+  // End of term: typed at 8 (before takeover at 10), delivered at 11 -> kept and blocks stale "Use Terra".
+  const endEvidence = await replyEvidence(
+    makeRecord(),
+    [],
+    "q",
+    (session) =>
+      Promise.resolve(
+        session.sessionId === SESSION_A
+          ? [
+            { shown: "Who fixes?", sentAt: sec(2), coordinator: true },
+            { josh: { messageId: "m1", timestamp: iso(4), typedAt: sec(4), text: "Use Terra" } },
+            {
+              josh: {
+                messageId: "m2",
+                timestamp: iso(11),
+                typedAt: sec(8),
+                text: "Correction, use Luna",
+              },
+            },
+          ]
+          : [],
+      ),
+  );
+  assertEquals(endEvidence.messages.map((m) => m.text), ["Use Terra", "Correction, use Luna"]);
+  assertThrows(
+    () =>
+      judgeReply(
+        endEvidence,
+        {
+          digest: endEvidence.digest,
+          reply: `agy/${SESSION_A}/m1`,
+          fits: ["q"],
+          reading: "Terra.",
+        },
+        iso(12),
+      ),
+    DirectorRefusal,
+    "latest words",
+  );
+
+  // Start of term: typed at 8 (before nextOwner's term starts at 10), delivered at 11 -> excluded from nextOwner.
+  const startEvidence = await replyEvidence(
+    makeRecord(),
+    [],
+    "q",
+    (session) =>
+      Promise.resolve(
+        session.sessionId === SESSION_B
+          ? [
+            {
+              josh: {
+                messageId: "early",
+                timestamp: iso(11),
+                typedAt: sec(8),
+                text: "Use Terra",
+              },
+            },
+          ]
+          : [],
+      ),
+  );
+  assertEquals(startEvidence.messages, []);
+
+  // Uncertain message time keeps the hold via unreadable session tracking.
+  const uncertainEvidence = await replyEvidence(
+    makeRecord(),
+    [],
+    "q",
+    (session) =>
+      Promise.resolve(
+        session.sessionId === SESSION_A
+          ? [
+            { shown: "Who fixes?", sentAt: sec(2), coordinator: true },
+            { josh: { messageId: "m1", timestamp: iso(4), text: "Use Terra" } },
+            { josh: { messageId: "bad", timestamp: "not-a-date", text: "Correction, use Luna" } },
+          ]
+          : [],
+      ),
+  );
+  assertEquals(uncertainEvidence.unreadable, [`agy ${SESSION_A}`]);
+  assertThrows(
+    () =>
+      judgeReply(
+        uncertainEvidence,
+        {
+          digest: uncertainEvidence.digest,
+          reply: `agy/${SESSION_A}/m1`,
+          fits: ["q"],
+          reading: "Terra.",
+        },
+        iso(12),
+      ),
+    DirectorRefusal,
+    "cannot be read",
   );
 });
 
