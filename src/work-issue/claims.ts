@@ -13,6 +13,9 @@ export interface StandaloneClaim {
   state: "reserved" | "checkout";
   branch?: string;
   path?: string;
+  publishedHead?: string;
+  publishedBase?: string;
+  deliveredAttempt?: string;
 }
 
 async function pathFor(stateDir: string, issue: IssueRef): Promise<string> {
@@ -56,6 +59,10 @@ export async function readStandaloneClaim(
       !claim.worker ||
       !/^[0-9a-f]{32}$/.test(claim.attempt ?? "") ||
       !["reserved", "checkout"].includes(claim.state ?? "") ||
+      ((claim.publishedHead !== undefined || claim.publishedBase !== undefined) &&
+        (!/^[0-9a-f]{40}$/.test(claim.publishedHead ?? "") ||
+          !/^[0-9a-f]{40}$/.test(claim.publishedBase ?? "") || claim.state !== "checkout")) ||
+      (claim.deliveredAttempt !== undefined && claim.deliveredAttempt !== claim.attempt) ||
       (claim.state === "checkout" &&
         (typeof claim.branch !== "string" || typeof claim.path !== "string"))
     ) {
@@ -66,6 +73,37 @@ export async function readStandaloneClaim(
     if (error instanceof Deno.errors.NotFound) return undefined;
     throw new Error("Standalone ownership cannot be verified");
   }
+}
+
+/** Save an already verified remote child head and its assessed base under the ownership lock. */
+export async function recordStandalonePublication(
+  stateDir: string,
+  issue: IssueRef,
+  session: string,
+  attempt: string,
+  head: string,
+  base: string,
+): Promise<void> {
+  const current = await readStandaloneClaim(stateDir, issue);
+  if (
+    !current || current.state !== "checkout" || current.session !== session ||
+    current.attempt !== attempt || !/^[0-9a-f]{40}$/.test(head) ||
+    !/^[0-9a-f]{40}$/.test(base)
+  ) throw new Error("Dependent publication owner changed");
+  const path = await pathFor(stateDir, issue);
+  const pending = path + "." + crypto.randomUUID() + ".tmp";
+  const file = await Deno.open(pending, { write: true, createNew: true, mode: 0o600 });
+  try {
+    const bytes = new TextEncoder().encode(
+      JSON.stringify({ ...current, publishedHead: head, publishedBase: base }) + "\n",
+    );
+    let offset = 0;
+    while (offset < bytes.length) offset += await file.write(bytes.subarray(offset));
+    await file.sync();
+  } finally {
+    file.close();
+  }
+  await Deno.rename(pending, path);
 }
 
 /** Reserve once, before any issue or branch mutation. Never replace an existing claim. */
@@ -164,6 +202,7 @@ export async function replaceStandaloneAssessment(
   session: string,
   priorAttempt: string,
   nextAttempt: string,
+  delivered = false,
 ): Promise<void> {
   const current = await readStandaloneClaim(stateDir, issue);
   if (
@@ -174,8 +213,13 @@ export async function replaceStandaloneAssessment(
   const pending = path + "." + crypto.randomUUID() + ".tmp";
   const file = await Deno.open(pending, { write: true, createNew: true, mode: 0o600 });
   try {
+    const { deliveredAttempt: _oldDelivery, ...record } = current;
     const bytes = new TextEncoder().encode(
-      JSON.stringify({ ...current, attempt: nextAttempt }) + "\n",
+      JSON.stringify({
+        ...record,
+        attempt: nextAttempt,
+        ...(delivered ? { deliveredAttempt: nextAttempt } : {}),
+      }) + "\n",
     );
     let offset = 0;
     while (offset < bytes.length) offset += await file.write(bytes.subarray(offset));

@@ -288,8 +288,10 @@ only after verifying readiness for the approved head and target. Only Josh merge
 A draft based on a prerequisite branch can receive an early independent review. Keep its delivery
 condition visible and exclude it from the ready count until the prerequisite has landed and the
 final comparison has a fresh independent review. A saved standalone dependent claim continues to
-hold the draft if GitHub retargets it to `dev`. Reconcile the existing owner and checkout instead of
-starting another worker. Director and headless dispatch currently hold new dependent starts until
+hold the draft if GitHub retargets it to `dev`; reassessment, a matching published child-only patch,
+verified prerequisite completion and a fresh review against the final base are required to clear
+the hold. Reconcile the existing owner and checkout instead of starting another worker. Director
+and headless dispatch currently hold new dependent starts until
 their assessment and recovery path is available; do not bypass that hold with a standalone setup.
 
 Before a review, run `challenge-pr-authors <run-id> <repo> <pr>` and establish the named model

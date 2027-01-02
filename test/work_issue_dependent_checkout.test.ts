@@ -8,7 +8,11 @@ import { saveAssessment } from "../src/work-issue/assessment_store.ts";
 import { createDependentCheckout } from "../src/work-issue/dependent_checkout.ts";
 import { readStandaloneClaim } from "../src/work-issue/claims.ts";
 import { setupAssessedIssue, type SetupIdentity } from "../src/work-issue/standalone_setup.ts";
-import { guardDependentPublication } from "../src/work-issue/dependent_guard.ts";
+import {
+  dependentDeliveryVerified,
+  guardDependentPublication,
+  recordDependentPublication,
+} from "../src/work-issue/dependent_guard.ts";
 import { reassessClaim } from "../src/work-issue/reassess.ts";
 
 Deno.test("locked assessment starts one isolated child at the published commit and preserves parent", async () => {
@@ -16,6 +20,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
   const source = join(root, "source"), remote = join(root, "remote.git"), main = join(root, "main");
   let checkout: string | undefined;
   let crossCheckout: string | undefined;
+  let mergedCheckout: string | undefined;
   const git = async (cwd: string, ...args: string[]) => {
     const result = await new Deno.Command("git", {
       cwd,
@@ -375,6 +380,145 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       fresh: () => Promise.resolve(crossEvidence),
     });
     assertEquals(crossGuard && crossGuard.start, dev);
+    const mergeTarget = { repo: target.repo, number: 4 };
+    const mergeEvidence: PrerequisiteEvidence = {
+      ...evidence,
+      target: { ...targetIssue, ref: mergeTarget, title: "Post merge work" },
+      edges: [{ issue: mergeTarget, blockedBy: upstream }],
+    };
+    const mergeJudgment = {
+      ...judgment,
+      fingerprint: await prerequisiteFingerprint(mergeEvidence),
+      external: [
+        { issue: mergeTarget, reason: "No external hold", clear: true },
+        { issue: upstream, reason: "No external hold", clear: true },
+      ],
+    };
+    const mergeId = await saveAssessment(
+      root,
+      guardIdentity.session,
+      mergeEvidence,
+      mergeJudgment,
+      verify,
+    );
+    const mergeChild = await setupAssessedIssue(
+      mergeTarget,
+      target.repo,
+      mergeId,
+      guardIdentity,
+      () => Promise.resolve(guardIdentity),
+      verify,
+      () => Promise.resolve(),
+      {
+        home: root,
+        stateDir,
+        repoDir: main,
+        worktreeRoot: join(root, "checkouts"),
+        fresh: () => Promise.resolve(mergeEvidence),
+        reviewer: () => Promise.resolve("gpt-6.3-astra"),
+        existingWork: () => Promise.resolve(false),
+        recordModel: () => Promise.resolve(),
+        verifyOrigin: (url) => url === remote,
+      },
+    );
+    mergedCheckout = mergeChild.path;
+    await git(mergedCheckout, "config", "user.name", "Fixture");
+    await git(mergedCheckout, "config", "user.email", "fixture@example.invalid");
+    await Deno.writeTextFile(join(mergedCheckout, "child.txt"), "post-merge child\n");
+    await git(mergedCheckout, "add", "child.txt");
+    await git(mergedCheckout, "commit", "-m", "post merge child");
+    await git(mergedCheckout, "push", "origin", mergeChild.branch);
+    await recordDependentPublication(mergedCheckout, mergeChild.branch, {
+      ...guardDeps,
+      fresh: () => Promise.resolve(mergeEvidence),
+    });
+    await git(checkout!, "config", "user.name", "Fixture");
+    await git(checkout!, "config", "user.email", "fixture@example.invalid");
+    await Deno.writeTextFile(join(checkout!, "child.txt"), "child work\n");
+    await git(checkout!, "add", "child.txt");
+    await git(checkout!, "commit", "-m", "child work");
+    const published = await git(checkout!, "rev-parse", "HEAD");
+    await git(checkout!, "push", "origin", savedClaim!.branch!);
+    await recordDependentPublication(checkout!, savedClaim!.branch!, {
+      ...guardDeps,
+      fresh: () => Promise.resolve(changed),
+    });
+    assertEquals((await readStandaloneClaim(stateDir, target))?.publishedHead, published);
+    await Deno.writeTextFile(join(source, "new-parent.txt"), "parent moved\n");
+    await git(source, "add", "new-parent.txt");
+    await git(source, "commit", "-m", "move parent");
+    const newParent = await git(source, "rev-parse", "HEAD");
+    await git(source, "push", "origin", "topic/parent");
+    await git(checkout!, "fetch", "origin", "topic/parent");
+    await git(checkout!, "rebase", "--onto", newParent, parent);
+    const refreshed = structuredClone(changed);
+    refreshed.candidate!.head = newParent;
+    refreshed.pulls[0].head = newParent;
+    refreshed.comparisons[0].head = newParent;
+    const currentJudgment = {
+      ...judgment,
+      fingerprint: await prerequisiteFingerprint(refreshed),
+      inputs: judgment.inputs.map((input) => ({ ...input, commit: newParent })),
+    };
+    await Deno.writeTextFile(join(checkout!, "child.txt"), "unexpected change\n");
+    await git(checkout!, "commit", "-am", "unexpected change");
+    const mismatchedId = await saveAssessment(
+      root,
+      savedClaim!.session,
+      refreshed,
+      currentJudgment,
+      verify,
+    );
+    await assertRejects(
+      () =>
+        reassessClaim(
+          target,
+          target.repo,
+          mismatchedId,
+          guardIdentity,
+          () => Promise.resolve(guardIdentity),
+          verify,
+          () => Promise.resolve(),
+          { home: root, stateDir, fresh: () => Promise.resolve(refreshed) },
+        ),
+      Error,
+      "child-only changes",
+    );
+    assertEquals((await readStandaloneClaim(stateDir, target))?.attempt, newId);
+    await git(checkout!, "revert", "--no-edit", "HEAD");
+    const currentId = await saveAssessment(
+      root,
+      savedClaim!.session,
+      refreshed,
+      currentJudgment,
+      verify,
+    );
+    await reassessClaim(
+      target,
+      target.repo,
+      currentId,
+      guardIdentity,
+      () => Promise.resolve(guardIdentity),
+      verify,
+      () => Promise.resolve(),
+      {
+        home: root,
+        stateDir,
+        fresh: () => Promise.resolve(refreshed),
+        guard: (path, branch, base, opts) =>
+          guardDependentPublication(path, branch, base, {
+            ...guardDeps,
+            ...opts,
+            fresh: () => Promise.resolve(refreshed),
+          }),
+      },
+    );
+    assertEquals((await readStandaloneClaim(stateDir, target))?.attempt, currentId);
+    assertEquals(await git(source, "rev-parse", `refs/heads/topic/parent`), newParent);
+    assertEquals(
+      await git(checkout!, "ls-remote", "--heads", "origin", `refs/heads/${savedClaim!.branch}`),
+      `${published}\trefs/heads/${savedClaim!.branch}`,
+    );
     await assertRejects(() => create(), Error, "claim needs reconciliation");
     await git(source, "switch", "dev");
     await Deno.writeTextFile(join(source, "base.txt"), "new dev\n");
@@ -390,10 +534,126 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       "moved",
     );
     assertEquals(await git(main, "worktree", "list", "--porcelain"), before);
-    assertEquals(await git(source, "rev-parse", "refs/heads/topic/parent"), parent);
+    assertEquals(await git(source, "rev-parse", "refs/heads/topic/parent"), newParent);
+    await Deno.writeTextFile(join(source, "function.ts"), "export const ready = true;\n");
+    await git(source, "add", "function.ts");
+    await git(source, "commit", "-m", "squash prerequisite to dev");
+    await git(source, "push", "origin", "dev");
+    const squash = await git(source, "rev-parse", "HEAD");
+    await git(mergedCheckout, "fetch", "origin", "dev");
+    await git(mergedCheckout, "rebase", "--onto", squash, parent);
+    const afterMerge: PrerequisiteEvidence = {
+      ...mergeEvidence,
+      issues: [{ ...prerequisite, state: "closed" }],
+      pulls: [],
+      comparisons: [],
+      candidate: null,
+      dev: squash,
+    };
+    const afterJudgment = {
+      fingerprint: await prerequisiteFingerprint(afterMerge),
+      inputs: [],
+      external: [{ issue: mergeTarget, reason: "No external hold", clear: true }],
+    };
+    const rejectId = await saveAssessment(
+      root,
+      guardIdentity.session,
+      afterMerge,
+      afterJudgment,
+      verify,
+    );
+    await assertRejects(
+      () =>
+        reassessClaim(
+          mergeTarget,
+          target.repo,
+          rejectId,
+          guardIdentity,
+          () => Promise.resolve(guardIdentity),
+          verify,
+          () => Promise.resolve(),
+          {
+            home: root,
+            stateDir,
+            fresh: () => Promise.resolve(afterMerge),
+            merged: () => Promise.resolve(false),
+          },
+        ),
+      Error,
+      "prerequisite identity changed",
+    );
+    assertEquals((await readStandaloneClaim(stateDir, mergeTarget))?.attempt, mergeId);
+    const afterId = await saveAssessment(
+      root,
+      guardIdentity.session,
+      afterMerge,
+      afterJudgment,
+      verify,
+    );
+    await reassessClaim(
+      mergeTarget,
+      target.repo,
+      afterId,
+      guardIdentity,
+      () => Promise.resolve(guardIdentity),
+      verify,
+      () => Promise.resolve(),
+      {
+        home: root,
+        stateDir,
+        fresh: () => Promise.resolve(afterMerge),
+        merged: () => Promise.resolve(true),
+        guard: (path, branch, base, opts) =>
+          guardDependentPublication(path, branch, base, {
+            ...guardDeps,
+            ...opts,
+            fresh: () => Promise.resolve(afterMerge),
+          }),
+      },
+    );
+    assertEquals((await readStandaloneClaim(stateDir, mergeTarget))?.attempt, afterId);
+    const deliveredClaim = (await readStandaloneClaim(stateDir, mergeTarget))!;
+    assertEquals(deliveredClaim.deliveredAttempt, afterId);
+    const finalHead = await git(mergedCheckout, "rev-parse", "HEAD");
+    const publishedClaim = { ...deliveredClaim, publishedHead: finalHead, publishedBase: squash };
+    const finalPull = {
+      repository: target.repo,
+      number: 24,
+      title: "Post merge child",
+      state: "open" as const,
+      draft: true,
+      owner: "worker",
+      headRepository: target.repo,
+      headBranch: mergeChild.branch,
+      head: finalHead,
+      baseBranch: "dev",
+      base: squash,
+    };
+    const deliveryDeps = { home: root, fresh: () => Promise.resolve(afterMerge), source: verify };
+    assertEquals(await dependentDeliveryVerified(publishedClaim, finalPull, deliveryDeps), true);
+    assertEquals(
+      await dependentDeliveryVerified(publishedClaim, { ...finalPull, head: parent }, deliveryDeps),
+      false,
+    );
+    assertEquals(
+      await dependentDeliveryVerified(
+        publishedClaim,
+        { ...finalPull, baseBranch: "topic/parent" },
+        deliveryDeps,
+      ),
+      false,
+    );
+    assertEquals(
+      await dependentDeliveryVerified(publishedClaim, finalPull, {
+        ...deliveryDeps,
+        fresh: () => Promise.resolve({ ...afterMerge, issues: [prerequisite] }),
+      }),
+      false,
+    );
   } finally {
     if (checkout) await git(main, "worktree", "remove", checkout);
     if (crossCheckout) await git(main, "worktree", "remove", crossCheckout);
+    if (mergedCheckout) await git(main, "worktree", "remove", mergedCheckout);
     const mainExists = await Deno.stat(main).then(() => true, () => false);
     let safeToRemove = true;
     if (mainExists) {

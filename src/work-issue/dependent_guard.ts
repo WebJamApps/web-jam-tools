@@ -1,6 +1,6 @@
 /** Recheck a claimed dependent checkout before publication. */
 import { parseIssueRef } from "../director/discovery.ts";
-import { directorStateDir } from "../director/store.ts";
+import { directorStateDir, ownershipLockPath, withFileLock } from "../director/store.ts";
 import { readGitEvidence } from "../director/progress.ts";
 import { openPrHistory, referencesIssue } from "../director/pr_history.ts";
 import { githubPullRequests } from "../director/pull_requests.ts";
@@ -10,7 +10,12 @@ import {
 } from "../../scripts/work-issue-prerequisites.ts";
 import { validateJudgment } from "./assessment.ts";
 import { readConsumedAssessment } from "./assessment_store.ts";
-import { claimForBranch, claimForCheckout } from "./claims.ts";
+import {
+  claimForBranch,
+  claimForCheckout,
+  recordStandalonePublication,
+  type StandaloneClaim,
+} from "./claims.ts";
 import {
   type PrerequisiteEvidence,
   prerequisiteFingerprint,
@@ -24,6 +29,75 @@ import { modelIdentity } from "../director/model_identity.ts";
 async function git(cwd: string, args: string[]): Promise<string> {
   return new TextDecoder("utf-8", { fatal: true }).decode(await readGitEvidence(cwd, args))
     .trimEnd();
+}
+
+/** A queue may use this only together with a fresh final-base independent review. */
+export async function dependentDeliveryVerified(
+  claim: StandaloneClaim,
+  pull: import("../director/pull_requests.ts").PullRequest,
+  deps: {
+    home?: string;
+    fresh?: () => Promise<PrerequisiteEvidence>;
+    source?: (repository: string, commit: string, path: string) => Promise<boolean>;
+  } = {},
+): Promise<boolean> {
+  const home = deps.home ?? Deno.env.get("HOME");
+  if (
+    !home || claim.deliveredAttempt !== claim.attempt || claim.state !== "checkout" ||
+    !claim.publishedHead || !claim.publishedBase || pull.state !== "open" ||
+    pull.repository.toLowerCase() !== claim.repository.toLowerCase() ||
+    pull.headBranch !== claim.branch || pull.head !== claim.publishedHead ||
+    pull.baseBranch !== "dev"
+  ) return false;
+  const saved = await readConsumedAssessment(home, claim.session, claim.attempt);
+  const fresh = await (deps.fresh ??
+    (() =>
+      readPrerequisites(githubPrerequisites(), parseIssueRef(claim.issue), claim.repository)))();
+  if (
+    fresh.candidate || fresh.issues.some((issue) => issue.state === "open") ||
+    fresh.dev !== claim.publishedBase ||
+    await prerequisiteFingerprint(saved.evidence) !== await prerequisiteFingerprint(fresh)
+  ) return false;
+  await validateJudgment(
+    fresh,
+    saved.judgment,
+    (commit, path) => (deps.source ?? githubSourceExists)(claim.repository, commit, path),
+  );
+  return true;
+}
+
+/** Record a published child only after rechecking the remote, owner and assessed parent. */
+export async function recordDependentPublication(
+  checkout: string,
+  branch: string,
+  deps: Parameters<typeof guardDependentPublication>[3] = {},
+): Promise<void> {
+  const options = deps.stateDir ? { stateDir: deps.stateDir } : {};
+  await withFileLock(ownershipLockPath(options), async () => {
+    const checked = await guardDependentPublication(checkout, branch, undefined, deps);
+    if (!checked) throw new Error("Dependent ownership disappeared");
+    const stateDir = directorStateDir(options);
+    const origin = (deps.origin ?? originRepository)(
+      await git(checkout, ["remote", "get-url", "origin"]),
+    );
+    const claim = await claimForCheckout(stateDir, origin, branch, checkout);
+    if (!claim) throw new Error("Dependent ownership disappeared");
+    const head = await git(checkout, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    const remote = () => git(checkout, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`]);
+    if (
+      !/^[0-9a-f]{40}$/.test(head) || await remote() !== `${head}\trefs/heads/${branch}` ||
+      await git(checkout, ["rev-parse", "--verify", "HEAD^{commit}"]) !== head ||
+      await remote() !== `${head}\trefs/heads/${branch}`
+    ) throw new Error("Published child head changed");
+    await recordStandalonePublication(
+      stateDir,
+      parseIssueRef(claim.issue),
+      claim.session,
+      claim.attempt,
+      head,
+      checked.start,
+    );
+  }, options);
 }
 
 /** Verify a dependent draft's owner, refs and assessment before an independent review posts. */

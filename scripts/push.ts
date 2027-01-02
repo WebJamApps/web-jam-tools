@@ -617,6 +617,12 @@ export async function runPush(
         if (!await guard(cwd ?? Deno.cwd(), decision.branch!)) {
           throw new Error("Dependent ownership disappeared");
         }
+        if (!options?.dependentGuard) {
+          const { recordDependentPublication } = await import(
+            "../src/work-issue/dependent_guard.ts"
+          );
+          await recordDependentPublication(cwd ?? Deno.cwd(), decision.branch!);
+        }
       } catch {
         console.error(
           "Push landed, but prerequisite evidence changed or became unreadable. Preserve the branch and reassess; do not repeat the push.",

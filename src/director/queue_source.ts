@@ -28,6 +28,7 @@ import type { PullRequestSource } from "./pull_request_refresh.ts";
 import type { DirectorOptions } from "./run.ts";
 import { directorStateDir, listRuns, readRun, runPaths } from "./store.ts";
 import { claimForBranch, readStandaloneClaim } from "../work-issue/claims.ts";
+import { dependentDeliveryVerified } from "../work-issue/dependent_guard.ts";
 import { githubQueueFacts } from "./queue_github.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import type { RecoverySources } from "./recovery.ts";
@@ -902,11 +903,15 @@ export function githubQueueSource(
           }
         }
         let dependentCondition: "waiting" | "unknown" | undefined;
+        const dependentClaims = new Map<
+          string,
+          import("../work-issue/claims.ts").StandaloneClaim
+        >();
         try {
           for (const key of linkedIssues) {
             const claim = await readStandaloneClaim(directorStateDir(options), parseIssueRef(key));
             if (claim && claim.repository.toLowerCase() === repository.toLowerCase()) {
-              dependentCondition = "waiting";
+              dependentClaims.set(claim.issue, claim);
             }
           }
         } catch {
@@ -914,12 +919,12 @@ export function githubQueueSource(
         }
         if (pullRequest.headBranch) {
           try {
-            if (
-              await claimForBranch(directorStateDir(options), repository, pullRequest.headBranch) &&
-              dependentCondition !== "unknown"
-            ) {
-              dependentCondition = "waiting";
-            }
+            const claim = await claimForBranch(
+              directorStateDir(options),
+              repository,
+              pullRequest.headBranch,
+            );
+            if (claim) dependentClaims.set(claim.issue, claim);
           } catch {
             dependentCondition = "unknown";
           }
@@ -929,6 +934,17 @@ export function githubQueueSource(
             dependentCondition = "unknown";
           } catch (error) {
             if (!(error instanceof Deno.errors.NotFound)) dependentCondition = "unknown";
+          }
+        }
+        if (dependentCondition !== "unknown") {
+          try {
+            for (const claim of dependentClaims.values()) {
+              if (!await dependentDeliveryVerified(claim, pullRequest)) {
+                dependentCondition = "waiting";
+              }
+            }
+          } catch {
+            dependentCondition = "unknown";
           }
         }
         return {

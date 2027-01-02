@@ -123,19 +123,32 @@ async function checkExternal(ref: { repo: string; number: number }): Promise<voi
 
 export async function main(args: string[]): Promise<void> {
   if (
-    !(["inspect", "assess"].includes(args[0]) && args.length === 3) &&
+    !(["inspect", "assess", "record-publication"].includes(args[0]) && args.length === 3) &&
     !(["setup", "reassess"].includes(args[0]) && (args.length === 5 || args.length === 7) &&
       args[3] === "--assessment-id" &&
       (args.length === 5 || (args[0] === "setup" && args[5] === "--author")))
   ) {
     throw new Error(
-      "Usage: work-issue-prerequisites inspect|assess owner/repo#issue target-owner/repo, or setup|reassess owner/repo#issue target-owner/repo --assessment-id ID",
+      "Usage: work-issue-prerequisites inspect|assess|record-publication owner/repo#issue target-owner/repo, or setup|reassess owner/repo#issue target-owner/repo --assessment-id ID",
     );
   }
   const [action, rawRef, repository] = args;
   const ref = parseIssueRef(rawRef);
   issueKey({ repo: repository, number: 1 });
   const identity = await currentAssessmentIdentity();
+  if (action === "record-publication") {
+    const { directorStateDir } = await import("../src/director/store.ts");
+    const { readStandaloneClaim } = await import("../src/work-issue/claims.ts");
+    const { recordDependentPublication } = await import("../src/work-issue/dependent_guard.ts");
+    const claim = await readStandaloneClaim(directorStateDir(), ref);
+    if (
+      !claim?.path || !claim.branch || claim.session !== identity.session ||
+      claim.worker !== identity.label || claim.repository.toLowerCase() !== repository.toLowerCase()
+    ) throw new Error("The dependent checkout is not owned by this session");
+    await recordDependentPublication(claim.path, claim.branch);
+    console.log("Verified published child recorded.");
+    return;
+  }
   if (action === "reassess") {
     const { reassessClaim } = await import("../src/work-issue/reassess.ts");
     await reassessClaim(

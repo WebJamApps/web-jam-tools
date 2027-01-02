@@ -102,14 +102,16 @@ deno task --config ~/WebJamApps/web-jam-tools/deno.json work-issue:prerequisites
 
 The command prints an attempt ID. Pass it to `handle-agy-tasks.sh --setup-only --assessment-id <ID> <Repo>#<number>` (and `--repo <target-repo>` when needed). Setup rechecks and consumes it under the ownership locks, verifies the assigned model and independent reviewer, and reports the isolated checkout, exact starting commit and draft target. A stale or used attempt requires a fresh assessment. A verified cross-repository contract uses the target repository's `dev`, never a branch from the other repository; its draft remains held while the prerequisite is open. The assessed path currently supports `--setup-only`; headless and Director dispatch do not yet start dependent work through it.
 
-If evidence changes while the same session owns an existing dependent checkout, inspect and assess again. When the starting commit and prerequisite PR identity are unchanged, bind the fresh attempt under the ownership lock:
+If evidence changes while the same session owns an existing dependent checkout, inspect and assess again. Bind the fresh attempt under the ownership lock:
 
 ```sh
 deno task --config ~/WebJamApps/web-jam-tools/deno.json work-issue:prerequisites reassess \
   WebJamApps/<issue-repo>#<number> WebJamApps/<target-repo> --assessment-id <ID>
 ```
 
-This verifies the current checkout, model, reviewer, draft target and external conditions. A moved starting commit or changed prerequisite identity remains held for recovery; this command does not change branches or retarget a draft.
+This verifies the current checkout, model, reviewer, draft target and external conditions. When the same prerequisite branch has moved, it also requires the reconstructed checkout's child-only patch to match the last verified published child. A single prerequisite PR that has merged to `dev` can pass the same comparison only after the merge commit and its ancestry are verified; more complex chains stay held. A changed prerequisite identity or an unverifiable comparison stays held. This command does not change branches or retarget a draft, and it does not authorize a force push. After publication, a fresh independent review against the final `dev` comparison is still required.
+
+The guarded push records the verified published child. If it reports that the push landed but the follow-up verification failed, do not push again. Once the evidence is readable, the same owner can recheck and record it with `work-issue:prerequisites record-publication WebJamApps/<issue-repo>#<number> WebJamApps/<target-repo>`.
 
 ## No-argument mode — auto-pick worklist based on agent surface
 

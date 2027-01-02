@@ -109,6 +109,10 @@ Deno.test("an approved feature-target draft waits without occupying a ready slot
   const unreadable = reviewQueue([{ ...retargeted, dependentCondition: "unknown" }], 1);
   assertEquals(unreadable.ready, 0);
   assertEquals(unreadable.mayAssignNewIssues, false);
+  const reconciled = item(4);
+  assertEquals(reviewQueue([reconciled]).ready, 1);
+  reconciled.review = { ...reconciled.review!, reviewedBaseTip: "f".repeat(40) };
+  assertEquals(reviewQueue([reconciled]).ready, 0);
 });
 
 Deno.test("a conflict needs repair while a restricted fork is held", () => {
