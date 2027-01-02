@@ -275,4 +275,11 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   reservation/claim pair as valid when an allowance is required, and post-save rechecks for
   skipped allowances with unknown reset times (`endUnknown`) must be enforced fail-closed across
   every sibling launch path (CLI, wrapper, and native handoff).
+- **Keep Link Destinations Separate from Local File Shorthand in Markdown Reference Matchers**:
+  When matching design references extracted from Markdown or HTML (`src/director/design_reference.ts`),
+  preserve whether each unit is a link destination (inline links, reference definitions, HTML
+  `href`, autolinks) versus a code span or plain text, and distinguish URI schemes (`https://...`)
+  from local paths (`/...`, `~/...`). Strip a leading `file://` only for absolute local paths
+  (never before `https://` or `~/`), and allow `:line` shorthand only on plain local paths—never on
+  URLs, `file://` URIs, or link destinations where `:45` is part of the target path.
 
