@@ -85,10 +85,10 @@ const ready: ReadinessSource = {
 Deno.test("Director hands an Opus issue to Astra with separately reserved Claude Code review", () =>
   withDirectorFixture(async (fx) => {
     await fx.session(SESSION_A);
-    const design = join(fx.env(SESSION_A).HOME, "Dropbox/web-jam-llms/Token_Savings");
+    const design = join(fx.env(SESSION_A).HOME, "WebJamApps/web-jam-tools/publications");
     await Deno.mkdir(design, { recursive: true });
     await Deno.writeTextFile(
-      join(design, "model-tier-order-design-2026-10-02.md"),
+      join(design, "model-tier-order-1.32.0.md"),
       INSTALLED_TIER_ORDER.replace("## Next", OPUS_56_ROW),
     );
     let windows = [0.75, 0.05];
@@ -200,10 +200,10 @@ Deno.test("a question before a Codex launch leaves the public command ready to r
           }),
       },
     };
-    const design = join(claude.env().HOME!, "Dropbox/web-jam-llms/Token_Savings");
+    const design = join(claude.env().HOME!, "WebJamApps/web-jam-tools/publications");
     await Deno.mkdir(design, { recursive: true });
     await Deno.writeTextFile(
-      join(design, "model-tier-order-design-2026-10-02.md"),
+      join(design, "model-tier-order-1.32.0.md"),
       INSTALLED_TIER_ORDER.replace("## Next", OPUS_56_ROW),
     );
     const assess = async () => {

@@ -71,10 +71,10 @@ for (
         }
         await Deno.mkdir(join(installed, "skills"));
         await Deno.symlink(join(actual, "skills/fix-labels"), join(installed, "skills/fix-labels"));
-        const designDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
+        const designDir = join(home, "WebJamApps/web-jam-tools/publications");
         await Deno.mkdir(designDir, { recursive: true });
         await Deno.writeTextFile(
-          join(designDir, "model-tier-order-design-2026-10-02.md"),
+          join(designDir, "model-tier-order-1.32.0.md"),
           "## The tier order\n\n**Luna = Haiku → Terra = Sonnet → Sol = Opus → Helium → Neon → Carbon → Astra → Fable**\n\n## Next\n",
         );
 

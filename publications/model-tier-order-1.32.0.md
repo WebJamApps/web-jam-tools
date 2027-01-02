@@ -221,7 +221,7 @@ Each workflow decides when to start a helper and which model does the work. See 
 |---|---|
 | Claude Code | Pass the requested model to the Agent tool. |
 | Codex | Name the requested model in the `collaboration.spawn_agent` request. |
-| agy | Use `invoke_subagent` with `Model: "inherit"` to run on the parent’s model. The API cannot select a Claude model by name. See [One Helium level](#one-helium-level) for the skill checks and [Sonnet work inside agy](#sonnet-work-inside-agy) for the separate work-issue process. |
+| agy | Use `invoke_subagent` with `Model: "inherit"` to run on the parent’s model, or pass an exact active, non-held Gemini display name offered by `invoke_subagent` (currently `"Gemini Helium (<Effort>)"`, `"Gemini Neon (<Effort>)"` or `"Gemini Carbon (<Effort>)"`, mapped explicitly to `gemini-helium-<effort>`, `gemini-4-neon-<effort>` and `gemini-4-carbon-<effort>` because `invoke_subagent` and live `agy --model` omit `"4"` in Neon and Carbon display names while `agy` records standard runtime slugs and `hooks/lib/check_agy_model.ts` keeps versioned display stems). Test native-helper mapping across Low, Medium, High, supported XHigh (`Gemini Helium (XHigh)`, `Gemini Neon (XHigh)`), unavailable effort (`Gemini Carbon (XHigh)` refused) and same-family effort change (`Neon High` delegating to `Neon Low`). Reject retired (`Hydrogen`), held (`Opus` on agy, `Fable`, `Sol`) and banned (`flash`, `flash_lite`, `pro`, `Orchestrator`) names directly in runtime callers rather than assuming the unbuilt `lint:skills` check below. The API cannot select a Claude or Codex model by name. See [One Helium level](#one-helium-level) for the skill checks and [Sonnet work inside agy](#sonnet-work-inside-agy) for the separate work-issue process. |
 
 ### When to use Ultracode
 
@@ -378,10 +378,10 @@ Use [Choosing reasoning effort](#choosing-reasoning-effort) for Helium. The sele
 - **Delegation on Helium.** After the operator says go, a Helium session works directly or uses [Starting helpers](#starting-helpers). The subagent type `flash` runs Gemini 3.8 Flash, which the session guard refuses. No skill or playbook starts a helper as `flash`, `flash_lite` or `pro`.
 - **Recording and REAPER work.** The recording assignment follows the triage table.
 
-`deno task lint:skills` holds the first point. It fails a skill whose text names `flash`, `flash_lite`
+`deno task lint:skills` is required to hold the first point (implementation pending in `src/skills-lint/lint_skills.ts`, and `docs/ai-team-playbook.md` retains an obsolete `Model: "flash"` note to be removed; until that lint rule lands, runtime callers such as `fix-pr` enforce their own approved model allowlist directly). Once implemented, it fails a skill whose text names `flash`, `flash_lite`
 or `pro` as an agy helper's model, written as `Model: "<type>"` with the key in any capitalisation,
 or as ``model `<type>` ``, and names the file and the line. `model: "haiku"` and the other Claude
-Code subagent models are not agy helper types and pass. The literal cases it is tested against:
+Code subagent models are not agy helper types and pass. The literal cases it is required to pass:
 
 | Line in a skill | Result |
 |---|---|
@@ -1044,3 +1044,4 @@ The following cases specify the label decisions under “How the order is used�
 | 1.30.0 | 2026-12-21 | Updated Claude versions, rank resolution, coordinator eligibility and holds. |
 | 1.31.0 | 2026-12-24 | Added rollout checks for independent review after a target change. |
 | 1.32.0 | 2026-12-31 | Updated [reviewer selection](#how-the-order-is-used) and [repair fallback](#applying-a-quota-fallback). Clarified the [rank input](#the-tier-order) and [triage source](#triage-which-label-an-issue-gets). |
+| 1.33.0 | 2026-12-31 | Allowed agy helpers to run on a named Gemini model and verify its effort. Separated the [helper lint rule](#one-helium-level) from runtime checks. Modified [Starting helpers](#starting-helpers). |

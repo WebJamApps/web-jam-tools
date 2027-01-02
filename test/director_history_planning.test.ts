@@ -199,10 +199,10 @@ Deno.test("installed Director reads paginated PR history once per pass and stops
         }],
       }),
     );
-    const designDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
+    const designDir = join(home, "WebJamApps/web-jam-tools/publications");
     await Deno.mkdir(designDir, { recursive: true });
     await Deno.writeTextFile(
-      join(designDir, "model-tier-order-design-2026-10-02.md"),
+      join(designDir, "model-tier-order-1.32.0.md"),
       INSTALLED_TIER_ORDER,
     );
 
@@ -976,10 +976,10 @@ printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS"}}\
         }],
       }),
     );
-    const designDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
+    const designDir = join(home, "WebJamApps/web-jam-tools/publications");
     await Deno.mkdir(designDir, { recursive: true });
     await Deno.writeTextFile(
-      join(designDir, "model-tier-order-design-2026-10-02.md"),
+      join(designDir, "model-tier-order-1.32.0.md"),
       INSTALLED_TIER_ORDER,
     );
 
