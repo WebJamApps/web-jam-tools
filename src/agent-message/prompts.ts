@@ -156,7 +156,7 @@ function verifiedHookPrompt(payload: Row, meta: Row, next?: Row, session?: strin
   const part = single(payload.content);
   const provenance = record(single(meta.content_item_metadata)?.provenance);
   return provenance?.type === "harness" && provenance.hook === true &&
-    !!session && next?.type === "event_msg" && event?.type === "item_completed" &&
+    !!session?.trim() && next?.type === "event_msg" && event?.type === "item_completed" &&
     event.thread_id === session && typeof meta.turn_id === "string" && !!meta.turn_id.trim() &&
     event.turn_id === meta.turn_id && item?.type === "HookPrompt" &&
     typeof payload.id === "string" && !!payload.id.trim() && item.id === payload.id &&

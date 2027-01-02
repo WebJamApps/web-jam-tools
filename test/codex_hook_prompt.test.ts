@@ -117,6 +117,16 @@ Deno.test("unknown Codex prompts fail closed without exact harness and completio
     Error,
     "Replayed",
   );
+  const blankSession = "   ";
+  const blankOwner = { tool: "codex", session: blankSession } as const;
+  const blankMeta = {
+    type: "session_meta",
+    payload: { id: blankSession, source: "cli", originator: "codex-tui" },
+  };
+  const blankPair = hookPair(blankSession);
+  const blankRaw = encode([blankMeta, blankPair.input, blankPair.completion]);
+  assertThrows(() => humanMessages(blankRaw), Error, "provenance");
+  assertThrows(() => transcript(blankOwner, blankRaw), Error, "provenance");
 });
 
 Deno.test("Gate 1 accepts a later human approval but never the preceding hook text", async () => {
