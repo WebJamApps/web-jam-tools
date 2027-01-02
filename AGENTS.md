@@ -275,4 +275,11 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   reservation/claim pair as valid when an allowance is required, and post-save rechecks for
   skipped allowances with unknown reset times (`endUnknown`) must be enforced fail-closed across
   every sibling launch path (CLI, wrapper, and native handoff).
+- **Fail-Closed Bare-Target Recognition in Reply Parsers**: When classifying bare work numbers in
+  natural-language reply guards (`src/director/question_reading.ts`), never allow-list trailing
+  words (`WORK_ENDS`) to recognize a direct target and never let a concurrency/quantity exemption
+  scan across clause joiners like `and`. Default to keeping the hold on any bare number after
+  target prepositions or work verbs unless it is immediately followed by a small counted plural
+  object or adjacent concurrency phrase, and explicitly refuse replies that exclude the open
+  question's own bare number (`not <own>`).
 
