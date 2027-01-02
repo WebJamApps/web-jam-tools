@@ -797,3 +797,179 @@ Deno.test("a versioned publication resolves the old path, issue and owner after 
     write(path.join(dir, "merge-commit"), f.base);
     assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "differs from its recorded merge");
   }));
+
+Deno.test("a shared publication follows version renames on dev, screens renamed drafts, and resolves older citations", () =>
+  fixture(async (f) => {
+    const name = "pr-review";
+    const oldRel = "publications/" + name + "-2.13.0.md";
+    const firstRel = "publications/" + name + "-2.14.0.md";
+    const nextRel = "publications/" + name + "-2.15.0.md";
+    const firstDest = path.join(f.repo, firstRel);
+    const nextDest = path.join(f.repo, nextRel);
+    const dir = path.join(f.privateDir, "publications", name);
+    const other = f.root + "/More/other-design.md";
+    write(other, "# Other design\n\nSeparate requirements.\n");
+    const issue = (body: string) =>
+      resolveCanonicalDesignDoc({
+        topic: "#21",
+        runner: () =>
+          Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ title: "Other", body }),
+            stderr: "",
+          }),
+      });
+
+    // Before pr-review is migrated in state, an older citation beside a private design leaves lookup working.
+    assertEquals((await issue(other + " see " + oldRel)).match?.path, other);
+
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "publish review 2.14.0");
+    const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+    write(
+      path.join(dir, "publication.json"),
+      JSON.stringify({
+        runId: f.runId,
+        root: f.root,
+        source: f.source,
+        destination: firstDest,
+        sourceFingerprint: computeFingerprint(original),
+        publicFingerprint: computeFingerprint(published),
+        planFingerprint: computeFingerprint(f.planFor(published)),
+      }),
+    );
+    write(path.join(dir, "merge-commit"), mergeCommit);
+    Deno.removeSync(f.source);
+
+    // Draft branch renaming 2.14.0 -> 2.15.0 while dev still holds 2.14.0.
+    const draftDir = f.home + "/shared-draft";
+    git(f.repo, "worktree", "add", "-b", "bump-shared", draftDir, mergeCommit);
+    const cleanNext = published.replace("1.0.0", "2.15.0") + "\n## Follow-up\nKeep checks lean.\n";
+    git(draftDir, "mv", firstRel, nextRel);
+    write(path.join(draftDir, nextRel), cleanNext);
+    git(draftDir, "add", ".");
+    git(draftDir, "commit", "-m", "bump pr-review to 2.15.0");
+    const cleanTip = git(draftDir, "rev-parse", "HEAD");
+
+    assertEquals(checkCopies({ repoDir: draftDir, wholeFiles: [nextRel] }).ok, true);
+    assertEquals(checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + cleanTip }).ok, true);
+    assertEquals(
+      (await lintDesignDocFile(path.join(draftDir, nextRel), {
+        dropboxDir: f.root,
+        nowImpl: () => new Date("2026-05-06T10:00:00Z"),
+      })).violations,
+      [],
+    );
+    const cleanPush = await prePush(draftDir, mergeCommit, cleanTip);
+    assertEquals(cleanPush.code, 0, cleanPush.error);
+
+    // A renamed draft carrying private text is refused by whole-file, lint, range and pre-push.
+    const privateNext = original.replace("1.0.0", "2.15.0");
+    write(path.join(draftDir, nextRel), privateNext);
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, wholeFiles: [nextRel] }),
+      Error,
+      "Private material",
+    );
+    await assertRejects(
+      () =>
+        lintDesignDocFile(path.join(draftDir, nextRel), {
+          dropboxDir: f.root,
+          nowImpl: () => new Date("2026-05-06T10:00:00Z"),
+        }),
+      Error,
+      "Private material",
+    );
+    git(draftDir, "commit", "-am", "leak private appendix in renamed draft");
+    const leakyTip = git(draftDir, "rev-parse", "HEAD");
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + leakyTip }),
+      Error,
+      "Private material",
+    );
+    assertThrows(() => checkCopies({ repoDir: draftDir }), Error, "Private material");
+    const leakyPush = await prePush(draftDir, mergeCommit, leakyTip);
+    assertEquals(leakyPush.code !== 0, true);
+    assertStringIncludes(leakyPush.error, "Private material");
+    // Even after a later commit removes the private text, outgoing history still refuses it.
+    write(path.join(draftDir, nextRel), cleanNext);
+    git(draftDir, "commit", "-am", "clean up appendix");
+    const cleanedTip = git(draftDir, "rev-parse", "HEAD");
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + cleanedTip }),
+      Error,
+      "Private material",
+    );
+
+    // Now land the rename 2.14.0 -> 2.15.0 on dev (recorded publication.json stays at 2.14.0).
+    git(f.repo, "mv", firstRel, nextRel);
+    write(nextDest, cleanNext);
+    git(f.repo, "add", ".");
+    git(f.repo, "commit", "-m", "rename pr-review to 2.15.0 on dev");
+    const renamedDev = git(f.repo, "rev-parse", "HEAD");
+
+    for (
+      const topic of [
+        name,
+        f.source,
+        firstRel,
+        firstDest,
+        nextRel,
+        nextDest,
+        oldRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + firstRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + nextRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + oldRel,
+      ]
+    ) {
+      assertEquals((await resolveCanonicalDesignDoc({ topic })).match?.path, nextDest);
+    }
+
+    // Older filename in an issue resolves to the current owner, alone and beside another design.
+    assertEquals((await issue("See " + oldRel)).match?.path, nextDest);
+    assertEquals((await issue(f.source + " and " + oldRel)).match?.path, nextDest);
+    const besideOther = await issue(other + " and " + oldRel);
+    assertEquals(besideOther.outcome, "could-not-tell");
+    assertStringIncludes(besideOther.reason ?? "", "several design documents");
+    assertEquals(besideOther.candidates?.map((c) => c.path), [other, nextDest].sort());
+
+    assertEquals(listDesignDocsUnderRoot(f.root), [other, nextDest].sort());
+    const run = await startDesignRun();
+    assertEquals(Object.keys(run.snapshot), [other, nextDest].sort());
+    assertEquals((await checkDesignRun(run.runId)).problems, []);
+
+    // Unrelated branch adding docs/notes.md passes checkCopies and pre-push after the rename.
+    const notesDir = f.home + "/unrelated-notes";
+    git(f.repo, "worktree", "add", "-b", "add-notes", notesDir, renamedDev);
+    write(path.join(notesDir, "docs/notes.md"), "# Notes\n\nBrief local note.\n");
+    git(notesDir, "add", "docs/notes.md");
+    git(notesDir, "commit", "-m", "add notes");
+    const notesTip = git(notesDir, "rev-parse", "HEAD");
+    assertEquals(checkCopies({ repoDir: notesDir, range: renamedDev + ".." + notesTip }).ok, true);
+    const notesPush = await prePush(notesDir, renamedDev, notesTip);
+    assertEquals(notesPush.code, 0, notesPush.error);
+
+    // Inventory and design run still resolve 2.15.0 from refs/heads/dev when canonical clone is off dev.
+    git(f.repo, "switch", "-c", "off-dev", f.base);
+    const offDevInventory = new Map<string, string>();
+    assertEquals(
+      listDesignDocsUnderRoot(f.root, undefined, undefined, offDevInventory),
+      [other, nextDest].sort(),
+    );
+    assertEquals(offDevInventory.get(nextDest), cleanNext);
+    const offDevRun = await startDesignRun();
+    assertEquals(offDevRun.snapshot[nextDest], computeFingerprint(cleanNext));
+    git(f.repo, "switch", "dev");
+
+    // Refuse when dev has several matching versions for the same owner.
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "duplicate pr-review version");
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Ambiguous current shared");
+
+    // Refuse when dev has none.
+    git(f.repo, "rm", firstRel, nextRel);
+    git(f.repo, "commit", "-m", "remove pr-review versions");
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Missing current shared");
+  }));

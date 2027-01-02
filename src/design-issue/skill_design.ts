@@ -40,9 +40,54 @@ export function ownerPath(skill: string): string {
 
 const sharedName = /^publications\/(design-issue|pr-review|model-tier-order)-\d+\.\d+\.\d+\.md$/;
 
+export function sharedPublicationOwner(relative: string): string | undefined {
+  return sharedName.exec(relative)?.[1];
+}
+
 export function publicationOwner(relative: string): string | undefined {
   return /^skills\/([a-z0-9-]+)\/design\.md$/.exec(relative)?.[1] ??
-    sharedName.exec(relative)?.[1];
+    sharedPublicationOwner(relative);
+}
+
+function sharedOwnerOfPath(file: string): string | undefined {
+  const repo = toolsClone();
+  const resolved = path.resolve(file);
+  const relative = path.relative(repo, resolved);
+  if (path.join(repo, relative) !== resolved) return undefined;
+  return sharedPublicationOwner(relative);
+}
+
+export function matchesMoveRelative(move: SkillMove, relative: string): boolean {
+  const target = path.relative(toolsClone(), move.destination);
+  if (relative === target) return true;
+  const owner = sharedPublicationOwner(target);
+  return owner !== undefined && sharedPublicationOwner(relative) === owner;
+}
+
+function currentSharedPath(repo: string, name: string, dev: string, dir: string): string {
+  const raw = skillGit(repo, "ls-tree", "-z", dev, "--", "publications/");
+  const matches: string[] = [];
+  for (const entry of raw.split("\0")) {
+    if (!entry) continue;
+    const tab = entry.indexOf("\t");
+    if (tab < 0) continue;
+    const meta = entry.slice(0, tab);
+    const relative = entry.slice(tab + 1);
+    if (sharedPublicationOwner(relative) !== name) continue;
+    if (!meta.startsWith("100644 blob ")) {
+      throw new Error("Invalid shared publication on dev at " + relative + " in " + dir);
+    }
+    matches.push(relative);
+  }
+  if (matches.length !== 1) {
+    throw new Error(
+      (matches.length === 0
+        ? "Missing current shared publication for "
+        : "Ambiguous current shared publication for ") +
+        name + " on dev in " + dir,
+    );
+  }
+  return path.join(repo, matches[0]);
 }
 
 /** A versioned publication is already merged. The run directory alone cannot nominate
@@ -58,13 +103,15 @@ function verifyShared(move: SkillMove, name: string, dir: string) {
   ) {
     throw new Error("Invalid shared publication in " + dir);
   }
-  skillGit(repo, "merge-base", "--is-ancestor", commit, "refs/heads/dev");
+  const dev = skillGit(repo, "rev-parse", "--verify", "refs/heads/dev^{commit}").trim();
+  skillGit(repo, "merge-base", "--is-ancestor", commit, dev);
   if (
     !skillGit(repo, "ls-tree", commit, "--", relative).startsWith("100644 blob ") ||
     computeFingerprint(skillGit(repo, "show", commit + ":" + relative)) !== move.publicFingerprint
   ) {
     throw new Error("Shared publication differs from its recorded merge in " + dir);
   }
+  move.destination = currentSharedPath(repo, name, dev, dir);
 }
 
 export function livePath(move: SkillMove): string {
@@ -148,7 +195,10 @@ export function skillMoves(
       move.root = physicalRoot(move.root);
       move.source = sourcePath(move.source);
       if (scope !== undefined && move.root !== scope) continue;
-      if (file && move.destination !== file && move.source !== requested) continue;
+      if (
+        file && move.destination !== file && move.source !== requested &&
+        !(shared && sharedOwnerOfPath(file) === name)
+      ) continue;
       if (
         move.runId !== id || typeof move.destination !== "string" ||
         (!shared && (move.destination !== ownerPath(name) || !move.approvedAt)) ||
@@ -165,15 +215,15 @@ export function skillMoves(
       ) {
         throw new Error("Invalid skill design publication in " + dir);
       }
-      if (moves.some((m) => m.source === move.source || m.destination === move.destination)) {
-        throw new Error("Ambiguous skill design publication at " + move.destination);
-      }
       const commit = optional(() => readRegular(path.join(dir, "merge-commit")));
       if (commit !== undefined) {
         if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Invalid merge commit in " + dir);
         move.mergeCommit = commit;
       }
       if (shared) verifyShared(move, name, dir);
+      if (moves.some((m) => m.source === move.source || m.destination === move.destination)) {
+        throw new Error("Ambiguous skill design publication at " + move.destination);
+      }
       moves.push(move);
     }
   }
@@ -183,7 +233,11 @@ export function skillMoves(
 export function findMove(moves: SkillMove[], file: string): SkillMove | undefined {
   if (!moves.length) return;
   const source = sourcePath(file);
-  return moves.find((m) => m.source === source || m.destination === file);
+  const owner = sharedOwnerOfPath(file);
+  return moves.find((m) =>
+    m.source === source || m.destination === file ||
+    (owner !== undefined && sharedOwnerOfPath(m.destination) === owner)
+  );
 }
 
 // Path consumers need the installed file. Read-only inventories can instead use the
@@ -330,8 +384,11 @@ export function checkMoveHistory(repo: string, moves: SkillMove[], commits: stri
   if (!moves.length || !commits.length || !linkedCheckout(repo)) return;
   for (const move of moves) {
     const relative = path.relative(toolsClone(), move.destination);
+    const owner = sharedOwnerOfPath(move.destination);
     const raw = skillGit(
       repo,
+      "-c",
+      "core.quotePath=false",
       "log",
       "--no-walk",
       "--format=",
@@ -341,19 +398,23 @@ export function checkMoveHistory(repo: string, moves: SkillMove[], commits: stri
       "-m",
       ...commits,
       "--",
-      relative,
+      owner ? "publications/" : relative,
     );
     const seen = new Set<string>();
     for (const line of raw.split("\n")) {
       if (!line) continue;
-      const [, mode, , oid, status] = line.split(/\s+/);
+      const tab = line.indexOf("\t");
+      const meta = tab >= 0 ? line.slice(0, tab) : line;
+      const entryPath = tab >= 0 ? line.slice(tab + 1) : relative;
+      if (owner && sharedPublicationOwner(entryPath) !== owner) continue;
+      const [, mode, , oid, status] = meta.split(/\s+/);
       const key = `${mode}:${oid}`;
       if (status === "D" || seen.has(key)) continue;
       const content = mode === "100644" && /^[0-9a-f]{40}$/.test(oid)
         ? skillGit(repo, "cat-file", "blob", oid)
         : undefined;
       if (move.mergeCommit) {
-        if (content === undefined) throw new Error("Invalid outgoing skill design at " + relative);
+        if (content === undefined) throw new Error("Invalid outgoing skill design at " + entryPath);
         verifyPublicContent(content);
         seen.add(key);
         continue;
@@ -363,7 +424,7 @@ export function checkMoveHistory(repo: string, moves: SkillMove[], commits: stri
         content === undefined || !fingerprint ||
         (fingerprint !== move.publicFingerprint && !move.priorScreens?.includes(fingerprint))
       ) {
-        throw new Error("Outgoing history differs from the screened publication at " + relative);
+        throw new Error("Outgoing history differs from the screened publication at " + entryPath);
       }
       assertApprovedMove(move);
       verifyPublicationRows(readSource(move), content);
@@ -381,7 +442,7 @@ export function checkedSkillDraft(
 ): SkillMove | undefined {
   const relative = path.relative(repo, file);
   if (!publicationOwner(relative)) return;
-  const move = moves.find((m) => m.destination === path.join(toolsClone(), relative));
+  const move = moves.find((m) => matchesMoveRelative(m, relative));
   if (!move) return;
   if (!linkedCheckout(repo)) return;
   if (move.mergeCommit) {

@@ -4,9 +4,11 @@
 
 import * as path from "@std/path";
 import {
+  findMove,
   livePath,
   masterPath,
   publicationOwner,
+  sharedPublicationOwner,
   type SkillMove,
   skillMoves,
   sourcePath,
@@ -1432,7 +1434,9 @@ export async function resolveCanonicalDesignDoc(
       )
     ) {
       const file = explicit(match[1]);
-      if (!publicationOwner(path.relative(toolsClone(), file))) continue;
+      const rel = path.relative(toolsClone(), file);
+      if (!publicationOwner(rel)) continue;
+      if (sharedPublicationOwner(rel) && !findMove(moves, file)) continue;
       if (file.startsWith(toolsClone() + "/")) named.push(file);
     }
     for (const expanded of named) {
