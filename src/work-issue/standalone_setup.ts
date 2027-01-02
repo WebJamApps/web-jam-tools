@@ -109,9 +109,6 @@ export async function setupAssessedIssue(
       throw new Error("Assessment target changed");
     }
     const issue = evidence.target;
-    if (!evidence.candidate && evidence.crossRepository.length) {
-      throw new Error("Cross-repository delivery conditions need lifecycle tracking before setup");
-    }
     if (
       issue.labels.includes("Blocked") ||
       (issue.labels.includes("Josh") && !hasPostMergeManualStep(issue.body))

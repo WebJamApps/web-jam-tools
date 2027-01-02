@@ -15,6 +15,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
   const root = await Deno.makeTempDir({ prefix: "dependent-checkout-" });
   const source = join(root, "source"), remote = join(root, "remote.git"), main = join(root, "main");
   let checkout: string | undefined;
+  let crossCheckout: string | undefined;
   const git = async (cwd: string, ...args: string[]) => {
     const result = await new Deno.Command("git", {
       cwd,
@@ -300,6 +301,80 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       "Starting commit or prerequisite identity changed",
     );
     assertEquals((await readStandaloneClaim(stateDir, target))?.attempt, newId);
+    const crossTarget = { repo: target.repo, number: 3 };
+    const crossRef = { repo: "WebJamApps/other", number: 8 };
+    const crossIssue = { ...prerequisite, ref: crossRef, title: "External contract" };
+    const crossEvidence: PrerequisiteEvidence = {
+      ...evidence,
+      target: { ...targetIssue, ref: crossTarget, title: "Use contract" },
+      issues: [crossIssue],
+      edges: [{ issue: crossTarget, blockedBy: crossRef }],
+      pulls: [],
+      candidate: null,
+      comparisons: [],
+      crossRepository: [{ issue: crossIssue, pulls: [] }],
+    };
+    const crossJudgment = {
+      fingerprint: await prerequisiteFingerprint(crossEvidence),
+      inputs: [{
+        prerequisite: crossRef,
+        requirement: "Target contract",
+        source: "base.txt",
+        commit: dev,
+        reviewEffect: "No relevant findings",
+        reason: "The target contract is independently verified",
+        satisfied: true,
+      }],
+      external: [
+        { issue: crossTarget, reason: "No external hold", clear: true },
+        { issue: crossRef, reason: "Delivery independently verified", clear: true },
+      ],
+    };
+    await assertRejects(
+      () =>
+        saveAssessment(root, guardIdentity.session, crossEvidence, {
+          ...crossJudgment,
+          external: crossJudgment.external.map((item) => ({ ...item, clear: false })),
+        }, verify),
+      Error,
+      "External conditions",
+    );
+    const crossId = await saveAssessment(
+      root,
+      guardIdentity.session,
+      crossEvidence,
+      crossJudgment,
+      verify,
+    );
+    const cross = await setupAssessedIssue(
+      crossTarget,
+      target.repo,
+      crossId,
+      guardIdentity,
+      () => Promise.resolve(guardIdentity),
+      verify,
+      () => Promise.resolve(),
+      {
+        home: root,
+        stateDir,
+        repoDir: main,
+        worktreeRoot: join(root, "checkouts"),
+        fresh: () => Promise.resolve(crossEvidence),
+        reviewer: () => Promise.resolve("gpt-6.3-astra"),
+        existingWork: () => Promise.resolve(false),
+        recordModel: () => Promise.resolve(),
+        verifyOrigin: (url) => url === remote,
+      },
+    );
+    crossCheckout = cross.path;
+    assertEquals(cross.target, "dev");
+    assertEquals(cross.start, dev);
+    assertEquals(await git(cross.path, "rev-parse", "HEAD"), dev);
+    const crossGuard = await guardDependentPublication(cross.path, cross.branch, "dev", {
+      ...guardDeps,
+      fresh: () => Promise.resolve(crossEvidence),
+    });
+    assertEquals(crossGuard && crossGuard.start, dev);
     await assertRejects(() => create(), Error, "claim needs reconciliation");
     await git(source, "switch", "dev");
     await Deno.writeTextFile(join(source, "base.txt"), "new dev\n");
@@ -318,6 +393,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
     assertEquals(await git(source, "rev-parse", "refs/heads/topic/parent"), parent);
   } finally {
     if (checkout) await git(main, "worktree", "remove", checkout);
+    if (crossCheckout) await git(main, "worktree", "remove", crossCheckout);
     const mainExists = await Deno.stat(main).then(() => true, () => false);
     let safeToRemove = true;
     if (mainExists) {
