@@ -126,6 +126,14 @@ Deno.test("Epic assessment reads a published design from the installed tools che
 
     const names = [design, `~/WebJamApps/web-jam-tools/${shared}`, link + shared];
     for (const name of names) {
+      for (
+        const body of [
+          `[Design][spec]\n\n[spec]: ${name}`,
+          `<a data-href="x" href="${name}">Design</a>`,
+        ]
+      ) {
+        await challenge(design, body);
+      }
       for (const body of [`[Sizing](${name}#sizing)`, `\`${name}\`, then`, `Read ${name}.`, name]) {
         await challenge(design, body);
       }
@@ -137,6 +145,9 @@ Deno.test("Epic assessment reads a published design from the installed tools che
           `Design: /old${name}`,
           `[Design](<${name}(archive).md>)`,
           `Design: \`${name} (copy).md\``,
+          `[\`${name}\`][spec]\n\n[spec]: https://example.com/other.md`,
+          `<!--\n[Design](${name})\n-->`,
+          `<a data-href="${name}" href="https://example.com/other.md">Design</a>`,
         ]
       ) await assertRejects(() => challenge(design, body), Error, "must name");
     }
