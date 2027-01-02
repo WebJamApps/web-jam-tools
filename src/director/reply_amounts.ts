@@ -26,6 +26,16 @@ const THING = new RegExp(
   })$`,
 );
 
+/** Plurals that also say what work does, as in "2681 runs on Luna" and "2681 changes the file". */
+const DOES =
+  /^(?:run|test|review|fix|build|check|push|pass|merge|attempt|retry|try|commit|file|line|change|comment|question|reason|step|round|turn|model|bug|conflict)$/;
+/** Which kind of thing is counted, as in "1 unit test" and "3 test runs". */
+const KIND =
+  /^(?:unit|code|integration|regression|security|accessibility|smoke|design|peer|browser|lint|type|syntax|style|end-to-end|e2e|manual|automated|live|ui|api|ci|test|review|build|fix|retry)$/i;
+/** After "1 more" any other word can be the kind, unless it starts or joins the rest of an order. */
+const NO_KIND =
+  /^(?:after|before|for|on|in|at|to|with|without|and|or|but|then|the|an?|this|that|it|its|is|as|of|by|from|until|till|if|when|while|once|per|so|not|should|must|may|might|can|could|will|would|also|now|first|PR|pull|request|issue|time)$|(?:ly|ed|ing|[^s]s)$/i;
+
 /** A number or a range, what describes it, and the word after that. */
 const COUNTED = new RegExp(
   String.raw`^(\d+)((?:\s*(?:to|or|through|and|[-–—/])\s*(?:\d+|two|three|four|five|more|so)\b)*)` +
@@ -59,6 +69,31 @@ const ALLOWS = /\b(?:allow|grant)\s+$/i;
 /** In "move 1 to 2 days from now" and "limit 2681 to 2 hours" the first number is the work. */
 const SETS = /\b(?:move|delay|shift|push|bump|limit|cut|keep|cap|reduce|extend|set|restrict)\s+$/i;
 
+/** Words that can stand right before the number, as in "do only 3 tests". */
+const ALSO = String.raw`(?:(?:only|just|exactly|about|around|roughly|another)\s+)*$`;
+const WORKER = `(?:it|them|him|her|${WORKER_LABELS.join("|")})`;
+/** What comes before a count of any size, as in "with up to 3 runs" or "give it 3 tries". */
+const COUNTS = new RegExp(
+  String.raw`\b(?:(?<!\b(?:start|begin|continue|proceed|go|help|deal|on|along|done)\s+)with|` +
+    String.raw`without|within|under|over|than|between|least|most|max|maximum|up\s+to|` +
+    String
+      .raw`(?:total|max|maximum)\s+of|does|allow|grant|permit|gets|needs?|requires?|makes|has|` +
+    String.raw`takes?|wait|spend|(?:do|give|allow|grant|get|make|have)\s+${WORKER})\s+` + ALSO,
+  "i",
+);
+/**
+ * After these a small number is a count, as in "do 3 tests". A large one can be the work that the
+ * tests belong to, as in "do 2681 tests on Luna".
+ */
+const HANDLES = new RegExp(
+  String.raw`\b(?:with|for|on|in|of|by|to|the|its|these|those|his|her|my|our|your|their|all|any|` +
+    String
+      .raw`next|last|first|do|doing|perform|add|write|make|have|get|give|request|run|rerun|push|` +
+    String.raw`fix|review|merge|test|use|try|start|finish|complete|keep|open|post|send|include|` +
+    String.raw`leave|skip|want|commit|apply|remove|change|limit|set)\s+` + ALSO,
+  "i",
+);
+
 /** What can follow an amount. Any other word can be the rest of an order. */
 const ENDS =
   /^\s*(?:$|[^\s\w'’]|(?:and|or|but|then|max|maximum|total|only|each|per|if|when|before|after|at|with|for|in|run|limit)\b)/i;
@@ -74,6 +109,20 @@ function singular(word: string): { one: string; plural: boolean } {
   if (word === "people") return { one: "person", plural: true };
   const one = word.replace(/(?<=tr)ies$/, "y").replace(/(?<=ss|sh|x)es$|(?<!s)s$/, "");
   return { one, plural: one !== word };
+}
+
+/** The thing counted after the words for its kind, as in "1 more unit test". */
+function kindOf(text: string, more: boolean, many: boolean) {
+  let length = 0;
+  for (let words = 0; words < 4; words++) {
+    const match = /^(\s*)([a-z][a-z\d]*(?:-[a-z\d]+)*)(?![\w'’])/i.exec(text.slice(length));
+    if (!match || words && !match[1]) return undefined;
+    const word = match[2], { one, plural } = singular(word.toLowerCase());
+    length += match[0].length;
+    if (words && plural === many && (ACT.test(one) || THING.test(one))) return { one, length };
+    if (!KIND.test(word) && (!more || NO_KIND.test(word))) return undefined;
+  }
+  return undefined;
 }
 
 /** Whether the numbers can be one range, as in "1 to 2". "2681 to 2" cannot. */
@@ -102,10 +151,18 @@ function amountAt(before: string, text: string): number {
 
   const match = COUNTED.exec(text);
   if (!match) return 0;
-  const [whole, number, range, half, gap, described, last] = match, word = last.toLowerCase();
+  const [found, number, range, half, gap, described, last] = match, word = last.toLowerCase();
   if (range && !isRange(Number(number), range, before)) return 0;
-  const { one, plural } = singular(word), many = !!range || !!half || Number(number) !== 1;
-  const more = /\bmore\b/i.test(described), rest = text.slice(whole.length);
+  const many = !!range || !!half || Number(number) !== 1, more = /\bmore\b/i.test(described);
+  const starts = STARTS_CLAUSE.test(before), named = singular(word);
+  const from = found.length - last.length;
+  // Without "more", or where "1 more" can start an order, only a known kind is part of the count.
+  const kind = named.plural === many && (ACT.test(named.one) || THING.test(named.one))
+    ? undefined
+    : kindOf(text.slice(from), more && !starts, many);
+  const whole = text.slice(0, kind ? from + kind.length : found.length);
+  const one = kind?.one ?? named.one, plural = kind ? many : named.plural;
+  const rest = text.slice(whole.length);
   if (SHORT.test(word)) return whole.length;
   if (CLOCK.test(word)) return Number(number) <= 12 ? whole.length : 0;
   // One thing takes the singular and several take the plural. "2-hour" describes something else.
@@ -113,7 +170,6 @@ function amountAt(before: string, text: string): number {
   // "Give 2681 more hours" and "for 2681 more tests are needed" are about that work.
   if (more && many && (gives || allows || LEADS.test(before))) return 0;
 
-  const starts = STARTS_CLAUSE.test(before);
   const counts = (): boolean => {
     if (TIME.test(one)) return true;
     if (one === "second") {
@@ -129,13 +185,18 @@ function amountAt(before: string, text: string): number {
       // Any other word after "more" is counted too, unless it says how, as in "more carefully".
       return more && !starts && (many || !/(?:ly|er|ing|than)$/.test(word)) && ENDS.test(rest);
     }
+    if (kind && ACT.test(one) && (lets || gives)) return false;
     // "More review" can also be something that the work gets.
     if (described && !many) {
       return !(more && /^(?:test|review)$/.test(one) && (gives || lets)) &&
         (!LEADS.test(before) || ENDS.test(rest));
     }
     if (OBJECT.test(rest)) return false;
-    // "2681 runs on Terra" says what that work does.
+    // "2681 runs on Terra" says what that work does, and so does "make sure 2681 runs on Terra".
+    if (
+      many && !COUNTS.test(before) &&
+      (HANDLES.test(before) ? digits.length > 2 : DOES.test(one))
+    ) return false;
     if (many) return !starts && !LEADS.test(before) && (!FOR.test(before) || ENDS.test(rest));
     if (ACT.test(one) && (lets || gives)) return false;
     if (LEADS.test(before)) return !/\bfor\s+$/i.test(before) && /^\s*(?:$|[^\s\w])/.test(rest);

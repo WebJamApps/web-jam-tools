@@ -778,6 +778,108 @@ Deno.test("numbers with four digits are read the same way", () => {
   ], [2681, 2692]);
 });
 
+Deno.test("a number before a word such as runs is a count only where his words count something", () => {
+  // Here the number is the work, and the next word says what it does.
+  const does = ["runs on Luna", "runs", "tests with Luna", "fixes it on Luna", "passes", "changes"];
+  const leads = [
+    "make sure",
+    "make sure that",
+    "ensure",
+    "please ensure",
+    "see that",
+    "check",
+    "check that",
+    "confirm",
+    "only",
+    "I think",
+  ];
+  const orders = leads.flatMap((lead) => does.map((word) => `${lead} = ${word}`));
+  for (const [other, own, open] of [[2681, 2692, [2681, 2692]], [3, 2, [3, 2]]] as const) {
+    check([], [
+      `Make sure ${other} runs on Luna.`,
+      `Ensure ${other} runs on Luna`,
+      ...orders.map((order) => `Use Terra for PR ${own} and ${order.replace("=", `${other}`)}`),
+    ], [...open]);
+    check([2], [
+      `Use Terra for PR ${own} with ${other} tests`,
+      `Use Terra for PR ${own} with up to ${other} runs`,
+      `Use Terra for PR ${own} with at most ${other} retries`,
+      `Use Terra for PR ${own} and allow ${other} retries`,
+      `Use Terra for PR ${own} and give it ${other} tries`,
+      `Use Terra for PR ${own} after ${other} tests`,
+      `Use Terra for PR ${own} once ${other} tests pass`,
+      `Use Terra for PR ${own}, but hold it until ${other} reviews are done`,
+      `Make sure Terra does ${other} tests`,
+      `Make sure PR ${own} gets ${other} reviews on Terra`,
+    ], [...open]);
+  }
+  // "Fix 2681 tests" can mean the tests of that work. A small number there is only a count.
+  const acts = [
+    "run = tests",
+    "do = reviews on Luna",
+    "push = fixes",
+    "fix = tests",
+    "fix = failures",
+    "review = changes",
+    "make = changes",
+    "give = fixes to Luna",
+    "start with = tests on Luna",
+    "use Luna for = reviews",
+  ];
+  const act = (number: number) =>
+    acts.map((words) => `Use Terra for PR 2692 and ${words.replace("=", `${number}`)}`);
+  check([], act(2681), [2681, 2692]);
+  check([2], act(3), [3, 2692]);
+});
+
+Deno.test("a count can say which kind of test, review or other thing it means", () => {
+  const kinds = [
+    "unit test",
+    "code review",
+    "security check",
+    "end-to-end test",
+    "accessibility check",
+    "code change",
+  ];
+  check([2], [
+    ...kinds.flatMap((kind) => [
+      `Use Terra for PR 2 and do 1 more ${kind}`,
+      `Use Terra for PR 2 and do 1 ${kind}`,
+      `Use Terra for PR 2 with 1 more ${kind}`,
+      `Use Terra for PR 2 with 1 ${kind} on the laptop`,
+      `Use Terra for PR 2 and 1 more ${kind}`,
+    ]),
+    "Use Terra for PR 2 and do 1 more careful code review",
+    "Use Terra for PR 2 and do 1 more thorough review",
+    "Use Terra for PR 2 and do 1 more Playwright test",
+    "Use Terra for PR 2 and give it 1 more code review",
+  ]);
+  check([2], [
+    "Use Terra for PR 2 and do 3 more unit tests",
+    "Use Terra for PR 2 and do 3 unit tests",
+    "Use Terra for PR 2 with 3 code reviews",
+    "Use Terra for PR 2 with 3 test runs",
+  ], [3, 2]);
+  check([], [
+    "Use Terra for PR 2 and let 1 retry",
+    "Use Terra for PR 2 and let 1 code review",
+    "Use Terra for PR 2 and give 1 more code review",
+    "Use Terra for PR 2 and 1 more needs review",
+    "Use Terra for PR 2 and 1 more should review",
+    "Use Terra for PR 2 and do 1 more before review",
+    "Use Terra for PR 2 and do 1 more on Luna",
+    "Use Terra for PR 2 and do 1 more PR review",
+    "Use Terra for PR 2 and hold 1 more carefully",
+    "For 1 code review goes to Luna",
+  ]);
+  check([], [
+    "Use Terra for PR 2692 and give 2681 more unit tests",
+    "Use Terra for PR 2692. For 2681 more unit tests are needed",
+    "Use Terra for PR 2692, 2681 needs code reviews",
+    "Make sure 2681 unit tests on Luna",
+  ], [2681, 2692]);
+});
+
 Deno.test("one direction for both, or a passing mention, still settles the one shown", () => {
   check([2], [
     "Use Terra for PR 1 and PR 2",
