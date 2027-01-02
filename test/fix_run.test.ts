@@ -421,10 +421,12 @@ Deno.test("web-jam-tools#1845: all 12 agy strict conversation-binding cases in r
             {
               branch: "probe-branch",
               readSkillCall: () => readTypedSkillCall(envReader),
-              runGit: () =>
+              runGit: (args) =>
                 Promise.resolve({
                   code: 0,
-                  stdout: "https://github.com/WebJamApps/web-jam-tools.git",
+                  stdout: args[0] === "remote"
+                    ? "https://github.com/WebJamApps/web-jam-tools.git"
+                    : "a".repeat(40),
                 }),
               lookupPullRequest: () =>
                 Promise.resolve({
@@ -1449,3 +1451,47 @@ for (const surface of FIXTURES) {
     },
   );
 }
+
+Deno.test("fix run refuses unseen remote commits before asking, pushing or posting", async () => {
+  let asked = 0;
+  let pushed = 0;
+  let posted = 0;
+  const code = await runPush(["--force-with-lease", "--fix-comment", "c.md"], undefined, {
+    branch: "fix-pr/1318",
+    readSkillCall: () =>
+      Promise.resolve({
+        name: "fix-pr",
+        arguments: "web-jam-tools#1318",
+        text: "/fix-pr web-jam-tools#1318",
+      }),
+    runGit: (args) =>
+      Promise.resolve({
+        code: args[0] === "merge-base" ? 1 : 0,
+        stdout: args[0] === "remote"
+          ? "https://github.com/WebJamApps/web-jam-tools.git"
+          : args[0] === "rev-parse"
+          ? "a".repeat(40)
+          : args[0] === "log"
+          ? "1234567 other session fix"
+          : "",
+      }),
+    lookupPullRequest: () =>
+      Promise.resolve({
+        number: 1318,
+        state: "OPEN",
+        headRefName: "probe-branch",
+        headRepository: { nameWithOwner: "WebJamApps/web-jam-tools" },
+        isCrossRepository: false,
+      }),
+    signing: { env: () => undefined },
+    prepareComment: () => Promise.resolve(),
+    confirmForce: () => {
+      asked++;
+      return true;
+    },
+    spawnPush: () => Promise.resolve(++pushed),
+    postComment: () => Promise.resolve(++posted),
+  });
+  assertEquals(code, 1);
+  assertEquals([asked, pushed, posted], [0, 0, 0]);
+});

@@ -3078,6 +3078,19 @@ Deno.test("fix-pr ships the public design with its instructions and guard refere
   }
 });
 
+Deno.test("fix-pr describes the unseen-commit check and recovery", () => {
+  const text = FIX_PR_TEXT.replace(/\s+/g, " ");
+  assertStringIncludes(
+    text,
+    "the command checks whether the local branch has included the remote commit and binds the lease to that exact commit.",
+  );
+  assertStringIncludes(
+    text,
+    "follow the printed fetch and rebase commands, rerun checks and update the comment before trying again.",
+  );
+  assertStringIncludes(text, "It never discards those commits.");
+});
+
 Deno.test("skills/fix-pr/SKILL.md names its design and carries no revision or version (web-jam-tools#1998)", () => {
   assertStringIncludes(
     FIX_PR_TEXT.replace(/\s+/g, " "),

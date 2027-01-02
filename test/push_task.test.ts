@@ -91,6 +91,297 @@ const CLEARED_SESSION_ENV: Record<string, string> = {
 
 const SCRIPT_PATH = new URL("../scripts/push.ts", import.meta.url).pathname;
 const SHARED_CONFIG_PATH = new URL("../deno.json", import.meta.url).pathname;
+const fixtureCommit = "a".repeat(40);
+const includedGit: GitRunner = (args) =>
+  Promise.resolve({
+    code: 0,
+    stdout: args[0] === "remote"
+      ? "https://github.com/WebJamApps/web-jam-tools.git"
+      : fixtureCommit,
+  });
+
+for (const first of ["fix", "feature"] as const) {
+  Deno.test(`unseen commits are protected when ${first} pushes first`, async () => {
+    const fixture = await createFixtureRepo();
+    const fixDir = `${fixture.tempDir}/fix`;
+    const git = async (cwd: string, args: string[]) => {
+      const result = await new Deno.Command("git", { args, cwd, stdout: "piped", stderr: "piped" })
+        .output();
+      assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
+      return new TextDecoder().decode(result.stdout).trim();
+    };
+    try {
+      await fixture.git(["push", "-u", "origin", "probe-branch"]);
+      const base = await fixture.git(["rev-parse", "HEAD"]);
+      // Start both sessions from a feature tip equal to dev, so the prescribed
+      // rebase replays only commits made after the sessions diverge.
+      await fixture.git(["update-ref", "refs/remotes/origin/dev", "HEAD"]);
+      await fixture.git(["worktree", "add", "-b", "fix-pr/1318", fixDir, "origin/probe-branch"]);
+      const firstDir = first === "fix" ? fixDir : fixture.repoDir;
+      const secondDir = first === "fix" ? fixture.repoDir : fixDir;
+      await Deno.writeTextFile(`${firstDir}/other-session.txt`, "other session\n");
+      await git(firstDir, ["add", "other-session.txt"]);
+      await git(firstDir, ["commit", "-m", "other session fix"]);
+      await git(firstDir, ["push", "origin", "HEAD:refs/heads/probe-branch"]);
+      const remote = await fixture.git(["rev-parse", "refs/remotes/origin/probe-branch"]);
+      let asked = 0;
+      let posted = 0;
+      const fixRun = first === "feature";
+      const runner: GitRunner = async (args, cwd) => {
+        if (args[0] === "remote") {
+          return { code: 0, stdout: `https://github.com/${targetRepo}.git` };
+        }
+        const res = await new Deno.Command("git", { args, cwd, stdout: "piped", stderr: "piped" })
+          .output();
+        return { code: res.code, stdout: new TextDecoder().decode(res.stdout) };
+      };
+      const attempt = () =>
+        runPush(
+          fixRun ? ["--force-with-lease", "--fix-comment", "c.md"] : ["--force-with-lease"],
+          secondDir,
+          {
+            readSkillCall: () => Promise.resolve(fixRun ? fixCall : null),
+            runGit: runner,
+            lookupPullRequest: () => Promise.resolve(targetPr),
+            prepareComment: () => Promise.resolve(),
+            postComment: () => {
+              posted++;
+              return Promise.resolve(0);
+            },
+            confirmForce: () => {
+              asked++;
+              return true;
+            },
+            spawnPush: () => Promise.resolve(0),
+          },
+        );
+      const errors: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => {
+        errors.push(args.join(" "));
+      };
+      try {
+        assertEquals(await attempt(), 1);
+        assertStringIncludes(errors.join("\n"), "unseen-remote-commits");
+        assertStringIncludes(errors.join("\n"), "other session fix");
+        await git(secondDir, ["fetch", "origin"]);
+        assertEquals(await attempt(), 1);
+        assertEquals(asked, 0);
+        assertEquals(posted, 0);
+        assertEquals(await fixture.git(["rev-parse", "refs/remotes/origin/probe-branch"]), remote);
+        assertEquals(await git(fixture.bareDir, ["rev-parse", "refs/heads/probe-branch"]), remote);
+        await fixture.git(["update-ref", "refs/remotes/origin/dev", base]);
+        await git(secondDir, ["rebase", "--onto", "origin/probe-branch", "origin/dev"]);
+        await git(secondDir, ["rebase", "origin/dev"]);
+        assertEquals(await attempt(), 0);
+        assertEquals(asked, 1);
+      } finally {
+        console.error = original;
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+}
+
+Deno.test("force checks fail closed on missing or unreadable history and report equivalent changes", async () => {
+  for (const mode of ["missing-remote", "git-error", "empty-history", "equivalent"] as const) {
+    let asked = false;
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.join(" "));
+    };
+    try {
+      const runGit: GitRunner = (args) => {
+        if (args[0] === "rev-parse") {
+          return Promise.resolve({
+            code: mode === "missing-remote" ? 1 : 0,
+            stdout: fixtureCommit,
+          });
+        }
+        if (args[0] === "merge-base") {
+          return Promise.resolve({ code: mode === "git-error" ? 128 : 1, stdout: "" });
+        }
+        if (args[0] === "reflog") return Promise.resolve({ code: 0, stdout: "" });
+        return Promise.resolve({
+          code: 0,
+          stdout: mode === "empty-history" ? "abc123 missing fix\n" : "",
+        });
+      };
+      assertEquals(
+        await runPush(["--force-with-lease"], undefined, {
+          branch: "feature",
+          runGit,
+          confirmForce: () => {
+            asked = true;
+            return true;
+          },
+          spawnPush: () => {
+            throw new Error("must not push");
+          },
+        }),
+        1,
+      );
+      assertEquals(asked, false);
+      assertStringIncludes(errors.join("\n"), "unseen-remote-commits");
+      if (mode === "equivalent") assertStringIncludes(errors.join("\n"), "No change is missing");
+      if (mode === "empty-history") assertStringIncludes(errors.join("\n"), "missing fix");
+    } finally {
+      console.error = original;
+    }
+  }
+});
+
+Deno.test("an exact lease rejects a remote move after confirmation", async () => {
+  const fixture = await createFixtureRepo();
+  try {
+    await fixture.git(["push", "-u", "origin", "probe-branch"]);
+    const old = await fixture.git(["rev-parse", "HEAD"]);
+    await Deno.writeTextFile(`${fixture.repoDir}/file.txt`, "rewrite\n");
+    await fixture.git(["commit", "--amend", "-am", "rewrite"]);
+    const moved = await fixture.git(["rev-parse", "origin/dev"]);
+    let asked = 0;
+    const result = await runPush(["--force-with-lease"], fixture.repoDir, {
+      confirmForce: () => {
+        asked++;
+        return true;
+      },
+      spawnPush: async (args, cwd) => {
+        assertStringIncludes(args.join(" "), `--force-with-lease=refs/heads/probe-branch:${old}`);
+        await new Deno.Command("git", {
+          args: ["update-ref", "refs/heads/probe-branch", moved],
+          cwd: fixture.bareDir,
+        }).output();
+        const pushed = await new Deno.Command("git", {
+          args,
+          cwd,
+          stdout: "piped",
+          stderr: "piped",
+        }).output();
+        return pushed.code;
+      },
+    });
+    assertEquals(asked, 1);
+    assertEquals(result !== 0, true);
+    const remote = await new Deno.Command("git", {
+      args: ["rev-parse", "refs/heads/probe-branch"],
+      cwd: fixture.bareDir,
+      stdout: "piped",
+    }).output();
+    assertEquals(new TextDecoder().decode(remote.stdout).trim(), moved);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("a manually copied change still requires integrating the remote commit", async () => {
+  const fixture = await createFixtureRepo();
+  const fixDir = `${fixture.tempDir}/fix`;
+  try {
+    await fixture.git(["push", "-u", "origin", "probe-branch"]);
+    await fixture.git(["worktree", "add", "-b", "fix-pr/1318", fixDir, "origin/probe-branch"]);
+    await Deno.writeTextFile(`${fixDir}/shared.txt`, "same patch\n");
+    for (
+      const args of [["add", "shared.txt"], ["commit", "-m", "remote patch"], [
+        "push",
+        "origin",
+        "HEAD:refs/heads/probe-branch",
+      ]]
+    ) {
+      const result = await new Deno.Command("git", {
+        args,
+        cwd: fixDir,
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
+    }
+    await Deno.writeTextFile(`${fixture.repoDir}/shared.txt`, "same patch\n");
+    await fixture.git(["add", "shared.txt"]);
+    await fixture.git(["commit", "-m", "local copy"]);
+    const errors: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      errors.push(args.join(" "));
+    };
+    try {
+      assertEquals(
+        await runPush(["--force-with-lease"], fixture.repoDir, {
+          confirmForce: () => {
+            throw new Error("must not ask");
+          },
+          spawnPush: () => {
+            throw new Error("must not push");
+          },
+        }),
+        1,
+      );
+      assertStringIncludes(errors.join("\n"), "No change is missing");
+    } finally {
+      console.error = original;
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+Deno.test("a resumed fix branch may rewrite commits it previously included", async () => {
+  const fixture = await createFixtureRepo();
+  const fixDir = `${fixture.tempDir}/fix`;
+  try {
+    await fixture.git(["push", "-u", "origin", "probe-branch"]);
+    await fixture.git(["worktree", "add", "-b", "fix-pr/1318", fixDir, "origin/probe-branch"]);
+    const git = async (args: string[]) => {
+      const res = await new Deno.Command("git", {
+        args,
+        cwd: fixDir,
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+      assertEquals(res.code, 0, new TextDecoder().decode(res.stderr));
+    };
+    await Deno.writeTextFile(`${fixDir}/saved.txt`, "saved fix\n");
+    await git(["add", "saved.txt"]);
+    await git(["commit", "-m", "saved fix"]);
+    await Deno.writeTextFile(`${fixDir}/file.txt`, "rewritten original\n");
+    await git(["add", "file.txt"]);
+    await git(["reset", "--soft", "origin/dev"]);
+    await git(["commit", "-m", "resumed fix"]);
+    const ancestry = await new Deno.Command("git", {
+      args: ["merge-base", "--is-ancestor", "origin/probe-branch", "HEAD"],
+      cwd: fixDir,
+    }).output();
+    assertEquals(ancestry.code, 1);
+    let pushed: string[] = [];
+    const realRunner: GitRunner = async (args, cwd) => {
+      if (args[0] === "remote") {
+        return { code: 0, stdout: "https://github.com/WebJamApps/web-jam-tools.git" };
+      }
+      const res = await new Deno.Command("git", { args, cwd, stdout: "piped", stderr: "piped" })
+        .output();
+      return { code: res.code, stdout: new TextDecoder().decode(res.stdout) };
+    };
+    assertEquals(
+      await runPush(["--force-with-lease", "--fix-comment", "c.md"], fixDir, {
+        readSkillCall: () => Promise.resolve(fixCall),
+        runGit: realRunner,
+        lookupPullRequest: () => Promise.resolve(targetPr),
+        prepareComment: () => Promise.resolve(),
+        postComment: () => Promise.resolve(0),
+        confirmForce: () => true,
+        spawnPush: (args) => {
+          pushed = args;
+          return Promise.resolve(0);
+        },
+      }),
+      0,
+    );
+    assertStringIncludes(pushed.join(" "), "--force-with-lease=refs/heads/probe-branch:");
+  } finally {
+    await fixture.cleanup();
+  }
+});
 
 Deno.test("a forced agy name with no invocation context cannot push", () =>
   withAgySigningFixture(async (signing, env) => {
@@ -1003,6 +1294,7 @@ Deno.test("runPush: pushes an explicit refs/heads refspec", async () => {
   let seen: string[] = [];
   const code = await runPush(["--force-with-lease"], undefined, {
     branch: "probe-branch",
+    runGit: includedGit,
     confirmForce: () => true,
     spawnPush: (args) => {
       seen = args;
@@ -1014,7 +1306,7 @@ Deno.test("runPush: pushes an explicit refs/heads refspec", async () => {
     "push",
     "-u",
     "origin",
-    "--force-with-lease",
+    `--force-with-lease=refs/heads/probe-branch:${fixtureCommit}`,
     "refs/heads/probe-branch:refs/heads/probe-branch",
   ]);
 });
@@ -1221,7 +1513,7 @@ Deno.test("fix run binds state, number, branch and repository including fork ref
 Deno.test("resolution failure never grants a fix run or falls back to another typed session", async () => {
   const deps = {
     readSkillCall: () => Promise.resolve(fixCall),
-    runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${targetRepo}.git` }),
+    runGit: includedGit,
     lookupPullRequest: () => Promise.resolve(targetPr),
   };
   assertEquals(await resolveFixRun("probe-branch", undefined, deps), activeFix);
@@ -1344,6 +1636,7 @@ Deno.test("push: a typed CircleCI build or job link resolves to its open pull re
   const code = await runPush(["--force-with-lease", "--fix-comment", "c.md"], undefined, {
     branch: "fix-pr/1318",
     ...circleDeps(`https://circleci.com/gh/${targetRepo}/2856`, build2856),
+    runGit: includedGit,
     prepareComment: () => Promise.resolve(),
     postComment: () => Promise.resolve(0),
     confirmForce: (target) => {
@@ -1894,7 +2187,7 @@ Deno.test("web-jam-tools#1916: closed 13-row case list for fix-pr/<number> throw
     pr: PullRequestState | null,
   ) => ({
     readSkillCall: () => Promise.resolve(call),
-    runGit: () => Promise.resolve({ code: 0, stdout: `https://github.com/${targetRepo}.git` }),
+    runGit: includedGit,
     lookupPullRequest: () => Promise.resolve(pr),
     prepareComment: () => Promise.resolve(),
     postComment: () => Promise.resolve(0),
@@ -1965,7 +2258,7 @@ Deno.test("web-jam-tools#1916: closed 13-row case list for fix-pr/<number> throw
   assertEquals(seenArgs, [
     "push",
     "origin",
-    "--force-with-lease",
+    `--force-with-lease=refs/heads/agy/1894-fix:${fixtureCommit}`,
     "refs/heads/fix-pr/1907:refs/heads/agy/1894-fix",
   ]);
 
@@ -2005,7 +2298,7 @@ Deno.test("web-jam-tools#1916: closed 13-row case list for fix-pr/<number> throw
     "push",
     "-u",
     "origin",
-    "--force-with-lease",
+    `--force-with-lease=refs/heads/agy/1894-fix:${fixtureCommit}`,
     "refs/heads/agy/1894-fix:refs/heads/agy/1894-fix",
   ]);
 
