@@ -29,8 +29,11 @@ const binding: RepairBinding = {
   preparedComment: "prepared comment",
 };
 const fixtureHome = "/fixture-home";
+// Native custom-tool input: the trailing LF is part of the recorded bytes.
+const nativeInput =
+  `await tools.exec_command({"cmd":"deno task --config '/fixture-home/WebJamApps/web-jam-tools/deno.json' push --repo-dir '/tmp/fixture' --fix-comment '/tmp/fixture-comment.md'","workdir":"/tmp/fixture"});\n`;
 function transcript(
-  input = canonicalCodexInvocation(binding, fixtureHome),
+  input = nativeInput,
   result = false,
 ): string {
   const rows: unknown[] = [
@@ -54,7 +57,7 @@ function transcript(
       type: "response_item",
       payload: {
         type: "custom_tool_call",
-        name: "functions.exec",
+        name: "exec",
         call_id: "call",
         input,
         status: "completed",
@@ -152,7 +155,7 @@ Deno.test("Terra handoff refuses changed request, heads, target, and input", asy
         )
       );
     }
-    await setText(transcript(canonicalCodexInvocation(binding, fixtureHome) + " // changed"));
+    await setText(transcript(nativeInput + " // changed"));
     await assertRejects(() => withTerraClaim(root, binding, context(), () => Promise.resolve()));
   });
 });
@@ -209,16 +212,51 @@ Deno.test("Terra handoff invalidates interrupted and expired claims", async () =
   });
 });
 Deno.test("Terra handoff rejects extra statements, duplicate calls and unreadable evidence", () => {
-  const input = canonicalCodexInvocation(binding, fixtureHome);
-  const call = (s: string) => pendingCodexInvocation(s, "fixture", "turn", "functions.exec", input);
+  const input = nativeInput;
+  assertEquals(canonicalCodexInvocation(binding, fixtureHome), input);
+  const call = (s: string) => pendingCodexInvocation(s, "fixture", "turn", "exec", input);
   assertEquals(call(transcript()), "call");
+  assertThrows(() => call(transcript(input.slice(0, -1))));
   assertThrows(() => call(transcript(input + "; true")));
+  assertThrows(() => call(transcript().replace('"name":"exec"', '"name":"functions.exec"')));
+  assertThrows(() =>
+    call(transcript().replace('"type":"custom_tool_call"', '"type":"function_call"'))
+  );
   assertThrows(() => call(transcript() + "{broken"));
   const duplicate = JSON.stringify({
     type: "response_item",
-    payload: { type: "custom_tool_call", name: "functions.exec", call_id: "other", input },
+    payload: { type: "custom_tool_call", name: "exec", call_id: "other", input },
   });
   assertThrows(() => call(transcript() + duplicate + "\n"));
+});
+
+Deno.test("Terra handoff accepts exactly one pending retry after a completed call", () => {
+  const call = (s: string) => pendingCodexInvocation(s, "fixture", "turn", "exec", nativeInput);
+  const fresh = JSON.stringify({
+    type: "response_item",
+    payload: { type: "custom_tool_call", name: "exec", call_id: "retry", input: nativeInput },
+  }) + "\n";
+  assertThrows(() => call(transcript(undefined, true)));
+  assertEquals(call(transcript(undefined, true) + fresh), "retry");
+  assertThrows(() => call(transcript() + fresh));
+});
+
+Deno.test("Terra handoff reserves and consumes the pending retry", async () => {
+  await fixture(async ({ root, context, setText }) => {
+    const retry = JSON.stringify({
+      type: "response_item",
+      payload: { type: "custom_tool_call", name: "exec", call_id: "retry", input: nativeInput },
+    });
+    await setText(transcript(undefined, true) + retry + "\n");
+    await withTerraClaim(root, binding, context(), async ({ consume }) => {
+      await consume(1234);
+    });
+    await assertRejects(
+      () => withTerraClaim(root, binding, context(), () => Promise.resolve()),
+      Error,
+      "already reserved",
+    );
+  });
 });
 
 Deno.test("Terra handoff refuses unproven consumers and pane claims", async () => {
@@ -269,5 +307,98 @@ Deno.test("Terra handoff refuses when the live turn ends before consumption", as
         await consume(1234);
       })
     );
+  });
+});
+
+Deno.test("Terra handoff consumes at most once when callbacks race", async () => {
+  await fixture(async ({ root, context }) => {
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ctx = context({
+      verifyLauncherAndConsumer: async () => {
+        entered();
+        await waiting;
+        return true;
+      },
+    });
+    await withTerraClaim(root, binding, ctx, async ({ consume }) => {
+      const first = consume(1234);
+      await started;
+      await assertRejects(() => consume(1234), Error, "already being consumed");
+      release();
+      await first;
+      await assertRejects(() => consume(1234), Error, "already being consumed");
+    });
+  });
+});
+
+Deno.test("Terra handoff rechecks expiry after delayed verification", async () => {
+  await fixture(async ({ root, context }) => {
+    let entered!: () => void;
+    let release!: () => void;
+    let now = 100;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ctx = context({
+      now: () => now,
+      verifyLauncherAndConsumer: async () => {
+        entered();
+        await waiting;
+        return true;
+      },
+    });
+    await withTerraClaim(root, binding, ctx, async ({ consume }) => {
+      const attempt = consume(1234);
+      await started;
+      now = 200;
+      release();
+      await assertRejects(() => attempt, Error, "consumer changed");
+    });
+  });
+});
+
+Deno.test("Terra handoff keeps the lock and interrupts abandoned consumption", async () => {
+  await fixture(async ({ root, context }) => {
+    let entered!: () => void;
+    let release!: () => void;
+    let abandoned!: Promise<void>;
+    let finished = false;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ctx = context({
+      verifyLauncherAndConsumer: async () => {
+        entered();
+        await waiting;
+        return true;
+      },
+    });
+    const outer = withTerraClaim(root, binding, ctx, async ({ consume }) => {
+      abandoned = consume(1234);
+      await started;
+    }).then(() => {
+      finished = true;
+    });
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assertEquals(finished, false);
+    const contender = withTerraClaim(root, binding, context(), () => Promise.resolve());
+    release();
+    await outer;
+    await assertRejects(() => abandoned, Error, "consumer changed");
+    await assertRejects(() => contender, Error, "already reserved");
   });
 });

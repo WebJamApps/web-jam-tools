@@ -183,7 +183,7 @@ export function canonicalCodexInvocation(binding: RepairBinding, home: string): 
   const cmd = `deno task --config ${quote(config)} push --repo-dir ${
     quote(binding.worktree)
   } --fix-comment ${quote(binding.commentPath)}`;
-  return `await tools.exec_command(${JSON.stringify({ cmd, workdir: binding.worktree })});`;
+  return `await tools.exec_command(${JSON.stringify({ cmd, workdir: binding.worktree })});\n`;
 }
 
 export interface ClaimContext {
@@ -264,7 +264,7 @@ export async function withTerraClaim<T>(
       session.text,
       session.path,
       active.turnId,
-      "functions.exec",
+      "exec",
       canonicalCodexInvocation(record.binding, home),
     );
     if (record.claims.some((claim) => claim.thread === context.thread && claim.call === call)) {
@@ -281,36 +281,51 @@ export async function withTerraClaim<T>(
     };
     record.claims.push(claim);
     await save(location.record, record, false);
+    let accepting = true;
+    let consumption: Promise<void> | undefined;
+    const consume = (consumerPid: number): Promise<void> => {
+      if (!accepting || consumption || claim.state !== "reserved") {
+        return Promise.reject(new Error("Claim is already being consumed or has ended"));
+      }
+      consumption = (async () => {
+        const currentLauncher = await processIdentity(Deno.pid, context.processRoot ?? "/proc");
+        const consumer = await processIdentity(consumerPid, context.processRoot ?? "/proc");
+        const persisted = await load(location.record);
+        const activeWorker = await findTerraRepairWorker({
+          parent: record.binding.parent,
+          taskPath: record.binding.taskPath,
+          after: record.binding.requestTime,
+        }, { env: context.env });
+        const liveBinding = await context.verify();
+        const proven = context.verifyLauncherAndConsumer &&
+          await context.verifyLauncherAndConsumer(Deno.pid, consumerPid);
+        // No await may intervene between this final check and reserving the transition.
+        if (
+          !accepting || claim.state !== "reserved" || context.now() >= claim.expires ||
+          !sameBinding(record.binding, liveBinding) ||
+          JSON.stringify(record) !== JSON.stringify(persisted) ||
+          activeWorker.threadId !== claim.thread || activeWorker.turnId !== claim.turn ||
+          !proven || currentLauncher.start !== launcher.start || consumer.parent !== Deno.pid ||
+          consumerPid === Deno.pid
+        ) throw new Error("Claim or live launcher/consumer changed");
+        claim.consumerPid = consumerPid;
+        claim.launcherStart = launcher.start;
+        claim.consumerStart = consumer.start;
+        claim.state = "consumed";
+        await save(location.record, record, false);
+      })();
+      // Attach a rejection handler immediately, even when the caller abandons the promise.
+      void consumption.catch(() => {});
+      return consumption;
+    };
     try {
       return await run({
         id: claim.id,
-        consume: async (consumerPid: number) => {
-          const currentLauncher = await processIdentity(Deno.pid, context.processRoot ?? "/proc");
-          const consumer = await processIdentity(consumerPid, context.processRoot ?? "/proc");
-          const persisted = await load(location.record);
-          const activeWorker = await findTerraRepairWorker({
-            parent: record.binding.parent,
-            taskPath: record.binding.taskPath,
-            after: record.binding.requestTime,
-          }, { env: context.env });
-          if (
-            claim.state !== "reserved" || context.now() >= claim.expires ||
-            !sameBinding(record.binding, await context.verify()) ||
-            JSON.stringify(record) !== JSON.stringify(persisted) ||
-            activeWorker.threadId !== claim.thread || activeWorker.turnId !== claim.turn ||
-            !context.verifyLauncherAndConsumer ||
-            !await context.verifyLauncherAndConsumer(Deno.pid, consumerPid) ||
-            currentLauncher.start !== launcher.start || consumer.parent !== Deno.pid ||
-            consumerPid === Deno.pid
-          ) throw new Error("Claim or live launcher/consumer changed");
-          claim.consumerPid = consumerPid;
-          claim.launcherStart = launcher.start;
-          claim.consumerStart = consumer.start;
-          claim.state = "consumed";
-          await save(location.record, record, false);
-        },
+        consume,
       });
     } finally {
+      accepting = false;
+      if (consumption) await consumption.catch(() => {});
       if (claim.state === "reserved") {
         claim.state = "interrupted";
         await save(location.record, record, false);
