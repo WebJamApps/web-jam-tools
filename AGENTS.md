@@ -282,4 +282,11 @@ Read the Deno Deploy CLI and runtime rules in [docs/uptime-monitoring.md](docs/u
   from local paths (`/...`, `~/...`). Strip a leading `file://` only for absolute local paths
   (never before `https://` or `~/`), and allow `:line` shorthand only on plain local paths—never on
   URLs, `file://` URIs, or link destinations where `:45` is part of the target path.
+- **Align Published Designs, Skills, and Hooks on Interim Rollout Rules**: When publishing a newer
+  design revision (`publications/*.md`) whose target behavior has not yet replaced installed skills
+  and hooks (such as Gate 1's two-choice hook vs. target three-choice peer review), state the
+  currently active behavior explicitly as the interim rule in both the publication and the skill
+  with a concrete switch condition and rollout gate, update any stale publication path comments in
+  the hook, and add a cross-artifact test exercising the live hook alongside both documents so the
+  conflict cannot recur.
 
