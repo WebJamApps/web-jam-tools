@@ -16,11 +16,11 @@ import {
   checkMoveHistory,
   livePath,
   masterPath,
+  matchesMoveRelative,
   physicalRoot,
   readRegular,
   type SkillMove,
   skillMoves,
-  toolsClone,
 } from "./skill_design.ts";
 
 export const EXCLUDED_COPIED_TEXT_FOLDERS = new Set([
@@ -864,7 +864,7 @@ function collectEffectiveTipSlices(
     const changed = changedRes.stdout.split(/\r?\n/);
     checkMoveHistory(
       repoDir,
-      moves.filter((m) => changed.includes(path.relative(toolsClone(), m.destination))),
+      moves.filter((m) => changed.some((file) => matchesMoveRelative(m, file))),
       chunk,
     );
     for (const line of changed) {

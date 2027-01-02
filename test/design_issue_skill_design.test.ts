@@ -80,8 +80,8 @@ function git(cwd: string, ...args: string[]) {
 }
 
 type Fixture = Awaited<ReturnType<typeof setup>>;
-async function fixture(test: (f: Fixture) => Promise<void>, linked = false) {
-  const home = await Deno.makeTempDir();
+async function fixture(test: (f: Fixture) => Promise<void>, linked = false, homePrefix?: string) {
+  const home = await Deno.makeTempDir(homePrefix ? { prefix: homePrefix } : undefined);
   const env: Record<string, string> = {
     HOME: home,
     DESIGN_DOCS_ROOT: home + "/designs",
@@ -730,3 +730,610 @@ Deno.test("published revisions screen the outgoing history even when the final v
     assertStringIncludes(hook.error, "Private material");
     assertEquals(hook.code !== 0, true);
   }));
+
+Deno.test("a versioned publication resolves the old path, issue and owner after Dropbox cleanup without granting approval", () =>
+  fixture(async (f) => {
+    const name = "pr-review", relative = "publications/" + name + "-2.14.0.md";
+    const destination = path.join(f.repo, relative);
+    const dir = path.join(f.privateDir, "publications", name);
+    const id = path.join(dir, "publication.json");
+    const candidate = {
+      runId: f.runId,
+      root: f.root,
+      source: f.source,
+      destination,
+      sourceFingerprint: computeFingerprint(original),
+      publicFingerprint: computeFingerprint(published),
+      planFingerprint: computeFingerprint(f.planFor(published)),
+    };
+    const save = (override: Record<string, unknown> = {}) =>
+      write(id, JSON.stringify({ ...candidate, ...override }));
+    write(destination, published);
+    git(f.repo, "add", relative);
+    git(f.repo, "commit", "-m", "publish review requirements");
+    const commit = git(f.repo, "rev-parse", "HEAD");
+    save();
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Invalid shared publication");
+    write(path.join(dir, "merge-commit"), commit);
+    Deno.removeSync(f.source);
+    for (
+      const topic of [
+        f.source,
+        destination,
+        relative,
+        name,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + relative,
+      ]
+    ) {
+      assertEquals((await resolveCanonicalDesignDoc({ topic })).match?.path, destination);
+    }
+    const issue = await resolveCanonicalDesignDoc({
+      topic: "#20",
+      runner: () =>
+        Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            title: "Review",
+            body: f.source + " and " + relative + "#requirements",
+          }),
+          stderr: "",
+        }),
+    });
+    assertEquals(issue.match?.path, destination);
+    assertEquals(listDesignDocsUnderRoot(f.root), [destination]);
+    assertEquals((await getGate1Status(f.source)).status, "changed since approval");
+    assertEquals(Deno.readTextFileSync(f.record), f.approved);
+    assertEquals((await lintDesignDocFile(destination, {})).valid, true);
+    for (
+      const fake of [{ destination: f.repo + "/publications/other-1.0.0.md" }, {
+        approvedAt: "2026-01-01",
+        publicCopyBound: true,
+      }, { publicFingerprint: "0".repeat(64) }]
+    ) {
+      save(fake);
+      assertThrows(() => listDesignDocsUnderRoot(f.root));
+    }
+    save();
+    write(path.join(dir, "merge-commit"), f.base);
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "differs from its recorded merge");
+  }));
+
+Deno.test("a shared publication follows version renames on dev, screens renamed drafts, and resolves older citations", () =>
+  fixture(async (f) => {
+    const name = "pr-review";
+    const oldRel = "publications/" + name + "-2.13.0.md";
+    const firstRel = "publications/" + name + "-2.14.0.md";
+    const nextRel = "publications/" + name + "-2.15.0.md";
+    const firstDest = path.join(f.repo, firstRel);
+    const nextDest = path.join(f.repo, nextRel);
+    const dir = path.join(f.privateDir, "publications", name);
+    const other = f.root + "/More/other-design.md";
+    write(other, "# Other design\n\nSeparate requirements.\n");
+    const issue = (body: string) =>
+      resolveCanonicalDesignDoc({
+        topic: "#21",
+        runner: () =>
+          Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ title: "Other", body }),
+            stderr: "",
+          }),
+      });
+
+    // Before pr-review is migrated in state, an older citation beside a private design leaves lookup working.
+    assertEquals((await issue(other + " see " + oldRel)).match?.path, other);
+
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "publish review 2.14.0");
+    const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+    write(
+      path.join(dir, "publication.json"),
+      JSON.stringify({
+        runId: f.runId,
+        root: f.root,
+        source: f.source,
+        destination: firstDest,
+        sourceFingerprint: computeFingerprint(original),
+        publicFingerprint: computeFingerprint(published),
+        planFingerprint: computeFingerprint(f.planFor(published)),
+      }),
+    );
+    write(path.join(dir, "merge-commit"), mergeCommit);
+    Deno.removeSync(f.source);
+
+    // Draft branch renaming 2.14.0 -> 2.15.0 while dev still holds 2.14.0.
+    const draftDir = f.home + "/shared-draft";
+    git(f.repo, "worktree", "add", "-b", "bump-shared", draftDir, mergeCommit);
+    const cleanNext = published.replace("1.0.0", "2.15.0") + "\n## Follow-up\nKeep checks lean.\n";
+    git(draftDir, "mv", firstRel, nextRel);
+    write(path.join(draftDir, nextRel), cleanNext);
+    git(draftDir, "add", ".");
+    git(draftDir, "commit", "-m", "bump pr-review to 2.15.0");
+    const cleanTip = git(draftDir, "rev-parse", "HEAD");
+
+    assertEquals(checkCopies({ repoDir: draftDir, wholeFiles: [nextRel] }).ok, true);
+    assertEquals(checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + cleanTip }).ok, true);
+    assertEquals(
+      (await lintDesignDocFile(path.join(draftDir, nextRel), {
+        dropboxDir: f.root,
+        nowImpl: () => new Date("2026-05-06T10:00:00Z"),
+      })).violations,
+      [],
+    );
+    const cleanPush = await prePush(draftDir, mergeCommit, cleanTip);
+    assertEquals(cleanPush.code, 0, cleanPush.error);
+
+    // A renamed draft carrying private text is refused by whole-file, lint, range and pre-push.
+    const privateNext = original.replace("1.0.0", "2.15.0");
+    write(path.join(draftDir, nextRel), privateNext);
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, wholeFiles: [nextRel] }),
+      Error,
+      "Private material",
+    );
+    await assertRejects(
+      () =>
+        lintDesignDocFile(path.join(draftDir, nextRel), {
+          dropboxDir: f.root,
+          nowImpl: () => new Date("2026-05-06T10:00:00Z"),
+        }),
+      Error,
+      "Private material",
+    );
+    git(draftDir, "commit", "-am", "leak private appendix in renamed draft");
+    const leakyTip = git(draftDir, "rev-parse", "HEAD");
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + leakyTip }),
+      Error,
+      "Private material",
+    );
+    assertThrows(() => checkCopies({ repoDir: draftDir }), Error, "Private material");
+    const leakyPush = await prePush(draftDir, mergeCommit, leakyTip);
+    assertEquals(leakyPush.code !== 0, true);
+    assertStringIncludes(leakyPush.error, "Private material");
+    // Even after a later commit removes the private text, outgoing history still refuses it.
+    write(path.join(draftDir, nextRel), cleanNext);
+    git(draftDir, "commit", "-am", "clean up appendix");
+    const cleanedTip = git(draftDir, "rev-parse", "HEAD");
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + cleanedTip }),
+      Error,
+      "Private material",
+    );
+
+    // Now land the rename 2.14.0 -> 2.15.0 on dev (recorded publication.json stays at 2.14.0).
+    git(f.repo, "mv", firstRel, nextRel);
+    write(nextDest, cleanNext);
+    git(f.repo, "add", ".");
+    git(f.repo, "commit", "-m", "rename pr-review to 2.15.0 on dev");
+    const renamedDev = git(f.repo, "rev-parse", "HEAD");
+
+    for (
+      const topic of [
+        name,
+        f.source,
+        firstRel,
+        firstDest,
+        nextRel,
+        nextDest,
+        oldRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + firstRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + nextRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + oldRel,
+      ]
+    ) {
+      assertEquals((await resolveCanonicalDesignDoc({ topic })).match?.path, nextDest);
+    }
+
+    // Older filename in an issue resolves to the current owner, alone and beside another design.
+    assertEquals((await issue("See " + oldRel)).match?.path, nextDest);
+    assertEquals((await issue(f.source + " and " + oldRel)).match?.path, nextDest);
+    const besideOther = await issue(other + " and " + oldRel);
+    assertEquals(besideOther.outcome, "could-not-tell");
+    assertStringIncludes(besideOther.reason ?? "", "several design documents");
+    assertEquals(besideOther.candidates?.map((c) => c.path), [other, nextDest].sort());
+
+    assertEquals(listDesignDocsUnderRoot(f.root), [other, nextDest].sort());
+    const run = await startDesignRun();
+    assertEquals(Object.keys(run.snapshot), [other, nextDest].sort());
+    assertEquals((await checkDesignRun(run.runId)).problems, []);
+
+    // Unrelated branch adding docs/notes.md passes checkCopies and pre-push after the rename.
+    const notesDir = f.home + "/unrelated-notes";
+    git(f.repo, "worktree", "add", "-b", "add-notes", notesDir, renamedDev);
+    write(path.join(notesDir, "docs/notes.md"), "# Notes\n\nBrief local note.\n");
+    git(notesDir, "add", "docs/notes.md");
+    git(notesDir, "commit", "-m", "add notes");
+    const notesTip = git(notesDir, "rev-parse", "HEAD");
+    assertEquals(checkCopies({ repoDir: notesDir, range: renamedDev + ".." + notesTip }).ok, true);
+    const notesPush = await prePush(notesDir, renamedDev, notesTip);
+    assertEquals(notesPush.code, 0, notesPush.error);
+
+    // Inventory and design run still resolve 2.15.0 from refs/heads/dev when canonical clone is off dev.
+    git(f.repo, "switch", "-c", "off-dev", f.base);
+    const offDevInventory = new Map<string, string>();
+    assertEquals(
+      listDesignDocsUnderRoot(f.root, undefined, undefined, offDevInventory),
+      [other, nextDest].sort(),
+    );
+    assertEquals(offDevInventory.get(nextDest), cleanNext);
+    const offDevRun = await startDesignRun();
+    assertEquals(offDevRun.snapshot[nextDest], computeFingerprint(cleanNext));
+    git(f.repo, "switch", "dev");
+
+    // Refuse when dev has several matching versions for the same owner.
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "duplicate pr-review version");
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Ambiguous current shared");
+
+    // Refuse when dev has none.
+    git(f.repo, "rm", firstRel, nextRel);
+    git(f.repo, "commit", "-m", "remove pr-review versions");
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Missing current shared");
+  }));
+
+Deno.test("a shared publication follows a rename to a plain filename in drafts and on dev", () =>
+  fixture(async (f) => {
+    const name = "pr-review";
+    const oldRel = "publications/" + name + "-2.13.0.md";
+    const firstRel = "publications/" + name + "-2.14.0.md";
+    const plainRel = "publications/" + name + ".md";
+    const firstDest = path.join(f.repo, firstRel);
+    const plainDest = path.join(f.repo, plainRel);
+    const dir = path.join(f.privateDir, "publications", name);
+    const other = f.root + "/More/other-design.md";
+    write(other, "# Other design\n\nSeparate requirements.\n");
+    const issue = (body: string) =>
+      resolveCanonicalDesignDoc({
+        topic: "#22",
+        runner: () =>
+          Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ title: "Other", body }),
+            stderr: "",
+          }),
+      });
+
+    // Unmigrated plain citation beside a private design leaves private lookup unaffected.
+    assertEquals((await issue(other + " see " + plainRel)).match?.path, other);
+
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "publish review 2.14.0");
+    const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+    write(
+      path.join(dir, "publication.json"),
+      JSON.stringify({
+        runId: f.runId,
+        root: f.root,
+        source: f.source,
+        destination: firstDest,
+        sourceFingerprint: computeFingerprint(original),
+        publicFingerprint: computeFingerprint(published),
+        planFingerprint: computeFingerprint(f.planFor(published)),
+      }),
+    );
+    write(path.join(dir, "merge-commit"), mergeCommit);
+    Deno.removeSync(f.source);
+
+    // Draft branch renaming 2.14.0 -> plain publications/pr-review.md while dev still holds 2.14.0.
+    const draftDir = f.home + "/plain-draft";
+    git(f.repo, "worktree", "add", "-b", "plain-shared", draftDir, mergeCommit);
+    const cleanPlain = published.replace("1.0.0", "2.15.0") + "\n## Follow-up\nPlain path.\n";
+    git(draftDir, "mv", firstRel, plainRel);
+    write(path.join(draftDir, plainRel), cleanPlain);
+    git(draftDir, "add", ".");
+    git(draftDir, "commit", "-m", "rename pr-review to plain filename");
+    const cleanTip = git(draftDir, "rev-parse", "HEAD");
+
+    assertEquals(checkCopies({ repoDir: draftDir, wholeFiles: [plainRel] }).ok, true);
+    assertEquals(checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + cleanTip }).ok, true);
+    assertEquals(
+      (await lintDesignDocFile(path.join(draftDir, plainRel), {
+        dropboxDir: f.root,
+        nowImpl: () => new Date("2026-05-06T10:00:00Z"),
+      })).violations,
+      [],
+    );
+    const cleanPush = await prePush(draftDir, mergeCommit, cleanTip);
+    assertEquals(cleanPush.code, 0, cleanPush.error);
+
+    // Private material in the plain-filename draft is refused across whole-file, lint, range and pre-push.
+    const privatePlain = original.replace("1.0.0", "2.15.0");
+    write(path.join(draftDir, plainRel), privatePlain);
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, wholeFiles: [plainRel] }),
+      Error,
+      "Private material",
+    );
+    await assertRejects(
+      () =>
+        lintDesignDocFile(path.join(draftDir, plainRel), {
+          dropboxDir: f.root,
+          nowImpl: () => new Date("2026-05-06T10:00:00Z"),
+        }),
+      Error,
+      "Private material",
+    );
+    git(draftDir, "commit", "-am", "leak private appendix in plain draft");
+    const leakyTip = git(draftDir, "rev-parse", "HEAD");
+    assertThrows(
+      () => checkCopies({ repoDir: draftDir, range: mergeCommit + ".." + leakyTip }),
+      Error,
+      "Private material",
+    );
+    assertThrows(() => checkCopies({ repoDir: draftDir }), Error, "Private material");
+    const leakyPush = await prePush(draftDir, mergeCommit, leakyTip);
+    assertEquals(leakyPush.code !== 0, true);
+    assertStringIncludes(leakyPush.error, "Private material");
+
+    // Land the rename 2.14.0 -> publications/pr-review.md on dev.
+    git(f.repo, "mv", firstRel, plainRel);
+    write(plainDest, cleanPlain);
+    git(f.repo, "add", ".");
+    git(f.repo, "commit", "-m", "rename pr-review to plain filename on dev");
+    const plainDev = git(f.repo, "rev-parse", "HEAD");
+
+    for (
+      const topic of [
+        name,
+        f.source,
+        plainRel,
+        plainDest,
+        firstRel,
+        firstDest,
+        oldRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + plainRel,
+        "https://github.com/WebJamApps/web-jam-tools/blob/dev/" + firstRel,
+      ]
+    ) {
+      assertEquals((await resolveCanonicalDesignDoc({ topic })).match?.path, plainDest);
+    }
+
+    assertEquals((await issue("See " + plainRel)).match?.path, plainDest);
+    assertEquals((await issue("See " + oldRel)).match?.path, plainDest);
+    assertEquals((await issue(f.source + " and " + plainRel)).match?.path, plainDest);
+    const besideOther = await issue(other + " and " + plainRel);
+    assertEquals(besideOther.outcome, "could-not-tell");
+    assertStringIncludes(besideOther.reason ?? "", "several design documents");
+    assertEquals(besideOther.candidates?.map((c) => c.path), [other, plainDest].sort());
+
+    assertEquals(listDesignDocsUnderRoot(f.root), [other, plainDest].sort());
+    const run = await startDesignRun();
+    assertEquals(Object.keys(run.snapshot), [other, plainDest].sort());
+    assertEquals((await checkDesignRun(run.runId)).problems, []);
+
+    // Unrelated branch adding docs/notes.md passes checkCopies and pre-push after plain rename.
+    const notesDir = f.home + "/plain-unrelated-notes";
+    git(f.repo, "worktree", "add", "-b", "plain-notes", notesDir, plainDev);
+    write(path.join(notesDir, "docs/notes.md"), "# Notes\n\nBrief local note.\n");
+    git(notesDir, "add", "docs/notes.md");
+    git(notesDir, "commit", "-m", "add notes");
+    const notesTip = git(notesDir, "rev-parse", "HEAD");
+    assertEquals(checkCopies({ repoDir: notesDir, range: plainDev + ".." + notesTip }).ok, true);
+    const notesPush = await prePush(notesDir, plainDev, notesTip);
+    assertEquals(notesPush.code, 0, notesPush.error);
+
+    // Off-dev inventory resolves plain filename from refs/heads/dev.
+    git(f.repo, "switch", "-c", "off-dev-plain", f.base);
+    const offDevInventory = new Map<string, string>();
+    assertEquals(
+      listDesignDocsUnderRoot(f.root, undefined, undefined, offDevInventory),
+      [other, plainDest].sort(),
+    );
+    assertEquals(offDevInventory.get(plainDest), cleanPlain);
+    git(f.repo, "switch", "dev");
+
+    // Refuse when both plain and versioned filenames exist on dev.
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "duplicate plain and versioned pr-review");
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Ambiguous current shared");
+
+    // Refuse when neither exists on dev.
+    git(f.repo, "rm", firstRel, plainRel);
+    git(f.repo, "commit", "-m", "remove all pr-review files");
+    assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Missing current shared");
+  }));
+
+Deno.test("an existing design run spans a shared publication rename across snapshot and revision history", () =>
+  fixture(async (f) => {
+    const name = "pr-review";
+    const firstRel = "publications/" + name + "-2.14.0.md";
+    const plainRel = "publications/" + name + ".md";
+    const firstDest = path.join(f.repo, firstRel);
+    const plainDest = path.join(f.repo, plainRel);
+    const dir = path.join(f.privateDir, "publications", name);
+
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "publish review 2.14.0");
+    const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+    write(
+      path.join(dir, "publication.json"),
+      JSON.stringify({
+        runId: f.runId,
+        root: f.root,
+        source: f.source,
+        destination: firstDest,
+        sourceFingerprint: computeFingerprint(original),
+        publicFingerprint: computeFingerprint(published),
+        planFingerprint: computeFingerprint(f.planFor(published)),
+      }),
+    );
+    write(path.join(dir, "merge-commit"), mergeCommit);
+    Deno.removeSync(f.source);
+
+    // Start two runs before the rename: one stays untouched, one records a pre-rename revision.
+    const untouchedRun = await startDesignRun();
+    assertEquals((await checkDesignRun(untouchedRun.runId)).problems, []);
+
+    // Rename 2.14.0 -> plain publications/pr-review.md with identical content.
+    git(f.repo, "mv", firstRel, plainRel);
+    git(f.repo, "commit", "-m", "rename pr-review to plain filename without edits");
+
+    assertEquals((await checkDesignRun(untouchedRun.runId)).problems, []);
+    await assertRejects(
+      () => recordDesignRevision(untouchedRun.runId, firstDest),
+      Error,
+      "has not changed",
+    );
+
+    // An unrecorded content edit after the rename must still fail the existing run.
+    const edited = published.replace("1.0.0", "2.15.0") + "\n## Update\nNew requirement.\n";
+    write(plainDest, edited);
+    const unrecorded = await checkDesignRun(untouchedRun.runId);
+    assertEquals(unrecorded.problems.length, 1);
+    assertStringIncludes(unrecorded.problems[0], plainDest);
+    assertStringIncludes(unrecorded.problems[0], "changed since design run");
+
+    // Recording the revision via the old versioned path clears the original run.
+    await recordDesignRevision(untouchedRun.runId, firstDest);
+    const cleared = await checkDesignRun(untouchedRun.runId);
+    assertEquals(cleared.problems, []);
+    assertEquals(cleared.revised, [{ path: plainDest, version: "2.15.0" }]);
+
+    // A revision recorded before a later rename stays mapped across history and detects new edits.
+    const nextRel = "publications/" + name + "-2.16.0.md";
+    const nextDest = path.join(f.repo, nextRel);
+    git(f.repo, "mv", plainRel, nextRel);
+    git(f.repo, "commit", "-m", "rename pr-review again after recording");
+    const afterSecondRename = await checkDesignRun(untouchedRun.runId);
+    assertEquals(afterSecondRename.problems, []);
+    assertEquals(afterSecondRename.revised, [{ path: nextDest, version: "2.15.0" }]);
+
+    const secondEdit = edited.replace("2.15.0", "2.16.0") + "\n## More\nSecond edit.\n";
+    write(nextDest, secondEdit);
+    const stale = await checkDesignRun(untouchedRun.runId);
+    assertEquals(stale.problems.length, 1);
+    assertStringIncludes(stale.problems[0], "recorded version 2.15.0");
+    await recordDesignRevision(untouchedRun.runId, plainDest);
+    const finalCheck = await checkDesignRun(untouchedRun.runId);
+    assertEquals(finalCheck.problems, []);
+    assertEquals(finalCheck.revised, [{ path: nextDest, version: "2.16.0" }]);
+  }));
+
+Deno.test("issue body matching preserves prose punctuation, rejects .md.bak, and deduplicates shared aliases", () =>
+  fixture(
+    async (f) => {
+      const prRel = "publications/pr-review.md";
+      const prOldRel = "publications/pr-review-2.14.0.md";
+      const tierRel = "publications/model-tier-order.md";
+      const prDest = path.join(f.repo, prRel);
+      const tierDest = path.join(f.repo, tierRel);
+      const tierSource = f.root + "/Models/model-tier-order-design.md";
+      const tierText = published.replace("Fruit Basket", "Model Tier Order");
+      write(tierSource, tierText);
+      write(prDest, published);
+      write(tierDest, tierText);
+      git(f.repo, "add", prRel, tierRel);
+      git(f.repo, "commit", "-m", "publish pr-review and model-tier-order");
+      const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+      for (
+        const [name, source, destination, content] of [
+          ["pr-review", f.source, prDest, published],
+          ["model-tier-order", tierSource, tierDest, tierText],
+        ]
+      ) {
+        const dir = path.join(f.privateDir, "publications", name);
+        write(
+          path.join(dir, "publication.json"),
+          JSON.stringify({
+            runId: f.runId,
+            root: f.root,
+            source,
+            destination,
+            sourceFingerprint: computeFingerprint(name === "pr-review" ? original : content),
+            publicFingerprint: computeFingerprint(content),
+            planFingerprint: computeFingerprint(f.planFor(content)),
+          }),
+        );
+        write(path.join(dir, "merge-commit"), mergeCommit);
+      }
+      Deno.removeSync(f.source);
+      Deno.removeSync(tierSource);
+
+      const other = f.root + "/More/other-design.md";
+      write(other, "# Other design\n\nSeparate requirements.\n");
+      const issue = (body: string, title = "Other") =>
+        resolveCanonicalDesignDoc({
+          topic: "#23",
+          runner: () =>
+            Promise.resolve({
+              code: 0,
+              stdout: JSON.stringify({ title, body }),
+              stderr: "",
+            }),
+        });
+
+      // Two distinct shared publications remain ambiguous across every prose punctuation mark.
+      const prHome = "~/WebJamApps/web-jam-tools/" + prRel;
+      const tierHome = "~/WebJamApps/web-jam-tools/" + tierRel;
+      for (const sep of ["; ", ": ", "? ", "! ", ", "]) {
+        const res = await issue(prHome + sep + tierHome);
+        assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
+        assertEquals(res.candidates?.map((c) => c.path), [tierDest, prDest].sort());
+      }
+
+      // A plain shared publication beside a private design remains ambiguous across prose punctuation.
+      for (const sep of ["; ", ": ", "? ", "! "]) {
+        const res = await issue(prHome + sep + other);
+        assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
+        assertEquals(res.candidates?.map((c) => c.path), [other, prDest].sort());
+      }
+
+      // Incomplete filename matches such as .md.bak never count as .md.
+      assertEquals((await issue(other + "; " + prHome + ".bak")).match?.path, other);
+      assertEquals((await issue(other + " and " + prRel + ".bak.")).match?.path, other);
+      assertEquals((await issue(other + " and skills/fix-pr/design.md.bak")).match?.path, other);
+
+      // Underscores inside filenames or directories are part of the path, never delimiters.
+      assertEquals(
+        (await issue(
+          "[Archive](https://github.com/WebJamApps/web-jam-tools/blob/dev/" + prRel + "_backup)",
+          "Unrelated",
+        )).outcome,
+        "could-not-tell",
+      );
+      assertEquals((await issue("See old_" + prRel, "Unrelated")).outcome, "could-not-tell");
+      assertEquals((await issue(other + " and old_" + prRel)).match?.path, other);
+      assertEquals((await issue(other + " and " + prRel + "_backup_")).match?.path, other);
+
+      // Absolute path under an underscored HOME stays intact beside a second publication.
+      const underscoredAmb = await issue(prDest + ", " + tierHome);
+      assertEquals(underscoredAmb.outcome, "could-not-tell");
+      assertEquals(underscoredAmb.candidates?.map((c) => c.path), [tierDest, prDest].sort());
+
+      // Matching emphasis wrapping the entire reference is stripped cleanly.
+      for (
+        const body of [
+          "_" + prRel + "_",
+          "__" + prHome + "__;",
+          "**" + prDest + "**!",
+          "_" + prDest + "_,",
+        ]
+      ) {
+        assertEquals(
+          (await issue(body)).match?.path,
+          prDest,
+          `expected wrapped match for: ${body}`,
+        );
+      }
+
+      // Two aliases of the same publication resolve once.
+      for (
+        const body of [
+          prOldRel + "; " + prHome,
+          f.source + "; https://github.com/WebJamApps/web-jam-tools/blob/dev/" + prRel +
+          "#requirements!",
+          "Check `" + prRel + "`? Also see " + prOldRel + ":",
+        ]
+      ) {
+        assertEquals((await issue(body)).match?.path, prDest, `expected single match for: ${body}`);
+      }
+    },
+    false,
+    "home_with_underscore-",
+  ));
