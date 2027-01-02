@@ -335,7 +335,7 @@ export function parseFixPrAssignment(args: string): FixPrAssignment {
   ) {
     return { kind: "refused", reason };
   }
-  const matches = [...direction.matchAll(/\b(?:use|with|to)\s+terra\s+xhigh\b/gi)];
+  const matches = [...direction.matchAll(/\b(?:use|with|to)\s+terra\s+xhigh(?=$|[\s.,;:!?])/gi)];
   if (matches.length !== 1) return { kind: "refused", reason };
   if (
     /^\s*(?:(?:to|as)\s+)?(?:review|reviewer|reviewing)\b/i.test(
@@ -349,9 +349,10 @@ export function parseFixPrAssignment(args: string): FixPrAssignment {
     "",
   ).replace(/\breview\s+(?:findings|comments|suggestions)\b/gi, "");
   if (
-    /\b(?:opus|astra|sonnet|haiku|neon|helium|fable|luna|sol|review|reviewer|reviewing)\b/i.test(
-      remainder,
-    ) ||
+    /\b(?:opus|astra|sonnet|haiku|neon|helium|fable|luna|sol|review|reviewer|reviewing|effort|reasoning|low|medium|high|xhigh)\b/i
+      .test(
+        remainder,
+      ) ||
     /\b(?:review|reviewer)\s+(?:by\s+)?$/i.test(direction.slice(0, matches[0].index))
   ) {
     return { kind: "refused", reason };
