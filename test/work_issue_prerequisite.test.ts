@@ -7,6 +7,8 @@ import {
   readPrerequisites,
 } from "../src/work-issue/prerequisite.ts";
 import { issueKey, type IssueRef } from "../src/director/discovery.ts";
+import { validateJudgment } from "../src/work-issue/assessment.ts";
+import { consumeAssessment, saveAssessment } from "../src/work-issue/assessment_store.ts";
 
 const repo = "WebJamApps/example";
 const ref = (number: number): IssueRef => ({ repo, number });
@@ -161,4 +163,146 @@ Deno.test("open Epic without open children cannot supply a branch", async () => 
   f.children.set(4, [ref(3)]);
   f.issues.get(3)!.state = "closed";
   await assertRejects(() => readPrerequisites(f.source, ref(1)), Error, "no open children");
+});
+
+Deno.test("assessment must cover every input and independent external conditions", async () => {
+  const f = fixture();
+  const evidence = await readPrerequisites(f.source, ref(1));
+  const judgment = {
+    fingerprint: await prerequisiteFingerprint(evidence),
+    inputs: [{
+      prerequisite: ref(2),
+      requirement: "Published function",
+      source: "src/function.ts",
+      commit: commit("2"),
+      reviewEffect: "No relevant findings",
+      reason: "Function implements the needed contract",
+      satisfied: true,
+    }],
+    external: [
+      { issue: ref(1), reason: "No unmet external action", clear: true },
+      { issue: ref(2), reason: "No unmet external action", clear: true },
+    ],
+  };
+  await validateJudgment(evidence, judgment, () => Promise.resolve(true));
+  await assertRejects(
+    () => validateJudgment(evidence, { ...judgment, inputs: [] }, () => Promise.resolve(true)),
+    Error,
+    "lacks a behavioral judgment",
+  );
+  await assertRejects(
+    () =>
+      validateJudgment(evidence, {
+        ...judgment,
+        external: [{ issue: ref(1), reason: "Credential missing", clear: false }],
+      }, () => Promise.resolve(true)),
+    Error,
+    "External conditions",
+  );
+  await assertRejects(
+    () => validateJudgment(evidence, judgment, () => Promise.resolve(false)),
+    Error,
+    "verified behavioral evidence",
+  );
+  evidence.target.body += " changed";
+  await assertRejects(
+    () => validateJudgment(evidence, judgment, () => Promise.resolve(true)),
+    Error,
+    "stale",
+  );
+});
+
+Deno.test("cross-repository contracts require evidence on the target checkout", async () => {
+  const f = fixture();
+  const other = { repo: "WebJamApps/service", number: 9 };
+  f.blockers.set(1, [other]);
+  const source: PrerequisiteSource = {
+    ...f.source,
+    issue: (id) =>
+      id.repo === other.repo
+        ? Promise.resolve({
+          ref: other,
+          state: "open",
+          epic: false,
+          title: "Contract",
+          body: "Provide contract",
+          labels: [],
+          comments: [],
+        })
+        : f.source.issue(id),
+    pulls: (id) => id.repo === other.repo ? Promise.resolve([]) : f.source.pulls(id),
+  };
+  const evidence = await readPrerequisites(source, ref(1));
+  assertEquals(evidence.candidate, null);
+  assertEquals(evidence.crossRepository[0].issue.ref, other);
+  const judgment = {
+    fingerprint: await prerequisiteFingerprint(evidence),
+    inputs: [{
+      prerequisite: other,
+      requirement: "Available contract",
+      source: "test/contract.ts",
+      commit: commit("a"),
+      reviewEffect: "No relevant findings",
+      reason: "Target test exercises the deployed contract",
+      satisfied: true,
+    }],
+    external: [{ issue: ref(1), reason: "No external action", clear: true }, {
+      issue: other,
+      reason: "Deployment verified",
+      clear: true,
+    }],
+  };
+  await validateJudgment(evidence, judgment, () => Promise.resolve(true));
+  judgment.inputs[0].commit = commit("2");
+  await assertRejects(
+    () => validateJudgment(evidence, judgment, () => Promise.resolve(true)),
+    Error,
+    "verified behavioral evidence",
+  );
+});
+
+Deno.test("assessment is session-bound, stale-safe and consumed by at most one setup", async () => {
+  const home = await Deno.makeTempDir({ prefix: "prerequisite-assessment-" });
+  try {
+    const f = fixture();
+    const evidence = await readPrerequisites(f.source, ref(1));
+    const judgment = {
+      fingerprint: await prerequisiteFingerprint(evidence),
+      inputs: [{
+        prerequisite: ref(2),
+        requirement: "Published function",
+        source: "src/function.ts",
+        commit: commit("2"),
+        reviewEffect: "No relevant findings",
+        reason: "Function supplies contract",
+        satisfied: true,
+      }],
+      external: [
+        { issue: ref(1), reason: "No external action", clear: true },
+        { issue: ref(2), reason: "No external action", clear: true },
+      ],
+    };
+    const verify = () => Promise.resolve(true);
+    const id = await saveAssessment(home, "session-one", evidence, judgment, verify);
+    let writes = 0;
+    const consume = (session: string, read = () => Promise.resolve(evidence)) =>
+      consumeAssessment(home, session, id, issueKey(ref(1)), read, verify, () => {
+        writes++;
+        return Promise.resolve("started");
+      });
+    await assertRejects(() => consume("session-other"));
+    const changed = structuredClone(evidence);
+    changed.target.body += " changed";
+    await assertRejects(
+      () => consume("session-one", () => Promise.resolve(changed)),
+      Error,
+      "changed",
+    );
+    const raced = await Promise.allSettled([consume("session-one"), consume("session-one")]);
+    assertEquals(raced.filter((result) => result.status === "fulfilled").length, 1);
+    assertEquals(writes, 1);
+    await assertRejects(() => consume("session-one"), Error, "consumed");
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
 });

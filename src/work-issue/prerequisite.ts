@@ -47,9 +47,13 @@ export interface PrerequisiteSource {
 export interface PrerequisiteEvidence {
   target: PrerequisiteIssue;
   parents: PrerequisiteIssue[];
+  /** Ancestors of transitive prerequisites also contribute requirements and blockers. */
+  prerequisiteParents: PrerequisiteIssue[];
   issues: PrerequisiteIssue[];
   edges: Array<{ issue: IssueRef; blockedBy: IssueRef; inheritedFrom?: IssueRef }>;
   pulls: PrerequisitePull[];
+  /** Cross-repository inputs must be assessed as contracts usable from the target checkout. */
+  crossRepository: Array<{ issue: PrerequisiteIssue; pulls: PrerequisitePull[] }>;
   comparisons: Array<{ number: number; base: string; mergeBase: string; head: string }>;
   dev: string;
   candidate: PrerequisitePull | null;
@@ -104,6 +108,7 @@ export async function readPrerequisites(
   if (target.state !== "open" || target.epic) {
     throw new Error("Target must be an open ordinary issue");
   }
+  const parentEvidence = new Map<string, PrerequisiteIssue>();
   async function ancestors(id: IssueRef): Promise<PrerequisiteIssue[]> {
     const result: PrerequisiteIssue[] = [];
     const parentKeys = new Set([issueKey(id)]);
@@ -116,6 +121,11 @@ export async function readPrerequisites(
       parentKeys.add(key);
       const parentIssue = await read(parent);
       if (!parentIssue.epic) throw new Error("Parent is not an Epic");
+      const prior = parentEvidence.get(key);
+      if (prior && spelled(prior) !== spelled(parentIssue)) {
+        throw new Error("Parent evidence changed during inspection");
+      }
+      parentEvidence.set(key, parentIssue);
       const children = await source.children(parent);
       if (children.filter((item) => same(item, child)).length !== 1) {
         throw new Error("Issue parentage is inconsistent");
@@ -186,11 +196,18 @@ export async function readPrerequisites(
   if (!sha(dev)) throw new Error("Unreadable dev tip");
   const required = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
   const pulls: PrerequisitePull[] = [];
+  const crossRepository: PrerequisiteEvidence["crossRepository"] = [];
   for (const issue of required) {
     if (issue.ref.repo.toLowerCase() !== repo.toLowerCase()) {
-      throw new Error(
-        `Cross-repository prerequisite needs separate contract evidence: ${issueKey(issue.ref)}`,
-      );
+      const otherPulls = await source.pulls(issue.ref);
+      for (const pull of otherPulls) {
+        validatePull(pull, issue.ref, issue.ref.repo);
+        if (await source.remoteTip(issue.ref.repo, pull.headBranch) !== pull.head) {
+          throw new Error("Cross-repository prerequisite head changed");
+        }
+      }
+      crossRepository.push({ issue, pulls: otherPulls });
+      continue;
     }
     const found = await source.pulls(issue.ref);
     if (found.length !== 1) {
@@ -250,9 +267,11 @@ export async function readPrerequisites(
   return {
     target,
     parents,
+    prerequisiteParents: [...parentEvidence.values()],
     issues: [...issues.values()],
     edges,
     pulls,
+    crossRepository,
     comparisons,
     dev,
     candidate: candidates[0] ?? null,
