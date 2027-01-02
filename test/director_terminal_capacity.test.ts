@@ -2188,6 +2188,28 @@ exec sleep infinity`,
       assertEquals(result.failureReason, undefined);
     }
 
+    // A busy computer can pause the probe between its clock reads. The snapshot still counts.
+    const slowClock = join(root, "slow-clock");
+    await Deno.mkdir(slowClock);
+    await Deno.writeTextFile(
+      join(slowClock, "date"),
+      `#!/bin/sh\ncase "$*" in +%s%N) sleep 1 ;; esac\nPATH='${basePath}' exec date "$@"\n`,
+      { mode: 0o755 },
+    );
+    for (const [thread, pane] of [[thread1, p1], [thread2, p2]] as const) {
+      const paused = await probeFromServer({
+        CODEX_THREAD_ID: thread,
+        TMUX: `${pane.socketPath},${pane.serverPid},0`,
+        TMUX_PANE: pane.paneId,
+        PATH: `${slowClock}:${basePath}`,
+      });
+      assertEquals(
+        paused.origin?.id,
+        `tmux:${pane.socketPath}:${pane.serverPid}:${pane.paneId}`,
+        paused.failureReason,
+      );
+    }
+
     // One live client can keep two conversations open after a third has closed.
     const paneRequest = {
       TMUX: `${p1.socketPath},${p1.serverPid},0`,
