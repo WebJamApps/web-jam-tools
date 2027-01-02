@@ -2,11 +2,9 @@ import { assertEquals } from "@std/assert";
 import { hasDesignReference } from "../src/director/design_reference.ts";
 
 const LOCAL = "/home/operator/WebJamApps/web-jam-tools/publications/design-issue.md";
-const NAMES = [
-  LOCAL,
-  "~/WebJamApps/web-jam-tools/publications/design-issue.md",
-  "https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/design-issue.md",
-];
+const TILDE = "~/WebJamApps/web-jam-tools/publications/design-issue.md";
+const GITHUB = "https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/design-issue.md";
+const NAMES = [LOCAL, TILDE, GITHUB];
 
 /** Check every text with each way to name the design in place of "@". */
 function check(expected: boolean, texts: string[]) {
@@ -30,8 +28,9 @@ Deno.test("a design reference counts wherever the issue names the whole path", (
     "| Design | @ |",
     "|@|next|",
     "@'s first section",
-    "@:45",
+    "@: next step",
     "@#sizing",
+    "@#L45",
     "Read @#sizing, then start",
     "@?plain=1",
     "Read @ (section 5) first",
@@ -40,11 +39,11 @@ Deno.test("a design reference counts wherever the issue names the whole path", (
     "`@`, section 5",
     "`` @ ``",
     "`@#sizing`",
-    "`@:45`",
     "**`@`**",
     "`first` and `@` and `last`",
     "[Design](@)",
     "[Sizing](@#sizing)",
+    "[Line](@#L45)",
     "[Sizing](<@#sizing>)",
     '[Design](@ "The design")',
     "[Design](@ (copy))",
@@ -76,6 +75,16 @@ Deno.test("a design reference counts wherever the issue names the whole path", (
   ]);
   assertEquals(hasDesignReference(`Design: file://${LOCAL}`, NAMES), true);
   assertEquals(hasDesignReference(`\`file://${LOCAL}\``, NAMES), true);
+  assertEquals(hasDesignReference(`[Design](file://${LOCAL})`, NAMES), true);
+  assertEquals(hasDesignReference(`[Design](file://${LOCAL}#L45)`, NAMES), true);
+  for (const local of [LOCAL, TILDE]) {
+    assertEquals(hasDesignReference(`Design: ${local}:45`, NAMES), true);
+    assertEquals(hasDesignReference(`Read ${local}:45, then start`, NAMES), true);
+    assertEquals(hasDesignReference(`\`${local}:45\``, NAMES), true);
+  }
+  assertEquals(hasDesignReference(`[Design](${GITHUB}#L45)`, NAMES), true);
+  assertEquals(hasDesignReference(`[Design][spec]\n\n[spec]: ${GITHUB}#L45`, NAMES), true);
+  assertEquals(hasDesignReference(`<a href="${GITHUB}#L45">Design</a>`, NAMES), true);
 });
 
 Deno.test("a design reference never counts as part of a longer name", () => {
@@ -176,4 +185,48 @@ Deno.test("only what GitHub shows, and where a link really goes, names a design"
     "<code>@ (copy).md</code>",
     "<code>@ copy.md</code>",
   ]);
+});
+
+Deno.test("URL link destinations reject local line shorthand and file:// prefixes", () => {
+  for (
+    const text of [
+      // Inline Markdown links with :45 in the URL path
+      `[Design](${GITHUB}:45)`,
+      `[Design](<${GITHUB}:45>)`,
+      `[Design](${GITHUB}:45 "Title")`,
+      `[${GITHUB}](${GITHUB}:45)`,
+      // Reference-style Markdown links with :45 in the URL path
+      `[Design][spec]\n\n[spec]: ${GITHUB}:45`,
+      `[Design][spec]\n\n[spec]: <${GITHUB}:45>`,
+      `[Design]\n\n[Design]: ${GITHUB}:45`,
+      `[${GITHUB}][spec]\n\n[spec]: ${GITHUB}:45`,
+      // HTML href attributes with :45 in the URL path
+      `<a href="${GITHUB}:45">Design</a>`,
+      `<a href='${GITHUB}:45'>Design</a>`,
+      `<a href=${GITHUB}:45>Design</a>`,
+      `<a href="${GITHUB}:45">${GITHUB}</a>`,
+      // Autolink, code span, and plain text URLs with :45
+      `<${GITHUB}:45>`,
+      `\`${GITHUB}:45\``,
+      `Design: ${GITHUB}:45`,
+      // file:// must never be accepted before an https:// GitHub URL or a ~/ path
+      `Design: file://${GITHUB}`,
+      `\`file://${GITHUB}\``,
+      `[Design](file://${GITHUB})`,
+      `[Design][spec]\n\n[spec]: file://${GITHUB}`,
+      `<a href="file://${GITHUB}">Design</a>`,
+      `<file://${GITHUB}>`,
+      `Design: file://${TILDE}`,
+      `[Design](file://${TILDE})`,
+      // Link destinations and file:// URIs reject :line shorthand even for local paths
+      `[Design](${LOCAL}:45)`,
+      `[Design][spec]\n\n[spec]: ${LOCAL}:45`,
+      `<a href="${LOCAL}:45">Design</a>`,
+      `[Design](file://${LOCAL}:45)`,
+      `Design: file://${LOCAL}:45`,
+      `\`file://${LOCAL}:45\``,
+    ]
+  ) {
+    assertEquals(hasDesignReference(text, NAMES), false, `should reject: ${text}`);
+  }
 });
