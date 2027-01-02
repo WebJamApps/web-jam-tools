@@ -24,6 +24,7 @@
 import { join } from "@std/path";
 import {
   humanTurns,
+  type MessageHistory,
   readAgentMessages,
   UncertainAuthorship,
 } from "../../hooks/lib/agent_messages.ts";
@@ -114,6 +115,7 @@ function parseStrict(text: string, path: string): TranscriptEntry[] {
 async function claudeCodeSession(
   sessionId: string,
   env: (name: string) => string | undefined,
+  approval?: PresentedReply,
 ): Promise<SessionTurns> {
   const home = env("HOME") || env("USERPROFILE") || "";
   const projectsDir = join(home, ".claude", "projects");
@@ -153,7 +155,7 @@ async function claudeCodeSession(
   return {
     surface: "Claude Code",
     transcriptPath,
-    turns: verified("claude", sessionId, raw, home, transcriptPath),
+    turns: verified("claude", sessionId, raw, home, transcriptPath, approval),
   };
 }
 
@@ -168,6 +170,7 @@ export function agyUserRequestText(content: string): string {
 async function agySession(
   sessionId: string,
   env: (name: string) => string | undefined,
+  approval?: PresentedReply,
 ): Promise<SessionTurns> {
   const conversationId = env("AGY_CONVERSATION_ID") ?? "";
   const transcriptPath = env("AGY_TRANSCRIPT_PATH") ?? "";
@@ -203,7 +206,7 @@ async function agySession(
   return {
     surface: "agy",
     transcriptPath,
-    turns: verified("agy", sessionId, context.source!.raw, env("HOME"), transcriptPath),
+    turns: verified("agy", sessionId, context.source!.raw, env("HOME"), transcriptPath, approval),
   };
 }
 
@@ -220,6 +223,7 @@ export function isCodexInjectedText(text: string): boolean {
 async function codexSession(
   sessionId: string,
   env: (name: string) => string | undefined,
+  approval?: PresentedReply,
 ): Promise<SessionTurns> {
   const threadId = env("CODEX_THREAD_ID") ?? "";
   if (sessionId !== threadId) {
@@ -270,10 +274,32 @@ async function codexSession(
   return {
     surface: "Codex",
     transcriptPath,
-    turns: verified("codex", sessionId, raw, env("HOME"), transcriptPath).filter((t) =>
+    turns: verified("codex", sessionId, raw, env("HOME"), transcriptPath, approval).filter((t) =>
       !isCodexInjectedText(t.text)
     ),
   };
+}
+
+interface PresentedReply {
+  reply: string;
+  after: number;
+}
+
+/** A Gate 1 approval checks a quoted reply to a particular presentation. An unrelated
+ * delivery fragment cannot supply or invalidate a separate, fully attributed reply.
+ * In a mixed history require the entire turn, never a substring. Leave adoption,
+ * general history reads, uncertain matches and broken evidence fail-closed. */
+function approvalHistory(history: MessageHistory, approval?: PresentedReply): MessageHistory {
+  if (!approval || history.kind !== "read") return history;
+  const uncertain = history.turns.filter((turn) => turn.kind === "uncertain");
+  if (
+    !uncertain.length ||
+    uncertain.some((turn) => turn.deliveryIds.length !== 1 || turn.text.includes(approval.reply))
+  ) return history;
+  const exact = history.turns.filter((turn) =>
+    turn.kind === "human" && turn.time > approval.after && turn.text === approval.reply
+  );
+  return exact.length ? { kind: "read", turns: exact } : history;
 }
 
 function verified(
@@ -282,9 +308,11 @@ function verified(
   raw: string,
   home: string | undefined,
   path: string,
+  approval?: PresentedReply,
 ): JoshTurn[] {
   try {
-    return humanTurns(readAgentMessages({ tool, session }, raw, home ?? "")).map((
+    const history = readAgentMessages({ tool, session }, raw, home ?? "");
+    return humanTurns(approvalHistory(history, approval)).map((
       { text, time },
     ) => ({ text, at: time }));
   } catch (error) {
@@ -301,6 +329,7 @@ function verified(
 export async function findSessionTurns(
   sessionId: string,
   env: (name: string) => string | undefined = (name) => Deno.env.get(name),
+  approval?: PresentedReply,
 ): Promise<SessionTurns> {
   const id = sessionId.trim();
   if (!id) {
@@ -311,9 +340,9 @@ export async function findSessionTurns(
   if (!isSafeId(id)) {
     throw new Gate1ReplyRefusal(`--session-id is not a session id: ${JSON.stringify(sessionId)}`);
   }
-  if (env("CODEX_THREAD_ID")) return await codexSession(id, env);
-  if (env("AGY_CONVERSATION_ID")) return await agySession(id, env);
-  return await claudeCodeSession(id, env);
+  if (env("CODEX_THREAD_ID")) return await codexSession(id, env, approval);
+  if (env("AGY_CONVERSATION_ID")) return await agySession(id, env, approval);
+  return await claudeCodeSession(id, env, approval);
 }
 
 /**
@@ -330,7 +359,6 @@ export async function verifyReplyTypedByJosh(
     throw new Gate1ReplyRefusal("Reply is empty — there is nothing Josh typed to look for.");
   }
   const env = options.env ?? ((name: string) => Deno.env.get(name));
-  const session = await findSessionTurns(options.sessionId, env);
   const hasCutoff = "after" in options;
   const after = hasCutoff ? parseTime(options.after) : null;
   if (hasCutoff && after === null) {
@@ -340,6 +368,11 @@ export async function verifyReplyTypedByJosh(
       }); present the document with deno task design:gate1 first.`,
     );
   }
+  const session = await findSessionTurns(
+    options.sessionId,
+    env,
+    after === null ? undefined : { reply: needle, after },
+  );
   const holding = session.turns.filter((t) => t.text.includes(needle));
   const counted = after === null ? holding : holding.filter((t) => t.at !== null && t.at > after);
   if (counted.length > 0) {
