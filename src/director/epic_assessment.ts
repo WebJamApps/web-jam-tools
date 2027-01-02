@@ -1,5 +1,6 @@
 /** Bind a coordinator's semantic design check to the current issue and design bytes. */
 import { isAbsolute, join, relative } from "@std/path";
+import { hasDesignReference } from "./design_reference.ts";
 import { type DirectorIssue, issueKey, type IssueRef } from "./discovery.ts";
 import { githubDiscovery } from "./discovery_github.ts";
 import { DirectorRefusal } from "./identity.ts";
@@ -42,19 +43,6 @@ async function designNames(home: string, design: string): Promise<string[]> {
   throw new DirectorRefusal("unreadable", "The design is outside the design root");
 }
 
-/** Whether the text has this whole reference, and not a longer path that only contains it. */
-function hasReference(text: string, reference: string): boolean {
-  for (let at = text.indexOf(reference); at >= 0; at = text.indexOf(reference, at + 1)) {
-    const before = text.slice(0, at).replace(/file:\/\/$/, "");
-    const after = text.slice(at + reference.length);
-    if (
-      !/[\p{L}\p{M}\p{N}_.~/%\\@+=-]$/u.test(before) &&
-      !/^\.*[\p{L}\p{M}\p{N}_~/%\\@+=-]/u.test(after)
-    ) return true;
-  }
-  return false;
-}
-
 async function fingerprint(
   runId: string,
   provenance: AssessmentProvenance,
@@ -66,7 +54,7 @@ async function fingerprint(
   const unnamed = "The issue must name the linked design path";
   if (!home || !isAbsolute(design)) throw new DirectorRefusal("unreadable", unnamed);
   const names = await designNames(home, design);
-  if (!names.some((name) => hasReference(issue.body, name))) {
+  if (!hasDesignReference(issue.body, names)) {
     throw new DirectorRefusal("unreadable", unnamed);
   }
   const actual = await Deno.realPath(design);

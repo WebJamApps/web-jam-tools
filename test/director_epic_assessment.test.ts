@@ -132,7 +132,13 @@ Deno.test("Epic assessment reads a published design from the installed tools che
       for (const end of ["x", ".bak", "-old", "~", "/notes", "..bak"]) {
         await assertRejects(() => challenge(design, `Design: ${name}${end}`), Error, "must name");
       }
-      await assertRejects(() => challenge(design, `Design: /old${name}`), Error, "must name");
+      for (
+        const body of [
+          `Design: /old${name}`,
+          `[Design](<${name}(archive).md>)`,
+          `Design: \`${name} (copy).md\``,
+        ]
+      ) await assertRejects(() => challenge(design, body), Error, "must name");
     }
     await challenge(design, `Design: file://${design}`);
 
