@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import {
   findTerraRepairWorker,
@@ -7,6 +7,126 @@ import {
   type RunningModelOptions,
   selectTerraRepairWorker,
 } from "../src/shared/codex_running_model.ts";
+
+Deno.test("Terra assignment ignores unrelated native children but validates relevant identities", () => {
+  const parent = "01a10611-a947-7b00-87b3-414e9e2085eb";
+  const otherParent = "01a10611-a947-7b00-87b3-414e9e2085ed";
+  const workerId = "01a10611-a947-7b00-87b3-414e9e2085ec";
+  const otherId = "01a10611-a947-7b00-87b3-414e9e2085ef";
+  const expected = { parent, taskPath: "/root/fix_1907", after: "2026-12-31T12:00:00Z" };
+  const meta = (id: string, parentId: string, task: string, originator: string) => ({
+    type: "session_meta",
+    timestamp: "2026-12-31T12:00:01Z",
+    payload: {
+      id,
+      originator,
+      thread_source: "subagent",
+      parent_thread_id: parentId,
+      source: {
+        subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: task, depth: 1 } },
+      },
+    },
+  });
+  const snapshot = (id: string, rows: unknown[]) => ({
+    path: `rollout-${id}.jsonl`,
+    text: rows.map((row) => JSON.stringify(row)).join("\n") + "\n",
+  });
+  const workerMeta = meta(workerId, parent, expected.taskPath, "codex-tui");
+  const worker = snapshot(workerId, [
+    workerMeta,
+    { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+    { type: "turn_context", payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" } },
+  ]);
+  const otherMeta = meta(otherId, otherParent, "/root/other_task", "codex_exec");
+  const other = snapshot(otherId, [otherMeta]);
+  assertEquals(selectTerraRepairWorker([other, worker], expected).threadId, workerId);
+  const plainFragment = { ...other, text: other.text + "plain-text-fragment" };
+  assertEquals(selectTerraRepairWorker([plainFragment, worker], expected).threadId, workerId);
+  const guardian = {
+    type: "session_meta",
+    payload: {
+      id: otherId,
+      thread_source: "guardian_review",
+      parent_thread_id: otherParent,
+      source: { subagent: { other: "guardian" } },
+    },
+  };
+  assertEquals(
+    selectTerraRepairWorker([snapshot(otherId, [guardian]), worker], expected).threadId,
+    workerId,
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...guardian,
+        payload: { ...guardian.payload, parent_thread_id: parent },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...guardian,
+        payload: { ...guardian.payload, parent_thread_id: undefined },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...guardian,
+        payload: {
+          ...guardian.payload,
+          source: {
+            subagent: {
+              other: "guardian",
+              thread_spawn: { parent_thread_id: parent, agent_path: expected.taskPath },
+            },
+          },
+        },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([snapshot(otherId, [guardian, workerMeta]), worker], expected)
+  );
+  assertEquals(
+    selectTerraRepairWorker([
+      snapshot(otherId, [meta(otherId, parent, "/root/other_task", "codex_exec")]),
+      worker,
+    ], expected).threadId,
+    workerId,
+  );
+  assertThrows(
+    () =>
+      selectTerraRepairWorker([snapshot(workerId, [
+        meta(workerId, parent, expected.taskPath, "codex_exec"),
+        { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+        {
+          type: "turn_context",
+          payload: { turn_id: "turn", model: "gpt-6.1-terra", effort: "xhigh" },
+        },
+      ])], expected),
+    Error,
+    "Invalid Terra worker metadata",
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([
+      snapshot(otherId, [{
+        ...otherMeta,
+        payload: { ...otherMeta.payload, parent_thread_id: parent },
+      }]),
+      worker,
+    ], expected)
+  );
+  assertThrows(() =>
+    selectTerraRepairWorker([snapshot(otherId, [otherMeta, workerMeta]), worker], expected)
+  );
+  assertThrows(() => selectTerraRepairWorker([other, worker, worker], expected));
+});
 
 Deno.test("Terra assignment selects one active direct worker and refuses copied or changed records", () => {
   const expected = {

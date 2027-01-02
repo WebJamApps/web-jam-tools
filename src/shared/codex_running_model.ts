@@ -324,11 +324,19 @@ function sessionMayBeTerraWorker(
     const source = isRecord(meta.source) ? meta.source : {};
     const subagent = isRecord(source.subagent) ? source.subagent : {};
     const spawn = isRecord(subagent.thread_spawn) ? subagent.thread_spawn : {};
+    // A guardian review of a different parent is a distinct native session kind, not a worker.
+    // Still scan later records for copied worker metadata before dismissing the file.
+    if (
+      meta.thread_source === "guardian_review" &&
+      typeof meta.parent_thread_id === "string" && CODEX_UUID_RE.test(meta.parent_thread_id) &&
+      meta.parent_thread_id !== expected.parent &&
+      Object.keys(source).length === 1 && Object.keys(subagent).length === 1 &&
+      typeof subagent.other === "string" && subagent.other.length > 0
+    ) return false;
     if (
       typeof spawn.parent_thread_id !== "string" || !CODEX_UUID_RE.test(spawn.parent_thread_id) ||
       typeof spawn.agent_path !== "string" || !spawn.agent_path ||
       (meta.thread_source !== undefined && meta.thread_source !== "subagent") ||
-      (meta.originator !== undefined && meta.originator !== "codex-tui") ||
       (meta.parent_thread_id !== undefined && meta.parent_thread_id !== null &&
         meta.parent_thread_id !== spawn.parent_thread_id)
     ) {
@@ -357,7 +365,9 @@ function sessionMayBeTerraWorker(
       const incompleteType = /"type"\s*:\s*(?:"([^"]*)?)?$/.exec(line);
       const couldBeMeta = incompleteType &&
         (incompleteType[1] === undefined || "session_meta".startsWith(incompleteType[1]));
-      if (!nonMeta || couldBeMeta || /"type"\s*:\s*"session_meta"/.test(line)) {
+      // Plain text with no object opener or quote cannot contain a JSON metadata row.
+      const plainText = !line.includes("{") && !line.includes('"');
+      if ((!nonMeta && !plainText) || couldBeMeta || /"type"\s*:\s*"session_meta"/.test(line)) {
         throw new Error(`Cannot rule out copied worker metadata in ${path}`);
       }
       continue;
