@@ -47,7 +47,8 @@ class Helper {
   constructor(
     readonly node: Node & { t: "function" },
     readonly scope: Scope,
-    readonly self: Value,
+    /** What `this` always is in it. Any other helper gets that from the call. */
+    readonly bound?: { self: Value },
   ) {}
 }
 /** Something that the script is given, such as `tools.exec_command`. */
@@ -148,6 +149,8 @@ const SHARED = /^(?:tools|globalThis|JSON|Object|Array|Promise|String)$|\.protot
 /** These only read what they are given. */
 const READS =
   /^(?:text|image|notify|console\.\w+|String|Number|Boolean|parseInt|parseFloat|isNaN|encodeURIComponent|decodeURIComponent|tools\.\w+|Math\.\w+|Object\.keys|Date(?:\.\w+)?|clearTimeout|clearInterval|yield_control|Array\.isArray|Error)$/;
+/** These fail on a text that they cannot read. */
+const FAILS = /^(?:JSON\.parse|decodeURIComponent|RegExp|URL)$/;
 /** What a text can be asked without a pattern. */
 const TEXT_METHODS =
   /^(?:trim|trimStart|trimEnd|slice|substring|split|replace|replaceAll|includes|startsWith|endsWith|concat|toUpperCase|toLowerCase|toString|at|charAt|indexOf|lastIndexOf|repeat|padStart|padEnd)$/;
@@ -296,9 +299,8 @@ class Follower {
       this.#run(body, whole);
     } catch (error) {
       if (error instanceof Ended || error instanceof Thrown) return;
-      // It is too long to follow, so what it saved after this point is unknown.
-      this.#slotsLost = true;
-      this.saved.set(undefined, UNKNOWN);
+      // It is too long to follow, and what comes after this point can replace any saved value.
+      this.#loseSaved();
     }
   }
 
@@ -385,7 +387,9 @@ class Follower {
     value.lost = true;
     if (value instanceof Helper) {
       this.#perhaps(() =>
-        this.#afterwards(() => this.#call(value, value.node.params.map(() => UNKNOWN), false))
+        this.#afterwards(() =>
+          this.#call(value, value.node.params.map(() => UNKNOWN), false, UNKNOWN)
+        )
       );
       return;
     }
@@ -475,7 +479,7 @@ class Follower {
         }
       }
       if (node.t === "function" && node.name) {
-        scope.names.set(node.name, this.#variable(new Helper(node, scope, undefined)));
+        scope.names.set(node.name, this.#variable(new Helper(node, scope)));
       }
     }
     for (const node of body) {
@@ -584,38 +588,53 @@ class Follower {
       this.#bind(node.to, node.waits ? this.#await(value) : value, inner, node.kind);
       return this.#statement(node.body, inner);
     };
-    let items: Value[] | undefined;
-    if (of instanceof List && !of.lost) {
-      this.#read(of);
-      items = node.keys ? of.items.map((_, index) => String(index)) : [...of.items];
-    } else if (of instanceof Options && node.keys && !of.lost && !of.open) {
-      this.#read(of);
-      items = [...of.fields.keys()];
-    } else this.#lose(of);
+    const list = of instanceof List ? of : undefined;
+    const options = of instanceof Options && node.keys ? of : undefined;
+    const sure = () => list ? !list.lost : !!options && !options.lost && !options.open;
+    if (!sure()) this.#lose(of);
+    // Names are listed before the first turn. Values are read one by one, as the loop gets there.
+    const names = !node.keys
+      ? undefined
+      : list
+      ? list.items.map((_, index) => String(index))
+      : [...options?.fields.keys() ?? []];
     return this.#inLoop(() => {
-      if (!items) {
-        for (let pass = 0; pass < PASSES; pass++) this.#perhapsRun(() => turn(UNKNOWN));
-        return;
-      }
-      for (const item of items) {
-        const leave = turn(item);
+      for (let index = 0; sure(); index++) {
+        if (list) this.#read(list);
+        else if (options) this.#read(options);
+        if (index >= (names ?? list!.items).length) return;
+        // A name that is gone by now gets no turn.
+        const gone = names &&
+          (list ? index >= list.items.length : !options!.fields.has(names[index]));
+        if (gone) continue;
+        const leave = turn(names ? names[index] : list!.items[index]);
         if (leave?.how === "break") return;
         if (leave?.how === "return") return leave;
       }
+      // What is left to do is unknown.
+      for (let pass = 0; pass < PASSES; pass++) this.#perhapsRun(() => turn(UNKNOWN));
     });
   }
 
   #switch(node: Node & { t: "switch" }, scope: Scope): Leave | undefined {
     const on = this.#value(node.on, scope);
     return this.#inLoop(() => {
-      const tests = node.cases.map(({ test }) =>
-        test && truth(this.#compare("===", on, this.#value(test, scope)))
-      );
-      if (node.cases.some(({ test }, index) => test && tests[index] === undefined)) {
+      let match = -1, doubt = false;
+      for (const [index, { test }] of node.cases.entries()) {
+        if (!test) continue;
+        const check = () => truth(this.#compare("===", on, this.#value(test, scope)));
+        // A later case is only compared when no earlier one matched.
+        const same: boolean | undefined = doubt ? this.#perhaps(check) : check();
+        if (same) {
+          match = index;
+          break;
+        }
+        doubt ||= same === undefined;
+      }
+      if (doubt) {
         for (const { body } of node.cases) this.#perhapsRun(() => this.#run(body, scope));
         return;
       }
-      const match = tests.indexOf(true);
       const start = match < 0 ? node.cases.findIndex(({ test }) => !test) : match;
       if (start < 0) return;
       const leave = this.#run(node.cases.slice(start).flatMap(({ body }) => body), scope);
@@ -698,11 +717,13 @@ class Follower {
         return this.#bind(to.to, other, scope, kind);
       }
       case "list": {
-        const list = value instanceof List && !value.lost ? value : undefined;
-        if (!list) this.#lose(value);
-        else this.#read(list);
+        const whole = value instanceof List && !value.lost ? value : undefined;
+        if (!whole) this.#lose(value);
+        else this.#read(whole);
         to.items.forEach((item, index) => {
           if (item.t === "value") return;
+          // A default value before this one can have changed the list.
+          const list = whole?.lost ? undefined : whole;
           if (item.t === "spread") {
             const rest = list ? this.#list(list.items.slice(index)) : UNKNOWN;
             return this.#bind(item.of, rest, scope, kind);
@@ -806,7 +827,7 @@ class Follower {
       case "object":
         return this.#object(node, scope);
       case "function":
-        return new Helper(node, scope, node.arrow ? this.#frame.self : undefined);
+        return new Helper(node, scope, node.arrow ? { self: this.#frame.self } : undefined);
       case "unary":
         return this.#unary(node, scope);
       case "update": {
@@ -828,15 +849,10 @@ class Follower {
         return this.#either(yes, no);
       }
       case "chain":
-        try {
-          return this.#value(node.of, scope, awaited);
-        } catch (error) {
-          if (error instanceof Missing) return undefined;
-          throw error;
-        }
+        return this.#chain(node.of, scope, awaited);
       case "member": {
         const of = this.#value(node.of, scope);
-        if (node.maybe && (of === undefined || of === null)) throw new Missing();
+        if (node.maybe) this.#goOn(of);
         const key = this.#value(node.key, scope);
         return this.#member(of, key);
       }
@@ -848,6 +864,36 @@ class Follower {
         ).at(-1);
       default:
         throw new SyntaxError(`unexpected ${node.t}`);
+    }
+  }
+
+  /** Follows an `a?.b.c`. Once it is unknown whether it goes on, the rest of it perhaps runs. */
+  #chain(of: Node, scope: Scope, awaited: boolean): Value {
+    const before = this.#branches;
+    try {
+      const value = this.#value(of, scope, awaited);
+      return this.#branches > before ? this.#either(undefined, value) : value;
+    } catch (error) {
+      if (error instanceof Missing) return undefined;
+      if (this.#branches === before) throw error;
+      if (error instanceof Thrown) this.#left.throw++;
+      else if (error instanceof Ended) this.#left.end++;
+      else throw error;
+      return UNKNOWN;
+    } finally {
+      this.#branches = before;
+    }
+  }
+
+  /** Stops an `a?.b` when `value` is missing. */
+  #goOn(value: Value) {
+    if (value === undefined || value === null) throw new Missing();
+    // It is unknown which other tools and functions there are.
+    if (
+      value === UNKNOWN ||
+      (value instanceof Given && !SHELLS.test(value.path) && value.path.includes("."))
+    ) {
+      this.#branches++;
     }
   }
 
@@ -893,9 +939,8 @@ class Follower {
       }
       const name = this.#value(key, scope);
       let given = this.#value(value, scope);
-      if (given instanceof Helper && value.t === "function" && !value.arrow) {
-        given = new Helper(value, scope, made);
-      }
+      // Reading or changing the option runs this one.
+      if (worked && value.t === "function") given = new Helper(value, scope, { self: made });
       if (worked) this.#lose(given);
       this.#setField(made, name, worked ? UNKNOWN : given);
     }
@@ -1014,14 +1059,14 @@ class Follower {
 
   #callNode(node: Node & { t: "call" }, scope: Scope, awaited: boolean): Value {
     const { of, maybe } = node;
-    let self: Value, callee: Value, key: Value;
+    let self: Value = UNKNOWN, callee: Value, key: Value;
     if (of.t === "member") {
       self = this.#value(of.of, scope);
-      if (of.maybe && (self === undefined || self === null)) throw new Missing();
+      if (of.maybe) this.#goOn(self);
       key = this.#value(of.key, scope);
       callee = this.#member(self, key);
     } else callee = this.#value(of, scope);
-    if (maybe && (callee === undefined || callee === null)) throw new Missing();
+    if (maybe) this.#goOn(callee);
     const args = this.#items(node.args, scope);
     if (!args) {
       this.#lose(callee);
@@ -1029,16 +1074,12 @@ class Follower {
       return UNKNOWN;
     }
     if (node.fresh) {
+      if (callee instanceof Given && FAILS.test(callee.path)) this.#left.throw++;
       this.#lose(callee);
       for (const one of args) this.#lose(one);
       return UNKNOWN;
     }
-    // Whether `a.b?.()` calls anything is as unknown as `a.b`.
-    if ((maybe || (of.t === "member" && of.maybe)) && (self === UNKNOWN || callee === UNKNOWN)) {
-      for (const one of args) this.#lose(one);
-      return UNKNOWN;
-    }
-    if (callee instanceof Helper) return this.#call(callee, args, awaited);
+    if (callee instanceof Helper) return this.#call(callee, args, awaited, self);
     if (callee instanceof Given) {
       if (callee.path === "eval") return this.#evaluate(args[0], scope, awaited);
       return this.#given(callee.path, args, awaited);
@@ -1050,8 +1091,14 @@ class Follower {
     return UNKNOWN;
   }
 
-  #call(helper: Helper, args: readonly Value[], awaited: boolean): Value {
-    const { node, scope, self } = helper;
+  /** Calls `helper` on `receiver`, which only a call such as `a.b()` gives. */
+  #call(
+    helper: Helper,
+    args: readonly Value[],
+    awaited: boolean,
+    receiver: Value = UNKNOWN,
+  ): Value {
+    const { node, scope, bound } = helper, self = bound ? bound.self : receiver;
     if (++this.#calls > MOST_CALLS) throw new RangeError("too many calls");
     const inner = new Scope(scope, true), outer = this.#frame, left = { ...this.#left };
     const paused = this.#paused, since = this.#since, level = this.#level;
@@ -1095,22 +1142,27 @@ class Follower {
     return loose ? new Later(value, loose.owed) : value;
   }
 
+  /** Code that this cannot read runs here. It can change anything, a saved value included. */
+  #unseen() {
+    this.#left.end++;
+    this.#loseSaved();
+  }
+
   /** Runs `source` as `eval` does, and gives what its last expression gives. */
   #evaluate(source: Value, scope: Scope, awaited: boolean): Value {
     if (typeof source !== "string") {
-      if (source === UNKNOWN) this.#left.end++;
+      if (source === UNKNOWN) this.#unseen();
       return source;
     }
     if (!known(source)) {
-      // It can change anything.
-      this.#left.end++;
+      this.#unseen();
       return UNKNOWN;
     }
     let body: Node[];
     try {
       body = parseScript(source);
     } catch {
-      this.#left.end++;
+      this.#unseen();
       return UNKNOWN;
     }
     const inner = new Scope(scope, true), last = body.at(-1);
@@ -1177,8 +1229,27 @@ class Follower {
         }
         return GAP;
     }
+    if (path === "JSON.parse" && args.length === 1 && known(first)) return this.#parsed(first);
+    if (FAILS.test(path)) this.#left.throw++;
     if (!READS.test(path)) { for (const one of args) this.#lose(one); }
     return UNKNOWN;
+  }
+
+  #parsed(text: Plain): Value {
+    const keep = (value: unknown): Kept =>
+      Array.isArray(value) ? value.map(keep) : value && typeof value === "object"
+        ? {
+          open: Object.hasOwn(value, "__proto__"),
+          fields: new Map(Object.entries(value).map(([name, one]) => [name, keep(one)])),
+        }
+        : value as Plain;
+    let value: unknown;
+    try {
+      value = JSON.parse(String(text));
+    } catch {
+      throw new Thrown(UNKNOWN);
+    }
+    return this.#restore(keep(value));
   }
 
   /** Calls a method of something that is no object of the script's own making. */
@@ -1221,7 +1292,7 @@ class Follower {
         const scope = new Scope(undefined, true);
         scope.names.set("first", this.#variable(self));
         scope.names.set("next", this.#variable(next));
-        return this.#call(new Helper(body, scope, undefined), [], awaited);
+        return this.#call(new Helper(body, scope), [], awaited);
       }
       for (const one of args) this.#lose(one);
       return name === "catch" || name === "finally"
@@ -1254,13 +1325,26 @@ class Follower {
   #listMethod(list: List, name: string, args: readonly Value[]): { value: Value } | undefined {
     this.#read(list);
     const [first] = args, { items } = list;
-    const each = () =>
-      [...items].map((item, index) => this.#call(first as Helper, [item, index, list], false));
+    /** What each call gave and was given. The list can change before its next item is read. */
+    const each = () => {
+      const given: Value[] = [], made: Value[] = [];
+      for (let index = 0, count = items.length; index < count; index++) {
+        const call = (item: Value) => {
+          given[index] = item;
+          return this.#call(first as Helper, [item, index, list], false);
+        };
+        this.#read(list);
+        if (list.lost) made[index] = this.#perhaps(() => call(UNKNOWN)) && UNKNOWN;
+        else made[index] = index < items.length ? call(items[index]) : undefined;
+        if (list.lost) made[index] = this.#either(made[index], UNKNOWN);
+      }
+      return { given, made };
+    };
     switch (name) {
       case "map":
       case "flatMap":
         if (!(first instanceof Helper) || name === "flatMap") return undefined;
-        return { value: this.#list(each()) };
+        return { value: this.#list(each().made) };
       case "forEach":
         if (!(first instanceof Helper)) return undefined;
         each();
@@ -1269,9 +1353,10 @@ class Follower {
         if (!(first instanceof Helper) && !(first instanceof Given && first.path === "Boolean")) {
           return undefined;
         }
-        const keep = first instanceof Helper ? each().map(truth) : items.map(truth);
+        const { given, made } = first instanceof Helper ? each() : { given: items, made: items };
+        const keep = made.map(truth);
         if (keep.includes(undefined)) return undefined;
-        return { value: this.#list(items.filter((_, index) => keep[index])) };
+        return { value: this.#list(given.filter((_, index) => keep[index])) };
       }
       case "join": {
         if (args.length && !known(first)) return undefined;
@@ -1285,6 +1370,9 @@ class Follower {
       case "push":
         if (!this.#write(list)) return undefined;
         return { value: items.push(...args) };
+      case "pop":
+        if (!this.#write(list)) return undefined;
+        return { value: items.pop() };
       case "slice":
         if (!args.every(known)) return undefined;
         return { value: this.#list(items.slice(...args.map(Number))) };
@@ -1311,14 +1399,14 @@ class Follower {
     let slot = this.#slots.get(key);
     if (!slot) {
       // It held this before the script began.
-      slot = new Variable(0, 0, this.#restore(this.load(key)));
+      slot = new Variable(0, 0, this.#slotsLost ? UNKNOWN : this.#restore(this.load(key)));
       this.#slots.set(key, slot);
     }
     return slot;
   }
 
   #loaded(key: Value): Value {
-    if (!known(key) || this.#slotsLost) return UNKNOWN;
+    if (!known(key)) return UNKNOWN;
     const slot = this.#slot(String(key));
     this.#read(slot);
     if (slot.lost) return UNKNOWN;
@@ -1332,13 +1420,19 @@ class Follower {
     return whole;
   }
 
-  #store(key: Value, value: Value) {
-    if (!known(key)) {
-      for (const slot of this.#slots.values()) this.#write(slot);
-      this.#slotsLost = true;
-      this.saved.set(undefined, UNKNOWN);
-      return;
+  /** Any saved value can have been replaced. Only a later write under a known name settles one. */
+  #loseSaved() {
+    for (const slot of this.#slots.values()) {
+      this.#write(slot);
+      slot.value = UNKNOWN;
     }
+    for (const key of this.saved.keys()) this.saved.set(key, UNKNOWN);
+    this.#slotsLost = true;
+    this.saved.set(undefined, UNKNOWN);
+  }
+
+  #store(key: Value, value: Value) {
+    if (!known(key)) return this.#loseSaved();
     const slot = this.#slot(String(key));
     this.#set(slot, this.#restore(this.#keep(value)));
     this.saved.set(String(key), slot.lost ? UNKNOWN : this.#keep(slot.value));

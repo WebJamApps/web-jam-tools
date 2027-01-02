@@ -2268,8 +2268,86 @@ Deno.test("a Codex script approves only with a command that it reaches", async (
     call(`{a:${shown}, b:${real}}[name]`),
   ];
 
-  const kept = [
+  // A name that is worked out can replace any saved value. Only a later write settles one again.
+  const named = "store(Object.keys({one:1})[0], ";
+  const replacedKey = (first: string, second: string): Case[] => [
+    [[`${saves("one", second)};\n${named}${first});`], call('load("one")')],
+    [[saves("one", second), `${named}${first});`], call('load("one")')],
+    [[], `${saves("one", second)};\n${named}${first});\n${call('load("one")')};`],
+  ];
+  const settledKey = (first: string, second: string): Case[] => [
+    [[`${named}${second});\n${saves("one", first)};`], call('load("one")')],
+    [[], `${named}${second});\n${saves("one", first)};\n${call('load("one")')};`],
+  ];
+
+  // A method works on what it is called on, and an arrow on what was around it.
+  const method = "run() { return tools.exec_command({cmd:this.cmd}); }";
+  const go = (name: string) => `const r = await ${name}.run(); text(r.output);`;
+  const receivers = (first: string, second: string) => [
+    `const a = {cmd:${second}, ${method}};\nconst b = {...a, cmd:${first}};\n${go("b")}`,
+    `const a = {cmd:${second}, ${method}};\nconst b = Object.assign({}, a, {cmd:${first}});\n${
+      go("b")
+    }`,
+    `const a = {cmd:${second}, ${method}};\nconst b = {cmd:${first}, run:a.run};\n${go("b")}`,
+    `const a = {cmd:${first}, ${method}};\nconst b = {...a, cmd:${second}};\n${go("a")}`,
+    `const a = {cmd:${first}, make() { return {cmd:${second}, run:() => ${"tools.exec_command({cmd:this.cmd})"}}; }};\nconst b = a.make();\n${
+      go("b")
+    }`,
+  ];
+
+  // A loop reads each item when it gets there.
+  const turns = (first: string, second: string) => {
+    const jobs = `const jobs = ["true", ${second}];`, change = `jobs[1] = ${first};`;
+    return [
+      `${jobs}\nfor (const cmd of jobs) { ${change} ${call("cmd")}; }`,
+      `${jobs}\nfor (const i in jobs) { ${change} ${call("jobs[i]")}; }`,
+      `${jobs}\njobs.forEach((cmd, i) => { ${change} if (i) go = cmd; });\n${call("go")};`
+        .replace("const jobs", 'let go = "true";\nconst jobs'),
+      `const jobs = ["true"];\nfor (const cmd of jobs) { if (jobs.length < 2) jobs.push(${first}); ${
+        call("cmd")
+      }; }`,
+    ];
+  };
+  const shrunk = alone([
+    `const jobs = ["true", ${real}];\nfor (const cmd of jobs) { jobs.pop(); ${
+      call("cmd")
+    }; }\n${print}`,
+    `const jobs = ["true", ${real}];\nfor (const cmd of jobs) { change(jobs); ${
+      call("cmd")
+    }; }\n${print}`,
+  ]);
+
+  // What is skipped runs nothing, even in the middle of an expression.
+  const once = `(${call(real)})`, none = 'const log = JSON.parse("null");';
+  const skipped = alone([
+    `switch (true) { case true: ${print} break; case ${once}.exit_code === 0: break; }`,
+    `switch (ready) { case true: ${print} break; case ${once}.exit_code: break; }`,
+    `${none}\nlog?.${once};\n${print}`,
+    `log?.${once};\n${print}`,
+    `const log = more[0];\nlog?.${once};\n${print}`,
+    `const log = more[0];\nlog?.a.b${once};\n${print}`,
+    `try { JSON.parse(""); ${call(real)}; } catch { ${print} }`,
+    `try { JSON.parse(more); ${call(real)}; } catch { ${print} }`,
+    `try { new RegExp(more); ${call(real)}; } catch { ${print} }`,
+  ]);
+  const notSkipped = alone([
+    `switch (true) { case false: break; case ${once} !== 0: break; }`,
+    `switch (true) { case true: ${call(real)}; break; case false: break; }`,
+    `const log = (one) => one;\nlog?.${once};`,
+    `const r = await tools.exec_command?.({cmd:${real}});\ntext(r?.output);`,
+    `const o = JSON.parse('{"a":[1]}');\nif (o.a[0] === 1) ${call(real)};`,
+    `try { JSON.parse(""); } catch { ${call(real)}; }`,
+    `try { JSON.parse(more); } catch { text("no"); }\n${call(real)};`,
+  ]);
+
+  const kept: Case[] = [
     ...unreached,
+    ...replacedKey(shown, real),
+    [[`${saves("one", real)};\neval(more);`], call('load("one")')],
+    ...alone(receivers(shown, real)),
+    ...alone(turns(shown, real)),
+    ...shrunk,
+    ...skipped,
     ...alone(rebound),
     ...order(shown, real),
     ...alone(picked(shown, real)),
@@ -2277,9 +2355,13 @@ Deno.test("a Codex script approves only with a command that it reaches", async (
   ];
   const ended = [
     ...reached,
+    ...settledKey(real, shown),
+    ...alone(receivers(real, shown)),
+    ...alone(turns(real, shown)),
+    ...notSkipped,
     ...alone(bound),
     ...order(real, shown),
-    ...alone(picked(real, shown).filter((one) => !one.includes(".pop()"))),
+    ...alone(picked(real, shown)),
     ...alone([
       call(`[${real}, "--reply 1"].join(" ")`),
       call(`["cd /repo", ${real}].join(" && ")`),
