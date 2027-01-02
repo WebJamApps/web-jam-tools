@@ -47,6 +47,67 @@ Deno.test("Terra assignment selects one active direct worker and refuses copied 
     path: worker.path,
     turnId: "turn",
   });
+  const unrelatedId = "01a10611-a947-7b00-87b3-414e9e2085ef";
+  const unrelated = {
+    path: `rollout-${unrelatedId}.jsonl`,
+    text: JSON.stringify({ type: "session_meta", payload: { id: unrelatedId, source: "cli" } }) +
+      '\n{"timestamp":"2026-12-31T12:00:02Z","type":"response_item","payload":',
+  };
+  assertEquals(selectTerraRepairWorker([unrelated, worker], expected).threadId, id);
+  const unreadableRow = {
+    ...unrelated,
+    text: unrelated.text.split("\n")[0] + '\n{"type":"response_item","payload":bad}\n',
+  };
+  assertEquals(selectTerraRepairWorker([unreadableRow, worker], expected).threadId, id);
+  for (
+    const suspect of [
+      { ...unrelated, text: '{"type":"session_meta","payload":' },
+      {
+        ...unrelated,
+        text: JSON.stringify({ type: "session_meta", payload: { id: unrelatedId } }) + "\n",
+      },
+      {
+        ...unrelated,
+        text: JSON.stringify({
+          type: "session_meta",
+          payload: { id: unrelatedId, source: "cli", thread_source: "subagent" },
+        }) + "\n",
+      },
+      {
+        ...unrelated,
+        text: JSON.stringify({
+          type: "session_meta",
+          payload: { id: unrelatedId, source: "cli", parent_thread_id: expected.parent },
+        }) + "\n",
+      },
+      {
+        ...unrelated,
+        text: JSON.stringify({
+          type: "session_meta",
+          payload: { id: unrelatedId, source: "cli", originator: "codex_exec" },
+        }) + "\n",
+      },
+      { ...unrelated, text: unrelated.text.split("\n")[0] + '\n{"type":"session_meta","payload":' },
+      { ...unrelated, text: unrelated.text.split("\n")[0] + "\n" + JSON.stringify(meta) + "\n" },
+      { ...unrelated, text: unrelated.text.split("\n")[0] + '\n{"unknown":' },
+      {
+        ...unrelated,
+        text: unrelated.text.split("\n")[0] + '\n{"type":"response_item","type":"session_m',
+      },
+      {
+        ...unrelated,
+        text: unrelated.text.split("\n")[0] + '\n{"type":"session_meta","payload":{"source":',
+      },
+    ]
+  ) {
+    let refused = false;
+    try {
+      selectTerraRepairWorker([suspect, worker], expected);
+    } catch {
+      refused = true;
+    }
+    assertEquals(refused, true);
+  }
   for (
     const records of [
       [meta, meta, start, context],
@@ -108,6 +169,35 @@ Deno.test("Terra assignment discovers workers only in the native session store",
     await Deno.writeTextFile(path, text);
     const options = { env: (name: string) => name === "CODEX_HOME" ? home : undefined };
     assertEquals((await findTerraRepairWorker(expected, options)).threadId, id);
+    const unrelatedId = "01a10611-a947-7b00-87b3-414e9e2085ef";
+    const unrelatedPath = join(directory, `rollout-${unrelatedId}.jsonl`);
+    const unrelatedText =
+      JSON.stringify({ type: "session_meta", payload: { id: unrelatedId, source: "cli" } }) +
+      '\n{"type":"event_msg","payload":';
+    const selectedWithNewUnrelated = await findTerraRepairWorker(expected, {
+      ...options,
+      readSession: async (file) => {
+        if (file === path) await Deno.writeTextFile(unrelatedPath, unrelatedText);
+        return await Deno.readTextFile(file);
+      },
+    });
+    assertEquals(selectedWithNewUnrelated.threadId, id);
+    await Deno.remove(unrelatedPath);
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            if (file === path) {
+              await Deno.writeTextFile(unrelatedPath, '{"type":"session_meta","payload":');
+            }
+            return await Deno.readTextFile(file);
+          },
+        }),
+      Error,
+      "identity",
+    );
+    await Deno.remove(unrelatedPath);
     let reads = 0;
     await assertRejects(
       () =>
@@ -132,6 +222,20 @@ Deno.test("Terra assignment discovers workers only in the native session store",
           ...options,
           readSession: async (file) => {
             if (file === path) await Deno.writeTextFile(duplicate, text);
+            return await Deno.readTextFile(file);
+          },
+        }),
+      Error,
+      "exactly one",
+    );
+    await Deno.remove(duplicate);
+    let workerReads = 0;
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            if (file === path && ++workerReads === 2) await Deno.writeTextFile(duplicate, text);
             return await Deno.readTextFile(file);
           },
         }),

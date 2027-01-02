@@ -690,6 +690,8 @@ Deno.test("Terra assignment parses both target orders and refuses ambiguous dire
       `${url} use Terra xhigh`,
       `with   TERRA XHIGH ${url}`,
       `to Terra xhigh to fix ${url}`,
+      `${url} use Terra xhigh; reviewer Astra`,
+      `use Terra xhigh, reviewed by Astra ${url}`,
     ]
   ) {
     assertEquals(parseFixPrAssignment(args), { kind: "terra", effort: "xhigh" }, args);
@@ -711,6 +713,14 @@ Deno.test("Terra assignment parses both target orders and refuses ambiguous dire
       `${url} use Terra xhigh-fast`,
       `${url} use Terra xhighé`,
       `${url} use Terra xhigh/high`,
+      `${url} Should I use Terra xhigh?`,
+      `${url} avoid assigning this to Terra xhigh`,
+      `${url} use Terra xhigh for tests only, I will fix it`,
+      `${url} cannot use Terra xhigh`,
+      `${url} dont use Terra xhigh`,
+      `${url} use Terra xhigh only if you get stuck`,
+      `${url} use Carbon, with Terra xhigh for tests`,
+      `${url} use Terra xhigh max`,
       `${url} use Terra xhigh and use Opus`,
       `${url} "use Terra xhigh"`,
       `${url} use Terra xhigh or Terra high`,
@@ -719,6 +729,65 @@ Deno.test("Terra assignment parses both target orders and refuses ambiguous dire
     assertEquals(parseFixPrAssignment(args).kind, "refused", args);
   }
   assertEquals(parseFixPrAssignment(`${url} use Sonnet to fix`).kind, "ordinary");
+  for (
+    const args of [
+      `${url} use Terra xhigh to address the review`,
+      `${url} use Terra xhigh and do not wait for the build`,
+    ]
+  ) assertEquals(parseFixPrAssignment(args).kind, "terra", args);
+});
+
+Deno.test("Terra assignment resolver refuses questions, negations and non-repair roles", async () => {
+  const url = "https://github.com/WebJamApps/web-jam-tools/pull/1907";
+  for (
+    const direction of [
+      "Should I use Terra xhigh?",
+      "avoid assigning this to Terra xhigh",
+      "use Terra xhigh for tests only, I will fix it",
+      "cannot use Terra xhigh",
+      "dont use Terra xhigh",
+      "use Terra xhigh only if you get stuck",
+      "use Carbon, with Terra xhigh for tests",
+      "use Terra xhigh max",
+    ]
+  ) {
+    for (const args of [`${url} ${direction}`, `${direction} ${url}`]) {
+      const call = {
+        name: "fix-pr",
+        arguments: args,
+        text: `$fix-pr ${args}`,
+        messageRef: "human-1",
+        timestamp: "2026-12-31T12:00:00Z",
+      };
+      const result = await resolveTargetCli(["--from-session"], {
+        ...fakeDeps({}),
+        readSkillCall: () => Promise.resolve(call),
+      });
+      assertEquals(result.ok, false, args);
+      assertEquals(checkFixRun(call, CHECKOUT, BRANCH_1907, null).kind, "refused", args);
+    }
+  }
+  for (
+    const args of [
+      `${url} use Terra xhigh`,
+      `use Terra xhigh ${url}`,
+      `${url} use Terra xhigh; reviewer Astra`,
+      `use Terra xhigh, reviewed by Astra ${url}`,
+    ]
+  ) {
+    const call = {
+      name: "fix-pr",
+      arguments: args,
+      text: `$fix-pr ${args}`,
+      messageRef: "human-1",
+      timestamp: "2026-12-31T12:00:00Z",
+    };
+    const result = await resolveTargetCli(["--from-session"], {
+      ...fakeDeps({}),
+      readSkillCall: () => Promise.resolve(call),
+    });
+    assertEquals(result.ok, true, args);
+  }
 });
 
 Deno.test("Terra assignment exposes verified origin and prevents parent push", async () => {

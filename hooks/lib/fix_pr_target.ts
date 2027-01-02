@@ -325,37 +325,18 @@ export type FixPrAssignment =
 
 /** Interpret the entire direction conservatively; a mention is not itself an assignment. */
 export function parseFixPrAssignment(args: string): FixPrAssignment {
-  const direction = fixPrInstructions(args);
+  const direction = fixPrInstructions(args).trim();
   if (!/\bterra\b/i.test(direction)) return { kind: "ordinary" };
   const reason = "name the fixer unambiguously, for example 'use Terra xhigh'";
-  if ((direction.match(/\bterra\b/gi) ?? []).length !== 1) return { kind: "refused", reason };
-  if (
-    /["'“”‘’`]/u.test(direction) ||
-    /\b(?:not|never|no|don't|do not|instead|unless|except)\b/i.test(direction)
-  ) {
-    return { kind: "refused", reason };
-  }
-  const matches = [...direction.matchAll(/\b(?:use|with|to)\s+terra\s+xhigh(?=$|[\s.,;:!?])/gi)];
-  if (matches.length !== 1) return { kind: "refused", reason };
-  if (
-    /^\s*(?:(?:to|as)\s+)?(?:review|reviewer|reviewing)\b/i.test(
-      direction.slice(matches[0].index! + matches[0][0].length),
-    )
-  ) {
-    return { kind: "refused", reason };
-  }
-  const remainder = direction.replace(matches[0][0], "").replace(
-    /\b(?:reviewer\s*:?\s*|reviewed\s+by\s+)(?:opus|astra|sonnet|haiku|neon|helium|fable|luna|sol)\b/gi,
+  // Accept only complete affirmative repair directions. Unknown trailing clauses could change the
+  // requested role or effort, so they cannot be interpreted as authorization to start a worker.
+  const repair = direction.replace(
+    /(?:\s*[,;]\s*|\s+)(?:reviewer\s*:?\s*|reviewed\s+by\s+)(?:astra|opus|sonnet|haiku|neon|helium|fable|luna|carbon)[.!]?$/i,
     "",
-  ).replace(/\breview\s+(?:findings|comments|suggestions)\b/gi, "");
-  if (
-    /\b(?:opus|astra|sonnet|haiku|neon|helium|fable|luna|sol|review|reviewer|reviewing|effort|reasoning|low|medium|high|xhigh)\b/i
-      .test(
-        remainder,
-      ) ||
-    /\b(?:review|reviewer)\s+(?:by\s+)?$/i.test(direction.slice(0, matches[0].index))
-  ) {
-    return { kind: "refused", reason };
-  }
-  return { kind: "terra", effort: "xhigh" };
+  );
+  const affirmative =
+    /^(?:(?:for|on|pr|pull|request|fix|rebase)\s+)*(?:please\s+)?(?:(?:use|with)\s+terra\s+xhigh(?:\s+to\s+(?:(?:fix|repair)(?:\s+(?:it|this|the\s+(?:pr|pull\s+request)))?|address\s+the\s+review))?|to\s+terra\s+xhigh\s+to\s+(?:fix|repair)(?:\s+(?:it|this|the\s+(?:pr|pull\s+request)))?)(?:(?:\s+|\s*,\s*)and\s+(?:(?:do\s+not|don't)\s+)?wait\s+for\s+(?:the\s+)?(?:build|ci))?[.!]?$/i;
+  return affirmative.test(repair)
+    ? { kind: "terra", effort: "xhigh" }
+    : { kind: "refused", reason };
 }
