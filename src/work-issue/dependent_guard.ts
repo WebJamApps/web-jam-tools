@@ -10,7 +10,7 @@ import {
 } from "../../scripts/work-issue-prerequisites.ts";
 import { validateJudgment } from "./assessment.ts";
 import { readConsumedAssessment } from "./assessment_store.ts";
-import { claimForCheckout } from "./claims.ts";
+import { claimForBranch, claimForCheckout } from "./claims.ts";
 import {
   type PrerequisiteEvidence,
   prerequisiteFingerprint,
@@ -19,10 +19,49 @@ import {
 import { githubPrerequisites } from "./prerequisite_github.ts";
 import { availableIndependentReviewer } from "./reviewer.ts";
 import { join } from "@std/path";
+import { modelIdentity } from "../director/model_identity.ts";
 
 async function git(cwd: string, args: string[]): Promise<string> {
   return new TextDecoder("utf-8", { fatal: true }).decode(await readGitEvidence(cwd, args))
     .trimEnd();
+}
+
+/** Verify a dependent draft's owner, refs and assessment before an independent review posts. */
+export async function guardDependentReview(
+  repository: string,
+  number: number,
+  head: string | undefined,
+): Promise<boolean> {
+  const stateDir = directorStateDir();
+  try {
+    await Deno.lstat(join(stateDir, "standalone-claims"));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return false;
+    throw new Error("Standalone ownership is unreadable");
+  }
+  const source = githubPullRequests();
+  const before = await source.read(repository, number);
+  if (!before.headBranch) throw new Error("Review source branch is unreadable");
+  const claim = await claimForBranch(stateDir, repository, before.headBranch);
+  if (!claim) return false;
+  if (
+    !head || head !== before.head || !claim.path || before.state !== "open" || !before.draft ||
+    await git(claim.path, ["rev-parse", "--verify", "HEAD^{commit}"]) !== head
+  ) {
+    throw new Error("Dependent review head or owner changed");
+  }
+  const checked = await guardDependentPublication(
+    claim.path,
+    before.headBranch,
+    before.baseBranch,
+    { mode: "review" },
+  );
+  if (!checked) throw new Error("Dependent ownership disappeared");
+  const after = await source.read(repository, number);
+  if (JSON.stringify(before) !== JSON.stringify(after)) {
+    throw new Error("Dependent review references changed");
+  }
+  return true;
 }
 
 function originRepository(url: string): string | undefined {
@@ -47,6 +86,7 @@ export async function guardDependentPublication(
     source?: (repository: string, commit: string, path: string) => Promise<boolean>;
     history?: ReturnType<typeof openPrHistory>;
     pulls?: ReturnType<typeof githubPullRequests>;
+    mode?: "author" | "review";
   } = {},
 ): Promise<
   false | {
@@ -73,15 +113,21 @@ export async function guardDependentPublication(
     throw new Error("Dependent checkout origin changed");
   }
   const identity = await (deps.identity ?? currentAssessmentIdentity)();
+  const reviewerIdentity = modelIdentity(claim.reviewer);
+  const authorized = deps.mode === "review"
+    ? reviewerIdentity !== undefined && identity.model === claim.reviewer &&
+      modelIdentity(identity.label) === reviewerIdentity &&
+      modelIdentity(identity.label) !== modelIdentity(claim.worker)
+    : identity.session === claim.session && identity.label === claim.worker;
   if (
-    identity.session !== claim.session ||
-    await (deps.reviewer ?? availableIndependentReviewer)(identity.label) !== claim.reviewer
+    !authorized ||
+    await (deps.reviewer ?? availableIndependentReviewer)(claim.worker) !== claim.reviewer
   ) {
     throw new Error("Dependent author or independent reviewer is no longer verified");
   }
   const home = deps.home ?? Deno.env.get("HOME");
   if (!home) throw new Error("Home directory unavailable");
-  const saved = await readConsumedAssessment(home, identity.session, claim.attempt);
+  const saved = await readConsumedAssessment(home, claim.session, claim.attempt);
   const ref = parseIssueRef(claim.issue);
   const fresh =
     await (deps.fresh ?? (() => readPrerequisites(githubPrerequisites(), ref, claim.repository)))();

@@ -20,6 +20,7 @@ export interface SetupIdentity {
   surface: "codex" | "claude" | "agy";
   author: string;
   label: string;
+  model: string;
 }
 
 /** Isolated fixtures inject local repositories and simulated GitHub evidence. */
@@ -158,6 +159,7 @@ export async function setupAssessedIssue(
           identity.session,
           attempt,
           reviewer,
+          identity.label,
         );
         if (deps.recordModel) await deps.recordModel();
         else await recordWorkingModel(ref.repo.split("/")[1], String(ref.number), identity.author);

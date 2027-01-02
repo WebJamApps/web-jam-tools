@@ -102,6 +102,13 @@ Deno.test("an approved feature-target draft waits without occupying a ready slot
   const promotion = item(2);
   promotion.pullRequest.baseBranch = "main";
   assertEquals(reviewQueue([promotion]).ready, 1);
+  const retargeted = { ...item(3), dependentCondition: "waiting" as const };
+  const afterRetarget = reviewQueue([retargeted], 1);
+  assertEquals(afterRetarget.ready, 0);
+  assertEquals(afterRetarget.mayAssignNewIssues, true);
+  const unreadable = reviewQueue([{ ...retargeted, dependentCondition: "unknown" }], 1);
+  assertEquals(unreadable.ready, 0);
+  assertEquals(unreadable.mayAssignNewIssues, false);
 });
 
 Deno.test("a conflict needs repair while a restricted fork is held", () => {

@@ -13,7 +13,7 @@ import { BranchCheckError, isBranchName, ReportedBaseRefreshError } from "./bran
 import { ConfirmedSource } from "./confirmed_source.ts";
 import { consumedCheckouts } from "./consumed_checkout.ts";
 import { openPrHistory } from "./pr_history.ts";
-import { issueKey } from "./discovery.ts";
+import { issueKey, parseIssueRef } from "./discovery.ts";
 import {
   matchesLink,
   savedLink,
@@ -26,7 +26,8 @@ import { githubPullRequests } from "./pull_requests.ts";
 import { compareReadings, readPullRequest, withSourceBranch } from "./pr_reading.ts";
 import type { PullRequestSource } from "./pull_request_refresh.ts";
 import type { DirectorOptions } from "./run.ts";
-import { listRuns, readRun, runPaths } from "./store.ts";
+import { directorStateDir, listRuns, readRun, runPaths } from "./store.ts";
+import { claimForBranch, readStandaloneClaim } from "../work-issue/claims.ts";
 import { githubQueueFacts } from "./queue_github.ts";
 import { localRecoverySource } from "./recovery_source.ts";
 import type { RecoverySources } from "./recovery.ts";
@@ -900,6 +901,36 @@ export function githubQueueSource(
             }
           }
         }
+        let dependentCondition: "waiting" | "unknown" | undefined;
+        try {
+          for (const key of linkedIssues) {
+            const claim = await readStandaloneClaim(directorStateDir(options), parseIssueRef(key));
+            if (claim && claim.repository.toLowerCase() === repository.toLowerCase()) {
+              dependentCondition = "waiting";
+            }
+          }
+        } catch {
+          dependentCondition = "unknown";
+        }
+        if (pullRequest.headBranch) {
+          try {
+            if (
+              await claimForBranch(directorStateDir(options), repository, pullRequest.headBranch) &&
+              dependentCondition !== "unknown"
+            ) {
+              dependentCondition = "waiting";
+            }
+          } catch {
+            dependentCondition = "unknown";
+          }
+        } else {
+          try {
+            await Deno.lstat(join(directorStateDir(options), "standalone-claims"));
+            dependentCondition = "unknown";
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound)) dependentCondition = "unknown";
+          }
+        }
         return {
           pullRequest,
           ...(publications.size
@@ -927,6 +958,7 @@ export function githubQueueSource(
             ? { obstacle: "Fork ownership or access is unverified" }
             : {}),
           ...facts,
+          ...(dependentCondition ? { dependentCondition } : {}),
           ...(publicationHold
             ? {
               activeAuthor: owned ? true : null,

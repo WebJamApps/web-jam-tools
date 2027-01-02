@@ -111,6 +111,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
         surface: "codex",
         author: "Codex — GPT-6.1 Terra",
         label: "Terra",
+        model: "gpt-6.1-terra",
       };
       return setupAssessedIssue(
         target,
@@ -153,6 +154,7 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       surface: "codex",
       author: "Codex — GPT-6.1 Terra",
       label: "Terra",
+      model: "gpt-6.1-terra",
     };
     const guardDeps = {
       stateDir,
@@ -171,6 +173,38 @@ Deno.test("locked assessment starts one isolated child at the published commit a
       guardDeps,
     );
     assertEquals(allowed && allowed.start, parent);
+    const reviewIdentity: SetupIdentity = {
+      session: "reviewer-session",
+      surface: "codex",
+      author: "Codex — GPT-6.3 Astra",
+      label: "Astra",
+      model: "gpt-6.3-astra",
+    };
+    const review = await guardDependentPublication(checkout!, savedClaim!.branch!, "topic/parent", {
+      ...guardDeps,
+      mode: "review",
+      identity: () => Promise.resolve(reviewIdentity),
+    });
+    assertEquals(Boolean(review), true);
+    await assertRejects(
+      () =>
+        guardDependentPublication(checkout!, savedClaim!.branch!, "topic/parent", {
+          ...guardDeps,
+          mode: "review",
+          identity: () => Promise.resolve({ ...reviewIdentity, model: "gpt-6.2-astra" }),
+        }),
+      Error,
+      "reviewer",
+    );
+    await assertRejects(
+      () =>
+        guardDependentPublication(checkout!, savedClaim!.branch!, "topic/parent", {
+          ...guardDeps,
+          mode: "review",
+        }),
+      Error,
+      "reviewer",
+    );
     await assertRejects(
       () => guardDependentPublication(checkout!, savedClaim!.branch!, "dev", guardDeps),
       Error,

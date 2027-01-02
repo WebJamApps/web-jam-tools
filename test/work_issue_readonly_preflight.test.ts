@@ -70,6 +70,7 @@ Deno.test("legacy setup sees an existing standalone claim before model or branch
       "fixture-session",
       "a".repeat(32),
       "gpt-6.3-astra",
+      "Terra",
     );
     const gh = join(root, "gh");
     await Deno.writeTextFile(

@@ -818,6 +818,7 @@ Deno.test("Director refuses an issue already claimed by standalone setup", () =>
           "fixture-session",
           "a".repeat(32),
           "gpt-6.3-astra",
+          "Terra",
         ),
     );
     await refused(

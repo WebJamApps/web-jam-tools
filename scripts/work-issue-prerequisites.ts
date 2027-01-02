@@ -2,7 +2,9 @@
 import { runGh } from "../src/backlog-groom/github.ts";
 import { issueKey, parseIssueRef } from "../src/director/discovery.ts";
 import { resolveRunningModel } from "./running-model.ts";
-import { isAgySession } from "../src/shared/codex_running_model.ts";
+import { isAgySession, readCodexIdentity } from "../src/shared/codex_running_model.ts";
+import { exactReviewer } from "../src/director/launch_models.ts";
+import { AGY_MODEL_FAMILIES } from "../hooks/lib/check_agy_model.ts";
 import { findCredentialLiteral } from "../hooks/lib/detect_credential_literal.ts";
 import { type PrerequisiteJudgment } from "../src/work-issue/assessment.ts";
 import { saveAssessment } from "../src/work-issue/assessment_store.ts";
@@ -37,7 +39,21 @@ export async function currentAssessmentIdentity(): Promise<SetupIdentity> {
   }).output();
   const label = new TextDecoder().decode(labelResult.stdout).trim();
   if (!labelResult.success || !label) throw new Error("The working model label is unavailable");
-  return { session: `${surface}:${surfaces[0][1]}:${model}`, surface, author, label };
+  let exact: string | undefined;
+  if (surface === "codex") exact = (await readCodexIdentity()).model;
+  else if (surface === "claude") {
+    exact = /\d/.test(model)
+      ? model.toLowerCase().replaceAll(" ", "-").replaceAll(".", "-")
+      : exactReviewer(label);
+  } else {
+    const recorded = Deno.env.get("AGY_MODEL_NAME") ?? "";
+    const families = AGY_MODEL_FAMILIES.filter((family) =>
+      recorded.startsWith(family.slugStem + "-") || recorded.startsWith(family.displayStem + " (")
+    );
+    if (families.length === 1) exact = families[0].slugStem + "-high";
+  }
+  if (!exact) throw new Error("The exact working model is unavailable");
+  return { session: `${surface}:${surfaces[0][1]}:${model}`, surface, author, label, model: exact };
 }
 
 async function readInput(): Promise<unknown> {

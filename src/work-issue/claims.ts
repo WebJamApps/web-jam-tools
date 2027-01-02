@@ -9,6 +9,7 @@ export interface StandaloneClaim {
   session: string;
   attempt: string;
   reviewer: string;
+  worker: string;
   state: "reserved" | "checkout";
   branch?: string;
   path?: string;
@@ -51,7 +52,8 @@ export async function readStandaloneClaim(
       claim.version !== 1 || claim.issue !== issueKey(issue) ||
       typeof claim.repository !== "string" ||
       typeof claim.session !== "string" || !claim.session ||
-      typeof claim.reviewer !== "string" || !claim.reviewer ||
+      typeof claim.reviewer !== "string" || !claim.reviewer || typeof claim.worker !== "string" ||
+      !claim.worker ||
       !/^[0-9a-f]{32}$/.test(claim.attempt ?? "") ||
       !["reserved", "checkout"].includes(claim.state ?? "") ||
       (claim.state === "checkout" &&
@@ -74,9 +76,10 @@ export async function reserveStandaloneClaim(
   session: string,
   attempt: string,
   reviewer: string,
+  worker: string,
 ): Promise<void> {
   issueKey({ repo: repository, number: 1 });
-  if (!session || !reviewer || !/^[0-9a-f]{32}$/.test(attempt)) {
+  if (!session || !reviewer || !worker || !/^[0-9a-f]{32}$/.test(attempt)) {
     throw new Error("Invalid standalone owner");
   }
   const path = await pathFor(stateDir, issue);
@@ -96,6 +99,7 @@ export async function reserveStandaloneClaim(
     session,
     attempt,
     reviewer,
+    worker,
     state: "reserved",
   };
   const file = await Deno.open(path, { write: true, createNew: true, mode: 0o600 });
@@ -153,17 +157,9 @@ export async function recordStandaloneCheckout(
   await Deno.rename(pending, path);
 }
 
-/** Find the recorded owner for an issue branch without accepting a caller-supplied claim path. */
-export async function claimForCheckout(
-  stateDir: string,
-  repository: string | undefined,
-  branch: string,
-  checkout: string,
-): Promise<StandaloneClaim | undefined> {
-  const match = /^(?:codex|claude|agy|gemini)\/([1-9][0-9]*)(?:-|$)/.exec(branch);
+async function allClaims(stateDir: string): Promise<StandaloneClaim[]> {
   const directory = join(stateDir, "standalone-claims");
-  const matches: StandaloneClaim[] = [];
-  const actualPath = await Deno.realPath(checkout);
+  const claims: StandaloneClaim[] = [];
   try {
     const stat = await Deno.lstat(directory);
     if (
@@ -173,7 +169,7 @@ export async function claimForCheckout(
       throw new Error("Standalone ownership directory is not private");
     }
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
+    if (error instanceof Deno.errors.NotFound) return [];
     throw error;
   }
   try {
@@ -195,19 +191,55 @@ export async function claimForCheckout(
       }
       const claim = await readStandaloneClaim(stateDir, ref);
       if (!claim) throw new Error("Standalone ownership disappeared");
-      const pathMatches = claim.path === actualPath;
-      const issueMatches = match !== null && repository !== undefined &&
-        claim.repository.toLowerCase() === repository.toLowerCase() &&
-        ref.number === Number(match[1]);
-      if (!pathMatches && !issueMatches) continue;
-      if (claim.state !== "checkout" || claim.branch !== branch || !pathMatches) {
-        throw new Error("A standalone claim for this issue needs reconciliation");
-      }
-      matches.push(claim);
+      claims.push(claim);
     }
   } catch {
     throw new Error("Standalone ownership cannot be read completely");
   }
+  return claims;
+}
+
+/** Find the recorded owner for an issue branch without accepting a caller-supplied claim path. */
+export async function claimForCheckout(
+  stateDir: string,
+  repository: string | undefined,
+  branch: string,
+  checkout: string,
+): Promise<StandaloneClaim | undefined> {
+  const match = /^(?:codex|claude|agy|gemini)\/([1-9][0-9]*)(?:-|$)/.exec(branch);
+  const actualPath = await Deno.realPath(checkout);
+  const matches = (await allClaims(stateDir)).filter((claim) => {
+    const pathMatches = claim.path === actualPath;
+    const issueMatches = match !== null && repository !== undefined &&
+      claim.repository.toLowerCase() === repository.toLowerCase() &&
+      parseIssueRef(claim.issue).number === Number(match[1]);
+    if (!pathMatches && !issueMatches) return false;
+    if (claim.state !== "checkout" || claim.branch !== branch || !pathMatches) {
+      throw new Error("A standalone claim for this issue needs reconciliation");
+    }
+    return true;
+  });
   if (matches.length > 1) throw new Error("Standalone ownership is ambiguous");
+  return matches[0];
+}
+
+/** Match a live PR source to its saved checkout; a reserved but unverified checkout stays held. */
+export async function claimForBranch(
+  stateDir: string,
+  repository: string,
+  branch: string,
+): Promise<StandaloneClaim | undefined> {
+  const number = /^(?:codex|claude|agy|gemini)\/([1-9][0-9]*)(?:-|$)/.exec(branch)?.[1];
+  if (!number) return;
+  const matches = (await allClaims(stateDir)).filter((claim) =>
+    claim.repository.toLowerCase() === repository.toLowerCase() &&
+    parseIssueRef(claim.issue).number === Number(number)
+  );
+  if (
+    matches.length > 1 ||
+    (matches.length && (matches[0].state !== "checkout" || matches[0].branch !== branch))
+  ) {
+    throw new Error("Standalone ownership needs reconciliation");
+  }
   return matches[0];
 }

@@ -136,6 +136,7 @@ function approvedReview(reviewer: string, { eol = "\n", note = "" } = {}): strin
 function fakeDeps(overrides: Partial<Deps> = {}): Deps {
   const deps: Deps = {
     signing: { env: () => undefined },
+    dependentReviewGuard: () => Promise.resolve(false),
     readFileText: () => Promise.resolve(approvedReview(REVIEWER_LINE)),
     runCmd: () => Promise.resolve({ code: 0, stdout: "{}", stderr: "" }),
     sleep: () => Promise.resolve(),
@@ -181,6 +182,22 @@ const ARGS = [
   "--body-file",
   "/tmp/example-review.md",
 ];
+
+Deno.test("a changed dependent prerequisite refuses a review before any GitHub write", async () => {
+  let writes = 0;
+  const result = await run(
+    ARGS,
+    fakeDeps({
+      dependentReviewGuard: () => Promise.reject(new Error("Prerequisite evidence changed")),
+      runCmd: () => {
+        writes++;
+        return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+      },
+    }),
+  );
+  assertEquals(result, 1);
+  assertEquals(writes, 0);
+});
 
 Deno.test("confirmation reads the exact signed body and evaluated commit, retrying without reposting", async () => {
   for (const foundAt of [1, 3, 0]) {
