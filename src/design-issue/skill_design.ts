@@ -38,7 +38,8 @@ export function ownerPath(skill: string): string {
   return path.join(toolsClone(), "skills", skill, "design.md");
 }
 
-const sharedName = /^publications\/(design-issue|pr-review|model-tier-order)-\d+\.\d+\.\d+\.md$/;
+const sharedName =
+  /^publications\/(design-issue|pr-review|model-tier-order)(?:-\d+\.\d+\.\d+)?\.md$/;
 
 export function sharedPublicationOwner(relative: string): string | undefined {
   return sharedName.exec(relative)?.[1];

@@ -1430,7 +1430,7 @@ export async function resolveCanonicalDesignDoc(
     const named = designPathsInBody(issue.body);
     for (
       const match of issue.body.matchAll(
-        /(?:^|[\s`"'(<])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|(?:~?\/)[^\s`"'<>]*?\/)?(?:skills\/[a-z0-9-]+\/design\.md|publications\/[a-z0-9-]+-\d+\.\d+\.\d+\.md))(?=$|[\s`"'<>),.#])/gm,
+        /(?:^|[\s`"'(<])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|(?:~?\/)[^\s`"'<>]*?\/)?(?:skills\/[a-z0-9-]+\/design\.md|publications\/[a-z0-9-]+(?:-\d+\.\d+\.\d+)?\.md))(?=$|[\s`"'<>),.#])/gm,
       )
     ) {
       const file = explicit(match[1]);
