@@ -173,6 +173,10 @@ for (const first of ["fix", "feature"] as const) {
         await fixture.git(["update-ref", "refs/remotes/origin/dev", base]);
         await git(secondDir, ["rebase", "--onto", "origin/probe-branch", "origin/dev"]);
         await git(secondDir, ["rebase", "origin/dev"]);
+        await Deno.writeTextFile(`${secondDir}/follow-up.txt`, "follow-up\n");
+        await git(secondDir, ["add", "follow-up.txt"]);
+        await git(secondDir, ["commit", "-m", "follow-up"]);
+        await git(secondDir, ["commit", "--amend", "--no-edit"]);
         assertEquals(await attempt(), 0);
         assertEquals(asked, 1);
       } finally {
