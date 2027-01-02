@@ -21,6 +21,8 @@ function fixture() {
       epic: n === 4,
       title: `Issue ${n}`,
       body: `Requirements ${n}`,
+      labels: [],
+      comments: [],
     });
   }
   const blockers = new Map<number, IssueRef[]>([[1, [ref(2)]]]);
@@ -33,6 +35,7 @@ function fixture() {
     state: "open",
     draft: true,
     owner: "worker",
+    body: "Closes #2",
     headRepository: repo,
     headBranch: "topic/2",
     head: commit("2"),
@@ -42,19 +45,27 @@ function fixture() {
     checks: [{ name: "tests", status: "passed" }],
   }]]]);
   const tips = new Map([["dev", commit("a")], ["topic/2", commit("2")]]);
-  const ancestry = new Set([`${commit("a")}:${commit("2")}`, `${commit("2")}:${commit("2")}`]);
+  const ancestry = new Set([
+    `${commit("a")}:${commit("2")}`,
+    `${commit("2")}:${commit("2")}`,
+    `${commit("a")}:${commit("a")}`,
+  ]);
   const source: PrerequisiteSource = {
-    issue: async (id) => {
+    issue: (id) => {
       const issue = issues.get(id.number);
-      if (!issue || issueKey(issue.ref) !== issueKey(id)) throw new Error("missing issue");
-      return structuredClone(issue);
+      if (!issue || issueKey(issue.ref) !== issueKey(id)) {
+        return Promise.reject(new Error("missing issue"));
+      }
+      return Promise.resolve(structuredClone(issue));
     },
-    parent: async (id) => parents.get(id.number) ?? null,
-    children: async (id) => children.get(id.number) ?? [],
-    blockers: async (id) => blockers.get(id.number) ?? [],
-    pulls: async (id) => structuredClone(pulls.get(id.number) ?? []),
-    remoteTip: async (_repo, name) => tips.get(name) ?? "",
-    isAncestor: async (_repo, a, b) => ancestry.has(`${a}:${b}`),
+    parent: (id) => Promise.resolve(parents.get(id.number) ?? null),
+    children: (id) => Promise.resolve(children.get(id.number) ?? []),
+    blockers: (id) => Promise.resolve(blockers.get(id.number) ?? []),
+    pulls: (id) => Promise.resolve(structuredClone(pulls.get(id.number) ?? [])),
+    remoteTip: (_repo, name) => Promise.resolve(tips.get(name) ?? ""),
+    isAncestor: (_repo, a, b) => Promise.resolve(ancestry.has(`${a}:${b}`)),
+    mergeBase: () => Promise.resolve(commit("a")),
+    hasDiff: () => Promise.resolve(true),
   };
   return { source, issues, blockers, children, parents, pulls, tips, ancestry };
 }
@@ -69,6 +80,26 @@ Deno.test("published draft is a candidate and changed checks invalidate evidence
   assertEquals(before === after, false);
 });
 
+Deno.test("dev may advance independently while the published comparison stays valid", async () => {
+  const f = fixture();
+  f.tips.set("dev", commit("b"));
+  f.ancestry.add(`${commit("a")}:${commit("b")}`);
+  const evidence = await readPrerequisites(f.source, ref(1));
+  assertEquals(evidence.comparisons[0].mergeBase, commit("a"));
+  assertEquals(evidence.candidate?.head, commit("2"));
+});
+
+Deno.test("one published pull request may supply two prerequisites", async () => {
+  const f = fixture();
+  f.blockers.set(1, [ref(2), ref(3)]);
+  f.pulls.set(3, [{ ...f.pulls.get(2)![0], issue: ref(3) }]);
+  const evidence = await readPrerequisites(f.source, ref(1));
+  assertEquals(evidence.pulls.length, 2);
+  assertEquals(evidence.candidate?.head, commit("2"));
+  f.pulls.get(3)![0].owner = "different";
+  await assertRejects(() => readPrerequisites(f.source, ref(1)), Error, "Ambiguous");
+});
+
 Deno.test("inherited prerequisites are included and inconsistent parentage is refused", async () => {
   const f = fixture();
   f.blockers.delete(1);
@@ -78,6 +109,34 @@ Deno.test("inherited prerequisites are included and inconsistent parentage is re
   assertEquals(evidence.edges[0].inheritedFrom, ref(4));
   f.children.set(4, []);
   await assertRejects(() => readPrerequisites(f.source, ref(1)), Error, "parentage");
+});
+
+Deno.test("an ordinary transitive prerequisite inherits its Epic's blockers", async () => {
+  const f = fixture();
+  f.parents.set(2, ref(4));
+  f.children.set(4, [ref(2)]);
+  f.blockers.set(4, [ref(3)]);
+  f.pulls.set(3, [{
+    ...f.pulls.get(2)![0],
+    issue: ref(3),
+    number: 30,
+    headBranch: "topic/3",
+    head: commit("3"),
+  }]);
+  f.pulls.get(2)![0].baseBranch = "topic/3";
+  f.pulls.get(2)![0].base = commit("3");
+  f.tips.set("topic/3", commit("3"));
+  f.ancestry.add(`${commit("a")}:${commit("3")}`);
+  f.ancestry.add(`${commit("3")}:${commit("2")}`);
+  f.ancestry.add(`${commit("3")}:${commit("3")}`);
+  const evidence = await readPrerequisites(f.source, ref(1));
+  assertEquals(
+    evidence.edges.some((edge) =>
+      edge.issue.number === 2 && edge.blockedBy.number === 3 && edge.inheritedFrom?.number === 4
+    ),
+    true,
+  );
+  assertEquals(evidence.candidate?.head, commit("2"));
 });
 
 Deno.test("unverified heads, forks, unrelated targets and cycles are held", async () => {

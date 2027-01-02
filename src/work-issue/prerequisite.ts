@@ -9,6 +9,8 @@ export interface PrerequisiteIssue {
   epic: boolean;
   title: string;
   body: string;
+  labels: string[];
+  comments: unknown[];
 }
 
 export interface PrerequisitePull {
@@ -18,6 +20,7 @@ export interface PrerequisitePull {
   state: "open";
   draft: boolean;
   owner: string;
+  body: string;
   headRepository: string;
   headBranch: string;
   head: string;
@@ -37,6 +40,8 @@ export interface PrerequisiteSource {
   pulls(ref: IssueRef): Promise<PrerequisitePull[]>;
   remoteTip(repository: string, branch: string): Promise<string>;
   isAncestor(repository: string, ancestor: string, descendant: string): Promise<boolean>;
+  mergeBase(repository: string, first: string, second: string): Promise<string>;
+  hasDiff(repository: string, base: string, head: string): Promise<boolean>;
 }
 
 export interface PrerequisiteEvidence {
@@ -45,6 +50,7 @@ export interface PrerequisiteEvidence {
   issues: PrerequisiteIssue[];
   edges: Array<{ issue: IssueRef; blockedBy: IssueRef; inheritedFrom?: IssueRef }>;
   pulls: PrerequisitePull[];
+  comparisons: Array<{ number: number; base: string; mergeBase: string; head: string }>;
   dev: string;
   candidate: PrerequisitePull | null;
 }
@@ -65,7 +71,9 @@ function same(a: IssueRef, b: IssueRef): boolean {
 function validateIssue(issue: PrerequisiteIssue, expected: IssueRef): void {
   if (
     !issue || !same(issue.ref, expected) || !["open", "closed"].includes(issue.state) ||
-    typeof issue.epic !== "boolean" || !issue.title?.trim() || typeof issue.body !== "string"
+    typeof issue.epic !== "boolean" || !issue.title?.trim() || typeof issue.body !== "string" ||
+    !Array.isArray(issue.labels) || issue.labels.some((label) => typeof label !== "string") ||
+    !Array.isArray(issue.comments)
   ) throw new Error(`Invalid issue evidence for ${issueKey(expected)}`);
 }
 
@@ -74,7 +82,8 @@ function validatePull(pull: PrerequisitePull, issue: IssueRef, repo: string): vo
     !pull || !same(pull.issue, issue) || pull.repository.toLowerCase() !== repo.toLowerCase() ||
     pull.headRepository.toLowerCase() !== repo.toLowerCase() || pull.state !== "open" ||
     typeof pull.draft !== "boolean" || !Number.isSafeInteger(pull.number) || pull.number < 1 ||
-    !pull.owner?.trim() || !branch(pull.headBranch) || !branch(pull.baseBranch) ||
+    !pull.owner?.trim() || typeof pull.body !== "string" || !branch(pull.headBranch) ||
+    !branch(pull.baseBranch) ||
     pull.headBranch === pull.baseBranch || pull.baseBranch === "main" || !sha(pull.head) ||
     !sha(pull.base) || !Array.isArray(pull.reviews) || !Array.isArray(pull.checks)
   ) throw new Error(`Invalid prerequisite pull request for ${issueKey(issue)}`);
@@ -95,24 +104,28 @@ export async function readPrerequisites(
   if (target.state !== "open" || target.epic) {
     throw new Error("Target must be an open ordinary issue");
   }
-  const parents: PrerequisiteIssue[] = [];
-  const parentKeys = new Set([issueKey(ref)]);
-  let child = ref;
-  while (true) {
-    const parent = await source.parent(child);
-    if (!parent) break;
-    const key = issueKey(parent);
-    if (parentKeys.has(key)) throw new Error("Cyclic issue parentage");
-    parentKeys.add(key);
-    const parentIssue = await read(parent);
-    if (!parentIssue.epic) throw new Error("Parent is not an Epic");
-    const children = await source.children(parent);
-    if (children.filter((item) => same(item, child)).length !== 1) {
-      throw new Error("Issue parentage is inconsistent");
+  async function ancestors(id: IssueRef): Promise<PrerequisiteIssue[]> {
+    const result: PrerequisiteIssue[] = [];
+    const parentKeys = new Set([issueKey(id)]);
+    let child = id;
+    while (true) {
+      const parent = await source.parent(child);
+      if (!parent) break;
+      const key = issueKey(parent);
+      if (parentKeys.has(key)) throw new Error("Cyclic issue parentage");
+      parentKeys.add(key);
+      const parentIssue = await read(parent);
+      if (!parentIssue.epic) throw new Error("Parent is not an Epic");
+      const children = await source.children(parent);
+      if (children.filter((item) => same(item, child)).length !== 1) {
+        throw new Error("Issue parentage is inconsistent");
+      }
+      result.push(parentIssue);
+      child = parent;
     }
-    parents.push(parentIssue);
-    child = parent;
+    return result;
   }
+  const parents = await ancestors(ref);
   const issues = new Map<string, PrerequisiteIssue>();
   const edges: PrerequisiteEvidence["edges"] = [];
   const active = new Set<string>();
@@ -137,13 +150,19 @@ export async function readPrerequisites(
           await walk(item);
         }
       }
-      const blockers = await source.blockers(id);
-      if (new Set(blockers.map(issueKey)).size !== blockers.length) {
-        throw new Error(`Duplicate prerequisites for ${key}`);
-      }
-      for (const blocker of blockers) {
-        edges.push({ issue: id, blockedBy: blocker });
-        await walk(blocker);
+      for (const origin of [issue, ...await ancestors(id)]) {
+        const blockers = await source.blockers(origin.ref);
+        if (new Set(blockers.map(issueKey)).size !== blockers.length) {
+          throw new Error(`Duplicate prerequisites for ${issueKey(origin.ref)}`);
+        }
+        for (const blocker of blockers) {
+          edges.push({
+            issue: id,
+            blockedBy: blocker,
+            ...(same(origin.ref, id) ? {} : { inheritedFrom: origin.ref }),
+          });
+          await walk(blocker);
+        }
       }
     }
     active.delete(key);
@@ -184,24 +203,41 @@ export async function readPrerequisites(
     }
     pulls.push(pull);
   }
-  const byBranch = new Map(pulls.map((pull) => [pull.headBranch, pull]));
-  if (byBranch.size !== pulls.length) throw new Error("Ambiguous prerequisite head branch");
+  const byBranch = new Map<string, PrerequisitePull>();
   for (const pull of pulls) {
+    const prior = byBranch.get(pull.headBranch);
+    if (prior) {
+      const { issue: _firstIssue, ...first } = prior;
+      const { issue: _nextIssue, ...next } = pull;
+      if (spelled(first) !== spelled(next)) throw new Error("Ambiguous prerequisite head branch");
+    } else byBranch.set(pull.headBranch, pull);
+  }
+  const comparisons: PrerequisiteEvidence["comparisons"] = [];
+  for (const pull of byBranch.values()) {
     const seen = new Set<string>();
     let current = pull;
     while (true) {
       if (seen.has(current.headBranch)) throw new Error("Cyclic pull request chain");
       seen.add(current.headBranch);
       const base = current.baseBranch === "dev" ? dev : byBranch.get(current.baseBranch)?.head;
-      if (!base || current.base !== base || !await source.isAncestor(repo, base, current.head)) {
-        throw new Error("Unverified prerequisite base or ancestry");
+      if (!base || !await source.isAncestor(repo, current.base, base)) {
+        throw new Error("Unverified prerequisite base");
       }
+      const mergeBase = await source.mergeBase(repo, base, current.head);
+      if (
+        !sha(mergeBase) || !await source.isAncestor(repo, mergeBase, base) ||
+        !await source.isAncestor(repo, mergeBase, current.head) ||
+        !await source.hasDiff(repo, mergeBase, current.head)
+      ) {
+        throw new Error("Unverified prerequisite comparison");
+      }
+      comparisons.push({ number: current.number, base, mergeBase, head: current.head });
       if (current.baseBranch === "dev") break;
       current = byBranch.get(current.baseBranch)!;
     }
   }
   const candidates: PrerequisitePull[] = [];
-  for (const pull of pulls) {
+  for (const pull of byBranch.values()) {
     let includesAll = true;
     for (const other of pulls) {
       if (!await source.isAncestor(repo, other.head, pull.head)) includesAll = false;
@@ -217,6 +253,7 @@ export async function readPrerequisites(
     issues: [...issues.values()],
     edges,
     pulls,
+    comparisons,
     dev,
     candidate: candidates[0] ?? null,
   };
