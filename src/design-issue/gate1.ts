@@ -1430,10 +1430,11 @@ export async function resolveCanonicalDesignDoc(
     const named = designPathsInBody(issue.body);
     for (
       const match of issue.body.matchAll(
-        /(?:^|[\s`"'(<])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|(?:~?\/)[^\s`"'<>]*?\/)?(?:skills\/[a-z0-9-]+\/design\.md|publications\/[a-z0-9-]+(?:-\d+\.\d+\.\d+)?\.md))(?=$|[\s`"'<>),.#])/gm,
+        /(?:^|[\s`"'(<[{|*_“‘])((?:https:\/\/github\.com\/WebJamApps\/web-jam-tools\/blob\/dev\/|~\/|\/|skills\/|publications\/)[^\s`<>"')\]}|*_”’]+)/gm,
       )
     ) {
-      const file = explicit(match[1]);
+      const raw = match[1].replace(/[.,;:!?]+$/, "").replace(/[?#].*$/, "");
+      const file = explicit(raw);
       const rel = path.relative(toolsClone(), file);
       if (!publicationOwner(rel)) continue;
       if (sharedPublicationOwner(rel) && !findMove(moves, file)) continue;

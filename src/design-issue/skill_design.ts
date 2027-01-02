@@ -50,12 +50,16 @@ export function publicationOwner(relative: string): string | undefined {
     sharedPublicationOwner(relative);
 }
 
-function sharedOwnerOfPath(file: string): string | undefined {
-  const repo = toolsClone();
+export function sharedOwnerOfPath(file: string): string | undefined {
   const resolved = path.resolve(file);
-  const relative = path.relative(repo, resolved);
-  if (path.join(repo, relative) !== resolved) return undefined;
-  return sharedPublicationOwner(relative);
+  for (const repo of new Set([toolsClone(), physicalRoot(toolsClone())])) {
+    const relative = path.relative(repo, resolved);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) continue;
+    if (path.join(repo, relative) !== resolved) continue;
+    const owner = sharedPublicationOwner(relative);
+    if (owner !== undefined) return owner;
+  }
+  return undefined;
 }
 
 export function matchesMoveRelative(move: SkillMove, relative: string): boolean {

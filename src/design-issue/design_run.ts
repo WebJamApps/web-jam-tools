@@ -15,6 +15,7 @@ import {
   livePath,
   masterPath,
   physicalRoot as canonicalRoot,
+  sharedOwnerOfPath,
   type SkillMove,
   skillMoves,
 } from "./skill_design.ts";
@@ -496,20 +497,36 @@ export async function checkDesignRun(
   );
 }
 
-// Compare a historical association to the published copy only for the exact approved pair.
+// Compare a historical association to the published copy only for the exact approved pair,
+// and map earlier public paths for the same verified shared owner to its current destination.
 function mapPublishedRevisions(record: DesignRunRecord, history: RunHistory, moves: SkillMove[]) {
   for (const move of moves) {
     if (!move.mergeCommit) continue;
+    const owner = sharedOwnerOfPath(move.destination);
+    const isPriorPublicPath = (file: string) =>
+      file !== move.destination && owner !== undefined && sharedOwnerOfPath(file) === owner;
     const mapped = (hash: string) =>
       move.publicCopyBound && hash === move.sourceFingerprint ? move.publicFingerprint : hash;
+    for (const key of Object.keys(record.snapshot)) {
+      if (!isPriorPublicPath(key)) continue;
+      if (!Object.hasOwn(record.snapshot, move.destination)) {
+        record.snapshot[move.destination] = record.snapshot[key];
+      }
+      delete record.snapshot[key];
+    }
     if (Object.hasOwn(record.snapshot, move.source)) {
-      record.snapshot[move.destination] = mapped(record.snapshot[move.source]);
+      if (!Object.hasOwn(record.snapshot, move.destination)) {
+        record.snapshot[move.destination] = mapped(record.snapshot[move.source]);
+      }
       delete record.snapshot[move.source];
     }
     for (const revision of [...history.revisions, ...record.revisions]) {
-      if (revision.path !== move.source) continue;
-      revision.path = move.destination;
-      revision.fingerprint = mapped(revision.fingerprint);
+      if (revision.path === move.source) {
+        revision.path = move.destination;
+        revision.fingerprint = mapped(revision.fingerprint);
+      } else if (isPriorPublicPath(revision.path)) {
+        revision.path = move.destination;
+      }
     }
   }
 }

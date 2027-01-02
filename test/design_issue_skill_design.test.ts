@@ -1137,3 +1137,166 @@ Deno.test("a shared publication follows a rename to a plain filename in drafts a
     git(f.repo, "commit", "-m", "remove all pr-review files");
     assertThrows(() => listDesignDocsUnderRoot(f.root), Error, "Missing current shared");
   }));
+
+Deno.test("an existing design run spans a shared publication rename across snapshot and revision history", () =>
+  fixture(async (f) => {
+    const name = "pr-review";
+    const firstRel = "publications/" + name + "-2.14.0.md";
+    const plainRel = "publications/" + name + ".md";
+    const firstDest = path.join(f.repo, firstRel);
+    const plainDest = path.join(f.repo, plainRel);
+    const dir = path.join(f.privateDir, "publications", name);
+
+    write(firstDest, published);
+    git(f.repo, "add", firstRel);
+    git(f.repo, "commit", "-m", "publish review 2.14.0");
+    const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+    write(
+      path.join(dir, "publication.json"),
+      JSON.stringify({
+        runId: f.runId,
+        root: f.root,
+        source: f.source,
+        destination: firstDest,
+        sourceFingerprint: computeFingerprint(original),
+        publicFingerprint: computeFingerprint(published),
+        planFingerprint: computeFingerprint(f.planFor(published)),
+      }),
+    );
+    write(path.join(dir, "merge-commit"), mergeCommit);
+    Deno.removeSync(f.source);
+
+    // Start two runs before the rename: one stays untouched, one records a pre-rename revision.
+    const untouchedRun = await startDesignRun();
+    assertEquals((await checkDesignRun(untouchedRun.runId)).problems, []);
+
+    // Rename 2.14.0 -> plain publications/pr-review.md with identical content.
+    git(f.repo, "mv", firstRel, plainRel);
+    git(f.repo, "commit", "-m", "rename pr-review to plain filename without edits");
+
+    assertEquals((await checkDesignRun(untouchedRun.runId)).problems, []);
+    await assertRejects(
+      () => recordDesignRevision(untouchedRun.runId, firstDest),
+      Error,
+      "has not changed",
+    );
+
+    // An unrecorded content edit after the rename must still fail the existing run.
+    const edited = published.replace("1.0.0", "2.15.0") + "\n## Update\nNew requirement.\n";
+    write(plainDest, edited);
+    const unrecorded = await checkDesignRun(untouchedRun.runId);
+    assertEquals(unrecorded.problems.length, 1);
+    assertStringIncludes(unrecorded.problems[0], plainDest);
+    assertStringIncludes(unrecorded.problems[0], "changed since design run");
+
+    // Recording the revision via the old versioned path clears the original run.
+    await recordDesignRevision(untouchedRun.runId, firstDest);
+    const cleared = await checkDesignRun(untouchedRun.runId);
+    assertEquals(cleared.problems, []);
+    assertEquals(cleared.revised, [{ path: plainDest, version: "2.15.0" }]);
+
+    // A revision recorded before a later rename stays mapped across history and detects new edits.
+    const nextRel = "publications/" + name + "-2.16.0.md";
+    const nextDest = path.join(f.repo, nextRel);
+    git(f.repo, "mv", plainRel, nextRel);
+    git(f.repo, "commit", "-m", "rename pr-review again after recording");
+    const afterSecondRename = await checkDesignRun(untouchedRun.runId);
+    assertEquals(afterSecondRename.problems, []);
+    assertEquals(afterSecondRename.revised, [{ path: nextDest, version: "2.15.0" }]);
+
+    const secondEdit = edited.replace("2.15.0", "2.16.0") + "\n## More\nSecond edit.\n";
+    write(nextDest, secondEdit);
+    const stale = await checkDesignRun(untouchedRun.runId);
+    assertEquals(stale.problems.length, 1);
+    assertStringIncludes(stale.problems[0], "recorded version 2.15.0");
+    await recordDesignRevision(untouchedRun.runId, plainDest);
+    const finalCheck = await checkDesignRun(untouchedRun.runId);
+    assertEquals(finalCheck.problems, []);
+    assertEquals(finalCheck.revised, [{ path: nextDest, version: "2.16.0" }]);
+  }));
+
+Deno.test("issue body matching preserves prose punctuation, rejects .md.bak, and deduplicates shared aliases", () =>
+  fixture(async (f) => {
+    const prRel = "publications/pr-review.md";
+    const prOldRel = "publications/pr-review-2.14.0.md";
+    const tierRel = "publications/model-tier-order.md";
+    const prDest = path.join(f.repo, prRel);
+    const tierDest = path.join(f.repo, tierRel);
+    const tierSource = f.root + "/Models/model-tier-order-design.md";
+    const tierText = published.replace("Fruit Basket", "Model Tier Order");
+    write(tierSource, tierText);
+    write(prDest, published);
+    write(tierDest, tierText);
+    git(f.repo, "add", prRel, tierRel);
+    git(f.repo, "commit", "-m", "publish pr-review and model-tier-order");
+    const mergeCommit = git(f.repo, "rev-parse", "HEAD");
+    for (
+      const [name, source, destination, content] of [
+        ["pr-review", f.source, prDest, published],
+        ["model-tier-order", tierSource, tierDest, tierText],
+      ]
+    ) {
+      const dir = path.join(f.privateDir, "publications", name);
+      write(
+        path.join(dir, "publication.json"),
+        JSON.stringify({
+          runId: f.runId,
+          root: f.root,
+          source,
+          destination,
+          sourceFingerprint: computeFingerprint(name === "pr-review" ? original : content),
+          publicFingerprint: computeFingerprint(content),
+          planFingerprint: computeFingerprint(f.planFor(content)),
+        }),
+      );
+      write(path.join(dir, "merge-commit"), mergeCommit);
+    }
+    Deno.removeSync(f.source);
+    Deno.removeSync(tierSource);
+
+    const other = f.root + "/More/other-design.md";
+    write(other, "# Other design\n\nSeparate requirements.\n");
+    const issue = (body: string) =>
+      resolveCanonicalDesignDoc({
+        topic: "#23",
+        runner: () =>
+          Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify({ title: "Other", body }),
+            stderr: "",
+          }),
+      });
+
+    // Two distinct shared publications remain ambiguous across every prose punctuation mark.
+    const prHome = "~/WebJamApps/web-jam-tools/" + prRel;
+    const tierHome = "~/WebJamApps/web-jam-tools/" + tierRel;
+    for (const sep of ["; ", ": ", "? ", "! ", ", "]) {
+      const res = await issue(prHome + sep + tierHome);
+      assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
+      assertEquals(res.candidates?.map((c) => c.path), [tierDest, prDest].sort());
+    }
+
+    // A plain shared publication beside a private design remains ambiguous across prose punctuation.
+    for (const sep of ["; ", ": ", "? ", "! "]) {
+      const res = await issue(prHome + sep + other);
+      assertEquals(res.outcome, "could-not-tell", `expected ambiguity for separator "${sep}"`);
+      assertEquals(res.candidates?.map((c) => c.path), [other, prDest].sort());
+    }
+
+    // Incomplete filename matches such as .md.bak never count as .md.
+    assertEquals((await issue(other + "; " + prHome + ".bak")).match?.path, other);
+    assertEquals((await issue(other + " and " + prRel + ".bak.")).match?.path, other);
+    assertEquals((await issue(other + " and skills/fix-pr/design.md.bak")).match?.path, other);
+
+    // Two aliases of the same publication resolve once.
+    for (
+      const body of [
+        prOldRel + "; " + prHome,
+        f.source + "; https://github.com/WebJamApps/web-jam-tools/blob/dev/" + prRel +
+        "#requirements!",
+        "Check `" + prRel + "`? Also see " + prOldRel + ":",
+      ]
+    ) {
+      assertEquals((await issue(body)).match?.path, prDest, `expected single match for: ${body}`);
+    }
+  }));
