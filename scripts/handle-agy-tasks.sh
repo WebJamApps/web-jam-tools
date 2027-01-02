@@ -279,6 +279,7 @@ fi
 HEADLESS=0
 DIRECTOR_TURN=0
 SETUP_ONLY=0
+VALIDATE_ONLY=0
 DRY_RUN=0
 FORCE_LAND=0
 NO_LAND=0
@@ -291,6 +292,7 @@ while [ $# -gt 0 ]; do
     --headless|-H) HEADLESS=1; shift ;;
     --director-turn) DIRECTOR_TURN=1; NO_LAND=1; shift ;;
     --setup-only)  SETUP_ONLY=1; shift ;;
+    --validate-only) VALIDATE_ONLY=1; shift ;;
     --dry-run)     DRY_RUN=1; shift ;;
     --land)        FORCE_LAND=1; shift ;;
     --no-land)     NO_LAND=1; shift ;;
@@ -345,6 +347,11 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$VALIDATE_ONLY" -eq 1 ] && { [ "$SETUP_ONLY" -ne 1 ] || [ "$DIRECTOR_TURN" -eq 1 ] || [ "$HEADLESS" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; }; then
+  echo "ERROR: --validate-only requires --setup-only and cannot launch work." >&2
+  exit 1
+fi
 
 if [ "$DIRECTOR_TURN" -eq 1 ]; then
   if [ "$HEADLESS" -eq 1 ] || [ "$SETUP_ONLY" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || [ "$FORCE_LAND" -eq 1 ]; then
@@ -479,7 +486,7 @@ if [ -n "$DEP_FAILURE" ]; then
   exit 1
 fi
 
-if [ -n "$OPEN_BLOCKERS" ]; then
+if [ -n "$OPEN_BLOCKERS" ] && [ "$VALIDATE_ONLY" -ne 1 ]; then
   echo "" >&2
   echo "ERROR: issue $REPO#$ISSUE_NUM has an OPEN native blocked_by dependency —" >&2
   echo "refusing to dispatch agy against it. Still open:" >&2
@@ -608,6 +615,13 @@ if [ -n "$MARKER_LINES" ] && grep -qviE '^[^A-Za-z0-9]*BLOCKED[[:space:]]+BY[^A-
   echo "decisions into the body — the body is the spec agy reads), then retry." >&2
   echo "" >&2
   exit 1
+fi
+
+# Read-only callers may inspect the external status marker without claiming or creating work.
+# This result grants no permission to start; the native dependency reader and setup checks still do.
+if [ "$VALIDATE_ONLY" -eq 1 ]; then
+  echo "READ_ONLY_PREFLIGHT_OK"
+  exit 0
 fi
 
 # --- fold comments into the task text (web-jam-tools#154) ---

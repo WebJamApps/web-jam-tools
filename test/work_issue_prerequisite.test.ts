@@ -230,7 +230,8 @@ Deno.test("cross-repository contracts require evidence on the target checkout", 
           comments: [],
         })
         : f.source.issue(id),
-    pulls: (id) => id.repo === other.repo ? Promise.resolve([]) : f.source.pulls(id),
+    pulls: (id, repository) =>
+      id.repo === other.repo ? Promise.resolve([]) : f.source.pulls(id, repository),
   };
   const evidence = await readPrerequisites(source, ref(1));
   assertEquals(evidence.candidate, null);
@@ -259,6 +260,35 @@ Deno.test("cross-repository contracts require evidence on the target checkout", 
     Error,
     "verified behavioral evidence",
   );
+});
+
+Deno.test("a cross-repository issue can have its work in the target repository", async () => {
+  const f = fixture();
+  const other = { repo: "WebJamApps/specs", number: 9 };
+  f.blockers.set(1, [other]);
+  const source: PrerequisiteSource = {
+    ...f.source,
+    issue: (id) =>
+      id.repo === other.repo
+        ? Promise.resolve({
+          ref: other,
+          state: "open",
+          epic: false,
+          title: "Required work",
+          body: "Implement in target",
+          labels: [],
+          comments: [],
+        })
+        : f.source.issue(id),
+    pulls: (id, repository) =>
+      id.repo === other.repo && repository === repo
+        ? Promise.resolve([{ ...f.pulls.get(2)![0], issue: other }])
+        : f.source.pulls(id, repository),
+  };
+  const evidence = await readPrerequisites(source, ref(1));
+  assertEquals(evidence.repository, repo);
+  assertEquals(evidence.candidate?.head, commit("2"));
+  assertEquals(evidence.crossRepository, []);
 });
 
 Deno.test("assessment is session-bound, stale-safe and consumed by at most one setup", async () => {

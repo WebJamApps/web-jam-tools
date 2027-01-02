@@ -111,15 +111,15 @@ export function githubPrerequisites(runner: CommandRunner = runGh): Prerequisite
     },
     children: discovery.children,
     blockers: discovery.blockers,
-    async pulls(id) {
-      const entries = (await history.read(id.repo)).filter((entry) =>
+    async pulls(id, repository) {
+      const entries = (await history.read(repository)).filter((entry) =>
         referencesIssue(entry.body, entry.repository, id)
       );
       const result: PrerequisitePull[] = [];
       for (const entry of entries) {
         const [current, detail] = await Promise.all([
-          pr.read(id.repo, entry.number),
-          query(`repos/${id.repo}/pulls/${entry.number}`),
+          pr.read(repository, entry.number),
+          query(`repos/${repository}/pulls/${entry.number}`),
         ]);
         if (
           current.state !== "open" || current.head !== entry.headSha ||
@@ -128,17 +128,17 @@ export function githubPrerequisites(runner: CommandRunner = runGh): Prerequisite
           !current.headBranch || entry.body === null || detail.body !== entry.body ||
           detail.number !== entry.number || object(detail.head).sha !== current.head
         ) throw new Error("Pull request evidence changed");
-        const root = `repos/${id.repo}`;
+        const root = `repos/${repository}`;
         const [reviews, reviewComments, comments, checks, statuses] = await Promise.all([
           pages(`${root}/pulls/${current.number}/reviews?per_page=100`),
           pages(`${root}/pulls/${current.number}/comments?per_page=100`),
           pages(`${root}/issues/${current.number}/comments?per_page=100`),
-          checkRuns(id.repo, current.head),
+          checkRuns(repository, current.head),
           pages(`${root}/commits/${current.head}/statuses?per_page=100`),
         ]);
         result.push({
           issue: id,
-          repository: id.repo,
+          repository,
           number: current.number,
           state: "open",
           draft: current.draft,

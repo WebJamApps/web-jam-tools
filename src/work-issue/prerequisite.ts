@@ -37,7 +37,7 @@ export interface PrerequisiteSource {
   parent(ref: IssueRef): Promise<IssueRef | null>;
   children(ref: IssueRef): Promise<IssueRef[]>;
   blockers(ref: IssueRef): Promise<IssueRef[]>;
-  pulls(ref: IssueRef): Promise<PrerequisitePull[]>;
+  pulls(ref: IssueRef, repository: string): Promise<PrerequisitePull[]>;
   remoteTip(repository: string, branch: string): Promise<string>;
   isAncestor(repository: string, ancestor: string, descendant: string): Promise<boolean>;
   mergeBase(repository: string, first: string, second: string): Promise<string>;
@@ -45,6 +45,7 @@ export interface PrerequisiteSource {
 }
 
 export interface PrerequisiteEvidence {
+  repository: string;
   target: PrerequisiteIssue;
   parents: PrerequisiteIssue[];
   /** Ancestors of transitive prerequisites also contribute requirements and blockers. */
@@ -97,8 +98,10 @@ function validatePull(pull: PrerequisitePull, issue: IssueRef, repo: string): vo
 export async function readPrerequisites(
   source: PrerequisiteSource,
   ref: IssueRef,
+  repository = ref.repo,
 ): Promise<PrerequisiteEvidence> {
-  const repo = ref.repo;
+  issueKey({ repo: repository, number: 1 });
+  const repo = repository;
   const read = async (id: IssueRef) => {
     const issue = await source.issue(id);
     validateIssue(issue, id);
@@ -198,8 +201,9 @@ export async function readPrerequisites(
   const pulls: PrerequisitePull[] = [];
   const crossRepository: PrerequisiteEvidence["crossRepository"] = [];
   for (const issue of required) {
-    if (issue.ref.repo.toLowerCase() !== repo.toLowerCase()) {
-      const otherPulls = await source.pulls(issue.ref);
+    const found = await source.pulls(issue.ref, repo);
+    if (!found.length && issue.ref.repo.toLowerCase() !== repo.toLowerCase()) {
+      const otherPulls = await source.pulls(issue.ref, issue.ref.repo);
       for (const pull of otherPulls) {
         validatePull(pull, issue.ref, issue.ref.repo);
         if (await source.remoteTip(issue.ref.repo, pull.headBranch) !== pull.head) {
@@ -209,7 +213,6 @@ export async function readPrerequisites(
       crossRepository.push({ issue, pulls: otherPulls });
       continue;
     }
-    const found = await source.pulls(issue.ref);
     if (found.length !== 1) {
       throw new Error(`Missing or ambiguous prerequisite pull request: ${issueKey(issue.ref)}`);
     }
@@ -265,6 +268,7 @@ export async function readPrerequisites(
     throw new Error("No unique prerequisite tip contains every input");
   }
   return {
+    repository,
     target,
     parents,
     prerequisiteParents: [...parentEvidence.values()],
