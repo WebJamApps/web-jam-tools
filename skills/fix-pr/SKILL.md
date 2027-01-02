@@ -170,7 +170,11 @@ Design section: "What happens when the operator types it".
    deno task --config ~/WebJamApps/web-jam-tools/deno.json push --repo-dir "$PWD" --fix-comment /tmp/fix-pr-<number>-comment.md
    ```
 
-   Append `--force-with-lease` after the file when step 2 rebased. For an ordinary fix, if posting
+   Append `--force-with-lease` after the file when step 2 rebased. Before asking for confirmation,
+   the command checks whether the local branch has included the remote commit and binds the lease
+   to that exact commit. If it refuses unseen remote commits, follow the printed fetch and rebase
+   commands, rerun checks and update the comment before trying again. It never discards those commits.
+   For an ordinary fix, if posting
    fails after the push, the command prints a `deno task post-pr-comment` line; run that line, which only posts.
    For a helper-published repair follow [Recovering a helper comment](./design.md#recovering-a-helper-comment) and verify the head and signature
    before cleanup. Never repeat a successful push.

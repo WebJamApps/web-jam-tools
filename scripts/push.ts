@@ -388,6 +388,60 @@ function shellQuote(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
+/** Bind a rewrite to the observed remote tip only if this branch has included it. */
+async function checkedLease(
+  branch: string,
+  target: string,
+  cwd: string | undefined,
+  run: GitRunner,
+): Promise<string | null> {
+  try {
+    const remote = await run(
+      ["rev-parse", "--verify", `refs/remotes/origin/${target}^{commit}`],
+      cwd,
+    );
+    const commit = remote.stdout.trim();
+    if (remote.code !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) {
+      throw new Error("remote-tracking commit is unavailable");
+    }
+    const head = await run(["merge-base", "--is-ancestor", commit, `refs/heads/${branch}`], cwd);
+    if (head.code === 0) return commit;
+    if (head.code !== 1) throw new Error("could not check branch tip");
+    const history = await run(["reflog", "show", "--format=%H", `refs/heads/${branch}`], cwd);
+    if (history.code !== 0) throw new Error("branch history is unavailable");
+    for (const entry of history.stdout.trim().split(/\s+/).filter(Boolean)) {
+      const included = await run(["merge-base", "--is-ancestor", commit, entry], cwd);
+      if (included.code === 0) return commit;
+      if (included.code !== 1) throw new Error("could not check branch history");
+    }
+    const missing = await run([
+      "log",
+      "--cherry-pick",
+      "--right-only",
+      "--no-merges",
+      "--oneline",
+      `refs/heads/${branch}...${commit}`,
+    ], cwd);
+    if (missing.code !== 0) throw new Error("could not list remote changes");
+    console.error(
+      `Refused (unseen-remote-commits): origin/${target} contains commits this branch has never included.`,
+    );
+    console.error(
+      missing.stdout.trim() || "No change is missing; the same changes may already be present.",
+    );
+    console.error(`git fetch origin dev ${shellQuote(target)}`);
+    console.error(`git rebase --onto ${shellQuote(`origin/${target}`)} origin/dev`);
+    console.error("git rebase origin/dev");
+  } catch (error) {
+    console.error(
+      `Refused (unseen-remote-commits): ${
+        error instanceof Error ? error.message : String(error)
+      }. Nothing was pushed.`,
+    );
+  }
+  return null;
+}
+
 /**
  * Executes guarded push against the current repository.
  */
@@ -478,13 +532,16 @@ export async function runPush(
   const targetBranch = decision.targetBranch ?? decision.branch!;
   const refspec = `refs/heads/${decision.branch!}:refs/heads/${targetBranch}`;
   const gitArgs = targetBranch === decision.branch ? ["push", "-u", "origin"] : ["push", "origin"];
-  if (decision.forceWithLease) {
-    gitArgs.push("--force-with-lease");
-  }
-  gitArgs.push(refspec);
-
   try {
     if (decision.forceWithLease) {
+      const commit = await checkedLease(
+        decision.branch!,
+        targetBranch,
+        cwd,
+        options?.runGit ?? defaultGitRunner,
+      );
+      if (!commit) return 1;
+      gitArgs.push(`--force-with-lease=refs/heads/${targetBranch}:${commit}`);
       const target = fixRun.kind === "active"
         ? `${fixRun.pullRequest.repo} PR #${fixRun.pullRequest.number} from local '${decision.branch}' to 'origin/${targetBranch}'`
         : `feature branch '${decision.branch}' to 'origin/${targetBranch}'`;
@@ -501,6 +558,7 @@ export async function runPush(
         return 1;
       }
     }
+    gitArgs.push(refspec);
     const pushed = await (options?.spawnPush ?? defaultPushSpawner)(gitArgs, cwd, {
       stdout: options?.stdout ?? "inherit",
       stderr: options?.stderr ?? "inherit",
