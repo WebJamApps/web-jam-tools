@@ -86,6 +86,7 @@ export interface ResolveCliDeps extends TargetResolverDeps {
   checkoutRepo?: (repoDir?: string) => Promise<string | null>;
   /** The newest skill call typed in the live session; defaults to `readTypedSkillCall()`. */
   readSkillCall?: () => Promise<CodexSkillCall | null>;
+  findTerraWorker?: typeof findTerraRepairWorker;
   /** The environment the session is found through; defaults to `Deno.env`. */
   env?: SessionEnv;
   verifyDirector?: typeof verifyDirectorRepair;
@@ -574,12 +575,32 @@ async function resolveFromSession(
     ) {
       return refuse("the originating Codex call changed during worker selection");
     }
-    const worker = await findTerraRepairWorker({
+    const worker = await (deps.findTerraWorker ?? findTerraRepairWorker)({
       parent: parent.threadId,
       taskPath: workerTask,
       after: result.target.assignment.timestamp,
     }, { env });
-    return { ok: true, target: { ...result.target, worker } };
+    const currentTarget = await verifyTarget(call.arguments, checkoutRepo, deps, call);
+    if (!currentTarget.ok) return currentTarget;
+    if (
+      currentTarget.target.repo.toLowerCase() !== result.target.repo.toLowerCase() ||
+      currentTarget.target.number !== result.target.number ||
+      currentTarget.target.branch !== result.target.branch ||
+      currentTarget.target.build !== result.target.build
+    ) {
+      return refuse("the pull request target changed during worker selection");
+    }
+    const currentParent = await readCodexTypedSession({ env });
+    if (
+      currentParent.threadId !== parent.threadId ||
+      !currentParent.latestSkillCall ||
+      currentParent.latestSkillCall.messageRef !== call.messageRef ||
+      currentParent.latestSkillCall.timestamp !== call.timestamp ||
+      currentParent.latestSkillCall.text !== call.text
+    ) {
+      return refuse("the originating Codex call changed during worker selection");
+    }
+    return { ok: true, target: { ...currentTarget.target, worker } };
   } catch {
     return refuse("the direct Terra worker evidence could not be verified");
   }

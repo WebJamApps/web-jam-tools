@@ -362,13 +362,17 @@ export function selectTerraRepairWorker(
 /** Discover the full session set from the configured native store; never accept a supplied list. */
 export async function findTerraRepairWorker(
   expected: { parent: string; taskPath: string; after: string },
-  options: Pick<RunningModelOptions, "env"> = {},
+  options: Pick<RunningModelOptions, "env"> & {
+    readSession?: (path: string) => Promise<string>;
+  } = {},
 ): Promise<{ threadId: string; path: string; turnId: string }> {
   const env = options.env ?? ((name: string) => Deno.env.get(name));
   const home = env("CODEX_HOME") || (env("HOME") ? join(env("HOME")!, ".codex") : undefined);
   if (!home) throw new Error("Cannot locate Codex sessions");
   const directory = await Deno.realPath(join(home, "sessions"));
   const paths = await findCodexFiles(directory, ".jsonl");
+  const realPaths = new Map<string, string>();
+  const readSession = options.readSession ?? ((path: string) => Deno.readTextFile(path));
   const candidates: { threadId: string; path: string; turnId: string }[] = [];
   for (const path of paths) {
     const real = await Deno.realPath(path);
@@ -376,13 +380,32 @@ export async function findTerraRepairWorker(
     if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
       throw new Error("Codex session is outside the session store");
     }
+    realPaths.set(path, real);
     candidates.push(
-      ...matchingTerraRepairWorkers([{ path, text: await Deno.readTextFile(real) }], expected),
+      ...matchingTerraRepairWorkers([{ path, text: await readSession(real) }], expected),
     );
     if (candidates.length > 1) throw new Error("Expected exactly one direct Terra repair worker");
   }
   if (candidates.length !== 1) throw new Error("Expected exactly one direct Terra repair worker");
-  return candidates[0];
+  const afterPaths = await findCodexFiles(directory, ".jsonl");
+  const afterSet = new Set(afterPaths);
+  if (paths.length !== afterPaths.length || paths.some((path) => !afterSet.has(path))) {
+    throw new Error("Codex session set changed during worker selection");
+  }
+  const selected = candidates[0];
+  const real = await Deno.realPath(selected.path);
+  if (real !== realPaths.get(selected.path)) throw new Error("Terra worker session path changed");
+  const current = matchingTerraRepairWorkers([{
+    path: selected.path,
+    text: await readSession(real),
+  }], expected);
+  if (
+    current.length !== 1 || current[0].threadId !== selected.threadId ||
+    current[0].turnId !== selected.turnId
+  ) {
+    throw new Error("Terra worker changed during selection");
+  }
+  return current[0];
 }
 
 /** Read this Codex session's record and sole `session_meta`, without judging any turn's model. */

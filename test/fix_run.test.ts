@@ -23,6 +23,7 @@ import {
 } from "../hooks/lib/fix_run.ts";
 import { resolveFixRun, runPush } from "../scripts/push.ts";
 import { resolveTargetCli } from "../scripts/resolve-fix-pr-target.ts";
+import { findTerraRepairWorker } from "../src/shared/codex_running_model.ts";
 import { resolveAntigravityWriteContext } from "../scripts/write_issue_approval_token.ts";
 
 const DENO_CONFIG_PATH = new URL("../deno.json", import.meta.url).pathname;
@@ -778,16 +779,15 @@ Deno.test("Terra assignment resolves a direct worker from disposable native sess
         content: [{ type: "input_text", text: "$fix-pr web-jam-tools#1907 use Terra xhigh" }],
       },
     };
-    await Deno.writeTextFile(
-      join(directory, `rollout-${parent}.jsonl`),
-      serialize([
-        {
-          type: "session_meta",
-          payload: { id: parent, source: "cli", originator: "codex-tui", thread_source: "user" },
-        },
-        human,
-      ]),
-    );
+    const parentPath = join(directory, `rollout-${parent}.jsonl`);
+    const parentText = serialize([
+      {
+        type: "session_meta",
+        payload: { id: parent, source: "cli", originator: "codex-tui", thread_source: "user" },
+      },
+      human,
+    ]);
+    await Deno.writeTextFile(parentPath, parentText);
     const workerText = serialize([
       {
         type: "session_meta",
@@ -817,6 +817,39 @@ Deno.test("Terra assignment resolves a direct worker from disposable native sess
     const result = await resolveTargetCli(["--from-session", "--worker-task", taskPath], deps);
     assertEquals(result.ok, true, JSON.stringify(result));
     if (result.ok) assertEquals(result.target.worker?.threadId, worker);
+    const superseded = await resolveTargetCli(["--from-session", "--worker-task", taskPath], {
+      ...deps,
+      findTerraWorker: async (expected, options) => {
+        const selected = await findTerraRepairWorker(expected, options);
+        const newer = {
+          ...human,
+          timestamp: new Date(time + 2000).toISOString(),
+          payload: {
+            ...human.payload,
+            id: "01a10611-a947-7b00-87b3-414e9e2085ee",
+            content: [{ type: "input_text", text: "$fix-pr web-jam-tools#1908" }],
+          },
+        };
+        await Deno.writeTextFile(parentPath, serialize([newer]), { append: true });
+        return selected;
+      },
+    });
+    assertEquals(superseded.ok, false);
+    await Deno.writeTextFile(parentPath, parentText);
+    let views = 0;
+    const moved = await resolveTargetCli(["--from-session", "--worker-task", taskPath], {
+      ...deps,
+      runGh: (args) => {
+        if (args[1] === "view" && ++views === 2) {
+          return Promise.resolve({
+            code: 0,
+            stdout: JSON.stringify(openPr(1907, { headRefName: "changed" })),
+          });
+        }
+        return deps.runGh(args);
+      },
+    });
+    assertEquals(moved.ok, false);
     await Deno.mkdir(join(directory, "copy"));
     await Deno.writeTextFile(join(directory, "copy", `rollout-${worker}.jsonl`), workerText);
     assertEquals(

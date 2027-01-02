@@ -108,8 +108,36 @@ Deno.test("Terra assignment discovers workers only in the native session store",
     await Deno.writeTextFile(path, text);
     const options = { env: (name: string) => name === "CODEX_HOME" ? home : undefined };
     assertEquals((await findTerraRepairWorker(expected, options)).threadId, id);
+    let reads = 0;
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            const value = await Deno.readTextFile(file);
+            if (file === path && ++reads === 2) {
+              return value.replace('"effort":"xhigh"', '"effort":"high"');
+            }
+            return value;
+          },
+        }),
+      Error,
+      "effort",
+    );
     await Deno.mkdir(join(directory, "copy"));
-    await Deno.writeTextFile(join(directory, "copy", `rollout-${id}.jsonl`), text);
+    const duplicate = join(directory, "copy", `rollout-${id}.jsonl`);
+    await assertRejects(
+      () =>
+        findTerraRepairWorker(expected, {
+          ...options,
+          readSession: async (file) => {
+            if (file === path) await Deno.writeTextFile(duplicate, text);
+            return await Deno.readTextFile(file);
+          },
+        }),
+      Error,
+      "session set changed",
+    );
     await assertRejects(() => findTerraRepairWorker(expected, options), Error, "exactly one");
   } finally {
     await Deno.remove(home, { recursive: true });
