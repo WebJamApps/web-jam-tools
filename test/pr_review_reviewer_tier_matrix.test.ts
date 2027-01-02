@@ -2,7 +2,7 @@ import { assertEquals, assertFalse, assertStringIncludes } from "@std/assert";
 
 Deno.test("reviewer selection points to the tier design, without a stale local matrix", async () => {
   const text = (await Deno.readTextFile("skills/pr-review/SKILL.md")).replace(/\s+/g, " ");
-  assertStringIncludes(text, "model-tier-order-1.32.0.md");
+  assertStringIncludes(text, "model-tier-order.md");
   assertStringIncludes(text, "How the order is used");
   assertStringIncludes(text, "A direct named invocation by Josh authorizes the current reviewer");
   assertStringIncludes(
@@ -19,7 +19,7 @@ Deno.test("other documents take automatic reviewer selection from the tier desig
     const text = (await Deno.readTextFile(file)).replace(/\s+/g, " ");
     assertStringIncludes(
       text,
-      "Automatic reviewer selection follows “How the order is used”, item 3, in `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`",
+      "Automatic reviewer selection follows “How the order is used”, item 3, in `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`",
       file,
     );
     assertFalse(text.includes("Reviewer-tier pairing follows that order"), file);
@@ -31,14 +31,14 @@ Deno.test("fix-pr takes the version rule from the review design", async () => {
   const text = (await Deno.readTextFile("skills/fix-pr/SKILL.md")).replace(/\s+/g, " ");
   assertStringIncludes(
     text,
-    "under “The version check” in `~/WebJamApps/web-jam-tools/publications/pr-review-2.14.0.md`",
+    "under “The version check” in `~/WebJamApps/web-jam-tools/publications/pr-review.md`",
   );
   assertFalse(text.includes("rule kept in `skills/pr-review/SKILL.md`"));
 });
 
 Deno.test("reviewer assignment has one owner for the initial and repaired heads", async () => {
-  const tier = "model-tier-order-1.32.0.md";
-  const review = "pr-review-2.14.0.md";
+  const tier = "model-tier-order.md";
+  const review = "pr-review.md";
   const order = await Deno.readTextFile("publications/" + tier);
   const workflow = await Deno.readTextFile("publications/" + review);
   const repair = await Deno.readTextFile("skills/fix-pr/design.md");
@@ -79,7 +79,7 @@ Deno.test("reviewer assignment has one owner for the initial and repaired heads"
 });
 
 Deno.test("review matches signed repairs while Fix PR owns the signer and helper checks", async () => {
-  const review = await Deno.readTextFile("publications/pr-review-2.14.0.md");
+  const review = await Deno.readTextFile("publications/pr-review.md");
   const fix = await Deno.readTextFile("skills/fix-pr/design.md");
   const attribution = review.split("### Fix attribution")[1].split("\n### ")[0];
   assertStringIncludes(attribution, "../skills/fix-pr/design.md#the-comment");
@@ -100,5 +100,5 @@ Deno.test("review matches signed repairs while Fix PR owns the signer and helper
   assertFalse(fix.includes("Claude Code keeps its current push owner"));
   const delegate = await Deno.readTextFile("skills/delegate/SKILL.md");
   assertFalse(delegate.includes("migrating there from global"));
-  assertEquals(delegate.split("model-tier-order-1.32.0.md").length, 2);
+  assertEquals(delegate.split("model-tier-order.md").length, 2);
 });

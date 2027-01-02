@@ -60,7 +60,7 @@
 # that real model; since revision 1.3.0 it refuses only a Fable subagent Josh did not ask for.
 #
 # agy/Antigravity reaches this script through agy-hook-shim.sh. Its payload carries modelName
-# and cannot run Fable, while Opus coding proceeds directly on agy (publications/model-tier-order-1.32.0.md,
+# and cannot run Fable, while Opus coding proceeds directly on agy (publications/model-tier-order.md,
 # "The agy model guard"), so any payload with a non-empty modelName exits 0 silently before
 # tool-branch or Claude transcript checks run.
 set -euo pipefail

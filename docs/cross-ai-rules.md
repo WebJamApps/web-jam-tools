@@ -166,7 +166,7 @@ skill.
   A push instruction never authorizes deletion. Keep the deletion rules in `permissions.deny` intact.
 
 - **POST-MERGE MANUAL STEPS BECOME THEIR OWN `Josh` ISSUE:** Replaced by the canonical design
-  document [Designing and filing issues](../publications/design-issue-2.56.0.md#manual-steps-and-runbooks)
+  document [Designing and filing issues](../publications/design-issue.md#manual-steps-and-runbooks)
   (revision 2.14.0) in the sections "Manual Steps and Runbooks" and "How a pull request names its issue".
   A `Josh` issue and a runbook are for repeatable operations setup and extensive manual testing;
   a simple or one-time local step after a merge is acceptance criteria on the agent's own issue

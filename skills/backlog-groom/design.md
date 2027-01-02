@@ -41,18 +41,18 @@ The operator types `/backlog-groom`, with a focus when he wants one: `/backlog-g
 
 A helper does steps 3 to 7 and step 10: the reading, the checking, the report and the edits. The session starts it, shows the operator what it returns and passes his approvals back to the same helper.
 
-The session runs `deno task running-model` to select the helper. Apply the [team’s holds](../../publications/model-tier-order-1.32.0.md#models-on-hold) and [Claude choices by tool](../../publications/model-tier-order-1.32.0.md#claude-56-across-team-workflows) to every launch and retry.
+The session runs `deno task running-model` to select the helper. Apply the [team’s holds](../../publications/model-tier-order.md#models-on-hold) and [Claude choices by tool](../../publications/model-tier-order.md#claude-56-across-team-workflows) to every launch and retry.
 
 | The session is on | The helper runs on |
 |---|---|
-| Opus on Claude Code or an unreadable Claude Code model | Sonnet under [Claude version selection](../../publications/model-tier-order-1.32.0.md#claude-56-across-team-workflows) |
-| Astra on Codex or an unreadable Codex model | Terra under [the author roster](../../publications/model-tier-order-1.32.0.md#author-roster) |
-| agy | Follow the agy row in [Starting helpers](../../publications/model-tier-order-1.32.0.md#starting-helpers) |
+| Opus on Claude Code or an unreadable Claude Code model | Sonnet under [Claude version selection](../../publications/model-tier-order.md#claude-56-across-team-workflows) |
+| Astra on Codex or an unreadable Codex model | Terra under [the author roster](../../publications/model-tier-order.md#author-roster) |
+| agy | Follow the agy row in [Starting helpers](../../publications/model-tier-order.md#starting-helpers) |
 | Any other active model | A helper on that model |
 
-Set helper effort under [Choosing reasoning effort](../../publications/model-tier-order-1.32.0.md#choosing-reasoning-effort). For a different Codex model, start a fresh helper with the full task, focus, report path and approval requirements. Keep the same helper through approved edits. Check the table with Astra, an unreadable Codex model and Luna, then exercise the [hold check](../../publications/model-tier-order-1.32.0.md#models-on-hold). Check the helper’s actual identity on the report and any signed edit.
+Set helper effort under [Choosing reasoning effort](../../publications/model-tier-order.md#choosing-reasoning-effort). For a different Codex model, start a fresh helper with the full task, focus, report path and approval requirements. Keep the same helper through approved edits. Check the table with Astra, an unreadable Codex model and Luna, then exercise the [hold check](../../publications/model-tier-order.md#models-on-hold). Check the helper’s actual identity on the report and any signed edit.
 
-Use the background mechanism in [Starting helpers](../../publications/model-tier-order-1.32.0.md#starting-helpers). If it is unavailable, report that and stop.
+Use the background mechanism in [Starting helpers](../../publications/model-tier-order.md#starting-helpers). If it is unavailable, report that and stop.
 
 ## The snapshot
 
@@ -66,10 +66,10 @@ Keep repository and number together on both ends of every relation, including Ep
 
 ## What it checks
 
-1. **Model label.** Flag missing or retired labels and sets outside [How the order is used](../../publications/model-tier-order-1.32.0.md#how-the-order-is-used). For coding issues, propose a relabel when the assignment differs from [Triage](../../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets). For an open everyday coding issue, estimate the non-test changed lines from the body under [Sizing](../../publications/design-issue-2.56.0.md#sizing) and include the estimate in the item's reason. Use it for the triage comparison. Check [the Sonnet version and scope](../../publications/model-tier-order-1.32.0.md#sonnet-and-helium-on-rung-4) before treating an issue already claimed by Sonnet as everyday work. If it exceeds the split threshold there, also propose splitting the issue. File the split through `/file-issue` once the operator approves that item.
+1. **Model label.** Flag missing or retired labels and sets outside [How the order is used](../../publications/model-tier-order.md#how-the-order-is-used). For coding issues, propose a relabel when the assignment differs from [Triage](../../publications/model-tier-order.md#triage-which-label-an-issue-gets). For an open everyday coding issue, estimate the non-test changed lines from the body under [Sizing](../../publications/design-issue.md#sizing) and include the estimate in the item's reason. Use it for the triage comparison. Check [the Sonnet version and scope](../../publications/model-tier-order.md#sonnet-and-helium-on-rung-4) before treating an issue already claimed by Sonnet as everyday work. If it exceeds the split threshold there, also propose splitting the issue. File the split through `/file-issue` once the operator approves that item.
 2. **Dependencies and the `Blocked` label.** A `Blocked` label or blocking prose whose blockers are all closed, proposed for removal together with the body text that says the issue is blocked; a `Blocked` label on an issue that already has native dependencies; a dependency named in the body and not linked natively; and an issue blocked by its own parent or another ancestor. It also finds an open `Blocked` issue that has no calendar reminder, for which it proposes one and asks the operator for the days, and a reminder whose issue is closed or has lost the label, proposed for deletion. It reads the reminders with `deno task issue-reminder list`; the reminder itself is designed in "Waiting on someone outside GitHub" in the design-issue and file-issue design.
 3. **A body an agent can work from.** A non-Epic issue whose body fails the Executable Issue rule, item 4 of "Before you file" in the design-issue and file-issue design, and an issue that needs design before it can be worked, for which it proposes the `Needs Design` label.
-4. **Native type.** Check [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy) before suggesting a parent or type change. Report an issue with no native type, with a suggested type; a parent tracking issue that is not typed `Epic`; and a child left open under a closed Epic or named in an Epic's body and not linked to it.
+4. **Native type.** Check [Epic hierarchy](../../publications/design-issue.md#epic-hierarchy) before suggesting a parent or type change. Report an issue with no native type, with a suggested type; a parent tracking issue that is not typed `Epic`; and a child left open under a closed Epic or named in an Epic's body and not linked to it.
 5. **Finished, duplicate and stale issues.** An open issue whose pull request has merged or whose acceptance criteria are already met, issues that cover the same ground, and issues untouched for a long time.
 6. **Milestone.** As "The milestone rules" says.
 7. **Priority.** The level each issue carries, checked as "The Priority check" says.
@@ -98,7 +98,7 @@ Use the project milestones in the [registered milestone list](../fix-labels/labe
 
 ## The everyday-lane batch
 
-The batch takes proposals from [What it checks](#what-it-checks). For everyday-lane membership see [How the order is used](../../publications/model-tier-order-1.32.0.md#how-the-order-is-used). The operator keeps the issue on that lane unless he says otherwise.
+The batch takes proposals from [What it checks](#what-it-checks). For everyday-lane membership see [How the order is used](../../publications/model-tier-order.md#how-the-order-is-used). The operator keeps the issue on that lane unless he says otherwise.
 
 `deno task backlog-groom:filter-labels --findings <file> --snapshot <file>` reads each proposed label change, and moves it into one batch of its own when all of these hold: the issue is at Low or Medium, it carries an everyday-lane label, and the change removes that label. The batch is headed "Low and Medium on the everyday lane: nothing changes unless you approve it". Each item keeps its own number and a one-line reason, so the operator can decline the whole batch in one word or approve the numbers he picks.
 
@@ -144,7 +144,7 @@ It applies the items the operator approved as one command, so an approval costs 
 
 Closing an issue is not a change this command makes. A proposed close stays its own item, and the helper runs the close when the operator approves that item.
 
-**What it does.** Validate the file and selection first. For each linked group, project exactly the selected changes through [Priority Levels](../../publications/design-issue-2.56.0.md#priority-levels) and show any missing item numbers that make the selection invalid. Refuse an invalid selection before writing. Never infer approval of an omitted change. Reread the whole group, including competing Epics and unchanged relatives, before starting it. Recompute if a ranking input changed and return a changed proposal for approval. Use the shared write order for each connected group and verify each step. Only independent groups may run concurrently, with up to four issues in flight. Record partial results in the receipt. Sort each item as follows.
+**What it does.** Validate the file and selection first. For each linked group, project exactly the selected changes through [Priority Levels](../../publications/design-issue.md#priority-levels) and show any missing item numbers that make the selection invalid. Refuse an invalid selection before writing. Never infer approval of an omitted change. Reread the whole group, including competing Epics and unchanged relatives, before starting it. Recompute if a ranking input changed and return a changed proposal for approval. Use the shared write order for each connected group and verify each step. Only independent groups may run concurrently, with up to four issues in flight. Record partial results in the receipt. Sort each item as follows.
 
 | What it finds | Result | What it does |
 |---|---|---|
@@ -224,7 +224,7 @@ Literal cases for bounded read-back verification (`edit-issue` and `backlog-groo
 
 ## The Priority check
 
-Use [Priority Levels](../../publications/design-issue-2.56.0.md#priority-levels) for eligibility, limits and dependency minimums. This workflow decides what to propose for the open backlog. The shares are targets within those constraints.
+Use [Priority Levels](../../publications/design-issue.md#priority-levels) for eligibility, limits and dependency minimums. This workflow decides what to propose for the open backlog. The shares are targets within those constraints.
 
 **The shares.** Each repository with 20 or more open issues has a target share for each level, counted over its open issues that are not Epics and rounded to the nearest whole issue:
 
@@ -252,14 +252,14 @@ ranking puts it above the level it carries; and, where a level holds more than 3
 share, a move down one level for that level's lowest-ranked issues. Every move is a proposal the operator
 approves or declines, offered as one batch for each repository.
 
-**The chain.** Run [Priority Levels](../../publications/design-issue-2.56.0.md#priority-levels) over proposed levels in the snapshot. Use the result for every issue, including issues outside the shares. Name the issue responsible for a required move, with repository, number, title and level. Skip a discretionary demotion that would break a minimum and try the next eligible issue. A stronger ranking can still lift an issue within its limits. If the proposed minimum cannot fit, show the linked adjustments needed for a valid proposal. Use the same shared check for application.
+**The chain.** Run [Priority Levels](../../publications/design-issue.md#priority-levels) over proposed levels in the snapshot. Use the result for every issue, including issues outside the shares. Name the issue responsible for a required move, with repository, number, title and level. Skip a discretionary demotion that would break a minimum and try the next eligible issue. A stronger ranking can still lift an issue within its limits. If the proposed minimum cannot fit, show the linked adjustments needed for a valid proposal. Use the same shared check for application.
 
 ### Choosing the Urgent Epic
 
 1. Rank ordinary issues before inheriting any Epic level. Calculate provisional targets from the tests, shares and focus. When assigning places in the Urgent share, pass over work the shared check excludes. A blocked issue at the top of the sort cannot crowd out eligible work below it. Apply the shared eligibility check to possible final states, allowing a direct parent to move in the same proposal. Using only today’s parent levels would hide the very children that could justify a change.
-2. A candidate needs an open child whose provisional target is Urgent and whose work can start. For this ranking, skip children still awaiting design or blocked under [Priority Levels](../../publications/design-issue-2.56.0.md#priority-levels). Apply [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy) before ranking, on refresh and before applying a change. Rank only verified direct children. A task that the operator must do can qualify. Worker capacity and assignment belong to dispatch. Use the best qualifying child, regardless of the number of siblings.
+2. A candidate needs an open child whose provisional target is Urgent and whose work can start. For this ranking, skip children still awaiting design or blocked under [Priority Levels](../../publications/design-issue.md#priority-levels). Apply [Epic hierarchy](../../publications/design-issue.md#epic-hierarchy) before ranking, on refresh and before applying a change. Rank only verified direct children. A task that the operator must do can qualify. Worker capacity and assignment belong to dispatch. Use the best qualifying child, regardless of the number of siblings.
 3. Compare children by the four ranking facts in “The Priority check”. Compare the three yes/no answers in order, then the newest update. For equal ranks prefer a currently eligible Urgent Epic, then ascending child repository name and issue number for a stable result. Use the same final key for tied children. An Epic with no qualifying child has no claim to retain the position. Leave it vacant when none qualifies.
-4. Consider paths in that order across repositories. Check the direct child and its Epic together. Charge a qualifying Epic once in its owning repository under the shared limit. A selected Epic can support more children. A lower-ranked path cannot displace an earlier winner. Apply the exemption from [Priority Levels](../../publications/design-issue-2.56.0.md#priority-levels) before comparing competitors. Evaluate exempt Epics independently, including their own design priority. Standalone issues do not compete in this selection.
+4. Consider paths in that order across repositories. Check the direct child and its Epic together. Charge a qualifying Epic once in its owning repository under the shared limit. A selected Epic can support more children. A lower-ranked path cannot displace an earlier winner. Apply the exemption from [Priority Levels](../../publications/design-issue.md#priority-levels) before comparing competitors. Evaluate exempt Epics independently, including their own design priority. Standalone issues do not compete in this selection.
 5. Reconcile other Epic targets from the highest permitted child level, using the filing tests when no child has a level. For unsuccessful candidates retain the highest legal lower target. Apply necessary reductions to direct children, including across repositories. Recalculate dependency minimums and parent levels together until stable. Promote a parent when feasible to support a required minimum, otherwise reduce the waiting target to the highest feasible level and explain it. Process cycles together. Never fill unused shares by overriding the selection. Validate the whole result before reporting it. If a result cannot be proved consistent, report the conflict and withhold that group.
 
 The report groups a switch with its consequences. The operator approves the actual changes before the current Epic loses its position. A later run ranks again from its new snapshot.
@@ -272,7 +272,7 @@ The literal cases `test/backlog_groom_rank.test.ts` (and `test/backlog_groom_sna
 |---|---|---|---|
 | 1 | Low blocks only Low (single or multiple) | Low issue (not live broken, not in focus, not defect, older update) blocks 1 or 5 open Low issues in a 20+ issue repo | No waiting-count rank boost; no chain move up proposed |
 | 2 | Low directly blocks High | Low issue blocks an open High issue in the same repo | Proposes `Low -> High` naming the blocked High issue; never raises to `Urgent` on waiting count |
-| 3 | Transitive chain through a blocked issue | Low A blocks Medium B, which blocks stale Urgent C, with no other ranking signals | Use the [shared chain cases](../../publications/design-issue-2.56.0.md#a-level-passed-down-the-chain). Group the correction to C with the required raises for A and B and name C. |
+| 3 | Transitive chain through a blocked issue | Low A blocks Medium B, which blocks stale Urgent C, with no other ranking signals | Use the [shared chain cases](../../publications/design-issue.md#a-level-passed-down-the-chain). Group the correction to C with the required raises for A and B and name C. |
 | 4 | Cross-repository chain in snapshot | Open Low issue in `web-jam-tools` blocks open High issue in `web-jam-back` | Snapshot chain gives the `web-jam-tools` issue floor `High` and proposes `Low -> High` naming the `web-jam-back` issue |
 | 5 | Closed issue breaks propagation | Open Low issue A blocks closed Urgent issue B; or open Low issue A blocks closed Medium issue B which blocks open Urgent issue C | Closed issues do not propagate; chain floor is unset and no chain move up is proposed for A |
 | 6 | Dependency cycle | Open Medium issue A blocks open High issue B, and B blocks A | Graph walk terminates without looping; A gets floor `High` (`Medium -> High`) and B stays `High` |
@@ -286,7 +286,7 @@ The literal cases `test/backlog_groom_rank.test.ts` (and `test/backlog_groom_sna
 | 14 | Stable tie | Two qualifying children have identical facts and time. Reverse input order. | Current eligible Epic wins both times. With neither current, the stable key decides. |
 | 15 | No qualifying child | Current Epic has only blocked or design-pending children | Pick the other qualifying branch, or propose no winner if there is none. |
 | 16 | Linked repositories | A direct child belongs to a different repository from its Epic. | Count the Epic once in its own repository. A second direct child adds no position. |
-| 17 | Ineligible relationship | The highest ranked candidate fails [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy). There is an independent eligible runner-up. | Show why the first path failed and propose the runner-up. |
+| 17 | Ineligible relationship | The highest ranked candidate fails [Epic hierarchy](../../publications/design-issue.md#epic-hierarchy). There is an independent eligible runner-up. | Show why the first path failed and propose the runner-up. |
 | 18 | Incomplete approval or stale read | Omit a necessary demotion from a switch, then try the full switch after the winning child changes. | No writes for the incomplete selection. Return the changed group for approval. |
 | 19 | No competition | Independently eligible exempt Epic, ordinary standalone fault and qualifying branch | Report all three independently. No forced move to meet a share. |
 | 20 | Group fails mid-switch | Read-back fails after the outgoing branch changes | Record confirmed writes and the failure, stop, and revalidate the remainder on retry. |
@@ -294,7 +294,7 @@ The literal cases `test/backlog_groom_rank.test.ts` (and `test/backlog_groom_sna
 
 **The focus.** The operator names the focus at the start of the run, as `/backlog-groom focus example-milestone`. The word after `focus` is a milestone name, and it applies in every repository that has a milestone by that name. Issues in it rank second, so they fill Urgent and High before other work, and other work is proposed for a move down to make room. The focus lasts for that run: a later run with another focus, or with none, ranks those issues like any other. Filing does not know the focus; a new issue takes its level from the tests, and the next run lifts it when it is in the focus.
 
-**What the focus never displaces.** The first ranking fact outranks focus and shares. Only a binding constraint in [Priority Levels](../../publications/design-issue-2.56.0.md#priority-levels) or [Epic selection](#choosing-the-urgent-epic) can require lowering such work. Flag it prominently with the limiting issue and the work that can proceed.
+**What the focus never displaces.** The first ranking fact outranks focus and shares. Only a binding constraint in [Priority Levels](../../publications/design-issue.md#priority-levels) or [Epic selection](#choosing-the-urgent-epic) can require lowering such work. Flag it prominently with the limiting issue and the work that can proceed.
 
 No level is treated as one the operator set himself. GitHub records his account as the one that set every
 level, because every tool writes through it, so he steers by the focus and by approving or
@@ -318,7 +318,7 @@ A repository with fewer than 20 open issues has no shares. Start with the filing
 | apply an item whose issue changed after the report | what he approved is no longer what is there |
 | start another item after a failure | a failure can mean the rest would fail too, and a rerun carries on safely |
 | keep a focus from one run for the next | he names the focus each time, so it is always what he wants now |
-| propose a move that fails the shared check | see [Priority Levels](../../publications/design-issue-2.56.0.md#priority-levels) |
+| propose a move that fails the shared check | see [Priority Levels](../../publications/design-issue.md#priority-levels) |
 | rank or raise an issue by how many open issues wait on it | see [The Priority check](#the-priority-check) |
 | replace an existing parent on standalone `edit-issue --parent` without `--replace-parent` | moving a sub-issue detaches it from its current Epic and alters that Epic's child list; `--replace-parent` makes reparenting explicit |
 | combine `--remove-parent` with `--parent` or `--replace-parent`, or repeat `--remove-parent` | setting and detaching a parent in one invocation is contradictory; every flag conflict is refused before any GitHub call |
@@ -334,7 +334,7 @@ One `skills/backlog-groom/SKILL.md` serves all three tools, and every step it ru
 |---|---|---|---|
 | Typing the skill | `/backlog-groom`, with `focus <milestone>` when wanted | The same | `$backlog-groom`, with `focus <milestone>` when wanted |
 | Where the skill is linked | `~/.claude/skills` | `~/.gemini/config/plugins/webjam-tasks/skills` | `~/.codex/skills` |
-| Finding the session's model | [Which model does the run](#which-model-does-the-run) | [Signing from agy’s model record](../../publications/model-tier-order-1.32.0.md#signing-from-agys-model-record) | [Codex command rules](../../codex/rules/web-jam-tools.rules) |
+| Finding the session's model | [Which model does the run](#which-model-does-the-run) | [Signing from agy’s model record](../../publications/model-tier-order.md#signing-from-agys-model-record) | [Codex command rules](../../codex/rules/web-jam-tools.rules) |
 | Starting the helper | [Which model does the run](#which-model-does-the-run) | Same table | Same table |
 | Reading the issues | `deno task backlog-groom:collect`, then `gh issue view` and `gh pr view` | The same | The same |
 | [The Priority check](#the-priority-check) and [Choosing the Urgent Epic](#choosing-the-urgent-epic) | `deno task backlog-groom:rank` over the snapshot and judgments | The same | The same, with the focus typed as `$backlog-groom focus <milestone>` |
@@ -417,5 +417,5 @@ Each proof was run on this laptop or against `dev` on the date shown.
 
 ## References
 
-- [Model tier order](../../publications/model-tier-order-1.32.0.md)
-- [Designing and filing issues](../../publications/design-issue-2.56.0.md)
+- [Model tier order](../../publications/model-tier-order.md)
+- [Designing and filing issues](../../publications/design-issue.md)

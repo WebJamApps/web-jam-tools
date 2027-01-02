@@ -20,7 +20,7 @@ draft state and footer cannot be overridden. The PR writes the issue line accord
 head branch is based on another PR's branch instead of dev.
 
 Post-merge manual steps are governed by the "Manual Steps and Runbooks" section of the canonical design
-document at `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`.
+document at `~/WebJamApps/web-jam-tools/publications/design-issue.md`.
 A `Josh` issue and a runbook are for repeatable operations setup and extensive manual testing; a simple or
 one-time local step after merge is acceptance criteria on the agent's issue, passing `--local-step` so the PR
 names it `Part of #N (local step after merge)` and sets Workflow Status to `Merged, needs local step` on merge.
@@ -274,7 +274,7 @@ These rules moved here word for word from `docs/cross-ai-rules.md`; they apply o
   tracking issue remains OPEN until the final repository's PR is merged.
 
 - **A PR FOR A HOOK ISSUE NEVER CLOSES THE ISSUE.** Replaced by the canonical design document
-  `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`
+  `~/WebJamApps/web-jam-tools/publications/design-issue.md`
   (revision 2.14.0) in the sections "Manual Steps and Runbooks" and "How a pull request names its issue".
   Hooks, skills and scripts are links into the canonical clone and close on merge once dev is pulled,
   unless an installer write or laptop step is required, in which case the PR passes `--local-step`

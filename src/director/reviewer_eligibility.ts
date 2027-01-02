@@ -8,7 +8,7 @@ import type { PlanEvidence } from "./plan.ts";
 export type ReviewRanks = Record<string, number>;
 
 /** The published tier design, inside the home folder's installed tools checkout. */
-export const TIER_DESIGN = "WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md";
+export const TIER_DESIGN = "WebJamApps/web-jam-tools/publications/model-tier-order.md";
 
 export function parseReviewRanks(document: string, labels: ReadonlySet<string>): ReviewRanks {
   const sections = [

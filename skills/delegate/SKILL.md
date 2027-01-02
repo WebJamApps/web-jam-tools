@@ -68,7 +68,7 @@ Use the "Thin Haiku agy dispatch" example in `~/WebJamApps/web-jam-tools/docs/sk
 ~/WebJamApps/web-jam-tools/scripts/handle-agy-tasks.sh --headless [--no-land] "<Repo>#<issue-num>"
 ```
 
-**Tier routing and delegation:** Follow "The tier order", "How the order is used", "Triage: which label an issue gets", "Models on hold", and "Starting helpers" in `~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`. If that path cannot be read, STOP and name it. Apply the current rules before selecting a worker or helper. Follow "Opus coding and Josh’s choice of Fable" and "Subagents and the work queue" in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`; if that path cannot be read, STOP and name it.
+**Tier routing and delegation:** Follow "The tier order", "How the order is used", "Triage: which label an issue gets", "Models on hold", and "Starting helpers" in `~/WebJamApps/web-jam-tools/publications/model-tier-order.md`. If that path cannot be read, STOP and name it. Apply the current rules before selecting a worker or helper. Follow "Opus coding and Josh’s choice of Fable" and "Subagents and the work queue" in `~/Dropbox/web-jam-llms/AI_Misbehaves/delegation-gate-design.md`; if that path cannot be read, STOP and name it.
 
 **Setting explicit model chains via `AGY_MODELS`:**
 The default fallback chain runs `Gemini 3.8 Flash (High)`. To target a specific tier directly, set `AGY_MODELS`:

@@ -8,8 +8,8 @@ metadata:
 
 # /design-issue — design-then-issue-plan workflow prior to filing GitHub issues
 
-Requirements: `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`.
-Read the relevant sections of this [shared design](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/design-issue-2.56.0.md)
+Requirements: `~/WebJamApps/web-jam-tools/publications/design-issue.md`.
+Read the relevant sections of this [shared design](https://github.com/WebJamApps/web-jam-tools/blob/dev/publications/design-issue.md)
 from the local checkout. If a section is missing, unreadable or conflicts with this skill, stop and tell Josh.
 The topic lookup in Step Zero finds the design for the project being discussed.
 
@@ -169,7 +169,7 @@ Replacing a paragraph is not the complete edit. An edit is finished only when th
 ### Phase 2 — The Issue Plan
 
 Model-label combinations follow
-`~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md`, "How the order is used".
+`~/WebJamApps/web-jam-tools/publications/model-tier-order.md`, "How the order is used".
 `design:lint-plan` reads every `Model tier` cell through `src/shared/model_label_rule.ts` and
 checks the labels alone, because the table has no escalation-reason column. `design:file-plan`
 uses the same reader, merges each row's `labels`, and checks every row (the epic included) with
@@ -304,7 +304,7 @@ These are properties of the skill, written as explicit refusals:
 | combine artifact/doc/UI review and live procedure walkthroughs into a single manual issue | inspecting rendered artifacts in Google Chrome and executing live procedures with learners or external parties are distinct verification surfaces with different gates and acceptance criteria |
 | give Josh instructions without a script, precise navigation, or numbered runbook | write each manual step for Josh in a numbered runbook at `~/Dropbox/web-jam-llms/<Theme>/<topic>-runbook.md`, whether presented in chat or an issue and at any gate |
 | design a mechanism that works on only one agent surface (Claude Code or agy/Antigravity) without stopping for discussion | everything designed must work on both surfaces; surface-neutral paths are deno task, gh CLI, and CI; fails when depending on Claude-only hooks, Claude memory, or mcp__* tools |
-| file a matcher or resolver issue without verifying its case list | use the refusal and escalation checks in [Sizing](../../publications/design-issue-2.56.0.md#sizing) |
+| file a matcher or resolver issue without verifying its case list | use the refusal and escalation checks in [Sizing](../../publications/design-issue.md#sizing) |
 | narrate its own revision history in prose — "what changed", "why this was withdrawn", "an earlier version said", a changelog, before/after framing | the document states the current design as though it had always been the design; superseded reasoning lives only in the decision-record appendix. Metadata about document revisions lives exclusively in the `## Revision History` table (web-jam-tools#892) |
 | record the skill's own workflow state in the body — a Status line, a gate/approval state, "nothing filed", "design complete" | that describes where the skill's process has got to, not the system being designed; gate state lives in the conversation and in the issues the run produces |
 | **dispatch — spawn a build agent, hand work to a lane, start a worktree, run `/work-issue`** | absolute standing rule |
@@ -331,7 +331,7 @@ Everything this skill designs works on both Claude Code and agy/Antigravity. A m
 
 ### Epic or Flat
 
-Apply [Epic hierarchy](../../publications/design-issue-2.56.0.md#epic-hierarchy) when planning, validating and filing.
+Apply [Epic hierarchy](../../publications/design-issue.md#epic-hierarchy) when planning, validating and filing.
 
 Propose an **epic with children** when the work spans more than one repo, needs more than three issues, or has halves proved by different kinds of evidence. Otherwise propose a **flat set**, or a single issue.
 
@@ -341,12 +341,12 @@ The heuristic only proposes. The plan table is the gate, so a wrong call is caug
 
 ### Sizing work
 
-Use [Sizing](../../publications/design-issue-2.56.0.md#sizing) for the review scope, line estimate and dependencies of each split.
-Choose the model from the [triage table](../../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets).
+Use [Sizing](../../publications/design-issue.md#sizing) for the review scope, line estimate and dependencies of each split.
+Choose the model from the [triage table](../../publications/model-tier-order.md#triage-which-label-an-issue-gets).
 
 ### Sized by Case List, Not Diff
 
-Follow [Sizing](../../publications/design-issue-2.56.0.md#sizing) for matcher inputs and resolver collisions. For an open case list or an external write, consult the [triage table](../../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets) before assigning the issue.
+Follow [Sizing](../../publications/design-issue.md#sizing) for matcher inputs and resolver collisions. For an open case list or an external write, consult the [triage table](../../publications/model-tier-order.md#triage-which-label-an-issue-gets) before assigning the issue.
 
 ### Closeable, Always
 
@@ -465,7 +465,7 @@ Gate 2 approval of the plan authorizes those removals, executed in the filing ph
 
 ### Document Lifecycle & Reference Instructions
 
-- **Skill design moves.** Follow [Skill designs at Gate 2](../../publications/design-issue-2.56.0.md#skill-designs-at-gate-2) for the authoritative copy, reader checks, link migration and cleanup after merge.
+- **Skill design moves.** Follow [Skill designs at Gate 2](../../publications/design-issue.md#skill-designs-at-gate-2) for the authoritative copy, reader checks, link migration and cleanup after merge.
 - **Other design documents.** Design documents (`<topic>-design.md`) are permanent architectural records. Neither this skill nor `/memory-cleanup` automatically archives or deletes them.
 - **Instruction for issues pointing at doc.** Every issue pointing at a design document carries the instruction to **STOP and say so if the path cannot be read** — never to reconstruct requirements from the issue body, from comments, or from guesswork.
 - **Distinction between permanent design documents and working deliverables:** While design documents are preserved as permanent historical records, working deliverables, guides, and runbooks evolve across design and implementation and require active cleanup to avoid leaving superseded drafts behind.

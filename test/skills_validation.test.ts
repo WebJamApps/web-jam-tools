@@ -938,9 +938,9 @@ Deno.test("Design Issue points to the sizing checklist in the published design",
   const skill = await Deno.readTextFile("skills/design-issue/SKILL.md");
   const sizing = skill.split("### Sizing work")[1]?.split("### Sized by Case List")[0];
   assertExists(sizing);
-  assertStringIncludes(sizing, "../../publications/design-issue-2.56.0.md#sizing");
+  assertStringIncludes(sizing, "../../publications/design-issue.md#sizing");
   assertFalse(skill.includes("roughly 600 changed lines"));
-  const document = await Deno.readTextFile("publications/design-issue-2.56.0.md");
+  const document = await Deno.readTextFile("publications/design-issue.md");
   const section = document.split("### Sizing\n")[1].split("\n### ")[0].replace(/\s+/g, " ");
   for (
     const requirement of [
@@ -1417,9 +1417,9 @@ for (
       }
 
       const publications = skill === "pr-review"
-        ? ["pr-review-2.14.0.md", "model-tier-order-1.32.0.md"]
+        ? ["pr-review.md", "model-tier-order.md"]
         : skill === "design-issue" || skill === "file-issue"
-        ? ["design-issue-2.56.0.md"]
+        ? ["design-issue.md"]
         : [];
       if (publications.length) {
         await Deno.mkdir(join(fixtureCanonical, "publications"));
@@ -1570,7 +1570,7 @@ Deno.test("skills/design-issue/SKILL.md creates undated design documents consist
     text,
     "Design documents (`<topic>-design.md`) are permanent architectural records",
   );
-  assertStringIncludes(text, "../../publications/design-issue-2.56.0.md#skill-designs-at-gate-2");
+  assertStringIncludes(text, "../../publications/design-issue.md#skill-designs-at-gate-2");
   assertFalse(text.includes("The skill never archives, moves or deletes a design document"));
 });
 
@@ -1737,7 +1737,7 @@ Deno.test("skills/work-issue/SKILL.md keeps the unmet-blocker and Codex author s
 
 Deno.test("pr-review uses the tier design for reviewer selection", async () => {
   const text = await Deno.readTextFile("skills/pr-review/SKILL.md");
-  assertStringIncludes(text, "model-tier-order-1.32.0.md");
+  assertStringIncludes(text, "model-tier-order.md");
   assertStringIncludes(text.replace(/\s+/g, " "), "How the order is used");
 });
 
@@ -1756,7 +1756,7 @@ Deno.test("delegate points to current routing and complete procedural templates"
   const reference = await Deno.readTextFile("docs/skills/delegate.md");
   assertStringIncludes(
     skill,
-    "~/WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md",
+    "~/WebJamApps/web-jam-tools/publications/model-tier-order.md",
   );
   for (
     const section of [
@@ -1813,7 +1813,7 @@ Deno.test("delegate points to current routing and complete procedural templates"
 
 Deno.test("the playbook links to the published tier and triage sections without local copies", async () => {
   const text = await Deno.readTextFile("docs/ai-team-playbook.md");
-  const master = "publications/model-tier-order-1.32.0.md";
+  const master = "publications/model-tier-order.md";
   const design = await Deno.readTextFile(master);
   for (
     const [anchor, heading] of [
@@ -2406,7 +2406,7 @@ export function assertBacklogGroomRules(text: string): void {
   // 9. Does not restate the level tests, the shares or the ranking
   assertStringIncludes(
     text,
-    'what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue-2.56.0.md`',
+    'what each Priority level means is in "Priority Levels" in `~/WebJamApps/web-jam-tools/publications/design-issue.md`',
     "skills/backlog-groom/SKILL.md must point to Priority Levels in design-issue and file-issue design",
   );
   assertStringIncludes(
@@ -2607,7 +2607,7 @@ Deno.test(
 );
 
 function assertModelLabelGuidance(skill: string, text: string): void {
-  assertStringIncludes(text, "model-tier-order-1.32.0.md");
+  assertStringIncludes(text, "model-tier-order.md");
   for (
     const stale of [
       "exactly one label from",
@@ -2642,7 +2642,7 @@ Deno.test("filing skills point to the tier-order design and preserve paired lane
     assertThrows(() =>
       assertModelLabelGuidance(
         skill,
-        text.replaceAll("model-tier-order-1.32.0.md", "missing"),
+        text.replaceAll("model-tier-order.md", "missing"),
       )
     );
     assertThrows(() =>
@@ -2652,7 +2652,7 @@ Deno.test("filing skills point to the tier-order design and preserve paired lane
 });
 
 Deno.test("skills use the published triage table (web-jam-tools#1203)", async () => {
-  const tier = "publications/model-tier-order-1.32.0.md";
+  const tier = "publications/model-tier-order.md";
   const design = await Deno.readTextFile(tier);
   assertStringIncludes(design, "| Kind of work | Label |");
   for (
@@ -2696,7 +2696,7 @@ Deno.test("skills use the published triage table (web-jam-tools#1203)", async ()
   assertExists(caseListPassage);
   assertStringIncludes(
     caseListPassage,
-    "../../publications/model-tier-order-1.32.0.md#triage-which-label-an-issue-gets",
+    "../../publications/model-tier-order.md#triage-which-label-an-issue-gets",
   );
   assertFalse(/\b(?:Sol|Sonnet|Opus)\b/.test(caseListPassage));
 
@@ -3100,7 +3100,7 @@ Deno.test("skills/fix-pr/SKILL.md names its design and carries no revision or ve
   assert(!/^\s*version:/m.test(FIX_PR_TEXT.split("---")[1]));
 });
 
-// web-jam-tools#1954: "The version check" in publications/pr-review-2.14.0.md —
+// web-jam-tools#1954: "The version check" in publications/pr-review.md —
 // web-jam-tools has no per-PR deno.json version bump; the one-bump rule is package.json's.
 Deno.test("no skill or rule tells an agent to bump deno.json per PR in web-jam-tools", async () => {
   const files = [
@@ -3133,7 +3133,7 @@ Deno.test("no skill or rule tells an agent to bump deno.json per PR in web-jam-t
 });
 
 Deno.test("planners, filing, grooming and Director use one Epic hierarchy rule", async () => {
-  const owner = "publications/design-issue-2.56.0.md";
+  const owner = "publications/design-issue.md";
   const design = await Deno.readTextFile(owner);
   assertEquals(design.match(/^### Epic hierarchy$/gm)?.length, 1);
   assertStringIncludes(design, "An Epic is always a top-level issue.");
@@ -3146,4 +3146,9 @@ Deno.test("planners, filing, grooming and Director use one Epic hierarchy rule",
       assertFalse(/(?:repeat for|follow|for each) nested epics/i.test(entry + consumer));
     }
   }
+});
+
+Deno.test("published design names carry no version or date", async () => {
+  const names = (await Array.fromAsync(Deno.readDir("publications"))).map((entry) => entry.name);
+  assertEquals(names.sort(), ["design-issue.md", "model-tier-order.md", "pr-review.md"]);
 });

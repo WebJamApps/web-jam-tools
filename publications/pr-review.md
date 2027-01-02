@@ -16,7 +16,7 @@ For each new head follow the [review workflow](#review-workflow). The [eligibili
 
 This edition describes the design as of December 31. Some requirements may still be
 in development. See the [review skill](../skills/pr-review/SKILL.md) for the procedure
-and [Model tier order](model-tier-order-1.32.0.md) for reviewer selection. Director
+and [Model tier order](model-tier-order.md) for reviewer selection. Director
 coordinates work and reserves reviewers. The operator is the human responsible for
 assignments and merges. Examples use roles and repository types. Private discussions,
 decision logs, session records and individual incident identifiers are omitted.
@@ -35,7 +35,7 @@ reviewers on Claude Code, Antigravity, and Codex.
 
 ## Review workflow
 
-Choose the reviewer for the initial head and each repaired head under [Model tier order, item 3](model-tier-order-1.32.0.md#how-the-order-is-used).
+Choose the reviewer for the initial head and each repaired head under [Model tier order, item 3](model-tier-order.md#how-the-order-is-used).
 
 1. Fetch the PR metadata, current head, author attribution, and commit authors.
 2. Establish the current named model and the models responsible for implementation and fixes. Apply the eligibility rules below before reading the diff.
@@ -57,7 +57,7 @@ A named model is the model identity, such as Sol, Astra, Sonnet, or Opus. Versio
 reasoning-effort settings within one named model do not create a different identity.
 Surface names and session IDs do not establish a model change.
 
-For live selection apply [Models on hold](model-tier-order-1.32.0.md#models-on-hold) first. Use [How the order is used, item 3](model-tier-order-1.32.0.md#how-the-order-is-used) for reviewer rank and selection and [Sonnet and Helium on Rung 4](model-tier-order-1.32.0.md#sonnet-and-helium-on-rung-4) to resolve version-specific rank. Apply the result to each contributor in the commit range below. Selecting an eligible reviewer does not dispatch one.
+For live selection apply [Models on hold](model-tier-order.md#models-on-hold) first. Use [How the order is used, item 3](model-tier-order.md#how-the-order-is-used) for reviewer rank and selection and [Sonnet and Helium on Rung 4](model-tier-order.md#sonnet-and-helium-on-rung-4) to resolve version-specific rank. Apply the result to each contributor in the commit range below. Selecting an eligible reviewer does not dispatch one.
 
 ### Contributions within a conversation
 
@@ -94,11 +94,11 @@ Director chooses the worker and the person or model who can independently review
 
 1. **Before committing to a worker**, determine which changes still need review. For each permitted worker, include its proposed contribution and any unfinished work in that assessment. Check the resulting authors against [reviewer eligibility](#identity-and-tier), supported settings, the operator's restrictions and [available capacity for both roles](../skills/director/design.md#usage-limits). Check this before an issue claim, label change, repair checkout, helper assignment, continuation, reassignment or fallback that can add an author. Keep the original implementer responsible where the repair rules require it.
 2. **Protect the remaining reviewer.** When another fix arrives, prefer the current qualified author or another existing contributor who can finish it while retaining the reviewer. If that is unavailable, compare the other permitted pairs under [Planning the whole Epic](../skills/director/design.md#planning-the-whole-epic). Do not switch the intended reviewer to coding until a qualified independent replacement is reserved. Avoid using the last reviewer on another job when a different feasible pairing keeps both jobs moving. Respect queue order. Keep the reason for each decision with the assignment.
-3. **Recheck before work starts.** Under Director's existing ownership and run locks, verify the selected pair, review evidence, target, source, terminal places and shared allowance commitments again. Reserve both roles together and count each cost once. A future reset, unknown balance, unrequested specialist or assumed review by the operator cannot fill a vacancy. When a reviewer alone runs short, try an eligible replacement first. For a worker shortage honor the current operator instruction first, then use [the applicable fallback](model-tier-order-1.32.0.md#applying-a-quota-fallback) within that scope. Recheck the resulting pair. A replacement worker's effort does not change its review rank.
+3. **Recheck before work starts.** Under Director's existing ownership and run locks, verify the selected pair, review evidence, target, source, terminal places and shared allowance commitments again. Reserve both roles together and count each cost once. A future reset, unknown balance, unrequested specialist or assumed review by the operator cannot fill a vacancy. When a reviewer alone runs short, try an eligible replacement first. For a worker shortage honor the current operator instruction first, then use [the applicable fallback](model-tier-order.md#applying-a-quota-fallback) within that scope. Recheck the resulting pair. A replacement worker's effort does not change its review rank.
 4. **Handle changes without duplicating work.** Reassess after each push, new finding, merge, quota change and restart. A new writer, a changed range or a conflict that needs behavioral edits can change the answer. Check again before handing over that work. Keep existing checkouts and possible writes protected. Recover a proven unused reservation through [Director recovery](../skills/director/design.md#recovery-after-interruptions). Revalidate the actual authors before review, posting, completion and readiness. Keep full history for attribution without using it as a blanket veto.
 5. **If no pair fits**, explain which authors, restrictions or allowances rule out each remaining reviewer. Preserve the work, leave unrelated assignments moving and [retry the affected review](../skills/director/design.md#recovering-a-pull-request) when evidence changes. Never wait for Opus to reset. A direct instruction from the operator remains scoped to the specified work.
 
-**Example.** A worker fixes a finding. Before assigning another fix, reserve the reviewer selected by [item 3](model-tier-order-1.32.0.md#how-the-order-is-used). If the proposed worker would consume that reviewer, test the existing contributor first. If an outside session has already contributed, recompute the range and check the pair again.
+**Example.** A worker fixes a finding. Before assigning another fix, reserve the reviewer selected by [item 3](model-tier-order.md#how-the-order-is-used). If the proposed worker would consume that reviewer, test the existing contributor first. If an outside session has already contributed, recompute the range and check the pair again.
 
 ### Establishing identity and authorship
 
@@ -359,14 +359,14 @@ and replace both unconditional session-wide bans. This is a skill instruction ch
 not a runtime identity-verification service. Tests prove the required instructions are
 present and consistent. They do not claim to measure an agent's judgment.
 
-Use each author row of [How the order is used, item 3](model-tier-order-1.32.0.md#how-the-order-is-used) to test reviewer selection for an original implementation and for a fix to another author’s PR. Exercise both an eligible selection and a selection below the author’s rung. The cases here exercise conversation identity, attribution and the reviewed commit range.
+Use each author row of [How the order is used, item 3](model-tier-order.md#how-the-order-is-used) to test reviewer selection for an original implementation and for a fix to another author’s PR. Exercise both an eligible selection and a selection below the author’s rung. The cases here exercise conversation identity, attribution and the reviewed commit range.
 
 Use recorded histories for the conversation cases below, including former models. They test contribution history in isolation. For a real handoff, apply [Identity and tier](#identity-and-tier). Include a change between Sonnet versions on different tools in the existing version-switch test.
 
 | Conversation sequence | Required result |
 |---|---|
 | Author writes → the operator selects an eligible different model → review requested | The selected model reviews directly in the conversation if it has contributed none of the work in scope |
-| Astra writes → Terra xhigh selected | Refuse under [item 3](model-tier-order-1.32.0.md#how-the-order-is-used). Verify that changing effort cannot qualify the reviewer. |
+| Astra writes → Terra xhigh selected | Refuse under [item 3](model-tier-order.md#how-the-order-is-used). Verify that changing effort cannot qualify the reviewer. |
 | Terra writes → independent review → Astra changes behavior → Terra xhigh selected | Refuse review of the outstanding Astra fix even when the original implementation is outside the range. |
 | Opus repairs an Astra PR under an explicit exception → Opus requested in another session | Refuse self-review of the repair. |
 | Haiku fixes → Claude Code parent publishes in interim mode → parent requested in a fresh session | Read the posted identities and refuse the publishing model. Repeat for the fixer and for an unresolved historical publisher. |
@@ -375,13 +375,13 @@ Use recorded histories for the conversation cases below, including former models
 | Sol writes → Sol reasoning effort changed | No different-model exception |
 | Hydrogen writes → Hydrogen selected in another agy conversation | No different-model exception |
 | Sol writes → Astra reviews without fixing → Astra reviews a new eligible head | Reviewing alone does not disqualify Astra |
-| Sol writes → Astra fixes → reviewer selected | Check the new contributions and apply [item 3](model-tier-order-1.32.0.md#how-the-order-is-used) to the repaired head. |
+| Sol writes → Astra fixes → reviewer selected | Check the new contributions and apply [item 3](model-tier-order.md#how-the-order-is-used) to the repaired head. |
 | Opus writes or fixes → another Opus session selected | The named identity and contribution history carry across sessions |
 | Sol writes → Astra selected → same head already reviewed | Apply the existing duplicate-review rule |
 | Sol writes → another model reviews → Luna fixes → the operator asks Sol to review | Sol reviews the commits since that review and says its review covers only them |
 | Sol writes → another model reviews → Sol and Luna both fix → Sol review requested | Sol does not review. One commit in the range is its own |
 | Sol writes → no review yet → Luna fixes → Sol review requested | Sol does not review. A first review covers every commit, Sol's included |
-| Terra writes → another model reviews → Sol fixes → Sonnet selected | Apply [How the order is used, item 3](model-tier-order-1.32.0.md#how-the-order-is-used) to the repaired head and check all outstanding contributors |
+| Terra writes → another model reviews → Sol fixes → Sonnet selected | Apply [How the order is used, item 3](model-tier-order.md#how-the-order-is-used) to the repaired head and check all outstanding contributors |
 | Reviewed → branch rebased → unchanged prefix verified → another author adds fixes | Review all remaining changes and identify the matched boundary |
 | Original author adds a fix after the review → someone else adds a later fix | The original author cannot review the round |
 | Earlier change altered during rebase, history incomplete or replay ambiguous | Review the whole pull request and check all contributors |
@@ -394,11 +394,11 @@ Use recorded histories for the conversation cases below, including former models
 
 | web-jam-tools example | Evidence after the last review | Expected result |
 |---|---|---|
-| Conversation identity | Two reviewed changes replay exactly. Astra adds two fixes. | Apply [item 3](model-tier-order-1.32.0.md#how-the-order-is-used) to both fixes. Keep the old findings visible. |
-| Tooling blocker | Three reviewed changes replay exactly. Astra adds one fix. | Select the reviewer for the new change under [item 3](model-tier-order-1.32.0.md#how-the-order-is-used). An unresolved draft owner still prevents dispatch. |
+| Conversation identity | Two reviewed changes replay exactly. Astra adds two fixes. | Apply [item 3](model-tier-order.md#how-the-order-is-used) to both fixes. Keep the old findings visible. |
+| Tooling blocker | Three reviewed changes replay exactly. Astra adds one fix. | Select the reviewer for the new change under [item 3](model-tier-order.md#how-the-order-is-used). An unresolved draft owner still prevents dispatch. |
 | Codex workers | Neon and Astra both contribute after the last review. | Neither can review the round. The last author alone would give the wrong answer. |
 
-Replay the last case **before** the second author contributes. Make the reviewer selected by [item 3](model-tier-order-1.32.0.md#how-the-order-is-used) the only one available. Reject assigning that reviewer to the fix before creating a checkout or changing a label. Exercise a permitted alternative worker, a replacement reviewer and no valid pair. With two eligible jobs and one scarce reviewer, expect both to proceed when a different pairing allows it. Change the quota after planning, race a competing reservation and restart twice. Expect one reservation per role, no duplicate launch and no loss of active work. Verify fallback with a shared allowance and a reviewer who contributed to the outstanding changes. When a verified instruction selects Terra xhigh for eligible work on an Opus outage, check that Director tries that route immediately and verifies an independent reviewer. If Astra contributed to the outstanding changes, the pair with Astra fails. Check the next permitted pair without waiting for a reset. Do not infer permission to replace a reviewer from a coding fallback.
+Replay the last case **before** the second author contributes. Make the reviewer selected by [item 3](model-tier-order.md#how-the-order-is-used) the only one available. Reject assigning that reviewer to the fix before creating a checkout or changing a label. Exercise a permitted alternative worker, a replacement reviewer and no valid pair. With two eligible jobs and one scarce reviewer, expect both to proceed when a different pairing allows it. Change the quota after planning, race a competing reservation and restart twice. Expect one reservation per role, no duplicate launch and no loss of active work. Verify fallback with a shared allowance and a reviewer who contributed to the outstanding changes. When a verified instruction selects Terra xhigh for eligible work on an Opus outage, check that Director tries that route immediately and verifies an independent reviewer. If Astra contributed to the outstanding changes, the pair with Astra fails. Check the next permitted pair without waiting for a reset. Do not infer permission to replace a reviewer from a coding fallback.
 
 Test an ordinary follow-up, no prior review, multiple review rounds, missing signatures, conflicting review times, edited evidence, dropped and reordered commits, binary and mode changes, conflicts and an unchanged replay with a different target. Move the head during posting and the target during recovery. Verify that one post cannot serve as its own boundary and that an invalidated review cannot mark the pull request ready. Run the updated eligibility tests, skill validators and required repository checks.
 

@@ -9,7 +9,7 @@
 #
 # A repository with a deno.json at its root (web-jam-tools) is skipped
 # silently: its deno.json version is not bumped per PR, per "The version
-# check" in publications/pr-review-2.14.0.md (web-jam-tools#1954).
+# check" in publications/pr-review.md (web-jam-tools#1954).
 #
 # Push detection (item 5, web-jam-tools#648): the old `case "$cmd" in
 # *"git push"*)` matched the substring anywhere in the command text,
