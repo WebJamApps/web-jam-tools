@@ -1,0 +1,230 @@
+/** Evidence used to decide whether an open prerequisite can supply a starting point.
+ * This module is read-only: it never creates a branch or grants a setup claim. */
+import { issueKey, type IssueRef } from "../director/discovery.ts";
+import { spelled } from "../director/pr_reading.ts";
+
+export interface PrerequisiteIssue {
+  ref: IssueRef;
+  state: "open" | "closed";
+  epic: boolean;
+  title: string;
+  body: string;
+}
+
+export interface PrerequisitePull {
+  issue: IssueRef;
+  repository: string;
+  number: number;
+  state: "open";
+  draft: boolean;
+  owner: string;
+  headRepository: string;
+  headBranch: string;
+  head: string;
+  baseBranch: string;
+  base: string;
+  /** Complete raw review and check evidence, including unsuccessful checks. */
+  reviews: unknown[];
+  checks: unknown[];
+}
+
+/** Each relationship and PR list must be complete and checked against its source's counts. */
+export interface PrerequisiteSource {
+  issue(ref: IssueRef): Promise<PrerequisiteIssue>;
+  parent(ref: IssueRef): Promise<IssueRef | null>;
+  children(ref: IssueRef): Promise<IssueRef[]>;
+  blockers(ref: IssueRef): Promise<IssueRef[]>;
+  pulls(ref: IssueRef): Promise<PrerequisitePull[]>;
+  remoteTip(repository: string, branch: string): Promise<string>;
+  isAncestor(repository: string, ancestor: string, descendant: string): Promise<boolean>;
+}
+
+export interface PrerequisiteEvidence {
+  target: PrerequisiteIssue;
+  parents: PrerequisiteIssue[];
+  issues: PrerequisiteIssue[];
+  edges: Array<{ issue: IssueRef; blockedBy: IssueRef; inheritedFrom?: IssueRef }>;
+  pulls: PrerequisitePull[];
+  dev: string;
+  candidate: PrerequisitePull | null;
+}
+
+const sha = (value: unknown): value is string =>
+  typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+const branch = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && !value.startsWith("-") &&
+  !/[\s~^:?*\[\\]/.test(value) && !value.includes("..") && !value.includes("@{") &&
+  !value.endsWith("/") && !value.endsWith(".") && !value.split("/").some((p) =>
+    !p || p.startsWith(".") || p.endsWith(".lock")
+  );
+
+function same(a: IssueRef, b: IssueRef): boolean {
+  return issueKey(a) === issueKey(b);
+}
+
+function validateIssue(issue: PrerequisiteIssue, expected: IssueRef): void {
+  if (
+    !issue || !same(issue.ref, expected) || !["open", "closed"].includes(issue.state) ||
+    typeof issue.epic !== "boolean" || !issue.title?.trim() || typeof issue.body !== "string"
+  ) throw new Error(`Invalid issue evidence for ${issueKey(expected)}`);
+}
+
+function validatePull(pull: PrerequisitePull, issue: IssueRef, repo: string): void {
+  if (
+    !pull || !same(pull.issue, issue) || pull.repository.toLowerCase() !== repo.toLowerCase() ||
+    pull.headRepository.toLowerCase() !== repo.toLowerCase() || pull.state !== "open" ||
+    typeof pull.draft !== "boolean" || !Number.isSafeInteger(pull.number) || pull.number < 1 ||
+    !pull.owner?.trim() || !branch(pull.headBranch) || !branch(pull.baseBranch) ||
+    pull.headBranch === pull.baseBranch || pull.baseBranch === "main" || !sha(pull.head) ||
+    !sha(pull.base) || !Array.isArray(pull.reviews) || !Array.isArray(pull.checks)
+  ) throw new Error(`Invalid prerequisite pull request for ${issueKey(issue)}`);
+}
+
+/** Read direct and inherited dependencies and reject ambiguous or incomplete branch chains. */
+export async function readPrerequisites(
+  source: PrerequisiteSource,
+  ref: IssueRef,
+): Promise<PrerequisiteEvidence> {
+  const repo = ref.repo;
+  const read = async (id: IssueRef) => {
+    const issue = await source.issue(id);
+    validateIssue(issue, id);
+    return issue;
+  };
+  const target = await read(ref);
+  if (target.state !== "open" || target.epic) {
+    throw new Error("Target must be an open ordinary issue");
+  }
+  const parents: PrerequisiteIssue[] = [];
+  const parentKeys = new Set([issueKey(ref)]);
+  let child = ref;
+  while (true) {
+    const parent = await source.parent(child);
+    if (!parent) break;
+    const key = issueKey(parent);
+    if (parentKeys.has(key)) throw new Error("Cyclic issue parentage");
+    parentKeys.add(key);
+    const parentIssue = await read(parent);
+    if (!parentIssue.epic) throw new Error("Parent is not an Epic");
+    const children = await source.children(parent);
+    if (children.filter((item) => same(item, child)).length !== 1) {
+      throw new Error("Issue parentage is inconsistent");
+    }
+    parents.push(parentIssue);
+    child = parent;
+  }
+  const issues = new Map<string, PrerequisiteIssue>();
+  const edges: PrerequisiteEvidence["edges"] = [];
+  const active = new Set<string>();
+  const done = new Set<string>();
+  async function walk(id: IssueRef): Promise<void> {
+    const key = issueKey(id);
+    if (active.has(key)) throw new Error("Cyclic prerequisites");
+    if (done.has(key)) return;
+    active.add(key);
+    const issue = await read(id);
+    issues.set(key, issue);
+    if (issue.state === "open") {
+      if (issue.epic) {
+        const children = await source.children(id);
+        const unique = new Set(children.map(issueKey));
+        if (unique.size !== children.length) throw new Error("Duplicate Epic children");
+        const open = [];
+        for (const item of children) if ((await read(item)).state === "open") open.push(item);
+        if (!open.length) throw new Error(`Open prerequisite Epic has no open children: ${key}`);
+        for (const item of open) {
+          edges.push({ issue: id, blockedBy: item });
+          await walk(item);
+        }
+      }
+      const blockers = await source.blockers(id);
+      if (new Set(blockers.map(issueKey)).size !== blockers.length) {
+        throw new Error(`Duplicate prerequisites for ${key}`);
+      }
+      for (const blocker of blockers) {
+        edges.push({ issue: id, blockedBy: blocker });
+        await walk(blocker);
+      }
+    }
+    active.delete(key);
+    done.add(key);
+  }
+  for (const origin of [target, ...parents]) {
+    const blockers = await source.blockers(origin.ref);
+    if (new Set(blockers.map(issueKey)).size !== blockers.length) {
+      throw new Error(`Duplicate prerequisites for ${issueKey(origin.ref)}`);
+    }
+    for (const blocker of blockers) {
+      edges.push({
+        issue: ref,
+        blockedBy: blocker,
+        ...(same(origin.ref, ref) ? {} : { inheritedFrom: origin.ref }),
+      });
+      await walk(blocker);
+    }
+  }
+  const dev = await source.remoteTip(repo, "dev");
+  if (!sha(dev)) throw new Error("Unreadable dev tip");
+  const required = [...issues.values()].filter((issue) => issue.state === "open" && !issue.epic);
+  const pulls: PrerequisitePull[] = [];
+  for (const issue of required) {
+    if (issue.ref.repo.toLowerCase() !== repo.toLowerCase()) {
+      throw new Error(
+        `Cross-repository prerequisite needs separate contract evidence: ${issueKey(issue.ref)}`,
+      );
+    }
+    const found = await source.pulls(issue.ref);
+    if (found.length !== 1) {
+      throw new Error(`Missing or ambiguous prerequisite pull request: ${issueKey(issue.ref)}`);
+    }
+    const pull = found[0];
+    validatePull(pull, issue.ref, repo);
+    if (await source.remoteTip(repo, pull.headBranch) !== pull.head) {
+      throw new Error("Prerequisite head changed");
+    }
+    pulls.push(pull);
+  }
+  const byBranch = new Map(pulls.map((pull) => [pull.headBranch, pull]));
+  if (byBranch.size !== pulls.length) throw new Error("Ambiguous prerequisite head branch");
+  for (const pull of pulls) {
+    const seen = new Set<string>();
+    let current = pull;
+    while (true) {
+      if (seen.has(current.headBranch)) throw new Error("Cyclic pull request chain");
+      seen.add(current.headBranch);
+      const base = current.baseBranch === "dev" ? dev : byBranch.get(current.baseBranch)?.head;
+      if (!base || current.base !== base || !await source.isAncestor(repo, base, current.head)) {
+        throw new Error("Unverified prerequisite base or ancestry");
+      }
+      if (current.baseBranch === "dev") break;
+      current = byBranch.get(current.baseBranch)!;
+    }
+  }
+  const candidates: PrerequisitePull[] = [];
+  for (const pull of pulls) {
+    let includesAll = true;
+    for (const other of pulls) {
+      if (!await source.isAncestor(repo, other.head, pull.head)) includesAll = false;
+    }
+    if (includesAll) candidates.push(pull);
+  }
+  if (pulls.length && candidates.length !== 1) {
+    throw new Error("No unique prerequisite tip contains every input");
+  }
+  return {
+    target,
+    parents,
+    issues: [...issues.values()],
+    edges,
+    pulls,
+    dev,
+    candidate: candidates[0] ?? null,
+  };
+}
+
+/** Fingerprint all input facts, not merely the selected commit. */
+export async function prerequisiteFingerprint(evidence: PrerequisiteEvidence): Promise<string> {
+  const bytes = new TextEncoder().encode(spelled(evidence));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
