@@ -1,5 +1,5 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { fromFileUrl, join } from "@std/path";
+import { dirname, fromFileUrl, join } from "@std/path";
 import { readRun, runPaths, saveRecord, withFileLock } from "../src/director/store.ts";
 import { installCodex } from "../src/install-codex/install.ts";
 import { readHookRegistrations } from "../src/install-codex/hooks.ts";
@@ -106,10 +106,10 @@ const exercisePrRun = (launchMode: "single" | "pair") =>
         ],
       }),
     );
-    const tierDir = join(home, "Dropbox/web-jam-llms/Token_Savings");
+    const tierDir = join(home, "WebJamApps/web-jam-tools/publications");
     await Deno.mkdir(tierDir, { recursive: true });
     await Deno.writeTextFile(
-      join(tierDir, "model-tier-order-design-2026-10-02.md"),
+      join(tierDir, "model-tier-order-1.32.0.md"),
       INSTALLED_TIER_ORDER,
     );
     const bin = join(fx.root, "bin");
@@ -575,9 +575,10 @@ for (
       );
       const tier = join(
         home,
-        "Dropbox/web-jam-llms/Token_Savings/model-tier-order-design-2026-10-02.md",
+        "WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md",
       );
-      await Deno.mkdir(join(home, "Dropbox/web-jam-llms/Token_Savings"), { recursive: true });
+      await Deno.mkdir(dirname(tier), { recursive: true });
+      await Deno.mkdir(join(home, "Dropbox/web-jam-llms"), { recursive: true });
       await Deno.writeTextFile(tier, INSTALLED_TIER_ORDER);
       const design = join(home, "Dropbox/web-jam-llms/director-fixture.md");
       await Deno.writeTextFile(design, "Offline Epic fixture");

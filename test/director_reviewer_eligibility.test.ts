@@ -3,6 +3,7 @@ import {
   parseReviewRanks,
   reviewerEligible,
   reviewRank,
+  TIER_DESIGN,
 } from "../src/director/reviewer_eligibility.ts";
 import { loadModelLabels } from "../src/shared/model_label_rule.ts";
 
@@ -12,7 +13,7 @@ import {
 } from "./support/model_label_cases.ts";
 
 Deno.test("the published tier design supplies usable ranks for original and repaired heads", async () => {
-  const document = await Deno.readTextFile("publications/model-tier-order-1.32.0.md");
+  const document = await Deno.readTextFile(TIER_DESIGN.replace("WebJamApps/web-jam-tools/", ""));
   const ranks = parseReviewRanks(document, loadModelLabels());
   assertEquals(reviewerEligible("Astra", "claude-opus-5-6", [], ranks), true);
   assertEquals(reviewerEligible("Astra", "Terra", [], ranks), false);

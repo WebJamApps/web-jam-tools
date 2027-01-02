@@ -1,5 +1,5 @@
 import { assertEquals, assertRejects } from "@std/assert";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { attestEpic, challengeEpic, epicAgrees } from "../src/director/epic_assessment.ts";
 import { resumeRun, startRun } from "../src/director/run.ts";
 import { directorCommand } from "../scripts/director.ts";
@@ -79,4 +79,59 @@ Deno.test("Epic assessment is tied to the live issue, design and coordinator", (
     assertEquals(await epicAgrees(run.runId, issue, next), true);
     await fx.invocation(SESSION_A, "resume a different run");
     await assertRejects(() => challengeEpic(run.runId, issue.ref, design, options, read));
+  }));
+
+Deno.test("Epic assessment reads a published design from the installed tools checkout", () =>
+  withDirectorFixture(async (fx) => {
+    await fx.session(SESSION_A);
+    const options = fx.options(SESSION_A);
+    const run = await startRun(EPIC_SCOPE, options);
+    const home = fx.env(SESSION_A).HOME;
+    const tools = join(home, "WebJamApps/web-jam-tools");
+    const link = "https://github.com/WebJamApps/web-jam-tools/blob/dev/";
+    const ref = { repo: EPIC_SCOPE.repository, number: EPIC_SCOPE.epic };
+    const issue = (body: string) => ({
+      ref,
+      title: "Director",
+      body,
+      state: "open" as const,
+      epic: true,
+      priority: null,
+      labels: [],
+    });
+    const challenge = (design: string, body: string) =>
+      challengeEpic(run.runId, ref, design, options, () => Promise.resolve(issue(body)));
+    const write = async (rel: string, text = "First revision") => {
+      await Deno.mkdir(dirname(join(tools, rel)), { recursive: true });
+      await Deno.writeTextFile(join(tools, rel), text);
+      return join(tools, rel);
+    };
+    const shared = "publications/design-issue-2.56.0.md", skill = "skills/director/design.md";
+    // The Dropbox design folder does not exist here, as after the move to GitHub.
+    for (const rel of [shared, skill]) {
+      const design = await write(rel);
+      for (const name of [design, `~/WebJamApps/web-jam-tools/${rel}`, link + rel]) {
+        await challenge(design, `Design: ${name}`);
+      }
+      await assertRejects(() => challenge(design, "Design: another.md"), Error, "must name");
+    }
+
+    const design = join(tools, shared), agreed = issue(link + shared);
+    const { digest } = await challenge(design, agreed.body);
+    const read = () => Promise.resolve(agreed);
+    await attestEpic(run.runId, ref, design, digest, true, options, read);
+    assertEquals(await epicAgrees(run.runId, agreed, options), true);
+    await write(shared, "Second revision");
+    assertEquals(await epicAgrees(run.runId, agreed, options), false);
+
+    const outside = join(home, "private.md");
+    await Deno.writeTextFile(outside, "Not a design");
+    const escape = join(tools, "publications/model-tier-order-1.32.0.md");
+    await Deno.symlink(outside, escape);
+    const others = ["README.md", "publications/draft.md", "skills/director/SKILL.md"];
+    for (const path of [outside, escape, ...await Promise.all(others.map((rel) => write(rel)))]) {
+      await assertRejects(() => challenge(path, path), Error, "outside the design root");
+    }
+    const large = await write("publications/pr-review-2.14.0.md", "x".repeat(8 * 1024 * 1024 + 1));
+    await assertRejects(() => challenge(large, large), Error, "bounded regular file");
   }));

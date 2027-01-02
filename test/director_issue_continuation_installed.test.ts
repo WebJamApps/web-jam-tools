@@ -9,7 +9,6 @@ import {
   startRun,
 } from "../src/director/run.ts";
 import { attestEpic, challengeEpic } from "../src/director/epic_assessment.ts";
-import { INSTALLED_TIER_ORDER } from "./support/model_label_cases.ts";
 import { worktreeFingerprint } from "../src/director/progress.ts";
 import { readRun, saveRecord } from "../src/director/store.ts";
 import type { TrustedLaunchTrace } from "../src/director/recovery.ts";
@@ -501,11 +500,7 @@ exit 1
       };
       const run = await startRun(EPIC_SCOPE, localOpts);
       const designDir = join(home, "Dropbox", "web-jam-llms");
-      await Deno.mkdir(join(designDir, "Token_Savings"), { recursive: true });
-      await Deno.writeTextFile(
-        join(designDir, "Token_Savings", "model-tier-order-design-2026-10-02.md"),
-        INSTALLED_TIER_ORDER,
-      );
+      await Deno.mkdir(designDir, { recursive: true });
       const designPath = join(designDir, "epic-design.md");
       await Deno.writeTextFile(designPath, "# Director Epic\n");
       const epicRead = () =>

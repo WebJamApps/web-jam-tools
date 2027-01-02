@@ -7,6 +7,9 @@ import type { PlanEvidence } from "./plan.ts";
 
 export type ReviewRanks = Record<string, number>;
 
+/** The published tier design, inside the home folder's installed tools checkout. */
+export const TIER_DESIGN = "WebJamApps/web-jam-tools/publications/model-tier-order-1.32.0.md";
+
 export function parseReviewRanks(document: string, labels: ReadonlySet<string>): ReviewRanks {
   const sections = [
     ...document.matchAll(/^## The tier order\s*\n([\s\S]*?)(?=^## |$(?![\s\S]))/gm),
@@ -69,13 +72,7 @@ export async function readReviewRanks(
 ): Promise<ReviewRanks> {
   const home = env("HOME");
   if (!home) throw new Error("The model tier design is unavailable");
-  const path = join(
-    home,
-    "Dropbox",
-    "web-jam-llms",
-    "Token_Savings",
-    "model-tier-order-design-2026-10-02.md",
-  );
+  const path = join(home, TIER_DESIGN);
   const stat = await Deno.stat(path);
   if (!stat.isFile || stat.size > 8 * 1024 * 1024) {
     throw new Error("The model tier design is unreadable");
